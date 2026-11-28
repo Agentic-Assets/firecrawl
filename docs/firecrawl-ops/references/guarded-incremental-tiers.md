@@ -467,15 +467,15 @@ End and forced `wsl.exe` termination remain insufficient settlement evidence.
 ## Windows Task Scheduler installation and acceptance
 
 Before dispatch, the launcher shares one 90-second startup budget between
-anonymous HTTP 200 readiness at `http://127.0.0.1:3002/` (two-second request
-limit) and fresh Windows CPU/memory admission. Valid CPU pressure may wait and
-recheck both readiness and telemetry within that same budget; low memory or
-invalid/stale telemetry refuses immediately. A CPU sample cannot admit after
-the deadline. The existing audit records wait reasons, attempt counts and
-elapsed time. API failure records `local_api_not_ready_no_dispatch`; exhausted
-startup admission records `startup_admission_deadline_no_dispatch`. Neither
-starts Linux work or Docker. Once dispatch begins, this startup wait never
-replays it, including after a nonzero exit or uncertain settlement.
+anonymous HTTP 200 readiness at `http://127.0.0.1:3002/` and fresh Windows
+memory admission. For a series, a short probe that gets no HTTP response
+allows one `docker desktop start --detach` request if no Desktop or backend
+process exists and Docker's standard Windows installation is present. This
+uses the existing containers and their restart policies. The launcher waits
+for API readiness within the original budget even if the start command has
+returned. It records the request outcome when considered. Low memory, invalid
+telemetry, or budget expiry still prevents dispatch. Once dispatch begins,
+startup admission never replays the Linux invocation.
 `-CheckOnly` remains a one-shot resource-telemetry check with no API request or
 audit write. This behavior does not create or enable a scheduler.
 
@@ -484,9 +484,9 @@ creates a visible task under `\Agentic Assets\CRE\`, calling the existing
 foreground launcher. It uses the current signed-in user's SID, an interactive
 token and least privilege, with `IgnoreNew`, missed-start catchup, no wake and
 no hard termination. Linux owns the finite work deadline and settlement;
-Task Scheduler has no competing execution timeout. Docker Desktop and its
-reviewed containers must already be available. The task cannot run while this
-user is logged out, and catchup does not prove Docker or API readiness.
+Task Scheduler has no competing execution timeout. The task cannot run while
+this user is logged out. Readiness still depends on the existing reviewed
+Firecrawl containers coming up within the startup budget.
 `IgnoreNew` applies only to repeated instances of the same task. Late catchup
 can collide with another CRE task; the shared owner must refuse overlapping
 work, not force-clear a lock or promise a queued retry.
@@ -671,9 +671,9 @@ for full-registry source acceptance. A clock run qualifies only the exact task
 definition, pin and settings it exercised. A later code pin, task edit, reboot,
 login recovery, closed application, missed-start catch-up or delayed Docker
 startup needs its own observed evidence. StartWhenAvailable requests catch-up;
-it does not prove that Docker or the local API is ready. The launcher waits for
-the API and fails without dispatch when it is unavailable; it does not start or
-restart Docker.
+it does not prove that Docker or the local API is ready. The series launcher
+can request startup of a stopped Desktop. It fails before dispatch if the API
+stays unavailable.
 
 Each result must be bound to the exact scheduled attempt and source receipts.
 Only report verified current inventory or sale/lease breakdowns when those
