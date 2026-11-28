@@ -15,6 +15,12 @@ from pathlib import Path
 
 from cre_owned_processes import OwnedProcessGroup, settle_owned_groups
 
+TERMINAL_STATUSES = frozenset({
+    "complete", "complete_with_source_failures", "qualified_partial_subset",
+    "failed", "interrupted", "deadline_interrupted", "resource_guard_interrupted",
+})
+_BOOT_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+
 
 class SeriesControlError(RuntimeError):
     """Control admission/publication failed; never authorize automatic replay."""
@@ -65,7 +71,36 @@ def _open_directories(series_dir):
         raise
 
 
-def read_receipt(series_dir, invocation_id):
+def _settled_remount_matches(receipt, owner, recorded, current):
+    status = receipt.get("status")
+    if (
+        receipt.get("local_settlement") != "confirmed"
+        or not isinstance(status, str) or status not in TERMINAL_STATUSES
+        or type(receipt.get("finished_unix_ms")) is not int
+        or receipt["finished_unix_ms"] <= 0
+        or any(
+            not isinstance(pair, list) or len(pair) != 2
+            or any(type(value) is not int or value <= 0 for value in pair)
+            for pair in recorded
+        )
+        or recorded[0][0] != recorded[1][0]
+        or current[0][0] != current[1][0]
+        or recorded[0][0] == current[0][0]
+        or any(old[1] != new[1] for old, new in zip(recorded, current, strict=True))
+    ):
+        return False
+    previous_boot = owner.get("boot_id")
+    current_boot = _evidence()._proc_text("/proc/sys/kernel/random/boot_id", 128).strip()
+    return (
+        isinstance(previous_boot, str)
+        and _BOOT_ID.fullmatch(previous_boot) is not None
+        and _BOOT_ID.fullmatch(current_boot) is not None
+        and previous_boot != current_boot
+    )
+
+
+def read_receipt(series_dir, invocation_id, *, allow_settled_remount=False):
+    """Read a private control. Live callers always require exact device/inode."""
     if (
         not isinstance(invocation_id, str)
         or re.fullmatch(r"[0-9a-f]{32}", invocation_id) is None
@@ -83,8 +118,12 @@ def read_receipt(series_dir, invocation_id):
             or owner["schema_version"] != 1
             or owner.get("owner_role") != "checkpoint_series_one_shot_cli"
             or owner.get("invocation_id") != invocation_id
-            or owner.get("series_directory_identity") != safe._identity(root_stat)
-            or owner.get("control_directory_identity") != safe._identity(private_stat)
+        ):
+            raise SeriesControlError("receipt has no matching series stop capability")
+        recorded = (owner.get("series_directory_identity"), owner.get("control_directory_identity"))
+        current = (safe._identity(root_stat), safe._identity(private_stat))
+        if recorded != current and not (
+            allow_settled_remount and _settled_remount_matches(receipt, owner, recorded, current)
         ):
             raise SeriesControlError("receipt has no matching series stop capability")
         return receipt
@@ -439,16 +478,7 @@ def stop_series(series_dir, invocation_id, wait_seconds=60):
         terminal = read_receipt(series_dir, invocation_id)
         if (
             terminal["stop_owner"] != owner
-            or terminal.get("status")
-            not in {
-                "complete",
-                "complete_with_source_failures",
-                "qualified_partial_subset",
-                "failed",
-                "interrupted",
-                "deadline_interrupted",
-                "resource_guard_interrupted",
-            }
+            or terminal.get("status") not in TERMINAL_STATUSES
             or terminal.get("local_settlement") not in {"confirmed", "not_started"}
             or type(terminal.get("finished_unix_ms")) is not int
             or terminal["finished_unix_ms"] <= 0
