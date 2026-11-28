@@ -364,6 +364,11 @@ function Test-CreJllSubsetSummary {
     } catch { return $false }
 }
 
+function Test-CreBuildoutIdentitySource {
+    param([string]$SourceKey)
+    return @('gibson-commercial','greysteel') -ccontains $SourceKey
+}
+
 function Test-CreSourceSubsetSummary {
     param($Summary, [string]$SourceKey)
     try {
@@ -392,6 +397,17 @@ function Test-CreSourceSubsetSummary {
                 if (-not ($breakdown.$field -is [int] -or $breakdown.$field -is [long])) { return $false }
             }
             if ($breakdown.sale -ne $Summary.emitted_count -or $breakdown.lease -ne 0 -or $breakdown.both -ne 0) { return $false }
+        }
+        if (Test-CreBuildoutIdentitySource $SourceKey) {
+            if ($Summary.measurement -isnot [string] -or $Summary.qualification -isnot [string] -or
+                -not ($Summary.inventory_count -is [int] -or $Summary.inventory_count -is [long]) -or
+                $Summary.inventory_count -gt 500000 -or $Summary.emitted_count -le 0 -or $Summary.held_count -le 0 -or
+                $Summary.held_count -ge $Summary.inventory_count -or
+                $Summary.inventory_count -ne ($Summary.emitted_count + $Summary.held_count)) { return $false }
+            foreach ($field in @('whole_lease_coverage','retained_unknown_tenure_count','excluded_source_identities',
+                                 'verified_inventory_only','buildout_pending','held_observations','identity_uncertainty')) {
+                if ($null -ne $Summary.PSObject.Properties[$field]) { return $false }
+            }
         }
         if ($SourceKey -ceq 'franklin-street') {
             foreach ($field in @('buildout_pending','held_observations')) {
@@ -498,16 +514,18 @@ function Get-CreVerifiedSummary {
                     $null -ne $entry.PSObject.Properties['held_count'] -or $null -ne $entry.PSObject.Properties['emitted_count'] -or
                     $null -ne $entry.PSObject.Properties['qualification'] -or
                     ($null -ne $entry.PSObject.Properties['measurement'] -and $entry.measurement -ceq 'generation_exact_verified_subset')
+                $buildoutSubset = $subsetMarked -and (Test-CreBuildoutIdentitySource $entry.source_key)
+                $sourceBoundSubset = $buildoutSubset -or @('colliers','lyon-stahl','franklin-street','nai-global') -ccontains $entry.source_key
                 $expectsSubset = ($subsetRequested -and $entry.source_key -ceq 'daum-commercial') -or
                     ($subsetMarked -and $entry.source_key -ceq 'pyramid-brokerage' -and $pyramidAdmitted) -or
                     ($subsetMarked -and $entry.source_key -ceq 'jll-investor') -or
-                    ($subsetMarked -and @('colliers','lyon-stahl','franklin-street','nai-global') -ccontains $entry.source_key)
+                    ($subsetMarked -and $sourceBoundSubset)
                 if ($subsetMarked -ne $expectsSubset) { return $null }
                 if ($null -ne $entry.PSObject.Properties['terminal_stop'] -and -not $expectsSubset) { return $null }
                 if ($expectsSubset) {
                     if ($entry.source_key -ceq 'jll-investor') {
                         if (-not (Test-CreJllSubsetSummary $entry)) { return $null }
-                    } elseif (@('colliers','lyon-stahl','franklin-street','nai-global') -ccontains $entry.source_key) {
+                    } elseif ($sourceBoundSubset) {
                         if (-not (Test-CreSourceSubsetSummary $entry $entry.source_key)) { return $null }
                     } elseif (-not (Test-CreDaumSubsetSummary $entry $entry.source_key)) { return $null }
                     $subsetKeys += $entry.source_key
@@ -517,6 +535,7 @@ function Get-CreVerifiedSummary {
                     (-not ($inventoryProperty.Value -is [int] -or $inventoryProperty.Value -is [long]) -or
                      $inventoryProperty.Value -le 0)) { return $null }
                 $breakdownProperty = $entry.PSObject.Properties['transaction_breakdown']
+                if ($buildoutSubset -and $null -eq $breakdownProperty) { return $null }
                 if ($null -ne $breakdownProperty) {
                     $breakdown = $breakdownProperty.Value
                     try {
@@ -530,7 +549,10 @@ function Get-CreVerifiedSummary {
                             $breakdown.both -le $breakdown.sale -and $breakdown.both -le $breakdown.lease -and
                             ($breakdown.sale + $breakdown.lease - $breakdown.both + $(if ($expectsSubset -and $null -ne $entry.PSObject.Properties['retained_unknown_tenure_count']) { $entry.retained_unknown_tenure_count } else { 0 })) -eq $entry.verified_listings
                     } catch { $validBreakdown = $false }
-                    if (-not $validBreakdown) { $entry.transaction_breakdown = $null }
+                    if (-not $validBreakdown) {
+                        if ($buildoutSubset) { return $null }
+                        $entry.transaction_breakdown = $null
+                    }
                 }
                 $verifiedKeys += $entry.source_key
             }
@@ -547,7 +569,8 @@ function Get-CreVerifiedSummary {
                 $unverifiableKeys = @($summary.unverifiable_source_keys)
                 if (@($unverifiableKeys | Sort-Object -Unique).Count -ne $unverifiableKeys.Count) { return $null }
                 foreach ($key in $unverifiableKeys) {
-                    if (@('jll-investor','colliers','lyon-stahl','franklin-street','nai-global') -cnotcontains $key -or
+                    if ((@('jll-investor','colliers','lyon-stahl','franklin-street','nai-global') -cnotcontains $key -and
+                         -not (Test-CreBuildoutIdentitySource $key)) -or
                         @($summary.failed_source_keys) -cnotcontains $key) { return $null }
                 }
             }
@@ -642,9 +665,18 @@ function Get-CreNotificationText {
             else { [char]::ConvertFromUtf32(0x26A0) + [char]0xFE0F }
         $lines = @('', "$statusMark *CRE pipeline | $title*", '', "$bullet *Duration:* $duration", '')
         $members = @($Summary.per_source_summaries)
+        $displayed = @($members | Select-Object -First 20)
+        if ($members.Count -gt 20) {
+            $buildoutSubsets = @($qualifiedSubsets | Where-Object { Test-CreBuildoutIdentitySource $_.source_key })
+            if ($buildoutSubsets.Count -gt 0) {
+                $buildoutKeys = @($buildoutSubsets | ForEach-Object { $_.source_key })
+                $otherMembers = @($members | Where-Object { $buildoutKeys -cnotcontains $_.source_key })
+                $displayed = @(($buildoutSubsets + $otherMembers) | Select-Object -First 20)
+            }
+        }
         $firstMember = $true
         $hasTransactionFigures = $false
-        foreach ($entry in @($members | Select-Object -First 20)) {
+        foreach ($entry in $displayed) {
             if (-not $firstMember) { $lines += '' }
             $firstMember = $false
             $broker = (Get-CreBrokerageName $entry.source_key).Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;')
@@ -655,8 +687,13 @@ function Get-CreNotificationText {
                     $lines += "$bullet *${broker}:* Verified subset refreshed; $count emitted; $held database identity conflicts held; source exclusions unknown. Whole brokerage incomplete."
                     continue
                 }
-                if (@('colliers','lyon-stahl','franklin-street','nai-global') -ccontains $entry.source_key) {
-                    $lines += "$bullet *${broker}:* Verified subset refreshed; $count emitted; $held held; whole brokerage incomplete."
+                $buildoutSubset = Test-CreBuildoutIdentitySource $entry.source_key
+                if ($buildoutSubset -or @('colliers','lyon-stahl','franklin-street','nai-global') -ccontains $entry.source_key) {
+                    if ($buildoutSubset) {
+                        $lines += "$bullet *$broker* $count listings verified. $held held for identity conflicts. Brokerage coverage is incomplete."
+                    } else {
+                        $lines += "$bullet *${broker}:* Verified subset refreshed; $count emitted; $held held; whole brokerage incomplete."
+                    }
                     if ($entry.source_key -ceq 'colliers' -and $null -ne $entry.PSObject.Properties['terminal_stop']) {
                         if ($entry.terminal_stop -ceq 'worker_failed') { $lines += "    A later partial worker failed; earlier verified windows were retained." }
                         elseif ($entry.terminal_stop -ceq 'source_stopped') { $lines += "    Source detail collection stopped; earlier verified windows were retained." }

@@ -82,6 +82,108 @@ def interra_partial_child(child: Mapping[str, Any]) -> bool:
         return False
 
 
+def buildout_observation_held_count(checkpoint, source, run_id):
+    """Return the bound held count for an attempted pilot write."""
+    try:
+        ingest = checkpoint["ingest"]
+        attempt = ingest["buildout_partial_attempt"]
+        scope = ingest["buildout_observation"]["scope"]
+        observation = ingest["buildout_observation_readback"]
+        held = observation["held_external_ids"]
+        count = observation["identity_held"]
+        if (
+            source in {"gibson-commercial", "greysteel"}
+            and re.fullmatch(r"[a-f0-9]{32}", attempt)
+            and attempt == ingest["attempt_id"]
+            and scope["source_key"] == observation["source"] == source
+            and scope["generation_id"] == observation["generation"] == run_id
+            and scope["artifact_sha256"] == observation["artifact_sha256"] == checkpoint["artifact"]["sha256"]
+            and type(count) is int and count >= 0
+            and isinstance(held, list)
+            and all(isinstance(identity, str) and identity for identity in held)
+            and len(set(held)) == len(held) == count
+            and set(held) <= set(scope["staged_external_ids"])
+            and type(observation["disappeared"]) is int and observation["disappeared"] >= 0
+        ):
+            return count
+    except (AttributeError, KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
+def buildout_partition_matches(checkpoint, source, run_id, proof):
+    """Accept only the complementary staged, emitted and held exact sets."""
+    try:
+        ingest = checkpoint["ingest"]
+        artifact = checkpoint["artifact"]
+        scope = ingest["buildout_observation"]["scope"]
+        observation = ingest["buildout_observation_readback"]
+        held, emitted = proof["held_external_ids"], proof["emitted_external_ids"]
+        staged = scope["staged_external_ids"]
+        sale, lease, both = (proof[key] for key in ("sale_count", "lease_count", "both_count"))
+        return (
+            source in {"gibson-commercial", "greysteel"}
+            and proof["schema"] == "buildout-partition-v1"
+            and proof["outcome"] == "exact_commit"
+            and proof["whole_source_coverage"] is False
+            and proof["source_key"] == scope["source_key"] == observation["source"] == source
+            and proof["generation_id"] == scope["generation_id"] == observation["generation"] == run_id
+            and proof["artifact_sha256"] == artifact["sha256"] == scope["artifact_sha256"] == observation["artifact_sha256"]
+            and proof["database_target_sha256"] == scope["database_target_sha256"]
+            and proof["collector_git_sha"] == scope["collector_git_sha"]
+            and proof["attempt_id"] == ingest["buildout_partial_attempt"] == ingest["attempt_id"]
+            and proof["job_id"] == ingest["buildout_partial_job_id"]
+            and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", proof["job_id"])
+            and all(re.fullmatch(rf"[a-f0-9]{{{width}}}", proof[key])
+                    for key, width in (("attempt_id", 32), ("artifact_sha256", 64),
+                                       ("database_target_sha256", 64), ("collector_git_sha", 40)))
+            and _exact_json_equal(proof, ingest["buildout_partial_readback"])
+            and all(isinstance(ids, list) and ids
+                    and all(isinstance(identity, str) and identity for identity in ids)
+                    and len(set(ids)) == len(ids) for ids in (held, emitted, staged))
+            and set(held).isdisjoint(emitted)
+            and set(held) | set(emitted) == set(staged)
+            and set(held) == set(observation["held_external_ids"])
+            and observation["disappeared"] == 0
+            and all(type(proof[key]) is int for key in ("held_count", "emitted_count", "staged_count"))
+            and len(held) == proof["held_count"] == buildout_observation_held_count(checkpoint, source, run_id)
+            and len(emitted) == proof["emitted_count"]
+            and len(staged) == proof["staged_count"] == artifact["staged_unique"]
+            and all(type(count) is int and 0 <= count <= len(emitted) for count in (sale, lease, both))
+            and both <= min(sale, lease) and sale + lease - both == len(emitted)
+        )
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
+def buildout_partial_child(child, source):
+    """Keep the held Buildout scope distinct from a complete inventory."""
+    try:
+        checkpoint = child["sources"][source]
+        readback = checkpoint["readback"]
+        proof = readback["buildout_partition_proof"]
+        config = child["config"]
+        return (
+            config.get("pipeline") is True
+            and config.get("additive") is True
+            and config.get("mark_missing") is False
+            and config.get("status_activation") is False
+            and config.get("transactions") == ["sale", "lease"]
+            and source in config.get("sources", ())
+            and checkpoint.get("state") == "ingested"
+            and readback["ok"] is True
+            and readback["kind"] == "buildout_identity_partial"
+            and readback["whole_source_coverage"] is False
+            and readback["expected_staged_unique"] == proof["emitted_count"]
+            and readback["generation_id"] == child["run_id"]
+            and child["collector_git_sha"] == proof["collector_git_sha"]
+            and child["preflight"]["database_target"]["value"] == proof["database_target_sha256"]
+            and buildout_partition_matches(checkpoint, source, child["run_id"], proof)
+        )
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
 def franklin_partial_child(child: Mapping[str, Any]) -> bool:
     """Recognize only a target-bound Franklin partial with unresolved coverage."""
     try:
