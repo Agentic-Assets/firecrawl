@@ -56,8 +56,8 @@ public sealed class CreReadinessHttpFixture : IDisposable {
                         lock(headers) headers.Add(Encoding.ASCII.GetString(bytes.ToArray()));
                         int seen=Interlocked.Increment(ref requests);
                         if(mode=="hang") { stop.WaitOne(600); continue; }
-                        if(mode=="drop") continue;
-                        int status=mode=="redirect"?302:mode=="unauthorized"?401:mode=="error"?500:mode=="delayed" && seen<=2?503:200;
+                        if(mode=="drop" || (mode=="http-then-drop" && seen>1)) continue;
+                        int status=mode=="redirect"?302:mode=="unauthorized"?401:mode=="error"?500:mode=="http-then-drop" || (mode=="delayed" && seen<=2)?503:200;
                         string extra=mode=="redirect"?"Location: "+location+"\r\n":mode=="unauthorized"?"WWW-Authenticate: Basic realm=\"fixture\"\r\n":"";
                         if(mode=="delayed") extra+="Set-Cookie: synthetic=must-not-be-reused\r\n";
                         string length=mode=="body"?"10000":"0";
@@ -90,7 +90,9 @@ foreach ($creParameter in $creFunction[0].Body.ParamBlock.Parameters) {
 }
 Assert-CreReadiness ($creDefaults.BudgetSeconds -eq 90 -and $creDefaults.RequestTimeoutMilliseconds -eq 2000 -and $creDefaults.Endpoint -ceq 'http://127.0.0.1:3002/') 'Production defaults must retain the fixed endpoint and 90-second/2-second bounds.'
 $creProductionCalls=@($creAst.FindAll({ param($node) $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'Wait-CreLocalApi' },$true))
-Assert-CreReadiness ($creProductionCalls.Count -eq 1 -and $creProductionCalls[0].Extent.Text -ceq 'Wait-CreLocalApi -BudgetSeconds $remaining') 'The startup gate may only shorten the fixed readiness budget; endpoint/request defaults remain fixed.'
+Assert-CreReadiness ($creProductionCalls.Count -eq 2 -and
+    $creProductionCalls[0].Extent.Text -ceq 'Wait-CreLocalApi -BudgetSeconds ([Math]::Min(2.0, $remaining))' -and
+    $creProductionCalls[1].Extent.Text -ceq 'Wait-CreLocalApi -BudgetSeconds $remaining') 'The short series probe and remaining readiness wait must use the same fixed endpoint and request defaults.'
 foreach ($creOverrides in @(@{BudgetSeconds=91},@{RequestTimeoutMilliseconds=2001},@{RetryDelayMilliseconds=1001})) {
     $creRefused=$false
     try { Wait-CreLocalApi @creOverrides | Out-Null } catch { $creRefused=$true }
@@ -101,6 +103,7 @@ foreach ($creCase in @(
     @{Mode='delayed'; Ready=$true; Status=200; Minimum=3},
     @{Mode='error'; Ready=$false; Status=500; Minimum=2},
     @{Mode='unauthorized'; Ready=$false; Status=401; Minimum=2},
+    @{Mode='http-then-drop'; Ready=$false; Status=$null; Minimum=2; Responded=$true},
     @{Mode='drop'; Ready=$false; Status=$null; Minimum=2},
     @{Mode='hang'; Ready=$false; Status=$null; Minimum=1},
     @{Mode='body'; Ready=$true; Status=200; Minimum=1}
@@ -112,6 +115,7 @@ foreach ($creCase in @(
         $creResult=Wait-CreLocalApi -Endpoint ('http://127.0.0.1:'+$creServer.Port+'/') -BudgetSeconds $creBudget -RequestTimeoutMilliseconds 120 -RetryDelayMilliseconds 25
         $creClock.Stop()
         Assert-CreReadiness ($creResult.ready -eq $creCase.Ready -and $creResult.lastHttpStatus -eq $creCase.Status) ('Actual HTTP outcome: '+$creCase.Mode)
+        Assert-CreReadiness ($creResult.receivedHttpResponse -eq ($null -ne $creCase.Status -or $creCase.ContainsKey('Responded'))) ('HTTP response history: '+$creCase.Mode)
         Assert-CreReadiness ($creServer.Requests -ge $creCase.Minimum) ('Actual HTTP requests: '+$creCase.Mode)
         Assert-CreReadiness ($creClock.Elapsed.TotalSeconds -lt ($creBudget+1)) ('Finite HTTP wait: '+$creCase.Mode)
         Assert-CreReadiness ($creResult.requestTimeoutMilliseconds -eq 120 -and $creResult.budgetSeconds -eq $creBudget) 'Evidence must retain the real probe budget.'

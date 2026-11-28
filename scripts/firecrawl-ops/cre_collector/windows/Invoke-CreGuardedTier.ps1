@@ -2,8 +2,9 @@
 .SYNOPSIS
 Admit one foreground WSL CRE invocation using whole-Windows load evidence.
 .DESCRIPTION
-Creates no scheduled task and starts no Docker services. -CheckOnly samples
-Windows without starting WSL or writing files. Linux owns the durable fence,
+Creates no scheduled task. A series can start Docker Desktop if the local API
+is unreachable and Desktop is stopped. -CheckOnly samples Windows without
+starting WSL or writing files. Linux owns the durable fence,
 deadline and process cleanup. Ending wsl.exe is not proof of Linux settlement.
 Series mode performs additive database writes and requires a separate explicit
 work budget and acknowledgement; it has no dry-run mode.
@@ -180,6 +181,7 @@ function Wait-CreLocalApi {
     $client.Timeout = [Threading.Timeout]::InfiniteTimeSpan
     $attempts = 0
     $lastStatus = $null
+    $receivedHttpResponse = $false
     $ready = $false
     try {
         while ($clock.Elapsed.TotalSeconds -lt $BudgetSeconds) {
@@ -194,6 +196,7 @@ function Wait-CreLocalApi {
                 $response = $client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead,
                     $cancel.Token).GetAwaiter().GetResult()
                 $lastStatus = [int]$response.StatusCode
+                $receivedHttpResponse = $true
                 $ready = $lastStatus -eq 200 -and $clock.Elapsed.TotalSeconds -le $BudgetSeconds
             } catch {
                 # A startup transport failure is retried within the same finite
@@ -213,11 +216,36 @@ function Wait-CreLocalApi {
     return [ordered]@{ ready=$ready; observedAt=[DateTime]::UtcNow.ToString('o');
         attempts=$attempts; elapsedMilliseconds=[Math]::Round($clock.Elapsed.TotalMilliseconds);
         budgetSeconds=$BudgetSeconds; requestTimeoutMilliseconds=$RequestTimeoutMilliseconds;
-        lastHttpStatus=$lastStatus; scope='local_api_root_only' }
+        lastHttpStatus=$lastStatus; receivedHttpResponse=$receivedHttpResponse; scope='local_api_root_only' }
+}
+
+function Request-CreDockerDesktopStart {
+    param([int]$TimeoutMilliseconds)
+    # Leave a running or initializing Desktop alone, across all sessions.
+    if (Get-Process -Name 'Docker Desktop','com.docker.backend' -ErrorAction SilentlyContinue) {
+        return 'desktop_present'
+    }
+    $dockerCli = Join-Path $env:ProgramFiles 'Docker/Docker/resources/bin/docker.exe'
+    if (-not [IO.File]::Exists($dockerCli)) { return 'cli_unavailable' }
+    $cliTimeoutSeconds = [int][Math]::Floor($TimeoutMilliseconds / 1000)
+    try {
+        $process = Start-Process -FilePath $dockerCli -ArgumentList 'desktop','start','--detach','--timeout',"$cliTimeoutSeconds" -WindowStyle Hidden -PassThru
+        try {
+            if (-not $process.WaitForExit($TimeoutMilliseconds)) {
+                # Only the owned CLI process is stopped. Desktop may already be starting.
+                if (-not $process.HasExited) { $process.Kill() }
+                return 'request_timed_out'
+            }
+            if ($process.ExitCode -ne 0) { return 'request_failed' }
+            return 'requested'
+        } finally { $process.Dispose() }
+    } catch {
+        return 'request_failed'
+    }
 }
 
 function Wait-CreStartupAdmission {
-    param([System.Collections.IDictionary]$Record, [string]$AuditPath)
+    param([System.Collections.IDictionary]$Record, [string]$AuditPath, [switch]$RecoverDocker)
     # One startup budget, not a retry of the launcher or dispatched Linux work.
     $budgetSeconds = 90
     $startedAt = [DateTime]::UtcNow
@@ -227,35 +255,44 @@ function Wait-CreStartupAdmission {
         elapsedMilliseconds=0; reason='readiness_pending'; initialAdmission=$null }
     $Record['startupAdmission'] = $startup
     try {
-        while ($clock.Elapsed.TotalSeconds -lt $budgetSeconds) {
-            $Record.status = 'startup_admission_pending'
-            $startup.elapsedMilliseconds = [Math]::Round($clock.Elapsed.TotalMilliseconds)
-            Write-CreAudit $AuditPath $Record
+        $Record.status = 'startup_admission_pending'
+        Write-CreAudit $AuditPath $Record
+        $remaining = $budgetSeconds - $clock.Elapsed.TotalSeconds
+        if ($RecoverDocker -and $remaining -ge 0.1) {
+            $Record['localApiReadiness'] = Wait-CreLocalApi -BudgetSeconds ([Math]::Min(2.0, $remaining))
             $remaining = $budgetSeconds - $clock.Elapsed.TotalSeconds
-            if ($remaining -lt 0.1) { break }
+            if (-not $Record.localApiReadiness.ready -and -not $Record.localApiReadiness.receivedHttpResponse -and
+                $remaining -ge 1) {
+                $startTimeoutMs = [int][Math]::Floor([Math]::Min(10000.0, $remaining * 1000))
+                $startup['dockerStart'] = Request-CreDockerDesktopStart -TimeoutMilliseconds $startTimeoutMs
+                Write-CreAudit $AuditPath $Record
+            }
+        }
+        $remaining = $budgetSeconds - $clock.Elapsed.TotalSeconds
+        if ($remaining -ge 0.1 -and (-not $Record.Contains('localApiReadiness') -or -not $Record.localApiReadiness.ready)) {
             $Record['localApiReadiness'] = Wait-CreLocalApi -BudgetSeconds $remaining
-            if (-not $Record.localApiReadiness.ready) {
-                $Record.status = 'local_api_not_ready_no_dispatch'
-                $startup.reason = 'api_not_ready'
-                return $false
-            }
-            $startup.attempts++
-            try { $admission = Get-CreAdmission }
-            catch { $startup.reason = 'telemetry_invalid'; throw }
-            if ($startup.attempts -eq 1) { $startup.initialAdmission = $admission }
-            foreach ($key in $admission.Keys) { $Record[$key] = $admission[$key] }
-            $startup.elapsedMilliseconds = [Math]::Round($clock.Elapsed.TotalMilliseconds)
-            if ($clock.Elapsed.TotalSeconds -ge $budgetSeconds) { break }
-            if ($admission.admitted) {
-                $startup.reason = 'admitted'
-                return $true
-            }
-            $Record.status = 'admission_refused'
-            $startup.reason = $admission.admissionReason
+        }
+        if (-not $Record.Contains('localApiReadiness') -or -not $Record.localApiReadiness.ready) {
+            $Record.status = 'local_api_not_ready_no_dispatch'
+            $startup.reason = 'api_not_ready'
             return $false
         }
-        $Record.status = 'startup_admission_deadline_no_dispatch'
-        $startup.reason = 'startup_deadline'
+        $startup.attempts++
+        try { $admission = Get-CreAdmission }
+        catch { $startup.reason = 'telemetry_invalid'; throw }
+        $startup.initialAdmission = $admission
+        foreach ($key in $admission.Keys) { $Record[$key] = $admission[$key] }
+        if ($clock.Elapsed.TotalSeconds -ge $budgetSeconds) {
+            $Record.status = 'startup_admission_deadline_no_dispatch'
+            $startup.reason = 'startup_deadline'
+            return $false
+        }
+        if ($admission.admitted) {
+            $startup.reason = 'admitted'
+            return $true
+        }
+        $Record.status = 'admission_refused'
+        $startup.reason = $admission.admissionReason
         return $false
     } finally {
         $clock.Stop()
@@ -869,7 +906,7 @@ try {
         }
     }
     Set-CreNotification $record $basename 0 -Phase Start
-    if (-not (Wait-CreStartupAdmission $record $auditPath)) {
+    if (-not (Wait-CreStartupAdmission $record $auditPath -RecoverDocker:($Tier -eq 'series'))) {
         # Preserve ordinary launch refusal exit 1; CheckOnly still uses 75.
     } else {
         $record.status = 'admitted'
