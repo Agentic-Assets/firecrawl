@@ -338,7 +338,8 @@ def test_partial_success_preserves_prior_complete_observation_and_completeness(
 
 
 @pytest.mark.parametrize("fault", [None, "missing_parent", "missing_child", "missing_held_pair",
-                                   "freshness", "fingerprint", "unknown_commit"])
+                                   "freshness", "fingerprint", "unknown_commit",
+                                   "current_inventory_admission", "baseline_coverage_hold"])
 def test_complete_pipeline_peer_advances_after_buildout_identity_hold(tmp_path, fault):
     from cre_validate import FULL_VALIDATION_PROFILE, QUERIES, VALIDATION_AUDIT_SCOPES
     from source_fields.buildout_partial_receipt import _binding
@@ -372,11 +373,16 @@ def test_complete_pipeline_peer_advances_after_buildout_identity_hold(tmp_path, 
     }
     peer_checkpoint = {
         "state": "ingested", "artifact": {"sha256": "a" * 64, "bytes": 1200, "staged_unique": 12, "inventory_only": 0},
+        "gate": {"verdict": "ok"},
         "readback": {
             **generation_row, "ok": True, "expected_staged_unique": 12, "latest_inventory_batch_active": 12,
             "inventory_fingerprint": fingerprint,
         },
     }
+    if fault == "current_inventory_admission":
+        peer_checkpoint["gate"]["verdict"] = "ok_additive_current_inventory"
+    elif fault == "baseline_coverage_hold":
+        peer_checkpoint["gate"]["verdict"] = "ok_additive_coverage_hold"
     report = {
         "ok": True, "generated_at": "2026-09-08T12:08:00Z", "validation_profile": FULL_VALIDATION_PROFILE,
         "audit_scope": VALIDATION_AUDIT_SCOPES[FULL_VALIDATION_PROFILE],

@@ -414,12 +414,14 @@ def _qualified_whole_pipeline_peer(series_dir, manifest, checkpoint, child, sour
         return False
     result = _paired_pipeline_result(checkpoint, child, source)
     peer = _source_checkpoint(child, source)
+    gate = _mapping(peer.get("gate"))
     readback = _mapping(peer.get("readback"))
     fingerprint = _mapping(readback.get("inventory_fingerprint"))
     start, observed, finish = (_parse_timestamp(value) for value in
         (child.get("started_at"), observation, child.get("finished_at")))
     if (result is None or result.get("partial") is True or result.get("whole_source_coverage") is False
-            or peer.get("state") != "ingested" or readback.get("ok") is not True
+            or peer.get("state") != "ingested" or gate.get("verdict") != "ok"
+            or readback.get("ok") is not True
             or readback.get("whole_source_coverage") is False
             or fingerprint.get("publicationStatus") != "complete"
             or None in (start, observed, finish) or not start <= observed <= finish):
