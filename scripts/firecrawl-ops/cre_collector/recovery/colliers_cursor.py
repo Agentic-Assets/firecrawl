@@ -16,7 +16,7 @@ from pathlib import Path
 import cre_checkpoint_refresh as refresh
 import cre_checkpoint_series as series
 from cre_partial_cursor import read_cursor
-from cre_series_control import SeriesControlError, read_receipt
+from cre_series_control import TERMINAL_STATUSES, SeriesControlError, read_receipt
 from cre_stop_guarded_tier import StopRefused, _read_at, _safe_stat
 
 _PARENT_MANIFEST_LIMIT = 4 * 1024 * 1024
@@ -237,8 +237,8 @@ def _qualify(series_dir: Path, owner: refresh.SharedLock) -> dict:
     if before_hash != unit["before_sha256"]:
         raise ValueError("Colliers before report changed")
     _check_owner(owner)
-    if (_digest(series_dir / "manifest.json", 4 * 1024 * 1024)[0] != parent_raw
-            or _digest(run_dir / "manifest.json", 4 * 1024 * 1024)[0] != child_raw
+    if (_digest(series_dir / "manifest.json", _PARENT_MANIFEST_LIMIT)[0] != parent_raw
+            or _digest(run_dir / "manifest.json", _CHILD_MANIFEST_LIMIT)[0] != child_raw
             or _digest(run_dir / before, 32 * 1024 * 1024)[0] != before_raw
             or read_receipt(series_dir, control) != receipt
             or read_cursor(owner.path, "colliers", target) != (position, cursor)):
@@ -280,7 +280,7 @@ def recover(series_dir: Path, owner: refresh.SharedLock, *, expected_target: str
                != initial["producer_sha"]):
         raise refresh.GlobalStageError("Colliers recovery verifier is not a clean reviewed descendant")
     run_dir = Path(initial["run_dir"])
-    child_raw, digest = _digest(run_dir / "manifest.json", 4 * 1024 * 1024)
+    child_raw, digest = _digest(run_dir / "manifest.json", _CHILD_MANIFEST_LIMIT)
     if digest != initial["child_sha256"]:
         raise ValueError("Colliers recovery child changed")
     child = json.loads(child_raw)
@@ -382,19 +382,29 @@ def _legacy_cursor_is_already_published(series_dir, run_dir, parent, child, curs
         child_link = receipt["last_checkpoint"]
         target = {"algorithm": "sha256", "value": cursor["targetSha256"]}
         settlement = source["partial_cursor_settlement"]
+        pipeline = child["pipeline"]
         if (
-            child["pipeline"]["active_unit"] is not None
+            pipeline["active_unit"] is not None
+            or pipeline.get("status") == "reconciliation_required"
+            or pipeline.get("cursor_recovery_outcome_unknown", False) is not False
+            or any(peer.get("state") in {"ingesting", "ingest_recovery_required"}
+                   for peer in child["sources"].values())
             or child["collector_git_sha"] != parent["collector_git_sha"]
             or child["collector_git_dirty"] is not False
             or child["preflight"]["database_target"] != target
             or parent["database_target"] != target
             or not parent.get("finished_at") or not child.get("finished_at")
             or receipt["local_settlement"] != "confirmed"
-            or receipt["status"] != parent["status"] or receipt["status"] == "running"
+            or receipt["status"] != parent["status"] or receipt["status"] not in TERMINAL_STATUSES
+            or type(receipt.get("finished_unix_ms")) is not int or receipt["finished_unix_ms"] <= 0
             or child_link["run_id"] != cursor["generation"]
             or child_link["child_invocation_id"] != attempts[-1]["series_control_child_id"]
             or source["state"] != "ingested"
             or source["colliers_partial_worker"]["window_index"] != len(windows)
+            or source["artifact"]["sha256"] != cursor["artifactSha256"]
+            or source["subset_ingest_attempt_id"] != cursor["attemptId"]
+            or source["ingest"]["attempt_id"] != cursor["attemptId"]
+            or type(source["ingest"]["rc"]) is not int or source["ingest"]["rc"] != 0
             or last["state"] != "verified" or last["outcome"] != cursor["outcome"]
             or last["outcome"] != "exact_commit"
             or last["next_cursor"] != cursor["position"]
@@ -410,7 +420,7 @@ def _legacy_cursor_is_already_published(series_dir, run_dir, parent, child, curs
             child, "colliers", run_dir=run_dir, parent_started_at=parent["started_at"],
             parent_finished_at=parent["finished_at"], parent_attempts=attempts,
         )
-    except (IndexError, KeyError, OSError, ValueError, TypeError, SeriesControlError, StopRefused):
+    except (AttributeError, IndexError, KeyError, OSError, ValueError, TypeError, SeriesControlError, StopRefused):
         return False
 
 
