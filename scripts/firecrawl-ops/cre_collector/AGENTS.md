@@ -257,6 +257,7 @@ and resolve confirmed findings before shipping.
 | `om_parse.py` | Retired Firecrawl OM writer. Pure extractors and dry-run artifacts remain for regression coverage; `--apply` exits `78`. GetCREdata is the sole production OM extraction writer, and (AGENTIC-5136) the migration home for `cre_listing_om_facts` and `cre_listing_om_facts_archive`: Firecrawl only acknowledges that move, authors no om_facts DDL, and `cre_ingest.py` no longer writes the table. `sql/013` created the tables and `sql/015` is superseded. |
 | `run_colliers_main_full.sh` | Resumable colliers-main batch driver (~15,896 URLs) |
 | `launchd/` | Legacy macOS tier templates and installer (`*.plist.template`, `install_launchd.sh`); scheduler state is host-local and must be freshly verified - see `launchd/AGENTS.md` |
+| `linux/` | Linux VPS checkpoint-series launcher, systemd unit renderer and data-age check; reviewable only, activation and sole-writer gates in `linux/AGENTS.md` |
 | `tests/` | pytest contracts - see `tests/AGENTS.md` |
 | `SETUP.md` | Fresh-clone setup runbook for macOS and Ubuntu/WSL2: `cre_setup.sh`, env, macOS launchd generator |
 | `START_HERE.md` | Current procedures and new-session runbook |
