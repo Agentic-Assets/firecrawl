@@ -168,17 +168,25 @@ def test_special_partial_and_guarded_sources_are_not_demoted(source, flag):
         "fence_generation",
         "fence_missing",
         "committed_fence_zero",
+        "interra_late_commit",
+        "interra_witness_changed",
     ],
 )
 def test_ingest_failure_requires_actual_bound_recovery_before_local_exit(
     tmp_path, monkeypatch, outcome_kind
 ):
     import cre_checkpoint_refresh as refresh
+    import cre_refresh_pipeline as pipeline
+    from interra import checkpoint as interra
+    from reporting.partial_qualification import interra_readback_matches
 
     root = tmp_path / "2026-11-03T000000Z"
     root.mkdir()
     (root / "sources").mkdir()
-    source = "daum-commercial"
+    interra_case = outcome_kind.startswith("interra_")
+    late_commit = outcome_kind == "interra_late_commit"
+    committed = outcome_kind in {"committed", "committed_fence_zero"} or interra_case
+    source = "interra-realty" if interra_case else "daum-commercial"
     artifact = root / "sources" / f"{source}.json"
     artifact.write_bytes(b"synthetic immutable artifact")
     digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
@@ -191,6 +199,7 @@ def test_ingest_failure_requires_actual_bound_recovery_before_local_exit(
         page_cap=400,
         concurrency=1,
         database_target=target,
+        admit_current_inventory_source=source if interra_case else None,
     )
     checkpoint = manifest["sources"][source]
     checkpoint["state"] = "dry_run_passed"
@@ -200,15 +209,51 @@ def test_ingest_failure_requires_actual_bound_recovery_before_local_exit(
         "bytes": artifact.stat().st_size,
         "freshness_generation_id": manifest["run_id"],
         "freshness_generation_started_at": manifest["started_at"],
+        "staged_unique": 3,
     }
+    if interra_case:
+        checkpoint["gate"] = {"verdict": "ok_additive_current_inventory"}
     monkeypatch.setattr(refresh, "save_manifest", lambda *_: None)
     monkeypatch.setattr(refresh, "git_identity", lambda: ("e" * 40, False))
-    monkeypatch.setattr(
-        refresh,
-        "verify_validation_readback",
-        lambda *a, **kw: {"ok": outcome_kind in {"committed", "committed_fence_zero"}},
-    )
     run_key = artifact_run_identity_from_digests([digest])[0]
+    validation_outputs = []
+
+    def binding(_artifact, _manifest, attempt):
+        return {
+            "schema": interra.SCHEMA,
+            "generation_id": manifest["run_id"],
+            "artifact_sha256": digest,
+            "database_target_sha256": target["value"],
+            "attempt_id": attempt,
+            "producer_sha": manifest["collector_git_sha"],
+        }
+
+    def readback(_root, _manifest, _env):
+        if outcome_kind == "interra_witness_changed":
+            raise ValueError("held witness changed")
+        return {**binding(artifact, manifest, checkpoint["ingest"]["attempt_id"]),
+                "outcome": "exact_commit", "staged_count": 3, "emitted_count": 2,
+                "held_external_ids": ["101"]}
+
+    def verify(_root, probe_manifest, validation, **_kwargs):
+        if not interra_case:
+            return {"ok": committed}
+        proof = validation["interra_identity_readback"]
+        assert interra_readback_matches(probe_manifest, proof)
+        probe_manifest["sources"][source]["readback"] = {
+            "ok": True, "interra_identity_proof": proof
+        }
+        return {"ok": True}
+
+    monkeypatch.setattr(refresh, "verify_validation_readback", verify)
+    if interra_case:
+        monkeypatch.setattr(interra, "ingest_binding", binding)
+        monkeypatch.setattr(interra, "run_readback", readback)
+        monkeypatch.setattr(pipeline, "require_pipeline_owner", lambda *_: None)
+        monkeypatch.setattr(
+            refresh, "_run_checkpoint_owned_command",
+            lambda argv, log, _manifest: command(argv, log),
+        )
 
     def command(argv, log, **_kwargs):
         if "cre_validate.py" not in argv:
@@ -226,7 +271,7 @@ def test_ingest_failure_requires_actual_bound_recovery_before_local_exit(
                 "artifact_run_jobs": [
                     {
                         "matching_jobs": "1"
-                        if outcome_kind in {"committed", "committed_fence_zero"}
+                        if committed and (not late_commit or validation_outputs)
                         else "0"
                     }
                 ],
@@ -246,8 +291,8 @@ def test_ingest_failure_requires_actual_bound_recovery_before_local_exit(
         )
         report["queries"]["atomic_settlement"] = [
             {
-                "matching_jobs": "1" if outcome_kind == "committed" else "0",
-                "matching_generations": "1" if outcome_kind == "committed" else "0",
+                "matching_jobs": "1" if committed and outcome_kind != "committed_fence_zero" else "0",
+                "matching_generations": "1" if committed and outcome_kind != "committed_fence_zero" else "0",
             }
         ]
         report["atomic_settlement_probe"] = {
@@ -263,6 +308,7 @@ def test_ingest_failure_requires_actual_bound_recovery_before_local_exit(
             report["queries"].pop("atomic_settlement")
         path = Path(argv[argv.index("--out") + 1])
         path.write_text(json.dumps(report))
+        validation_outputs.append(path)
         return 0
 
     from pathlib import Path
@@ -276,6 +322,19 @@ def test_ingest_failure_requires_actual_bound_recovery_before_local_exit(
     elif outcome_kind == "committed":
         refresh.ingest_source(root, manifest, source, artifact, None)
         assert checkpoint["state"] == "ingested"
+    elif late_commit:
+        refresh.ingest_source(root, manifest, source, artifact, None)
+        assert checkpoint["state"] == "ingested"
+        assert checkpoint["ingest"]["rc"] == 1
+        assert not interra.write_outcome_unresolved(root, manifest)
+        original, selected = validation_outputs
+        assert "interra_identity_readback" not in json.loads(original.read_text())
+        assert json.loads(selected.read_text())["interra_identity_readback"]["emitted_count"] == 2
+    elif outcome_kind == "interra_witness_changed":
+        with pytest.raises(refresh.GlobalStageError, match="readback is invalid"):
+            refresh.ingest_source(root, manifest, source, artifact, None)
+        assert checkpoint["state"] == "ingest_recovery_required"
+        assert interra.write_outcome_unresolved(root, manifest)
     elif outcome_kind == "bad_attempt":
         with pytest.raises(refresh.GlobalStageError, match="readback is invalid"):
             refresh.ingest_source(root, manifest, source, artifact, None)

@@ -19,6 +19,69 @@ def _exact_json_equal(left: Any, right: Any) -> bool:
         return False
 
 
+def interra_readback_matches(child: Mapping[str, Any], proof: Any) -> bool:
+    """Bind the exact Interra database partition to one admitted write attempt."""
+    try:
+        config = child["config"]
+        checkpoint = child["sources"]["interra-realty"]
+        ingest = checkpoint["ingest"]
+        binding = ingest["interra_identity_binding"]
+        artifact = checkpoint["artifact"]
+        held = proof["held_external_ids"]
+        emitted, staged = proof["emitted_count"], proof["staged_count"]
+        return (
+            config["sources"] == ["interra-realty"]
+            and config["transactions"] == ["sale", "lease"]
+            and config.get("pipeline") is not True
+            and config.get("additive") is True
+            and config.get("mark_missing") is False
+            and config.get("status_activation") is False
+            and config["current_inventory_admission"]["source_key"] == "interra-realty"
+            and checkpoint["gate"].get("verdict") == "ok_additive_current_inventory"
+            and _exact_json_equal(binding, {
+                "schema": "interra-identity-partial-v1",
+                "generation_id": child["run_id"],
+                "producer_sha": child["collector_git_sha"],
+                "attempt_id": ingest["attempt_id"],
+                "artifact_sha256": artifact["sha256"],
+                "database_target_sha256": child["preflight"]["database_target"]["value"],
+            })
+            and all(
+                re.fullmatch(rf"[a-f0-9]{{{size}}}", binding[key])
+                for key, size in (("producer_sha", 40), ("attempt_id", 32),
+                                  ("artifact_sha256", 64), ("database_target_sha256", 64))
+            )
+            and _exact_json_equal({key: proof[key] for key in binding}, binding)
+            and proof["outcome"] == "exact_commit"
+            and isinstance(held, list)
+            and all(re.fullmatch(r"[1-9][0-9]{0,15}", key) for key in held)
+            and held == sorted(set(held))
+            and type(emitted) is int and type(staged) is int
+            and 0 < emitted <= staged
+            and staged == emitted + len(held) == artifact["staged_unique"]
+        )
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
+def interra_partial_child(child: Mapping[str, Any]) -> bool:
+    """Recognize only a verified mixed Interra partition as partial."""
+    try:
+        checkpoint = child["sources"]["interra-realty"]
+        readback = checkpoint["readback"]
+        proof = readback["interra_identity_proof"]
+        return (
+            interra_readback_matches(child, proof)
+            and bool(proof["held_external_ids"])
+            and readback["ok"] is True
+            and readback["kind"] == "interra_identity_partial"
+            and readback["whole_source_coverage"] is False
+            and readback["expected_staged_unique"] == proof["emitted_count"]
+        )
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
 def franklin_partial_child(child: Mapping[str, Any]) -> bool:
     """Recognize only a target-bound Franklin partial with unresolved coverage."""
     try:

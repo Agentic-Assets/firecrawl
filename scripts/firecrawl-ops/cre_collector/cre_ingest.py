@@ -4032,6 +4032,7 @@ def build_sql(
     newmark_page_claim=None,
     newmark_page_requires_witness=True,
     buildout_observation_context=None,
+    interra_identity_binding=None,
 ):
     def daum_marker(payload):
         if not isinstance(payload, dict):
@@ -4479,6 +4480,9 @@ WHERE p.image_id IS NULL;
     jll_media_title_clear_sql = _jll_hidden_label_sql("m.title")
     w("\\set ON_ERROR_STOP on")
     w("BEGIN;")
+    has_interra = any(job["slug"] == "interra-realty" for job in job_meta)
+    if has_interra:
+        w("SET TRANSACTION ISOLATION LEVEL READ COMMITTED;")
     w(avison_price_sql["definitions"])
     # Large complete-source artifacts (CBRE is ~80 MB of inline COPY data) can
     # legitimately take more than ten minutes to traverse the Supavisor
@@ -4597,6 +4601,10 @@ DO $$ BEGIN
  ) THEN RAISE EXCEPTION 'DAUM fallback artifact already committed; use exact readback'; END IF;
 END $$;
 """)
+    if has_interra:
+        from interra.identity_sql import replay_guard_sql
+
+        w(replay_guard_sql(interra_identity_binding))
 
     w("""
 -- Fail loudly if a sourceKey maps to a brokerage slug that is not seeded.
@@ -4816,6 +4824,13 @@ WHERE s.slug = e.slug
 CREATE TEMP TABLE _src ON COMMIT DROP AS
 SELECT b.id AS brokerage_id, s.*
 FROM _stage s JOIN credeals.cre_brokerages b ON b.slug = s.slug;""")
+    if interra_identity_binding is not None:
+        if (mark_missing_slugs or inventory_only_rows or inventory_only_scopes
+                or len(job_meta) != 1 or job_meta[0]["slug"] != "interra-realty"):
+            raise ValueError("Interra identity holds require additive Interra-only staging")
+        from interra.identity_sql import build_guard_sql, build_receipt_sql
+
+        w(build_guard_sql(rows, interra_identity_binding))
     if daum_identity_guard:
         w(daum_identity_guard)
         w("""
@@ -7112,9 +7127,10 @@ BEGIN
 {image_outcome_sql}
   END IF;
 END $$;
-
-COMMIT;
 """)
+    if interra_identity_binding is not None:
+        w(build_receipt_sql(interra_identity_binding))
+    w("COMMIT;")
     if jll_guard_binding is not None:
         from cre_jll_guard_result import result_sql
         w(result_sql(jll_guard_binding, "committed"))
@@ -7736,6 +7752,7 @@ def main():
     ap.add_argument("--lyon-partial-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--matthews-targeted-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--checkpoint-ingest-attempt", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--checkpoint-interra-identity-holds", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--newmark-page-attempt", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--newmark-page-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--checkpoint-collector-git-sha", default=None, help=argparse.SUPPRESS)
@@ -7788,6 +7805,12 @@ def main():
         ),
     )
     args = ap.parse_args()
+    interra_binding = None
+    inherited_fds = ()
+    if args.checkpoint_interra_identity_holds:
+        from interra.checkpoint import require_active_ingest
+
+        interra_binding, inherited_fds = require_active_ingest(args)
     if args.nai_post_claims:
         try:
             from nai_partial.admission import run_ingest
@@ -7994,6 +8017,9 @@ def main():
     for path in args.inputs:
         with open(path, "rb") as f:
             image_transition_input = f.read()
+        if (interra_binding is not None
+                and hashlib.sha256(image_transition_input).hexdigest() != interra_binding["artifact_sha256"]):
+            raise ValueError("Interra checkpoint artifact changed before staging")
         data = json.loads(image_transition_input)
         # Franklin card subsets require a future, exact guarded claims lane.
         # Never let the regular full/enrichment CLI turn them into lifecycle authority.
@@ -8361,6 +8387,9 @@ def main():
     ]
 
     artifact_run_key, _ = artifact_run_identity(args.inputs)
+    if (interra_binding is not None
+            and artifact_run_key != artifact_run_identity_from_digests([interra_binding["artifact_sha256"]])[0]):
+        raise ValueError("Interra checkpoint job identity differs")
     colliers_first_party_transition = bool(colliers_transition_inputs) and all(
         colliers_transition_inputs
     )
@@ -8497,6 +8526,7 @@ def main():
             newmark_page_claim=newmark_page_claim,
             newmark_page_requires_witness=bool(page_rows),
             buildout_observation_context=buildout_observation_context,
+            interra_identity_binding=interra_binding,
         )
 
     print(
@@ -8529,6 +8559,8 @@ def main():
 
     db_url, env_path = load_db_url(args.env_file)
     assert_expected_database_target(db_url, args.expected_db_target_sha256)
+    if interra_binding is not None and require_active_ingest(args) != (interra_binding, inherited_fds):
+        raise ValueError("Interra checkpoint inputs changed before dispatch")
     print(f"credentials: {env_path}", file=sys.stderr)
     psql = find_psql()
     proc = subprocess.run(
@@ -8545,6 +8577,7 @@ def main():
         env=psql_connection_env(db_url),
         stdout=sys.stdout,
         stderr=sys.stderr,
+        **({"pass_fds": inherited_fds} if inherited_fds else {}),
     )
     if not args.keep_artifacts:
         shutil.rmtree(out_dir, ignore_errors=pyramid_guard_binding is None and transwestern_image_transition_binding is None and jll_guard_binding is None)

@@ -116,6 +116,16 @@ def _subset_summary_fields(child, source, count):
     """Partial accounting is source-scoped and never grants complete-source credit."""
     from cre_current_inventory_admission import is_verified_subset, admission_configuration
     from cre_checkpoint_series import jll_partial_child, pyramid_partial_child
+    from reporting.partial_qualification import interra_partial_child
+
+    if source == "interra-realty" and interra_partial_child(child):
+        proof = child["sources"][source]["readback"]["interra_identity_proof"]
+        require(proof["emitted_count"] == count)
+        return {"measurement": "generation_exact_verified_subset",
+                "qualification": "qualified_partial_subset", "partial": True,
+                "whole_source_coverage": False, "whole_lease_coverage": "proved",
+                "inventory_count": proof["staged_count"], "emitted_count": count,
+                "held_count": len(proof["held_external_ids"])}
     if source == "jll-investor" and jll_partial_child(child):
         checkpoint = child["sources"][source]
         binding = checkpoint["gate"]["current_inventory_proof"]
@@ -223,6 +233,10 @@ def _jll_emitted_breakdown(child, source, count):
 
 def _artifact_expected_count(child, source, count):
     from cre_checkpoint_series import jll_partial_child
+    from reporting.partial_qualification import interra_partial_child
+
+    if source == "interra-realty" and interra_partial_child(child):
+        return child["sources"][source]["readback"]["interra_identity_proof"]["staged_count"]
     if source == "jll-investor" and jll_partial_child(child):
         return count + child["sources"][source]["gate"]["current_inventory_proof"]["held_count"]
     if _pyramid_emitted_breakdown(child, source, count) is not None:
@@ -577,9 +591,18 @@ def verified_summary(series_directory, source, expected_sha, windows_admission_m
         require(
             set(child["sources"]) == {source} and checkpoint.get("state") == "ingested"
         )
+        from reporting.partial_qualification import interra_partial_child
+
+        ingest = checkpoint["ingest"]
+        recovery = checkpoint.get("ingest_recovery") or {}
         require(
-            type(checkpoint.get("ingest", {}).get("rc")) is int
-            and checkpoint["ingest"]["rc"] == 0
+            type(ingest.get("rc")) is int
+            and (ingest["rc"] == 0 or (
+                source == "interra-realty" and interra_partial_child(child)
+                and ingest.get("recovered_from_exact_readback") is True
+                and recovery.get("artifact_run_job_match_ok") is True
+                and recovery.get("readback_ok") is True
+            ))
         )
         readback, artifact = checkpoint["readback"], checkpoint["artifact"]
         count = readback["expected_staged_unique"]
@@ -604,7 +627,14 @@ def verified_summary(series_directory, source, expected_sha, windows_admission_m
         breakdown_basis = "none"
         breakdown_reason = "staging_stats_absent"
         staged_stats = artifact.get("transaction_breakdown")
-        if _jll_emitted_breakdown(child, source, count) is not None:
+        if source == "interra-realty" and interra_partial_child(child):
+            transaction_breakdown = {
+                "sale": count, "lease": 0, "both": 0,
+                "measurement": "current_staged_inventory_transaction_types",
+            }
+            breakdown_basis = "bound_emitted_partition"
+            breakdown_reason = None
+        elif _jll_emitted_breakdown(child, source, count) is not None:
             transaction_breakdown = _jll_emitted_breakdown(child, source, count)
             breakdown_basis = "bound_emitted_partition"
             breakdown_reason = None

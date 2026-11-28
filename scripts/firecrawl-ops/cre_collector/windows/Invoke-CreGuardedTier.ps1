@@ -380,6 +380,19 @@ function Test-CreSourceSubsetSummary {
             if (-not ($Summary.$field -is [int] -or $Summary.$field -is [long]) -or
                 $Summary.$field -lt 0 -or $Summary.$field -gt $limit) { return $false }
         }
+        if ($SourceKey -ceq 'interra-realty') {
+            if (-not ($Summary.inventory_count -is [int] -or $Summary.inventory_count -is [long]) -or
+                $Summary.inventory_count -gt 500000 -or $Summary.emitted_count -le 0 -or $Summary.held_count -le 0 -or
+                $Summary.inventory_count -ne ($Summary.emitted_count + $Summary.held_count) -or
+                $Summary.whole_lease_coverage -isnot [string] -or $Summary.whole_lease_coverage -cne 'proved' -or
+                $null -ne $Summary.PSObject.Properties['retained_unknown_tenure_count']) { return $false }
+            $breakdown = $Summary.transaction_breakdown
+            if ($breakdown.measurement -isnot [string] -or $breakdown.measurement -cne 'current_staged_inventory_transaction_types') { return $false }
+            foreach ($field in @('sale','lease','both')) {
+                if (-not ($breakdown.$field -is [int] -or $breakdown.$field -is [long])) { return $false }
+            }
+            if ($breakdown.sale -ne $Summary.emitted_count -or $breakdown.lease -ne 0 -or $breakdown.both -ne 0) { return $false }
+        }
         if ($SourceKey -ceq 'franklin-street') {
             foreach ($field in @('buildout_pending','held_observations')) {
                 if (-not ($Summary.$field -is [int] -or $Summary.$field -is [long]) -or
@@ -554,10 +567,13 @@ function Get-CreVerifiedSummary {
         $null -ne $summary.PSObject.Properties['qualification'] -or $summary.measurement -ceq 'generation_exact_verified_subset'
     $pyramidSubset = $subsetMarked -and $notificationSource -ceq 'pyramid-brokerage' -and $pyramidAdmitted
     $jllSubset = $subsetMarked -and $notificationSource -ceq 'jll-investor'
-    $expectsSubset = $subsetRequested -or $pyramidSubset -or $jllSubset
+    $interraAdmission = Get-Variable -Name AdmitCurrentInventorySource -ValueOnly -ErrorAction SilentlyContinue
+    $interraSubset = $subsetMarked -and $notificationSource -ceq 'interra-realty' -and $interraAdmission -ceq 'interra-realty'
+    $expectsSubset = $subsetRequested -or $pyramidSubset -or $jllSubset -or $interraSubset
     if ($subsetMarked -ne $expectsSubset) { return $null }
     if ($expectsSubset -and (($jllSubset -and -not (Test-CreJllSubsetSummary $summary)) -or
-        (-not $jllSubset -and -not (Test-CreDaumSubsetSummary $summary $notificationSource)) -or
+        ($interraSubset -and -not (Test-CreSourceSubsetSummary $summary $notificationSource)) -or
+        (-not $jllSubset -and -not $interraSubset -and -not (Test-CreDaumSubsetSummary $summary $notificationSource)) -or
         ($subsetRequested -and $notificationSource -cne 'daum-commercial'))) { return $null }
     $expectedMeasurement = if ($expectsSubset) { 'generation_exact_verified_subset' } else { 'generation_exact_current_inventory' }
     if (-not ($summary.schema_version -is [int] -or $summary.schema_version -is [long]) -or
@@ -760,6 +776,11 @@ function Get-CreNotificationText {
         }
         if ($null -ne $Summary.PSObject.Properties['partial'] -and $Summary.partial -eq $true) {
             $held = ([long]$Summary.held_count).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
+            if ($Summary.source -ceq 'interra-realty') {
+                $inventory = ([long]$Summary.inventory_count).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
+                $success = [char]::ConvertFromUtf32(0x2705)
+                return "`n$success *$name | Verified subset refreshed*`n`n$bullet *Duration:* $duration`n$bullet *Inventory:* $inventory observed; $count verified; $held held for legacy URL identity conflicts.`n$transactionLine`n$bullet *Database readback:* passed; no quality regression.`n$bullet *Coverage:* whole brokerage incomplete."
+            }
             if ($Summary.source -ceq 'jll-investor') {
                 $success = [char]::ConvertFromUtf32(0x2705)
                 return "`n$success *$name | Verified subset refreshed*`n`n$bullet *Duration:* $duration`n$bullet $count emitted; $held database identity conflicts held; source exclusions unknown.`n$transactionLine`n$bullet *Database readback:* passed; no quality regression.`n$bullet *Coverage:* whole brokerage incomplete."
