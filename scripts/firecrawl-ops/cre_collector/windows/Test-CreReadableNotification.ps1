@@ -266,6 +266,54 @@ Assert-Cre ($null -ne $actualRead -and $actualText.Contains('19,501 listings ver
 $actualScope['per_source_summaries'][1].verified_inventory_only = $true
 Save-Summary $actualScope
 Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'invalid-pipeline-index')) 'Malformed pipeline inventory count cannot become verified scope.'
+
+# Standalone Interra can hold proven legacy collisions under its exact admission.
+$Pipeline = $false
+$Source = 'interra-realty'; $selectedSourceArgument = $Source
+$AdmitCurrentInventorySource = 'interra-realty'
+$interraFull = New-Summary
+$interraFull.verified_listings = 58
+$interraFull.transaction_breakdown = [ordered]@{sale=58;lease=0;both=0;measurement='current_staged_inventory_transaction_types'}
+Save-Summary $interraFull
+$interraFullRead = Get-CreVerifiedSummary (New-Record) 'interra-current-inventory'
+Assert-Cre ($null -ne $interraFullRead -and (Get-CreNotificationText (New-Record) 'Terminal' 0 $interraFullRead).Contains('Listings verified:* 58')) 'An admitted Interra run with no holds retains ordinary generation summary.'
+function New-InterraSubsetSummary {
+    $value = New-Summary
+    $value['measurement'] = 'generation_exact_verified_subset'
+    $value['qualification'] = 'qualified_partial_subset'
+    $value['partial'] = $true
+    $value['whole_source_coverage'] = $false
+    $value['whole_lease_coverage'] = 'proved'
+    $value['inventory_count'] = 58
+    $value['emitted_count'] = 55
+    $value['held_count'] = 3
+    $value['verified_listings'] = 55
+    $value['transaction_breakdown'] = [ordered]@{sale=55;lease=0;both=0;measurement='current_staged_inventory_transaction_types'}
+    return $value
+}
+Save-Summary (New-InterraSubsetSummary)
+$interraSubsetRead = Get-CreVerifiedSummary (New-Record) 'interra-identity-subset'
+$interraSubsetText = Get-CreNotificationText (New-Record) 'Terminal' 0 $interraSubsetRead
+Assert-Cre ($null -ne $interraSubsetRead -and $interraSubsetText.Contains('Interra Realty | Verified subset refreshed') -and
+    $interraSubsetText.Contains('58 observed; 55 verified; 3 held for legacy URL identity conflicts.') -and
+    $interraSubsetText.Contains('*For sale:* 55 | *For lease:* 0') -and
+    $interraSubsetText.Contains('whole brokerage incomplete') -and $interraSubsetText -notmatch 'Completed|unique properties') 'Interra reports exact eligible peers and held count without promoting partial coverage.'
+foreach ($case in @('full-coverage','no-hold','bad-partition','lease','wrong-admission','no-admission')) {
+    $value = New-InterraSubsetSummary
+    switch ($case) {
+        'full-coverage' { $value.whole_source_coverage = $true }
+        'no-hold' { $value.held_count = 0; $value.inventory_count = 55 }
+        'bad-partition' { $value.inventory_count = 59 }
+        'lease' { $value.transaction_breakdown.sale = 54; $value.transaction_breakdown.lease = 1 }
+        'wrong-admission' { $AdmitCurrentInventorySource = 'pyramid-brokerage' }
+        'no-admission' { $AdmitCurrentInventorySource = $null }
+    }
+    Save-Summary $value
+    Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) ('interra-invalid-'+$case))) "Interra partial verification refuses $case."
+    $AdmitCurrentInventorySource = 'interra-realty'
+}
+$AdmitCurrentInventorySource = $null
+
 # DAUM subset is independently scoped, including a fully resolved subset run.
 $Pipeline = $false
 $Source = 'daum-commercial'; $selectedSourceArgument = $Source

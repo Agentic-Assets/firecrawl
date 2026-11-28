@@ -82,6 +82,7 @@ from cre_series_control import SeriesControlError, SeriesWorkStopped
 from reporting.partial_qualification import (
     _exact_json_equal,
     colliers_partial_child,
+    interra_partial_child,
     franklin_partial_child,
     lyon_partial_child,
     partial_member_report_matches,
@@ -1221,6 +1222,17 @@ def _child_succeeded(
             and aggregate.get("baseline_advisory_holds") == ["savills"]
             and aggregate.get("mark_missing_safe_brokerages") == []
         )
+    if interra_partial_child(child_manifest):
+        scope = child_manifest.get("scope")
+        return (
+            child_manifest.get("status") == "qualified_partial_subset"
+            and isinstance(scope, Mapping)
+            and scope.get("kind") == "collector_registry_verified_subset"
+            and scope.get("whole_source_coverage") is False
+            and _exact_json_equal(
+                child_manifest.get("config"), _expected_child_config("interra-realty", config)
+            )
+        )
     if nai_post_partial_child(child_manifest):
         scope = child_manifest.get("scope")
         return (child_manifest.get("status") == "qualified_partial_subset"
@@ -1292,7 +1304,12 @@ def _reconciled_state(
         return "failed_global"
     status = child_manifest.get("status")
     if _child_succeeded(child_manifest, config or {}):
-        return "qualified_partial_subset" if current_subset(config or {}) or pyramid_partial_child(child_manifest) or jll_partial_child(child_manifest) or franklin_partial_child(child_manifest) or nai_post_partial_child(child_manifest) else "complete"
+        partial = (
+            current_subset(config or {}) or pyramid_partial_child(child_manifest)
+            or jll_partial_child(child_manifest) or franklin_partial_child(child_manifest)
+            or nai_post_partial_child(child_manifest) or interra_partial_child(child_manifest)
+        )
+        return "qualified_partial_subset" if partial else "complete"
     if status == RESOURCE_GUARD_STATUS:
         return "resource_guard_interrupted"
     if status == "interrupted":
@@ -3283,7 +3300,13 @@ def run_series(
                 save_manifest(series_dir, manifest)
                 return 1
             if rc == 0 and _child_succeeded(child_manifest, config):
-                checkpoint["state"] = "qualified_partial_subset" if current_subset(config) or pyramid_partial_child(child_manifest) or jll_partial_child(child_manifest) or franklin_partial_child(child_manifest) or nai_post_partial_child(child_manifest) else "complete"
+                checkpoint["state"] = _reconciled_state(child_manifest, config)
+                if interra_partial_child(child_manifest):
+                    proof = child_manifest["sources"]["interra-realty"]["readback"]["interra_identity_proof"]
+                    checkpoint["partial_counts"] = {
+                        "emitted_count": proof["emitted_count"],
+                        "held_count": len(proof["held_external_ids"]),
+                    }
                 if nai_post_partial_child(child_manifest):
                     binding = child_manifest["sources"]["nai-global"]["gate"]["current_inventory_proof"]
                     checkpoint["partial_counts"] = {key: binding[key] for key in ("emitted_count", "held_count")}

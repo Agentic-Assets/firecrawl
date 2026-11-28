@@ -368,6 +368,18 @@ def _load_child(
 
 
 def _qualified_subset_attempt(checkpoint, child, observation, *, computed_at, source_key=None):
+    if source_key == "interra-realty" and checkpoint.get("state") == "qualified_partial_subset" and isinstance(child, Mapping):
+        from reporting.partial_qualification import interra_partial_child
+
+        start, observed, finished = (_parse_timestamp(value) for value in
+            (child.get("started_at"), observation, child.get("finished_at")))
+        return (
+            interra_partial_child(child)
+            and child.get("status") == "qualified_partial_subset"
+            and _source_checkpoint(child, source_key).get("state") == "ingested"
+            and None not in (start, observed, finished) and start <= observed <= finished
+            and _within_clock_skew(observation, computed_at)
+        )
     if source_key == "nai-global" and checkpoint.get("state") == "qualified_partial_subset" and isinstance(child, Mapping):
         from cre_checkpoint_series import _pipeline_member_report_matches, nai_post_partial_child
 
