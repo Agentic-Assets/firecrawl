@@ -2392,8 +2392,10 @@ def _colliers_windows_qualified(child, *, run_dir, parent_started_at, parent_fin
             if "partial_windows" in snapshot:
                 return False
             worker = snapshot["colliers_partial_worker"]
-            expected_path = _window_base(worker["attempt"], index) + "-receipt.json"
-            if (entry.get("receipt_path") != expected_path or worker.get("window_index", 1) != index
+            base = _window_base(worker["attempt"], index)
+            if (entry.get("receipt_path") != f"{base}-receipt.json"
+                    or worker.get("artifact_path") != f"{base}-artifact.json"
+                    or worker.get("window_index", 1) != index
                     or worker.get("cursor") != entry["cursor"]):
                 return False
             raw = _read_private_file(run_dir / entry["receipt_path"], 16384)
