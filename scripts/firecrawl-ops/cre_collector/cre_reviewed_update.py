@@ -606,23 +606,29 @@ def run_source_update(
     hold_reconciled = False
     phase = "inspection"
     with checkpoint.SharedLock(lock, recovery_required=True) as lease:
+        native_attempt = 0
+        active_plan = output / "active-plan.json"
+        active_plan_sha = None
 
         def owner():
             descriptor = lease._owned_directory_fd()
             os.close(descriptor)
 
-        def native_stage(name, plan_path):
+        def native_stage(name, plan_path, *, deadline=None):
+            nonlocal native_attempt
             owner()
             git.clean(development, selected, tracking=selected_sha)
             if hashlib.sha256(control.read_bytes()).hexdigest() != control_sha:
                 raise ValueError("update control code changed")
             raw = plan_path.read_bytes()
             plan_sha = hashlib.sha256(raw).hexdigest()
-            result_file = output / (name.lower() + "-" + str(time.time_ns()) + ".json")
-            failure_file = output / (
-                name.lower() + "-" + str(time.time_ns()) + ".failure.json"
-            )
-            log = output / (name.lower() + "-" + str(time.time_ns()) + ".log")
+            if plan_path == active_plan and plan_sha != active_plan_sha:
+                raise RuntimeError("captured task plan changed; preserve recovery fence")
+            native_attempt += 1
+            stem = f"{name.lower()}-{native_attempt:02d}"
+            result_file = output / f"{stem}.json"
+            failure_file = output / f"{stem}.failure.json"
+            log = output / f"{stem}.log"
             argv = [
                 str(powershell),
                 "-NoProfile",
@@ -648,13 +654,15 @@ def run_source_update(
                 "-FailureOutput",
                 windows_path(failure_file),
             ]
-            deadline = time.monotonic() + 180
+            if deadline is None:
+                deadline = time.monotonic() + 180
 
             def poll():
                 owner()
                 if time.monotonic() >= deadline:
                     raise TimeoutError("native update step timed out")
 
+            poll()
             with command_poll_hook(poll):
                 # Maintenance logs are not collector performance evidence.
                 rc = checkpoint._run_logged_command(
@@ -729,7 +737,6 @@ def run_source_update(
             release["qualified_sources"] = snapshot["qualified_sources"]
             release["task_baseline"] = snapshot["task_baseline"]
             release["reviewed_fleet"] = True
-            active_plan = output / "active-plan.json"
             write_new(
                 active_plan,
                 {
@@ -740,6 +747,7 @@ def run_source_update(
                     "digest": snapshot["digest"],
                 },
             )
+            active_plan_sha = hashlib.sha256(active_plan.read_bytes()).hexdigest()
             mid_health = None
             if all(target["before"] == selected for target in targets):
                 native_stage("VerifyRestored", active_plan)
@@ -924,7 +932,20 @@ def run_source_update(
                     if image_plan is not None:
                         image_outcome = verify_image_result(image_plan, selected, docker, native)
                     if phase == "repin":
-                        native_stage("CompleteRepin", active_plan)
+                        repin_deadline = time.monotonic() + 180
+                        for attempt in range(3):
+                            try:
+                                native_stage(
+                                    "CompleteRepin", active_plan, deadline=repin_deadline
+                                )
+                                break
+                            except NativeStageFailed:
+                                # The exact native completion receipt permits retry
+                                # while this owner still holds all scheduled tasks.
+                                if attempt == 2 or time.monotonic() + 20 >= repin_deadline:
+                                    raise
+                                owner()
+                                time.sleep(20)
                     if apply_services:
                         ready = wait_for_service_readiness(
                             image_plan, docker, native, ReadOnlyLoopbackClient, owner,
