@@ -5,14 +5,14 @@ import re
 from urllib.parse import urlsplit
 from uuid import uuid5
 
+from source_fields.row_version_witness import row_version_witness_sql
+
 SOURCE = "interra-realty"
 SCHEMA = "interra-identity-partial-v1"
 MARKER = "\nCRE_INTERRA_IDENTITY_PARTIAL_V1:"
 MAX_MEMBERS = 1000  # Official Interra inventory page cap.
 MAX_URL_BYTES = 2048
-MAX_WITNESS_ROWS = 4096
 MAX_NOTES_BYTES = 8 * 1024 * 1024
-CHILD_TABLES = ("contacts", "documents", "images", "links", "media")
 
 
 def _job_identity(binding):
@@ -89,43 +89,11 @@ def _invalid_collisions(relation):
 
 
 def _witness_sql(held):
-    """Hash a bounded set of row versions, without reading held text or JSON."""
-    children = "\nUNION ALL\n".join(
-        f"""SELECT p.ordinal, '{child}', c.id, c.tableoid, c.xmin::text, c.ctid::text
-       FROM parents p JOIN credeals.cre_listing_{child} c ON c.listing_id=p.id"""
-        for child in CHILD_TABLES
-    )
-    return f"""
-WITH protected_keys AS (
-  SELECT h.brokerage_id,h.external_id FROM {held} h
-  UNION
-  SELECT h.brokerage_id,h.legacy_external_id FROM {held} h
-), targets AS MATERIALIZED (
-  SELECT brokerage_id,external_id,
-         row_number() OVER (ORDER BY brokerage_id, external_id COLLATE "C") AS ordinal
-  FROM protected_keys
-), parents AS MATERIALIZED (
-  SELECT t.ordinal,l.id,l.tableoid,l.xmin::text AS revision,l.ctid::text AS location
-  FROM targets t LEFT JOIN credeals.cre_listings l USING (brokerage_id,external_id)
-), versions (ordinal,kind,row_id,relation,revision,location) AS MATERIALIZED (
-  SELECT *
-  FROM (
-    SELECT ordinal,'listing',id,tableoid,revision,location FROM parents
-    UNION ALL
-    SELECT t.ordinal,'source_index',si.id,si.tableoid,si.xmin::text,si.ctid::text
-    FROM targets t LEFT JOIN credeals.cre_source_index si USING (brokerage_id,external_id)
-    UNION ALL
-    {children}
-  ) AS versions_unbounded
-  LIMIT {MAX_WITNESS_ROWS + 1}
-)
-SELECT CASE WHEN count(*) <= {MAX_WITNESS_ROWS}
-            THEN encode(sha256(convert_to(COALESCE(jsonb_agg(jsonb_build_array(
-                   ordinal,kind,row_id,relation,pg_relation_filenode(relation::regclass),
-                   revision,location) ORDER BY ordinal,kind COLLATE "C",row_id),'[]'::jsonb)::text,
-                   'UTF8')),'hex') END AS digest
-FROM versions
-"""
+    return row_version_witness_sql(f"""
+SELECT h.brokerage_id,h.external_id FROM {held} h
+UNION
+SELECT h.brokerage_id,h.legacy_external_id FROM {held} h
+""")
 
 
 def replay_guard_sql(binding=None):

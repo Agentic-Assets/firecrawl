@@ -80,6 +80,9 @@ from cre_resource_recovery import (
 )
 from cre_series_control import SeriesControlError, SeriesWorkStopped
 from reporting.partial_qualification import (
+    buildout_observation_held_count,
+    buildout_partial_child,
+    buildout_partition_matches,
     _exact_json_equal,
     colliers_partial_child,
     interra_partial_child,
@@ -1958,6 +1961,20 @@ def admit_series_invocation(
     }
 
 
+def _verified_pipeline_source_state(child, source, config):
+    partial = (
+        (source == "daum-commercial" and current_subset(config))
+        or (source == "pyramid-brokerage" and pyramid_partial_child(child))
+        or (source == "jll-investor" and jll_partial_child(child))
+        or (source == "franklin-street" and franklin_partial_child(child))
+        or (source == "colliers" and colliers_partial_child(child))
+        or (source == "lyon-stahl" and lyon_partial_child(child))
+        or (source == "nai-global" and nai_post_partial_child(child))
+        or buildout_partial_child(child, source)
+    )
+    return "qualified_partial_subset" if partial else "complete"
+
+
 def reconcile_pipeline_series(series_dir: Path, manifest: dict, *, publish: bool = True) -> None:
     """Recover observations from the same exact terminal owner, never replay."""
     sources = manifest["config"]["sources"]
@@ -2014,7 +2031,7 @@ def reconcile_pipeline_series(series_dir: Path, manifest: dict, *, publish: bool
     for key in sources:
         row = manifest["sources"][key]
         row.update(
-            state=("qualified_partial_subset" if (current_subset(manifest["config"]) and key == "daum-commercial") or (key == "pyramid-brokerage" and pyramid_partial_child(child)) or (key == "jll-investor" and jll_partial_child(child)) or (key == "franklin-street" and franklin_partial_child(child)) or (key == "colliers" and colliers_partial_child(child)) or (key == "lyon-stahl" and lyon_partial_child(child)) or (key == "nai-global" and nai_post_partial_child(child)) else "complete")
+            state=_verified_pipeline_source_state(child, key, manifest["config"])
             if pipeline_source_qualified(
                 child,
                 key,
@@ -2257,6 +2274,18 @@ def _pipeline_member_report_matches(
                 and observed.get("expected") == binding.get("emitted_count")
                 and binding.get("whole_source_coverage") is False)
     staged = artifact["staged_unique"]
+    ingest = checkpoint.get("ingest") or {}
+    partition = ingest.get("buildout_partial_readback")
+    if ingest.get("buildout_partial_attempt"):
+        held_count = buildout_observation_held_count(checkpoint, source, run_id)
+        if held_count is None or bool(held_count) != (partition is not None):
+            return False
+    if partition is not None or readback.get("kind") == "buildout_identity_partial":
+        observed = (report.get("buildout_partition_readbacks") or {}).get(source)
+        if (not buildout_partition_matches(checkpoint, source, run_id, observed)
+                or not _exact_json_equal(observed, readback.get("buildout_partition_proof"))):
+            return False
+        staged = observed["emitted_count"]
     binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
     if source == "daum-commercial" and "target_held" in binding:
         from cre_daum_fallback_partition import bound_held_count
@@ -2360,7 +2389,7 @@ def _pipeline_member_report_matches(
     if (
         len(fingerprint_rows) != 1
         or fingerprint["sourceId"] != source
-        or fingerprint["publicationStatus"] != "complete"
+        or fingerprint["publicationStatus"] != ("partial" if partition is not None else "complete")
         or type(fingerprint["rowCount"]) is not int
         or int(fingerprint_rows[0]["row_count"]) != fingerprint["rowCount"]
     ):
@@ -2647,6 +2676,9 @@ def pipeline_source_qualified(
             colliers_partial = key == "colliers" and colliers_partial_child(child)
             lyon_partial = key == "lyon-stahl" and lyon_partial_child(child)
             nai_partial = key == "nai-global" and nai_post_partial_child(child)
+            buildout_partial = buildout_partial_child(child, key)
+            if (checkpoint.get("ingest") or {}).get("buildout_partial_readback") is not None and not buildout_partial:
+                return False
             if ((checkpoint.get("artifact") or {}).get("nai_post_partial") is True
                     or binding.get("schema") == "nai-public-post-partial-v1"
                     or binding.get("scope") == "nai_public_post_partial_v1") and not nai_partial:
@@ -2670,11 +2702,18 @@ def pipeline_source_qualified(
                          or binding.get("scope") == "pyramid_incomplete_v2")
                     and not pyramid_partial):
                 return False
-            if (current_subset(child.get("config") or {}) and key == "daum-commercial") or pyramid_partial or jll_partial or franklin_partial or colliers_partial or lyon_partial or nai_partial:
+            if ((current_subset(child.get("config") or {}) and key == "daum-commercial")
+                    or any((pyramid_partial, jll_partial, franklin_partial, colliers_partial,
+                            lyon_partial, nai_partial, buildout_partial))):
                 if (proof.get("qualification") != "qualified_partial_subset"
                     or proof.get("partial") is not True
                     or proof.get("whole_source_coverage") is not False
                     or (key == "daum-commercial" and child.get("scope", {}).get("kind") != "collector_registry_verified_subset")):
+                    return False
+                if buildout_partial and any(
+                    not _exact_json_equal(proof.get(name), checkpoint["readback"]["buildout_partition_proof"].get(name))
+                    for name in ("emitted_count", "held_count")
+                ):
                     return False
                 if (jll_partial or franklin_partial or colliers_partial or lyon_partial or nai_partial) and any(not _exact_json_equal(proof.get(name), binding.get(name))
                                        for name in ("emitted_count", "held_count")):
@@ -2934,7 +2973,7 @@ def run_pipeline_series(
                 parent_started_at=manifest["started_at"], parent_finished_at=utc_now(), unit_cache=unit_cache,
                 parent_attempts=row["attempts"]):
             qualified.add(key)
-            row.update(state="qualified_partial_subset" if (current_subset(config) and key == "daum-commercial") or (key == "pyramid-brokerage" and pyramid_partial_child(child)) or (key == "jll-investor" and jll_partial_child(child)) or (key == "franklin-street" and franklin_partial_child(child)) or (key == "colliers" and colliers_partial_child(child)) or (key == "lyon-stahl" and lyon_partial_child(child)) or (key == "nai-global" and nai_post_partial_child(child)) else "complete", error=None)
+            row.update(state=_verified_pipeline_source_state(child, key, config), error=None)
             row["pipeline_result"] = child["pipeline"]["source_results"][key]
             if key == "pyramid-brokerage" and pyramid_partial_child(child):
                 row["subset_counts"] = pyramid_subset_counts(child)

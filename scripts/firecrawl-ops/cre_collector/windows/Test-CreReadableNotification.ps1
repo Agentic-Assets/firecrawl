@@ -13,7 +13,7 @@ $sourceText = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Invoke-CreGuarded
 $tokens=$null; $errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseInput($sourceText,[ref]$tokens,[ref]$errors)
 Assert-Cre ($errors.Count -eq 0) 'Shipped launcher must parse.'
-foreach ($name in @('Get-CreBrokerageName','Test-CreDaumSubsetSummary','Test-CreJllSubsetSummary','Test-CreSourceSubsetSummary','Get-CreVerifiedSummary','Get-CreNotificationText','Set-CreNotification')) {
+foreach ($name in @('Get-CreBrokerageName','Test-CreDaumSubsetSummary','Test-CreJllSubsetSummary','Test-CreBuildoutIdentitySource','Test-CreSourceSubsetSummary','Get-CreVerifiedSummary','Get-CreNotificationText','Set-CreNotification')) {
     $definition=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true))
     Assert-Cre ($definition.Count -eq 1) "Exactly one shipped $name function is required."
     if ($name -eq 'Set-CreNotification') {
@@ -487,6 +487,94 @@ $unverifiableText = Get-CreNotificationText (New-Record) 'Terminal' 0 $unverifia
 Assert-Cre ($null -ne $unverifiableRead -and $unverifiableText.Contains('Readback could not be verified') -and $unverifiableText.Contains('100 listings verified by database readback') -and $unverifiableText.Contains('*Failed:* 0 | *Unverifiable:* 1')) 'Unverifiable JLL preserves peer counts without claiming failed execution.'
 $mixedJll['unverifiable_source_keys'] = @('newmark'); Save-Summary $mixedJll
 Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'jll-unverifiable-forged')) 'Unverifiable source must be the failed JLL source.'
+
+$selectedSourceKeys = @('newmark','gibson-commercial','greysteel')
+$selectedSourceArgument = $selectedSourceKeys -join ','
+$buildout = New-Summary
+$buildout['selected_source_keys'] = $selectedSourceKeys
+$buildout['per_source_summaries'] = @(
+    [ordered]@{source_key='newmark';verified_listings=100},
+    [ordered]@{source_key='gibson-commercial';verified_listings=27;inventory_count=28;emitted_count=27;held_count=1;measurement='generation_exact_verified_subset';qualification='qualified_partial_subset';partial=$true;whole_source_coverage=$false;transaction_breakdown=[ordered]@{sale=18;lease=12;both=3;measurement='current_staged_inventory_transaction_types'}},
+    [ordered]@{source_key='greysteel';verified_listings=172;inventory_count=173;emitted_count=172;held_count=1;measurement='generation_exact_verified_subset';qualification='qualified_partial_subset';partial=$true;whole_source_coverage=$false;transaction_breakdown=[ordered]@{sale=160;lease=25;both=13;measurement='current_staged_inventory_transaction_types'}})
+$buildout['qualified_subset_source_keys'] = @('gibson-commercial','greysteel')
+$buildout['failed_source_keys'] = @(); $buildout['pending_source_keys'] = @(); $buildout['complete'] = $false
+Save-Summary $buildout
+$buildoutRead = Get-CreVerifiedSummary (New-Record) 'buildout-identity-partials'
+$buildoutText = Get-CreNotificationText (New-Record) 'Terminal' 0 $buildoutRead
+Assert-Cre ($null -ne $buildoutRead -and $buildoutText.Contains('*Gibson Commercial* 27 listings verified. 1 held for identity conflicts. Brokerage coverage is incomplete.') -and
+    $buildoutText.Contains('*Greysteel* 172 listings verified. 1 held for identity conflicts. Brokerage coverage is incomplete.') -and
+    $buildoutText.Contains('*For sale:* 18 | *For lease:* 12 | *Both:* 3') -and
+    $buildoutText.Contains('*Complete brokerages:* 1 | *Qualified subsets:* 2') -and $buildoutText -notmatch 'Completed') 'Buildout reports exact eligible and held counts alongside the complete peer.'
+$ordinaryBuildout = $buildout | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+$ordinaryBuildout.per_source_summaries[1] = [ordered]@{source_key='gibson-commercial';verified_listings=28}
+$ordinaryBuildout.per_source_summaries[2] = [ordered]@{source_key='greysteel';verified_listings=173}
+$ordinaryBuildout.qualified_subset_source_keys = @()
+$ordinaryBuildout.complete = $true
+Save-Summary $ordinaryBuildout
+$ordinaryRead = Get-CreVerifiedSummary (New-Record) 'buildout-ordinary'
+Assert-Cre ($null -ne $ordinaryRead -and $ordinaryRead.complete) 'An ordinary Buildout result stays complete when it has no holds.'
+$unverifiedBuildout = $buildout | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+$unverifiedBuildout.per_source_summaries = @($unverifiedBuildout.per_source_summaries[0],$unverifiedBuildout.per_source_summaries[2])
+$unverifiedBuildout.qualified_subset_source_keys = @('greysteel')
+$unverifiedBuildout.failed_source_keys = @('gibson-commercial')
+$unverifiedBuildout | Add-Member -NotePropertyName unverifiable_source_keys -NotePropertyValue @('gibson-commercial')
+Save-Summary $unverifiedBuildout
+$unverifiedBuildoutRead = Get-CreVerifiedSummary (New-Record) 'buildout-unverifiable'
+$unverifiedBuildoutText = Get-CreNotificationText (New-Record) 'Terminal' 1 $unverifiedBuildoutRead
+Assert-Cre ($null -ne $unverifiedBuildoutRead -and $unverifiedBuildoutText.Contains('*Gibson Commercial:* Readback could not be verified') -and
+    $unverifiedBuildoutText.Contains('*Greysteel* 172 listings verified')) 'A Buildout proof failure preserves counts for the verified peer.'
+foreach ($case in @('partition','held-zero','emitted-zero','breakdown-absent','breakdown-null','breakdown-overlap',
+                    'breakdown-total','breakdown-type','foreign-scope','terminal-stop','whole-source','declared-keys')) {
+    $badSummary = $buildout | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+    $pilot = $badSummary.per_source_summaries[1]
+    switch ($case) {
+        'partition' { $pilot.inventory_count = 29 }
+        'held-zero' { $pilot.held_count = 0; $pilot.inventory_count = 27 }
+        'emitted-zero' { $pilot.emitted_count = 0; $pilot.verified_listings = 0; $pilot.inventory_count = 1 }
+        'breakdown-absent' { $pilot.PSObject.Properties.Remove('transaction_breakdown') }
+        'breakdown-null' { $pilot.transaction_breakdown = $null }
+        'breakdown-overlap' { $pilot.transaction_breakdown.both = 19 }
+        'breakdown-total' { $pilot.transaction_breakdown.sale = 19 }
+        'breakdown-type' { $pilot.transaction_breakdown.sale = '18' }
+        'foreign-scope' { $pilot | Add-Member -NotePropertyName whole_lease_coverage -NotePropertyValue 'proved' }
+        'terminal-stop' { $pilot | Add-Member -NotePropertyName terminal_stop -NotePropertyValue 'worker_failed' }
+        'whole-source' { $pilot.whole_source_coverage = $true }
+        'declared-keys' { $badSummary.qualified_subset_source_keys = @('greysteel') }
+    }
+    Save-Summary $badSummary
+    Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) ('buildout-invalid-' + $case))) "Buildout partial verification refuses $case."
+}
+$foreignBuildout = $buildout | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+$foreignBuildout.per_source_summaries[0].source_key = 'savills'
+$foreignBuildout.per_source_summaries[1].source_key = 'newmark'
+$foreignBuildout.selected_source_keys = @('savills','newmark','greysteel')
+$foreignBuildout.qualified_subset_source_keys = @('newmark','greysteel')
+$selectedSourceKeys = $foreignBuildout.selected_source_keys
+$selectedSourceArgument = $selectedSourceKeys -join ','
+Save-Summary $foreignBuildout
+Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'foreign-buildout-source')) 'Other sources cannot use the pilot identity-hold summary.'
+
+$wideBuildout = $buildout | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+$ordinaryMembers = @(1..21 | ForEach-Object { [ordered]@{source_key="brokerage-$_";verified_listings=5} })
+$wideBuildout.per_source_summaries = $ordinaryMembers + @($wideBuildout.per_source_summaries)
+$selectedSourceKeys = @(1..21 | ForEach-Object { "brokerage-$_" }) + @($buildout['selected_source_keys'])
+$selectedSourceArgument = $selectedSourceKeys -join ','
+$wideBuildout.selected_source_keys = $selectedSourceKeys
+Save-Summary $wideBuildout
+$wideRead = Get-CreVerifiedSummary (New-Record) 'buildout-broad-display'
+$wideText = Get-CreNotificationText (New-Record) 'Terminal' 0 $wideRead
+Assert-Cre ($null -ne $wideRead -and $wideText.Contains('*Gibson Commercial* 27 listings verified') -and
+    $wideText.Contains('*Greysteel* 172 listings verified') -and $wideText.Contains('4 additional verified brokerages')) 'Pilot holds remain visible when the broad summary reaches its display cap.'
+$Pipeline = $false; $savedSource = $Source
+$Source = 'gibson-commercial'; $selectedSourceArgument = $Source
+$standaloneBuildout = New-Summary
+foreach ($field in $buildout['per_source_summaries'][1].Keys) {
+    if ($field -cne 'source_key') { $standaloneBuildout[$field] = $buildout['per_source_summaries'][1][$field] }
+}
+Save-Summary $standaloneBuildout
+Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'buildout-standalone')) 'Buildout identity-hold summaries are pipeline-only.'
+$Source = $savedSource
+
 $Pipeline = $true; $selectedSourceKeys = @('colliers','lyon-stahl','franklin-street','newmark','savills')
 $selectedSourceArgument = $selectedSourceKeys -join ','
 $mixedSources = New-Summary

@@ -62,7 +62,7 @@ if ($TextFile) {
     $parseErrors = $null
     $launcherAst = [Management.Automation.Language.Parser]::ParseInput($launcherText, [ref]$tokens, [ref]$parseErrors)
     if ($parseErrors.Count -ne 0) { throw 'The CRE launcher could not be parsed.' }
-    foreach ($functionName in @('Get-CreBrokerageName', 'Get-CreNotificationText')) {
+    foreach ($functionName in @('Get-CreBrokerageName', 'Test-CreBuildoutIdentitySource', 'Get-CreNotificationText')) {
         $definitions = @($launcherAst.FindAll({
             param($node)
             $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $functionName
@@ -95,6 +95,7 @@ if ($TextFile) {
         }
         'VerifiedSubset' {
             $summary = [pscustomobject]@{
+                source = $Source
                 verified_listings = $Total; emitted_count = $Total; held_count = $HeldCount
                 inventory_count = ($Total + $HeldCount)
                 measurement = 'generation_exact_verified_subset'; qualification = 'qualified_partial_subset'

@@ -63,6 +63,7 @@ def run_schedule(
     clock_deferrals=None,
     owner_check=None,
     daum_all_held=False,
+    buildout_partition=False,
 ):
     run_dir = tmp_path / "2026-10-15T120000Z"
     run_dir.mkdir()
@@ -74,8 +75,9 @@ def run_schedule(
         page_cap=400,
         concurrency=1,
         source_workers=workers,
-        pipeline=pyramid_partial or pyramid_admitted,
+        pipeline=pyramid_partial or pyramid_admitted or buildout_partition,
         admit_current_inventory_sources=("pyramid-brokerage",) if pyramid_partial or pyramid_admitted else (),
+        database_target={"algorithm": "sha256", "value": "d" * 64} if buildout_partition else None,
     )
     for relative in retained_paths:
         path = run_dir / relative
@@ -232,7 +234,47 @@ def run_schedule(
             SimpleNamespace(poll=lambda: 0 if clock["now"] >= until else None)
         )
         for source in unit["sources"]:
-            owner["sources"][source]["readback"] = {"ok": True}
+            checkpoint = owner["sources"][source]
+            checkpoint["readback"] = {"ok": True}
+            if buildout_partition and source == "gibson-commercial":
+                checkpoint["state"] = "ingested"
+                checkpoint["artifact"]["staged_unique"] = 3
+                scope = {
+                    "source_key": source, "generation_id": owner["run_id"],
+                    "artifact_sha256": checkpoint["artifact"]["sha256"],
+                    "database_target_sha256": "d" * 64, "collector_git_sha": "a" * 40,
+                    "staged_external_ids": ["101", "102", "103"],
+                }
+                attempt = "b" * 32
+                job = "97ba7d88-11d1-53c9-aa83-50215259524b"
+                proof = {
+                    **{key: scope[key] for key in (
+                        "source_key", "generation_id", "artifact_sha256",
+                        "database_target_sha256", "collector_git_sha",
+                    )},
+                    "schema": "buildout-partition-v1", "outcome": "exact_commit",
+                    "attempt_id": attempt, "whole_source_coverage": False,
+                    "job_id": job,
+                    "staged_count": 3, "held_count": 1, "emitted_count": 2,
+                    "held_external_ids": ["101"], "emitted_external_ids": ["102", "103"],
+                    "sale_count": 2, "lease_count": 1, "both_count": 1,
+                }
+                checkpoint["ingest"] = {
+                    "attempt_id": attempt, "buildout_partial_attempt": attempt,
+                    "buildout_partial_job_id": job,
+                    "buildout_observation": {"scope": scope},
+                    "buildout_observation_readback": {
+                        "source": source, "generation": owner["run_id"],
+                        "artifact_sha256": scope["artifact_sha256"], "disappeared": 0,
+                        "identity_held": 1, "held_external_ids": ["101"],
+                    },
+                    "buildout_partial_readback": proof,
+                }
+                checkpoint["readback"].update(
+                    kind="buildout_identity_partial", whole_source_coverage=False,
+                    expected_staged_unique=2, buildout_partition_proof=proof,
+                    generation_id=owner["run_id"],
+                )
         unit.update(validation_path="proof", validation_sha256="c" * 64)
         events.append(("db_end", tuple(unit["sources"]), clock["now"]))
         return {
@@ -1154,25 +1196,43 @@ def test_cursor_publication_uncertainty_stays_recorded_in_pipeline(tmp_path, mon
     assert manifest["pipeline"]["cursor_recovery_outcome_unknown"] is True
 
 
+@pytest.mark.parametrize("source", ["daum-commercial", "gibson-commercial"])
 @pytest.mark.parametrize("valid", [True, False])
-def test_settled_daum_ingest_failure_is_singleton_and_peer_continues(tmp_path, monkeypatch, valid):
-    kwargs = dict(sources=("savills", "daum-commercial", "hanley"),
-                  settled_ingest_failure="daum-commercial", atomic_rollback_valid=valid)
+def test_settled_ingest_failure_is_singleton_and_peer_continues(tmp_path, monkeypatch, valid, source):
+    kwargs = dict(sources=("savills", source, "hanley"),
+                  settled_ingest_failure=source, atomic_rollback_valid=valid,
+                  buildout_partition=source == "gibson-commercial")
     if not valid:
         with pytest.raises(refresh.GlobalStageError, match="rollback evidence changed"):
             run_schedule(tmp_path, monkeypatch, 2, **kwargs)
         return
     manifest, events, failures = run_schedule(tmp_path, monkeypatch, 2, **kwargs)
-    assert failures == ["daum-commercial"]
+    assert failures == [source]
     assert manifest["pipeline"]["status"] == "partial"
     assert manifest["pipeline"]["source_results"]["savills"]["state"] == "verified"
     assert manifest["pipeline"]["source_results"]["hanley"]["state"] == "verified"
-    assert manifest["pipeline"]["source_results"]["daum-commercial"]["reason"] == "settled_ingest_failure"
-    assert [event[1] for event in events if event[0] == "db_start" and "daum-commercial" in event[1]] == [("daum-commercial",)]
+    assert manifest["pipeline"]["source_results"][source]["reason"] == "settled_ingest_failure"
+    assert [event[1] for event in events if event[0] == "db_start" and source in event[1]] == [(source,)]
     prior = next(i for i, event in enumerate(events) if event[0] == "db_end" and "savills" in event[1])
-    failed = next(i for i, event in enumerate(events) if event[0] == "db_start" and "daum-commercial" in event[1])
+    failed = next(i for i, event in enumerate(events) if event[0] == "db_start" and source in event[1])
     later = next(i for i, event in enumerate(events) if event[0] == "db_end" and "hanley" in event[1])
     assert prior < failed < later
+
+
+def test_verified_buildout_partition_preserves_later_unit(tmp_path, monkeypatch):
+    manifest, events, failures = run_schedule(
+        tmp_path, monkeypatch, 2, sources=("savills", "gibson-commercial", "hanley"),
+        buildout_partition=True,
+    )
+    assert failures == []
+    pipeline_state = manifest["pipeline"]
+    assert pipeline_state["status"] == "partial"
+    result = pipeline_state["source_results"]["gibson-commercial"]
+    assert result["state"] == "verified"
+    assert result["qualification"] == "qualified_partial_subset"
+    assert result["emitted_count"] == 2 and result["held_count"] == 1
+    assert pipeline_state["source_results"]["hanley"]["state"] == "verified"
+    assert [event[1] for event in events if event[0] == "db_start" and "gibson-commercial" in event[1]] == [("gibson-commercial",)]
 
 
 def test_daum_all_held_preseal_keeps_peer_running(tmp_path, monkeypatch):

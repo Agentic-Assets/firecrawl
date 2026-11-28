@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import multiprocessing
 from pathlib import Path
 
 import cre_checkpoint_series as series
+import pytest
 from reporting import source_health as health
 
 
@@ -333,6 +335,162 @@ def test_partial_success_preserves_prior_complete_observation_and_completeness(
     assert source["completeness"]["observedCount"] == 20
     assert source["lastAttemptObservationAt"] == "2026-09-08T12:00:00+00:00"
     assert source["publicationStatus"] == "partial"
+
+
+@pytest.mark.parametrize("fault", [None, "missing_parent", "missing_child", "missing_held_pair",
+                                   "freshness", "fingerprint", "unknown_commit",
+                                   "current_inventory_admission", "baseline_coverage_hold"])
+def test_complete_pipeline_peer_advances_after_buildout_identity_hold(tmp_path, fault):
+    from cre_validate import FULL_VALIDATION_PROFILE, QUERIES, VALIDATION_AUDIT_SCOPES
+    from source_fields.buildout_partial_receipt import _binding
+
+    held_source, peer = "gibson-commercial", "savills"
+    generation = "2026-09-08T120000Z"
+    started = "2026-09-08T12:00:00Z"
+    observed = "2026-09-08T12:04:00Z"
+    finished = "2026-09-08T12:10:00Z"
+    prior = "2026-09-07T12:00:00Z"
+    sha = "c" * 40
+    target = {"algorithm": "sha256", "value": "d" * 64}
+    config = {
+        "sources": [held_source, peer], "pipeline": True, "max_items": 0,
+        "transactions": ["sale", "lease"], "additive": True, "mark_missing": False, "status_activation": False,
+    }
+    relative = f"runs/{generation}"
+    unit_id = "unit-0002"
+    report_path = f"pipeline/{unit_id}/validation.json"
+    path = tmp_path / relative / report_path
+    path.parent.mkdir(parents=True)
+    generation_row = {
+        "source_key": peer, "generation_id": generation, "evidence_class": "strict_detail",
+        "active": "12", "persisted_inventory_observed": "12",
+        "earliest_inventory_observed_at": observed, "latest_inventory_observed_at": observed,
+        "earliest_detail_observed_at": observed, "latest_detail_observed_at": observed,
+    }
+    fingerprint = {
+        "sourceId": peer, "publicationStatus": "complete", "rowCount": 16,
+        "maxRowUpdatedAt": observed, "maxObservationAt": observed,
+    }
+    peer_checkpoint = {
+        "state": "ingested", "artifact": {"sha256": "a" * 64, "bytes": 1200, "staged_unique": 12, "inventory_only": 0},
+        "gate": {"verdict": "ok"},
+        "readback": {
+            **generation_row, "ok": True, "expected_staged_unique": 12, "latest_inventory_batch_active": 12,
+            "inventory_fingerprint": fingerprint,
+        },
+    }
+    if fault == "current_inventory_admission":
+        peer_checkpoint["gate"]["verdict"] = "ok_additive_current_inventory"
+    elif fault == "baseline_coverage_hold":
+        peer_checkpoint["gate"]["verdict"] = "ok_additive_coverage_hold"
+    report = {
+        "ok": True, "generated_at": "2026-09-08T12:08:00Z", "validation_profile": FULL_VALIDATION_PROFILE,
+        "audit_scope": VALIDATION_AUDIT_SCOPES[FULL_VALIDATION_PROFILE],
+        "queries": {name: [] for name in QUERIES}, "historical_primary_child_conflicts": [],
+    }
+    report["queries"].update(
+        freshness_generations=[dict(generation_row)],
+        inventory_generation_fingerprints=[{
+            "source_key": peer, "row_count": "16", "max_row_updated_at": observed, "max_observation_at": observed,
+        }],
+    )
+    if fault == "freshness":
+        report["queries"]["freshness_generations"][0]["active"] = "11"
+    if fault == "fingerprint":
+        report["queries"]["inventory_generation_fingerprints"][0]["row_count"] = "15"
+    report_bytes = json.dumps(report).encode()
+    path.write_bytes(report_bytes)
+    report_hash = hashlib.sha256(report_bytes).hexdigest()
+    peer_result = {
+        "state": "verified", "unit_id": unit_id, "validation_path": report_path, "validation_sha256": report_hash,
+        "readback_ok": True, "generation_id": generation, "artifact_sha256": "a" * 64,
+    }
+    unit = {
+        "unit_id": unit_id, "sources": [peer], "state": "verified", "started_at": observed,
+        "finished_at": "2026-09-08T12:09:00Z", "validation_path": report_path, "validation_sha256": report_hash,
+        "validation": {
+            "path": report_path, "rc": 0, "query_execution_ok": True, "quality_no_regression": True,
+            "quality_failures": [], "readback_ok": True, "failed_readback_sources": [],
+            "absolute_quality_ok": True, "absolute_quality_failures": [],
+        },
+    }
+    scope = {
+        "source_key": held_source, "generation_id": generation, "artifact_sha256": "b" * 64,
+        "database_target_sha256": target["value"], "collector_git_sha": sha, "staged_external_ids": ["101", "102"],
+    }
+    attempt = "e" * 32
+    job = _binding(scope, attempt)[-1]
+    partition = {
+        **{key: value for key, value in scope.items() if key != "staged_external_ids"},
+        "schema": "buildout-partition-v1", "outcome": "exact_commit", "whole_source_coverage": False,
+        "attempt_id": attempt, "job_id": job, "held_count": 1, "held_external_ids": ["101"],
+        "emitted_count": 1, "emitted_external_ids": ["102"], "staged_count": 2,
+        "sale_count": 1, "lease_count": 0, "both_count": 0,
+    }
+    held_result = {
+        "state": "verified", "qualification": "qualified_partial_subset", "partial": True,
+        "whole_source_coverage": False, "emitted_count": 1, "held_count": 1,
+    }
+    child = {
+        "run_id": generation, "started_at": started, "finished_at": finished, "status": "qualified_partial_subset",
+        "collector_git_sha": sha, "collector_git_dirty": False, "preflight": {"database_target": target},
+        "scope": {"kind": "collector_registry_verified_subset", "whole_source_coverage": False}, "config": config,
+        "pipeline": {"status": "partial", "units": [unit], "source_results": {peer: peer_result, held_source: held_result}},
+        "sources": {
+            peer: peer_checkpoint,
+            held_source: {
+                "state": "ingested", "artifact": {"sha256": scope["artifact_sha256"], "staged_unique": 2},
+                "readback": {
+                    "ok": True, "kind": "buildout_identity_partial", "whole_source_coverage": False,
+                    "generation_id": generation, "buildout_partition_proof": partition, "expected_staged_unique": 1,
+                    "earliest_inventory_observed_at": observed, "latest_inventory_observed_at": observed,
+                },
+                "ingest": {
+                    "attempt_id": attempt, "buildout_partial_attempt": attempt, "buildout_partial_job_id": job,
+                    "buildout_observation": {"scope": scope}, "buildout_partial_readback": partition,
+                    "buildout_observation_readback": {
+                        "source": held_source, "generation": generation, "artifact_sha256": scope["artifact_sha256"],
+                        "identity_held": 1, "held_external_ids": ["101"], "disappeared": 0,
+                    },
+                },
+            },
+        },
+    }
+    parent = {
+        "series_id": "series-1", "status": child["status"], "started_at": started, "finished_at": finished,
+        "updated_at": finished, "collector_git_sha": sha, "database_target": target, "config": config,
+        "sources": {
+            source: {
+                "state": state, "checkpoint_run": relative, "checkpoint_status": child["status"],
+                "pipeline_result": result, "attempts": [{"started_at": started, "finished_at": finished}],
+            }
+            for source, state, result in (
+                (held_source, "qualified_partial_subset", held_result), (peer, "complete", peer_result)
+            )
+        },
+    }
+    if fault == "missing_parent":
+        parent["sources"][peer].pop("pipeline_result")
+    if fault == "missing_child":
+        child["pipeline"]["source_results"].pop(peer)
+    if fault == "missing_held_pair":
+        child["pipeline"]["source_results"].pop(held_source)
+        parent["sources"][held_source].pop("pipeline_result")
+    if fault == "unknown_commit":
+        child["pipeline"]["commit_outcome_unknown"] = True
+    (tmp_path / relative / "manifest.json").write_text(json.dumps(child), encoding="utf-8")
+    previous = {"sources": {source: {"lastSuccessfulObservationAt": prior} for source in config["sources"]}}
+    sources = health.build_receipt(tmp_path, parent, previous=previous)["sources"]
+
+    assert sources[held_source]["lastSuccessfulObservationAt"] == prior
+    assert sources[held_source]["publicationStatus"] == ("unknown" if fault == "missing_held_pair" else "partial")
+    if fault is None or fault == "missing_held_pair":
+        assert sources[peer]["publicationStatus"] == "complete"
+        assert sources[peer]["lastSuccessfulObservationAt"] == observed
+        assert sources[peer]["completeness"]["coverageScope"] == "collector_registry"
+    else:
+        assert sources[peer]["publicationStatus"] == "unknown"
+        assert sources[peer]["lastSuccessfulObservationAt"] == prior
 
 
 def test_whole_source_observation_uses_earliest_required_watermark(tmp_path):
