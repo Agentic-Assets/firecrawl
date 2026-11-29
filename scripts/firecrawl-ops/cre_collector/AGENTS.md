@@ -495,13 +495,28 @@ Key behavior:
   `cre_listings` so they survive a future hard delete of the source row.
 - **`--mark-missing`: soft-deletes unseen rows (`status='inactive'`,
   `deleted_at=now()`).** Per brokerage, only when every source pass for that
-  brokerage ran error-free, staged `>= --mark-missing-floor` (default 100), and
+  brokerage ran error-free, staged at least one row and `>= --mark-missing-floor`
+  (default 100; a floor of 0 never lets an empty pass reconcile), and
   **folded coverage is count-aware and complete**: every folded key (e.g. `cbre` +
   `cbre-dealflow`, `jll` + `jll-investor`, `colliers` + `colliers-main`) must
   appear in the artifact AND have a nonzero `listingsCollected` count
   (`discovered_by_source_key` dict built from `source_entries`). Singletons still
-  short-circuit on `len(known_keys) == 1`.
+  short-circuit on `len(known_keys) == 1`. Every source key of the brokerage
+  must also pass `strict_full_source_scope()` in every input that carries it
+  (mode `full`, `transactions == ["sale","lease"]`, no `maxItemsPerSource`,
+  per-pass count parity), so sale-only, capped or undercounted artifacts and
+  hand-edited copies are refused with a `_jobmeta` note. The production
+  `--transaction=both --max-items=0` artifact satisfies it.
   Never use on partial/subset runs.
+- **Staged value domains:** before COPY, `clear_out_of_domain_stage_values()`
+  clears any staged value the database would reject (a fraction in an integer
+  column, an int4 overflow, a value outside a CHECK bound) to NULL, keeps the
+  row and its other fields, never rounds, and prints one per-source warning
+  count to stderr. The source value stays in `raw_data` and the COALESCE upsert
+  keeps a stored value. `STAGE_VALUE_DOMAINS` is the one table of those types
+  and bounds; `tests/test_ingest_stage_contract.py` fails when it drifts from
+  `../sql/`. `to_row` truncation of `num_rooms`, `dock_doors`,
+  `drive_in_doors` and `year_built` is unchanged.
 - `--dry-run --keep-artifacts DIR` writes SQL without connecting.
 
 Date semantics (ingest scope):
