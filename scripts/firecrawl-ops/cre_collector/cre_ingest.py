@@ -3853,6 +3853,81 @@ STAGE_COLS = [
     *GEO_COLS,
 ]
 
+# Value domains the database enforces on staged cre_listings columns. One value
+# outside its domain makes PostgreSQL reject the COPY or the upsert and abort
+# the whole ingest transaction, losing every source's rows for the run.
+#   integer: the column is `integer` in ../sql/002_cre_listings.sql or
+#            ../sql/012_cre_listing_institutional_cols.sql (and in the _stage
+#            temp table in build_sql), so the value must be a whole int4.
+#   low/high: the column's CHECK bounds in those files, as (bound, inclusive).
+# tests/test_ingest_stage_contract.py parses sql/ and fails when this table
+# drifts from the DDL. Keep every bound here; do not repeat them at call sites.
+STAGE_VALUE_DOMAINS = {
+    "year_built": {"integer": True},
+    "units": {"integer": True},
+    "floors": {"integer": True},
+    "parking_spaces": {"integer": True},
+    "term_min_months": {"integer": True},
+    "term_max_months": {"integer": True},
+    "cap_rate": {"low": (0, False), "high": (0.5, False)},
+    "occupancy_rate": {"low": (0, True), "high": (1, True)},
+    "lease_years_remaining": {"low": (0, True), "high": (99, True)},
+    "price_per_unit": {"low": (0, False)},
+    "grm": {"low": (0, False), "high": (100, False)},
+    "price_per_acre": {"low": (0, False)},
+    "num_rooms": {"integer": True, "low": (0, False)},
+    "revpar": {"low": (0, False)},
+    "clear_height_ft": {"low": (0, False), "high": (200, False)},
+    "dock_doors": {"integer": True, "low": (0, True)},
+    "drive_in_doors": {"integer": True, "low": (0, True)},
+}
+INT4_RANGE = (-(2**31), 2**31 - 1)
+
+
+def stage_value_in_domain(value, domain):
+    """True when PostgreSQL accepts ``value`` for a column with ``domain``."""
+    if value is None:
+        return True
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, float) and not math.isfinite(value):
+        return False
+    if domain.get("integer"):
+        if isinstance(value, float) and not value.is_integer():
+            return False
+        if not INT4_RANGE[0] <= value <= INT4_RANGE[1]:
+            return False
+    low, high = domain.get("low"), domain.get("high")
+    if low is not None and not (value >= low[0] if low[1] else value > low[0]):
+        return False
+    if high is not None and not (value <= high[0] if high[1] else value < high[0]):
+        return False
+    return True
+
+
+def clear_out_of_domain_stage_values(rows):
+    """Clear staged values the database would reject to NULL, in place.
+
+    The row is kept and every other field is unchanged; the source value stays
+    in raw_data, and the COALESCE upsert keeps any stored value. A fractional
+    value for an integer column is cleared, never rounded. Returns
+    ``{source_key: {column: cleared_count}}`` for the caller to log.
+    """
+    cleared = {}
+    for row in rows:
+        for column, domain in STAGE_VALUE_DOMAINS.items():
+            if stage_value_in_domain(row.get(column), domain):
+                continue
+            row[column] = None
+            source_key = (
+                source_key_from_values(row.get("raw_data"), row.get("slug"), row.get("external_id"))
+                or row.get("slug")
+                or "unknown"
+            )
+            per_source = cleared.setdefault(source_key, {})
+            per_source[column] = per_source.get(column, 0) + 1
+    return cleared
+
 INVENTORY_ONLY_COLS = [
     "slug",
     "external_id",
@@ -8255,6 +8330,13 @@ def main():
         r.pop("_modes", None)
         for k in GEO_INPUT_KEYS:
             r.pop(k, None)
+    for source_key, columns in sorted(clear_out_of_domain_stage_values(rows).items()):
+        detail = ", ".join(f"{column}={count}" for column, count in sorted(columns.items()))
+        print(
+            f"warning: {source_key}: cleared {sum(columns.values())} staged value(s) "
+            f"outside their database domain to NULL ({detail})",
+            file=sys.stderr,
+        )
     started_at = started_at or datetime.now(timezone.utc).isoformat()
     finished_at = finished_at or started_at
 

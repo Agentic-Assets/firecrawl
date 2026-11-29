@@ -482,8 +482,9 @@ def test_upsert_writes_only_columns_the_checked_in_ddl_declares(all_sources_inge
 
 # Fractional values that the collector can emit (a "2.5 story" building, a
 # unit count from text) and boundary values equal to an exclusive CHECK bound.
-# Each one reaches the COPY stream unchanged, so PostgreSQL would reject it and
-# abort the entire ingest transaction for every source in the run.
+# PostgreSQL would reject each one and abort the entire ingest transaction for
+# every source in the run, so staging clears that one field to NULL, keeps the
+# row and every other field, and logs a per-source warning count.
 DB_REJECTED_VALUES = [
     ("floors", 2.5, "floors"),
     ("units", 12.5, "units"),
@@ -495,23 +496,88 @@ DB_REJECTED_VALUES = [
 ]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "KNOWN GAP: to_row clamps these fields with inclusive or fractional bounds "
-        "that the _stage/cre_listings column types and CHECKs reject; one such row "
-        "aborts the whole ingest transaction"
-    ),
-)
+def _single_listing_stage(tmp_path, listing):
+    tmp_path.mkdir(exist_ok=True)
+    artifact = _write(tmp_path / "a.json", _artifact([listing], transactions=("sale",)))
+    proc, sql = run_dry_ingest(tmp_path, [artifact])
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    columns, rows = parse_copy(sql, "_stage")
+    (row,) = rows
+    return proc, dict(parse_temp_table(sql, "_stage")), columns, rows, dict(zip(columns, row))
+
+
 @pytest.mark.parametrize("field,value,column", DB_REJECTED_VALUES, ids=[c for _f, _v, c in DB_REJECTED_VALUES])
 def test_out_of_domain_numeric_inputs_never_reach_copy(tmp_path, field, value, column):
     listing = _listing("hanley", 0, "sale")
+    _proc, _types, _columns, _rows, control = _single_listing_stage(tmp_path / "control", dict(listing))
     listing[field] = value
-    proc, sql = run_dry_ingest(tmp_path, [_write(tmp_path / "a.json", _artifact([listing], transactions=("sale",)))])
-    assert proc.returncode == 0, proc.stderr[-2000:]
-    types = dict(parse_temp_table(sql, "_stage"))
-    columns, rows = parse_copy(sql, "_stage")
-    (row,) = rows
-    staged = row[columns.index(column)]
-    assert_value_fits_type(column, types[column], staged)
+    proc, types, columns, rows, record = _single_listing_stage(tmp_path / "bad", listing)
+    assert_value_fits_type(column, types[column], record[column])
     assert_rows_satisfy_checks(columns, rows)
+    # Only the bad field is cleared: the row and every other column are kept,
+    # and the source value stays in raw_data.
+    assert record[column] is None
+    assert {k: v for k, v in record.items() if k not in {column, "raw_data"}} == {
+        k: v for k, v in control.items() if k not in {column, "raw_data"}
+    }
+    assert raw_passes(record["raw_data"])[0][field] == value
+    assert (
+        f"warning: hanley: cleared 1 staged value(s) outside their database domain "
+        f"to NULL ({column}=1)"
+    ) in proc.stderr
+
+
+def _ddl_listing_column_types() -> dict[str, str]:
+    text = ddl_text()
+    create = re.search(
+        r"CREATE TABLE IF NOT EXISTS credeals\.cre_listings \((.*?)\n\);", text, re.S
+    )
+    assert create
+    types = {}
+    for line in create.group(1).splitlines():
+        match = re.match(r"\s*([a-z_]+)\s+([a-z]+)", line.split("--", 1)[0])
+        if match:
+            types[match.group(1)] = match.group(2)
+    for name, sql_type in re.findall(
+        r"ALTER TABLE credeals\.cre_listings\s+ADD COLUMN (?:IF NOT EXISTS )?([a-z_]+)\s+([a-z]+)",
+        text,
+    ):
+        types[name] = sql_type
+    return types
+
+
+def _ddl_check_bounds() -> dict[str, dict]:
+    """Numeric CHECK bounds per column, parsed from the sql/ DDL text."""
+    bounds: dict[str, dict] = {}
+    for column, predicate in re.findall(r"CHECK \(([a-z_]+) IS NULL OR \(?(.*?)\)?\)", ddl_text()):
+        for name, op, number in re.findall(r"([a-z_]+) (>=|<=|>|<) ([0-9.]+)", predicate):
+            assert name == column, predicate
+            side = "low" if op.startswith(">") else "high"
+            bounds.setdefault(column, {})[side] = (Decimal(number), op.endswith("="))
+    return bounds
+
+
+def test_stage_value_domains_match_the_checked_in_ddl(tmp_path):
+    domains = cre_ingest.STAGE_VALUE_DOMAINS
+    ddl_types = _ddl_listing_column_types()
+    integer_columns = {c for c in cre_ingest.STAGE_COLS if ddl_types.get(c) == "integer"}
+    assert {c for c, d in domains.items() if d.get("integer")} == integer_columns
+    # The _stage temp table declares the same integer columns.
+    listing = _listing("hanley", 0, "sale")
+    _proc, stage_types, _columns, _rows, _record = _single_listing_stage(tmp_path, listing)
+    assert {c for c, t in stage_types.items() if t == "integer"} == integer_columns
+    ddl_bounds = {
+        column: sides
+        for column, sides in _ddl_check_bounds().items()
+        if column in cre_ingest.STAGE_COLS
+    }
+    table_bounds = {
+        column: {
+            side: (Decimal(str(domain[side][0])), domain[side][1])
+            for side in ("low", "high")
+            if side in domain
+        }
+        for column, domain in domains.items()
+        if "low" in domain or "high" in domain
+    }
+    assert table_bounds == ddl_bounds
