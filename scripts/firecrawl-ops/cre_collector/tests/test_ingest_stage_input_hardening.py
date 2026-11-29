@@ -2,8 +2,14 @@
 
 One listing value that PostgreSQL rejects during COPY or the upsert aborts the
 single ingest transaction and loses every source's rows for the run. These
-tests cover a value outside its database domain in one pass shadowing a valid
-value for the same property in the other pass (the merged row stages NULL).
+tests cover three such inputs on the main staged path:
+
+* a value outside its database domain in one pass shadowing a valid value for
+  the same property in the other pass (the merged row stages NULL);
+* U+0000 in any staged text, jsonb value or jsonb key (psql cuts the line at a
+  NUL, and jsonb rejects the escape ``\\u0000``);
+* a date or timestamp of the right shape that PostgreSQL rejects
+  (``0000-00-00``, ``2024-02-30``, a fractional or out-of-range UTC offset).
 
 Hermetic: the real ``cre_ingest.py --dry-run`` CLI, no database or network.
 The matching disposable PostgreSQL proof is recorded with the change.
@@ -11,6 +17,7 @@ The matching disposable PostgreSQL proof is recorded with the change.
 
 from __future__ import annotations
 
+import json
 import math
 
 import pytest
@@ -115,3 +122,109 @@ def test_merge_rows_never_lets_an_out_of_domain_value_shadow_a_valid_one(column)
         ]
         rows[0][column], rows[1][column] = first, second
         assert cre_ingest.merge_rows(rows[0], rows[1])[column] == good, (column, first, second)
+
+
+# --------------------------------------------------------------------------
+# U+0000 in staged text and jsonb
+# --------------------------------------------------------------------------
+
+
+def test_copy_field_replaces_nul_in_text_and_jsonb_and_keeps_clean_values():
+    replacement = cre_ingest.NUL_REPLACEMENT
+    assert cre_ingest.copy_field("a\x00b") == f"a{replacement}b"
+    encoded = cre_ingest.copy_field({"k\x00": ["v\x00", ("t\x00",)], "n": 1})
+    assert "\x00" not in encoded and "\\u0000" not in encoded
+    assert json.loads(encoded) == {f"k{replacement}": [f"v{replacement}", [f"t{replacement}"]], "n": 1}
+    # Clean values encode exactly as before, including a literal backslash-u
+    # sequence that only looks like the escape.
+    clean = {"text": "path \\u0000 literal", "tab": "a\tb", "list": [1, 2.5, None]}
+    assert cre_ingest.copy_field(clean) == (
+        json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
+        .replace("\\", "\\\\")
+        .replace("\t", "\\t")
+    )
+    assert cre_ingest.copy_field("Suite\t200") == "Suite\\t200"
+
+
+def test_nul_in_text_jsonb_values_and_keys_never_reaches_copy(tmp_path):
+    replacement = cre_ingest.NUL_REPLACEMENT
+    clean = [_listing("hanley", index, "sale") for index in range(3)]
+    _proc, control_sql, control = _stage(tmp_path / "control", clean, transactions=("sale",))
+    dirty = [dict(item) for item in clean]
+    dirty[0]["description"] = "bad\x00byte"
+    dirty[0]["note"] = "raw\x00only"
+    dirty[0]["k\x00ey"] = {"nested": ["x\x00y"]}
+    proc, sql, records = _stage(tmp_path / "dirty", dirty, transactions=("sale",))
+    assert "\x00" not in sql and "\\u0000" not in sql
+    assert len(records) == 3
+    record = records[0]
+    assert record["description"] == f"bad{replacement}byte"
+    raw = raw_passes(record["raw_data"])[0]
+    assert raw["description"] == f"bad{replacement}byte"
+    assert raw["note"] == f"raw{replacement}only"
+    assert raw[f"k{replacement}ey"] == {"nested": [f"x{replacement}y"]}
+    # The other rows are staged exactly as without the dirty listing.
+    assert records[1:] == control[1:]
+    assert {k: v for k, v in record.items() if k not in {"description", "raw_data"}} == {
+        k: v for k, v in control[0].items() if k not in {"description", "raw_data"}
+    }
+
+
+# --------------------------------------------------------------------------
+# Dates and timestamps PostgreSQL rejects
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("0000-00-00 00:00:00", None),
+        ("0000-01-01", None),
+        ("2024-02-30", None),
+        ("2023-02-29", None),
+        ("2026-13-01T00:00:00Z", None),
+        ("2024-02-29", "2024-02-29"),
+        ("2026-10-31T12:00:00Z", "2026-10-31"),
+        (" 0001-01-01 ", "0001-01-01"),
+        ("9999-12-31", "9999-12-31"),
+        ("10/31/2026", None),
+        (None, None),
+    ],
+)
+def test_iso_date_or_none_returns_only_real_calendar_dates(value, expected):
+    assert cre_ingest.iso_date_or_none(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("2026-11-01T10:00:00+05:30:15.5", None),
+        ("2026-11-01T10:00:00+20:00", None),
+        ("2026-11-01T10:00:00-16:00", None),
+        ("2026-11-01T10:00:00+15:59:59", "2026-11-01T10:00:00+15:59:59"),
+        ("2026-11-01T10:00:00-05:00", "2026-11-01T10:00:00-05:00"),
+        ("2026-11-01T10:00:00Z", "2026-11-01T10:00:00+00:00"),
+        ("2026-11-01T10:00:00", "2026-11-01T10:00:00"),
+    ],
+)
+def test_parse_source_lastmod_rejects_utc_offsets_postgres_rejects(value, expected):
+    assert cre_ingest.parse_source_lastmod(value) == expected
+
+
+def test_invalid_dates_and_offsets_stage_null_and_keep_the_row(tmp_path):
+    clean = [_listing("hanley", index, "sale") for index in range(4)]
+    for item in clean:
+        item.update(lastUpdated="2026-10-31T12:00:00Z", detailObservedAt="2026-11-01T10:00:00Z")
+    _proc, _sql, control = _stage(tmp_path / "control", clean, transactions=("sale",))
+    dirty = [dict(item) for item in clean]
+    dirty[0]["lastUpdated"] = "0000-00-00 00:00:00"
+    dirty[1]["lastUpdated"] = "2024-02-30"
+    dirty[2]["detailObservedAt"] = "2026-11-01T10:00:00+05:30:15.5"
+    dirty[3]["dateModified"], dirty[3]["lastUpdated"] = "2026-11-01T10:00:00+20:00", None
+    _proc, _sql, records = _stage(tmp_path / "dirty", dirty, transactions=("sale",))
+    assert len(records) == 4
+    assert [r["updated_date"] for r in records] == [None, None, "2026-10-31", None]
+    assert [r["source_lastmod"] for r in records] == [None, None, control[2]["source_lastmod"], None]
+    # An unusable observation clock falls back to the artifact finish time.
+    assert records[2]["scraped_at"] == "2026-11-02T06:00:00Z"
+    assert control[2]["scraped_at"] == "2026-11-01T10:00:00+00:00"

@@ -723,10 +723,23 @@ def coordinate_or_none(v, limit):
 
 
 def iso_date_or_none(v):
+    """YYYY-MM-DD prefix of ``v`` when it is a real calendar date, else None.
+
+    The prefix is staged into a timestamptz column, so a shape-only match such
+    as ``0000-00-00`` or ``2024-02-30`` would abort the whole ingest
+    transaction. Python's date range (years 1 to 9999) lies inside
+    PostgreSQL's, so every date accepted here is one PostgreSQL accepts.
+    """
     if not v or not isinstance(v, str):
         return None
     m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", v.strip())
-    return m.group(0) if m else None
+    if not m:
+        return None
+    try:
+        datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+    return m.group(0)
 
 
 def clean_text(v, limit=None):
@@ -1608,10 +1621,23 @@ def _canonical_key(listing) -> "Optional[str]":
     return key
 
 
+# PostgreSQL timestamptz input accepts a UTC offset of whole seconds up to
+# 15:59:59 either way; Python's fromisoformat accepts up to 23:59:59.999999.
+POSTGRES_MAX_UTC_OFFSET = timedelta(hours=15, minutes=59, seconds=59)
+
+
+def _postgres_accepts_utc_offset(parsed):
+    offset = parsed.utcoffset()
+    return offset is None or (
+        offset.microseconds == 0 and abs(offset) <= POSTGRES_MAX_UTC_OFFSET
+    )
+
+
 def parse_source_lastmod(value):
     """Parse a source lastmod / dateModified string to a full-precision ISO-8601
     string (timestamptz-castable), or None. Never day-truncates: whatever
-    precision the source carries is preserved. Returns None when unparseable.
+    precision the source carries is preserved. Returns None when unparseable or
+    when its UTC offset is one PostgreSQL timestamptz input rejects.
 
     Single source of truth for source_lastmod across the ingest upsert and the
     observe-only monitor (cre_monitor imports this so the two agree exactly).
@@ -1623,9 +1649,11 @@ def parse_source_lastmod(value):
         return None
     candidate = s[:-1] + "+00:00" if s.endswith("Z") else s
     try:
-        return datetime.fromisoformat(candidate).isoformat()
+        parsed = datetime.fromisoformat(candidate)
     except ValueError:
         pass
+    else:
+        return parsed.isoformat() if _postgres_accepts_utc_offset(parsed) else None
     m = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?", s)
     if m:
         cand = m.group(0).replace(" ", "T")
@@ -3765,6 +3793,25 @@ def validate_duplicate_identity_before_merge(a, b):
 # ---------------------------------------------------------------------------
 
 
+# PostgreSQL text and jsonb cannot hold U+0000: a NUL in a text field cuts the
+# psql input line, and the jsonb escape \u0000 is rejected. Either aborts the
+# whole ingest transaction, so every staged string (jsonb keys and values
+# included) carries U+FFFD in its place. Replacing rather than deleting keeps
+# two otherwise-equal identities distinct.
+NUL_REPLACEMENT = "\ufffd"
+
+
+def _replace_nul(value):
+    """Return a JSON value with U+0000 replaced in every string and key."""
+    if isinstance(value, str):
+        return value.replace("\x00", NUL_REPLACEMENT)
+    if isinstance(value, dict):
+        return {_replace_nul(key): _replace_nul(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_replace_nul(item) for item in value]
+    return value
+
+
 def copy_field(v):
     """Encode one value for PostgreSQL COPY text format."""
     if v is None:
@@ -3774,8 +3821,11 @@ def copy_field(v):
     if isinstance(v, float) and v.is_integer():
         v = int(v)
     if isinstance(v, (dict, list)):
-        v = json.dumps(v, ensure_ascii=False, separators=(",", ":"))
-    s = str(v)
+        encoded = json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+        if "\\u0000" in encoded:
+            encoded = json.dumps(_replace_nul(v), ensure_ascii=False, separators=(",", ":"))
+        v = encoded
+    s = str(v).replace("\x00", NUL_REPLACEMENT)
     return (
         s.replace("\\", "\\\\")
         .replace("\t", "\\t")
