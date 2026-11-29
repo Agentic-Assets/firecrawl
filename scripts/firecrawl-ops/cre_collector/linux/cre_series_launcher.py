@@ -579,11 +579,19 @@ def _private_directory(path: Path) -> None:
         raise LauncherRefusal("audit_directory_refused", "launcher audit directory is not private to this user")
 
 
+# Linux host policy, not a per-source pin (so it is kept apart from the
+# Windows-identical pins above). The service user is deliberately not in the
+# docker group, so the shared healthcheck skips its two Docker diagnostics and
+# gates only on the loopback API root and the scrape smoke test.
+LINUX_HOST_ENVIRONMENT = {"FIRECRAWL_HEALTHCHECK_DOCKER": "skip"}
+
+
 def _child_environment(concurrency: int) -> dict[str, str]:
     environment = {
         key: value for key, value in os.environ.items() if key not in STRIPPED_ENVIRONMENT
     }
     environment.update(pinned_series_environment(concurrency))
+    environment.update(LINUX_HOST_ENVIRONMENT)
     return environment
 
 

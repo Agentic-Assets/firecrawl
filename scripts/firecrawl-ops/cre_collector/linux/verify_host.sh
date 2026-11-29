@@ -120,6 +120,14 @@ if [ "$SKIP_STACK" = 1 ]; then
 else
   [ "$(systemctl is-enabled cre-firecrawl-stack.service 2>/dev/null)" = enabled ] && pass "stack unit enabled at boot" || fail "cre-firecrawl-stack.service not enabled"
   [ "$(systemctl is-active cre-firecrawl-stack.service 2>/dev/null)" = active ] && pass "stack unit active" || fail "cre-firecrawl-stack.service not active"
+  # The unit starts `api` and its four dependencies only; FoundationDB is an
+  # unused experimental NuQ backend and must not be running.
+  running=$(cd "$CHECKOUT" && docker compose -f docker-compose.yaml -f docker-compose.loopback.yaml ps --services --status running 2>/dev/null | sort | tr '\n' ' ' | sed 's/ $//')
+  if [ "$running" = "api nuq-postgres playwright-service rabbitmq redis" ]; then
+    pass "running services are the five the collector needs"
+  else
+    fail "running services differ from api, nuq-postgres, playwright-service, rabbitmq, redis: ${running:-none}"
+  fi
   if curl -fsS -o /dev/null -m 5 http://127.0.0.1:3002/; then pass "API answers on 127.0.0.1:3002"; else fail "API not answering on 127.0.0.1:3002"; fi
   binds=$(ss -ltnH '( sport = :3002 )' 2>/dev/null | awk '{print $4}' | sort -u)
   if [ -n "$binds" ] && ! printf '%s\n' "$binds" | grep -vqE '^127\.0\.0\.1:3002$'; then

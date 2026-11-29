@@ -283,7 +283,8 @@ WORKER = textwrap.dedent(
     import json, os, signal, sys, time
     record = {"argv": sys.argv[1:], "env": {k: v for k, v in os.environ.items()
               if k.endswith(("_CONCURRENCY", "_MS", "_ENABLE")) or k in
-              ("FIRECRAWL_API_URL", "POSTGRES_URL", "POSTGRES_URL_NON_POOLING", "CRE_ENV_FILE")}}
+              ("FIRECRAWL_API_URL", "FIRECRAWL_HEALTHCHECK_DOCKER", "POSTGRES_URL", "POSTGRES_URL_NON_POOLING",
+               "CRE_ENV_FILE")}}
     path = os.environ["SYNTHETIC_RECORD"]
     with open(path, "w") as handle:
         json.dump(record, handle)
@@ -362,6 +363,10 @@ def test_admitted_series_dispatches_pinned_runner_and_propagates_exit(api, colle
         **launcher.pinned_series_environment(4), "FIRECRAWL_API_URL": launcher.LOCAL_API_URL.rstrip("/"),
     }
     assert not {"POSTGRES_URL", "POSTGRES_URL_NON_POOLING", "CRE_ENV_FILE"} & set(worker["env"])
+    # The service user has no Docker access, so the per-child healthcheck runs
+    # with its Docker diagnostics skipped (API root and scrape smoke still gate).
+    assert worker["env"]["FIRECRAWL_HEALTHCHECK_DOCKER"] == "skip"
+    assert "FIRECRAWL_HEALTHCHECK_DOCKER" not in launcher.pinned_series_environment(4)
     [audit] = collector.audits()
     assert (audit["status"], audit["nativeExitCode"], audit["wrapperExitCode"]) == ("returned", code, code)
     serialized = json.dumps(audit)

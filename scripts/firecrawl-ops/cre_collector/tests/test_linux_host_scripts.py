@@ -19,6 +19,8 @@ from pathlib import Path
 import pytest
 
 LINUX_DIR = Path(__file__).resolve().parents[1] / "linux"
+REPO_ROOT = Path(__file__).resolve().parents[4]
+HEALTHCHECK = REPO_ROOT / "scripts" / "firecrawl-ops" / "firecrawl_healthcheck.sh"
 PROVISION = LINUX_DIR / "provision_host.sh"
 VERIFY = LINUX_DIR / "verify_host.sh"
 SHA = "0123456789abcdef0123456789abcdef01234567"
@@ -121,3 +123,88 @@ def test_provision_renders_units_into_review_folder_only() -> None:
     render = re.search(r"install_systemd\.py\"(.*?)--pipeline", text, flags=re.DOTALL)
     assert render is not None
     assert '--output-dir "$REVIEW_DIR/daily"' in render.group(1)
+
+
+def test_stack_unit_starts_only_api_and_its_dependencies() -> None:
+    text = PROVISION.read_text(encoding="utf-8")
+    [start] = re.findall(r"^ExecStart=/usr/bin/docker compose (.*)$", text, flags=re.MULTILINE)
+    # Naming `api` brings up exactly its depends_on set; an unnamed `up` would
+    # also start the unused experimental FoundationDB services.
+    assert start.split()[-1] == "api", start
+    compose = (REPO_ROOT / "docker-compose.yaml").read_text(encoding="utf-8")
+    api_section = re.search(r"^  api:\n(.*?)(?=^  [a-z][\w-]*:\n)", compose, flags=re.MULTILINE | re.DOTALL)
+    assert api_section is not None
+    deps = re.search(r"depends_on:\n((?:\s{6}[\w-]+:\n(?:\s{8}.*\n)*)+)", api_section.group(1))
+    assert deps is not None
+    names = sorted(re.findall(r"^\s{6}([\w-]+):$", deps.group(1), flags=re.MULTILINE))
+    assert names == ["nuq-postgres", "playwright-service", "rabbitmq", "redis"]
+    assert "foundationdb" not in api_section.group(1)
+    verify = VERIFY.read_text(encoding="utf-8")
+    assert '"api nuq-postgres playwright-service rabbitmq redis"' in verify
+
+
+def _healthcheck_stubs(tmp_path: Path) -> tuple[dict[str, str], Path]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "docker-calls.log"
+    (bin_dir / "docker").write_text(
+        f'#!/bin/sh\necho "$*" >> "{calls}"\necho "permission denied" >&2\nexit 1\n', encoding="utf-8"
+    )
+    (bin_dir / "curl").write_text(
+        '#!/bin/sh\ncase "$*" in\n'
+        '  */v2/scrape*) printf \'{"success":true,"data":{"markdown":"Example Domain"}}\' ;;\n'
+        '  *) printf \'Firecrawl API\' ;;\nesac\n',
+        encoding="utf-8",
+    )
+    for stub in bin_dir.iterdir():
+        stub.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FIRECRAWL_HEALTHCHECK")}
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["API_URL"] = "http://127.0.0.1:3002"
+    env["FIRECRAWL_HEALTHCHECK_RETRY_DELAY"] = "0"
+    return env, calls
+
+
+def _run_healthcheck(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [BASH, str(HEALTHCHECK)], capture_output=True, text=True, timeout=60, check=False, env=env
+    )
+
+
+def test_healthcheck_skip_mode_passes_without_docker_access(tmp_path: Path) -> None:
+    env, calls = _healthcheck_stubs(tmp_path)
+    env["FIRECRAWL_HEALTHCHECK_DOCKER"] = "skip"
+    result = _run_healthcheck(env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "skipped: FIRECRAWL_HEALTHCHECK_DOCKER=skip" in result.stdout
+    logged = calls.read_text(encoding="utf-8") if calls.exists() else ""
+    # Only the informational ingress diagnostic may still try Docker.
+    assert "--no-trunc" not in logged and "image inspect" not in logged and "images api" not in logged
+
+
+def test_healthcheck_default_still_requires_docker(tmp_path: Path) -> None:
+    env, _ = _healthcheck_stubs(tmp_path)
+    result = _run_healthcheck(env)
+    assert result.returncode == 1
+    assert "permission denied" in result.stdout
+
+
+def test_healthcheck_skip_mode_still_gates_on_the_scrape(tmp_path: Path) -> None:
+    env, _ = _healthcheck_stubs(tmp_path)
+    (tmp_path / "bin" / "curl").write_text(
+        '#!/bin/sh\ncase "$*" in\n  */v2/scrape*) printf \'{"success":false}\' ;;\n'
+        '  *) printf \'Firecrawl API\' ;;\nesac\n',
+        encoding="utf-8",
+    )
+    env["FIRECRAWL_HEALTHCHECK_DOCKER"] = "skip"
+    result = _run_healthcheck(env)
+    assert result.returncode == 1
+    assert '"success": false' in result.stdout
+
+
+def test_healthcheck_rejects_unknown_docker_mode(tmp_path: Path) -> None:
+    env, _ = _healthcheck_stubs(tmp_path)
+    env["FIRECRAWL_HEALTHCHECK_DOCKER"] = "off"
+    result = _run_healthcheck(env)
+    assert result.returncode == 2
+    assert "must be require or skip" in result.stderr
