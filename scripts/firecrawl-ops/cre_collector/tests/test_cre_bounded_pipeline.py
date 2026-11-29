@@ -63,7 +63,7 @@ def run_schedule(
     clock_deferrals=None,
     owner_check=None,
     daum_all_held=False,
-    buildout_partition=False,
+    buildout_partition=None,
 ):
     run_dir = tmp_path / "2026-10-15T120000Z"
     run_dir.mkdir()
@@ -75,7 +75,7 @@ def run_schedule(
         page_cap=400,
         concurrency=1,
         source_workers=workers,
-        pipeline=pyramid_partial or pyramid_admitted or buildout_partition,
+        pipeline=pyramid_partial or pyramid_admitted or buildout_partition is not None,
         admit_current_inventory_sources=("pyramid-brokerage",) if pyramid_partial or pyramid_admitted else (),
         database_target={"algorithm": "sha256", "value": "d" * 64} if buildout_partition else None,
     )
@@ -236,7 +236,7 @@ def run_schedule(
         for source in unit["sources"]:
             checkpoint = owner["sources"][source]
             checkpoint["readback"] = {"ok": True}
-            if buildout_partition and source == "gibson-commercial":
+            if source == buildout_partition:
                 checkpoint["state"] = "ingested"
                 checkpoint["artifact"]["staged_unique"] = 3
                 scope = {
@@ -1201,7 +1201,7 @@ def test_cursor_publication_uncertainty_stays_recorded_in_pipeline(tmp_path, mon
 def test_settled_ingest_failure_is_singleton_and_peer_continues(tmp_path, monkeypatch, valid, source):
     kwargs = dict(sources=("savills", source, "hanley"),
                   settled_ingest_failure=source, atomic_rollback_valid=valid,
-                  buildout_partition=source == "gibson-commercial")
+                  buildout_partition=source if source != "daum-commercial" else None)
     if not valid:
         with pytest.raises(refresh.GlobalStageError, match="rollback evidence changed"):
             run_schedule(tmp_path, monkeypatch, 2, **kwargs)
@@ -1219,20 +1219,21 @@ def test_settled_ingest_failure_is_singleton_and_peer_continues(tmp_path, monkey
     assert prior < failed < later
 
 
-def test_verified_buildout_partition_preserves_later_unit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("source", ["gibson-commercial", "metro-commercial"])
+def test_verified_buildout_partition_preserves_later_unit(tmp_path, monkeypatch, source):
     manifest, events, failures = run_schedule(
-        tmp_path, monkeypatch, 2, sources=("savills", "gibson-commercial", "hanley"),
-        buildout_partition=True,
+        tmp_path, monkeypatch, 2, sources=("savills", source, "hanley"),
+        buildout_partition=source,
     )
     assert failures == []
     pipeline_state = manifest["pipeline"]
     assert pipeline_state["status"] == "partial"
-    result = pipeline_state["source_results"]["gibson-commercial"]
+    result = pipeline_state["source_results"][source]
     assert result["state"] == "verified"
     assert result["qualification"] == "qualified_partial_subset"
     assert result["emitted_count"] == 2 and result["held_count"] == 1
     assert pipeline_state["source_results"]["hanley"]["state"] == "verified"
-    assert [event[1] for event in events if event[0] == "db_start" and "gibson-commercial" in event[1]] == [("gibson-commercial",)]
+    assert [event[1] for event in events if event[0] == "db_start" and source in event[1]] == [(source,)]
 
 
 def test_daum_all_held_preseal_keeps_peer_running(tmp_path, monkeypatch):

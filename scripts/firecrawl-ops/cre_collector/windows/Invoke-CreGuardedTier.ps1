@@ -366,7 +366,7 @@ function Test-CreJllSubsetSummary {
 
 function Test-CreBuildoutIdentitySource {
     param([string]$SourceKey)
-    return @('gibson-commercial','greysteel') -ccontains $SourceKey
+    return @('gibson-commercial','greysteel','metro-commercial') -ccontains $SourceKey
 }
 
 function Test-CreSourceSubsetSummary {

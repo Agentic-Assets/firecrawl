@@ -8,6 +8,8 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from source_fields.buildout_partition_policy import PILOT_SOURCES
+
 
 def _exact_json_equal(left: Any, right: Any) -> bool:
     """Compare persisted JSON without Python's bool/number equality aliasing."""
@@ -92,7 +94,7 @@ def buildout_observation_held_count(checkpoint, source, run_id):
         held = observation["held_external_ids"]
         count = observation["identity_held"]
         if (
-            source in {"gibson-commercial", "greysteel"}
+            source in PILOT_SOURCES
             and re.fullmatch(r"[a-f0-9]{32}", attempt)
             and attempt == ingest["attempt_id"]
             and scope["source_key"] == observation["source"] == source
@@ -122,7 +124,7 @@ def buildout_partition_matches(checkpoint, source, run_id, proof):
         staged = scope["staged_external_ids"]
         sale, lease, both = (proof[key] for key in ("sale_count", "lease_count", "both_count"))
         return (
-            source in {"gibson-commercial", "greysteel"}
+            source in PILOT_SOURCES
             and proof["schema"] == "buildout-partition-v1"
             and proof["outcome"] == "exact_commit"
             and proof["whole_source_coverage"] is False

@@ -18,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 
 import cre_stop_guarded_tier as safe
+from source_fields.buildout_partition_policy import PILOT_SOURCES
 
 COLLECTOR = Path(__file__).resolve().parent
 SERIES_ID = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z")
@@ -1109,7 +1110,7 @@ def verified_pipeline_summary(
             buildout_partition_candidate = (
                 (isinstance(source_ingest, dict) and source_ingest.get("buildout_partial_readback") is not None)
                 or (isinstance(source_readback, dict) and source_readback.get("kind") == "buildout_identity_partial")
-                or (source in {"gibson-commercial", "greysteel"}
+                or (source in PILOT_SOURCES
                     and parent_entry.get("state") == "qualified_partial_subset")
             )
             source_gate = checkpoint.get("gate")

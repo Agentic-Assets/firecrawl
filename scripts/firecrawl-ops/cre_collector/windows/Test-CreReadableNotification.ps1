@@ -505,6 +505,17 @@ Assert-Cre ($null -ne $buildoutRead -and $buildoutText.Contains('*Gibson Commerc
     $buildoutText.Contains('*Greysteel* 172 listings verified. 1 held for identity conflicts. Brokerage coverage is incomplete.') -and
     $buildoutText.Contains('*For sale:* 18 | *For lease:* 12 | *Both:* 3') -and
     $buildoutText.Contains('*Complete brokerages:* 1 | *Qualified subsets:* 2') -and $buildoutText -notmatch 'Completed') 'Buildout reports exact eligible and held counts alongside the complete peer.'
+$metro = $buildout | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+$metro.per_source_summaries[1].source_key = 'metro-commercial'
+$metro.selected_source_keys[1] = 'metro-commercial'
+$metro.qualified_subset_source_keys[0] = 'metro-commercial'
+$selectedSourceKeys = @($metro.selected_source_keys)
+$selectedSourceArgument = $selectedSourceKeys -join ','
+Save-Summary $metro
+$metroRead = Get-CreVerifiedSummary (New-Record) 'metro-identity-partial'
+Assert-Cre ($null -ne $metroRead -and (Get-CreNotificationText (New-Record) 'Terminal' 0 $metroRead).Contains('*Metro Commercial* 27 listings verified. 1 held for identity conflicts. Brokerage coverage is incomplete.')) 'Metro identity holds preserve the verified listing count.'
+$selectedSourceKeys = @($buildout.selected_source_keys)
+$selectedSourceArgument = $selectedSourceKeys -join ','
 $ordinaryBuildout = $buildout | ConvertTo-Json -Depth 10 | ConvertFrom-Json
 $ordinaryBuildout.per_source_summaries[1] = [ordered]@{source_key='gibson-commercial';verified_listings=28}
 $ordinaryBuildout.per_source_summaries[2] = [ordered]@{source_key='greysteel';verified_listings=173}

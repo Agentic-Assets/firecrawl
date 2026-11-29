@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
+from source_fields.buildout_partition_policy import PILOT_SOURCES
 
 CONTRACT_VERSION = "producer-freshness-v1"
 PRODUCER_ID = "firecrawl-cre-listings"
@@ -389,8 +390,6 @@ def _qualified_whole_pipeline_peer(series_dir, manifest, checkpoint, child, sour
         document_incomplete,
         pipeline_source_qualified,
     )
-    from source_fields.buildout_partial_receipt import PILOT_SOURCES
-
     from reporting.partial_qualification import buildout_partial_child
 
     pipeline, config = _mapping(child.get("pipeline")), _mapping(child.get("config"))
@@ -434,7 +433,7 @@ def _qualified_whole_pipeline_peer(series_dir, manifest, checkpoint, child, sour
 
 
 def _qualified_subset_attempt(checkpoint, child, observation, *, computed_at, source_key=None):
-    if (source_key in {"gibson-commercial", "greysteel"}
+    if (source_key in PILOT_SOURCES
             and checkpoint.get("state") == "qualified_partial_subset" and isinstance(child, Mapping)):
         from reporting.partial_qualification import buildout_partial_child
 
