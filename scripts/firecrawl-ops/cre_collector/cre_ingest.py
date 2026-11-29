@@ -7891,6 +7891,8 @@ def main():
     skipped_no_url = 0
     per_source_counts = {}
     source_entries = []  # all sources[] entries across files
+    full_scope_proven = set()  # source keys with a strict full-scope input
+    full_scope_refusals = {}  # source key -> strict_full_source_scope reasons
     started_at = None
     finished_at = None
     finished_at_by_slug = {}
@@ -8210,6 +8212,22 @@ def main():
         brokers_by_idx = {i: b for i, b in enumerate(data.get("brokers") or [])}
         artifact_source_entries = data.get("sources") or []
         source_entries.extend(artifact_source_entries)
+        if args.mark_missing:
+            # Absence retires listings only after an unlimited, exact,
+            # error-free sale+lease enumeration of every pass of the source,
+            # the contract the strict absence consumers share. Every input
+            # that carries a source key must prove it.
+            for source_key in {
+                entry.get("sourceKey")
+                for entry in artifact_source_entries
+                if isinstance(entry, dict) and entry.get("sourceKey") in SOURCE_TO_BROKERAGE
+            }:
+                try:
+                    strict_full_source_scope(data, source_key)
+                except ValueError as exc:
+                    full_scope_refusals.setdefault(source_key, set()).add(str(exc))
+                else:
+                    full_scope_proven.add(source_key)
         if artifact_finished_at:
             for entry in artifact_source_entries:
                 mapping = SOURCE_TO_BROKERAGE.get(entry.get("sourceKey"))
@@ -8404,10 +8422,25 @@ def main():
                 known_keys <= seen_keys
                 and all(discovered_by_source_key.get(k, 0) > 0 for k in known_keys)
             )
+            # Every source key seen for the brokerage needs a strict full-scope
+            # input (strict_full_source_scope) and no input that fails it.
+            scope_refusals = sorted(
+                f"{key}: {reason}"
+                for key in seen_keys
+                for reason in (
+                    full_scope_refusals.get(key)
+                    or (() if key in full_scope_proven else ("no_full_scope_input",))
+                )
+            )
+            # An empty pass never proves absence, whatever --mark-missing-floor
+            # says: the strict refresh gate also holds a zero-row source.
+            staged = slug_saved.get(slug, 0)
             if (
                 st["errors"] == 0
-                and slug_saved.get(slug, 0) >= args.mark_missing_floor
+                and staged > 0
+                and staged >= args.mark_missing_floor
                 and has_complete_folded_coverage
+                and not scope_refusals
             ):
                 mark_missing_slugs.add(slug)
             elif len(known_keys) > 1 and not has_complete_folded_coverage:
@@ -8416,10 +8449,18 @@ def main():
                     f"(saw {sorted(seen_keys)}, need {sorted(known_keys)}; "
                     f"zero-count keys: {sorted(k for k in known_keys if discovered_by_source_key.get(k, 0) == 0)})"
                 )
+            elif st["errors"] == 0 and staged == 0:
+                st["notes"].append("mark-missing skipped: zero staged rows")
+            elif st["errors"] == 0 and scope_refusals:
+                st["notes"].append(
+                    "mark-missing skipped: not a full-scope run "
+                    f"({'; '.join(scope_refusals)})"
+                )
         ineligible = set(slug_stats) - mark_missing_slugs
         if ineligible:
             print(
-                "mark-missing skipped for (errors, below floor, or incomplete folded source coverage): "
+                "mark-missing skipped for (errors, zero or below-floor staged rows, "
+                "not a full-scope run, or incomplete folded source coverage): "
                 f"{sorted(ineligible)}",
                 file=sys.stderr,
             )

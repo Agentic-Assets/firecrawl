@@ -1,13 +1,13 @@
 """Legacy --mark-missing retirement scope on artifacts that are not full snapshots.
 
 The legacy ``--mark-missing`` path retires every live listing of an eligible
-brokerage that the run did not stage. Eligibility checks errors, truncation,
-the staged-row floor and folded-source coverage, but not whether the artifact
-enumerated the whole source: ``strict_full_source_scope()`` (mode ``full``,
-both transactions, no per-source cap, count parity) guards the newer absence
-consumers only. Production callers pass ``--transaction=both --max-items=0``
-and gate with cre_gate.py, so this is defense in depth against a manual or
-future caller. The baseline case proves the fixture is otherwise eligible.
+brokerage that the run did not stage. Besides errors, truncation, the
+staged-row floor and folded-source coverage, eligibility requires
+``strict_full_source_scope()`` (mode ``full``, both transactions, no
+per-source cap, count parity) for every source key of the brokerage, the same
+contract the newer absence consumers use. Production callers pass
+``--transaction=both --max-items=0`` and gate with cre_gate.py; the baseline
+case proves that shape is still reconciled.
 """
 
 from __future__ import annotations
@@ -48,13 +48,6 @@ def _undercounted(artifact: dict) -> dict:
     return artifact
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "KNOWN GAP: legacy --mark-missing does not apply strict_full_source_scope, "
-        "so a partial enumeration retires the brokerage's unseen live listings"
-    ),
-)
 @pytest.mark.parametrize(
     "build",
     [

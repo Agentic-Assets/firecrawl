@@ -27,6 +27,7 @@ from pathlib import Path
 
 import pytest
 
+import cre_ingest
 from test_ingest_stage_contract import parse_copy, parse_temp_table, raw_passes, run_dry_ingest
 
 COLLECTOR = Path(__file__).resolve().parents[1]
@@ -316,9 +317,11 @@ FAILURES = {
 
 
 def _partial_run(tmp_path, hanley_routes: dict):
+    # Sale and lease, unlimited: the production full-scope shape, so the clean
+    # source beside the failed one is eligible for reconciliation.
     routes = {**foundry_routes(), **hanley_routes}
     proc, artifact, hits = run_collect(
-        tmp_path, routes, "--source=hanley,foundry-commercial", "--transaction=sale"
+        tmp_path, routes, "--source=hanley,foundry-commercial", "--transaction=both"
     )
     assert proc.returncode == 0, proc.stderr[-2000:]
     path = tmp_path / "artifact.json"
@@ -345,15 +348,17 @@ def test_source_failure_fails_closed_and_is_never_reconciled(tmp_path, scenario)
     # Beside a healthy source, the failure is recorded as a source error, not
     # as an empty successful pass, and ingest reconciles only the clean source.
     artifact, path, _hits = _partial_run(tmp_path, FAILURES[scenario])
-    (hanley,) = [s for s in artifact["sources"] if s["sourceKey"] == "hanley"]
-    assert "error" in hanley and "listingsCollected" not in hanley, hanley
+    hanley = [s for s in artifact["sources"] if s["sourceKey"] == "hanley"]
+    assert [s["transaction"] for s in hanley] == ["sale", "lease"]
+    for entry in hanley:
+        assert "error" in entry and "listingsCollected" not in entry, entry
     assert {item["sourceKey"] for item in artifact["listings"]} == {"foundry-commercial"}
     ingest, sql = run_dry_ingest(tmp_path, [path], "--mark-missing", "--mark-missing-floor", "1")
     assert ingest.returncode == 0, ingest.stderr[-2000:]
     assert retired_slugs(sql) == ["foundry-commercial"]
     meta = jobmeta(sql)
-    assert meta["hanley"]["errors"] == "1" and meta["hanley"]["saved"] == "0"
-    assert "hanley/sale" in meta["hanley"]["notes"]
+    assert meta["hanley"]["errors"] == "2" and meta["hanley"]["saved"] == "0"
+    assert "hanley/sale" in meta["hanley"]["notes"] and "hanley/lease" in meta["hanley"]["notes"]
     assert meta["foundry-commercial"]["errors"] == "0"
     assert {r["slug"] for r in stage_records(sql)} == {"foundry-commercial"}
 
@@ -373,7 +378,7 @@ def test_failed_retry_blocks_reconciliation_even_after_an_earlier_pass_saved_row
     )
     assert ingest.returncode == 0, ingest.stderr[-2000:]
     meta = jobmeta(sql)["hanley"]
-    assert (meta["saved"], meta["errors"]) == ("2", "1")
+    assert (meta["saved"], meta["errors"]) == ("2", "2")
     # The saved rows are still upserted, but the brokerage is not reconciled.
     assert sum(r["slug"] == "hanley" for r in stage_records(sql)) == 2
     assert retired_slugs(sql) == ["foundry-commercial"]
@@ -386,8 +391,9 @@ DRIFTED_ROWS = [{k: v for k, v in row.items() if k != "visibility"} for row in H
 
 def test_visibility_drift_is_an_empty_pass_that_never_retires_listings(tmp_path):
     artifact, path, _hits = _partial_run(tmp_path, {f"GET {HANLEY}": [ok(hanley_page(DRIFTED_ROWS))]})
-    (hanley,) = [s for s in artifact["sources"] if s["sourceKey"] == "hanley"]
-    assert hanley["listingsCollected"] == 0 and "error" not in hanley
+    hanley = [s for s in artifact["sources"] if s["sourceKey"] == "hanley"]
+    assert [(s["transaction"], s["listingsCollected"]) for s in hanley] == [("sale", 0), ("lease", 0)]
+    assert all("error" not in s for s in hanley)
     ingest, sql = run_dry_ingest(tmp_path, [path], "--mark-missing", "--mark-missing-floor", "1")
     assert ingest.returncode == 0, ingest.stderr[-2000:]
     assert "hanley" not in retired_slugs(sql)
@@ -406,15 +412,11 @@ def test_strict_refresh_rejects_visibility_drift_as_a_source_error(tmp_path):
     assert "requires visibility" in proc.stderr
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "KNOWN GAP: --mark-missing-floor 0 lets a zero-row, error-free source pass "
-        "(an empty-success scrape) soft-delete every live listing of that brokerage"
-    ),
-)
 def test_zero_row_source_pass_never_authorizes_retirement_at_any_floor(tmp_path):
-    _artifact, path, _hits = _partial_run(tmp_path, {f"GET {HANLEY}": [ok(hanley_page(DRIFTED_ROWS))]})
+    artifact, path, _hits = _partial_run(tmp_path, {f"GET {HANLEY}": [ok(hanley_page(DRIFTED_ROWS))]})
+    # The empty pass is otherwise a full-scope, error-free enumeration, so only
+    # its emptiness keeps it from being reconciled.
+    cre_ingest.strict_full_source_scope(artifact, "hanley")
     ingest, sql = run_dry_ingest(tmp_path, [path], "--mark-missing", "--mark-missing-floor", "0")
     assert ingest.returncode == 0, ingest.stderr[-2000:]
-    assert "hanley" not in retired_slugs(sql)
+    assert retired_slugs(sql) == ["foundry-commercial"]
