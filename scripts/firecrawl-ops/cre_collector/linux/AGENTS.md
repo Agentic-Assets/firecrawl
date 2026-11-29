@@ -28,6 +28,9 @@ override needs the exact key plus a recorded reason.
 - Never start, restart or require Docker; never read or print the env file;
   never pass a database URL on a command line; refuse root.
 - Units are oneshot with no `Restart=`; the work timeout is `TimeoutStartSec`.
+- `provision_host.sh` stops short of activation and `verify_host.sh` is read-only:
+  neither may install or enable a series unit, write a database credential or
+  run a collection that writes to the database.
 
 ## Commands
 
@@ -35,7 +38,9 @@ override needs the exact key plus a recorded reason.
 python3 linux/cre_series_launcher.py --check-only
 python3 linux/install_systemd.py --name <n> --user <u> --on-calendar '<cal>' -- <launcher args>  # preview
 python3 linux/cre_data_age_check.py [--sources a,b] [--max-age-hours 36] [--json]
-python3 -m pytest tests/test_linux_series_launcher.py tests/test_linux_systemd_install.py -q  # standalone clone, non-root
+python3 -m pytest tests/test_linux_series_launcher.py tests/test_linux_systemd_install.py tests/test_linux_failure_notify.py tests/test_linux_host_scripts.py -q  # standalone clone, non-root
+sudo bash linux/provision_host.sh --plan   # lists steps; a real run stops short of activation
+sudo bash linux/verify_host.sh --sha <sha>  # read-only
 ```
 
 Bootstrap, usage, missed-start behavior and rollback: [README.md](README.md).

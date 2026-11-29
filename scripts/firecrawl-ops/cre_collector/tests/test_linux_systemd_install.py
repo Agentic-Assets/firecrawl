@@ -144,6 +144,95 @@ def test_install_reloads_and_enables_only_on_request(no_host_systemd, tmp_path, 
     assert calls == expected
 
 
+# --- failure alert (--notify-env-file) -----------------------------------------
+
+NOTIFY_ENV = "/home/cre/.config/cre/notify.env"
+ON_FAILURE = "OnFailure=cre-notify@%n.service"
+
+
+def _section(text: str, name: str) -> list[str]:
+    lines, inside = [], False
+    for line in text.splitlines():
+        if line.startswith("["):
+            inside = line == f"[{name}]"
+        elif inside and line:
+            lines.append(line)
+    return lines
+
+
+def test_notify_flag_only_adds_on_failure_and_the_template():
+    plain = _units()
+    alerted = _units("--notify-env-file", NOTIFY_ENV)
+    assert "cre-notify@.service" not in plain
+    assert not any("OnFailure" in text for text in plain.values())
+    assert set(alerted) == set(plain) | {"cre-notify@.service"}
+    for unit in ("cre-series-daily.service", "cre-data-age-daily.service"):
+        assert ON_FAILURE in _section(alerted[unit], "Unit")
+        assert alerted[unit].replace(ON_FAILURE + "\n", "") == plain[unit]
+    for unit in ("cre-series-daily.timer", "cre-data-age-daily.timer"):
+        assert alerted[unit] == plain[unit]
+
+
+def test_notify_template_is_a_bounded_oneshot_that_loads_the_webhook_file():
+    template = _units("--notify-env-file", NOTIFY_ENV)["cre-notify@.service"]
+    service = _section(template, "Service")
+    assert f"EnvironmentFile={NOTIFY_ENV}" in service  # no "-": a missing file fails loudly
+    assert {"Type=oneshot", "User=cre", "Group=cre", "TimeoutStartSec=60", "NoNewPrivileges=yes"} <= set(service)
+    assert [line for line in service if line.startswith("Restart=")] in ([], ["Restart=no"])
+    exec_start = next(line for line in service if line.startswith("ExecStart="))
+    assert exec_start.endswith(f'"{installer.FAILURE_NOTIFY}" "--unit" "%i"')
+    assert "[Install]" not in template and "OnFailure" not in template
+    assert "equire.env" not in template
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "notify.env",                               # relative
+        "/home/cre/.config/cre/my notify.env",      # whitespace splits EnvironmentFile=
+        "/home/cre/%h/notify.env",                  # systemd specifier
+        "/home/cre/$HOME/notify.env",
+        "/home/cre/notify.env\nExecStartPre=/bin/sh",
+        LAUNCHER_ARGS[LAUNCHER_ARGS.index("--env-file") + 1],  # the database credential file
+    ],
+)
+def test_unsafe_notify_env_file_renders_nothing(value, capsys):
+    assert installer.main([*BASE, "--notify-env-file", value, "--", *LAUNCHER_ARGS]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and "--notify-env-file" in captured.err
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="the service account must be non-root")
+def test_install_adds_the_template_but_enable_never_enables_it(no_host_systemd, tmp_path):
+    user = pwd.getpwuid(os.geteuid()).pw_name
+    env_file = tmp_path / "notify.env"
+    env_file.write_text("", encoding="utf-8")
+    env_file.chmod(0o600)
+    units_dir = tmp_path / "units"
+    argv = [*BASE[:2], "--user", user, *BASE[4:], "--notify-env-file", str(env_file),
+            "--install", "--enable", "--systemd-dir", str(units_dir), "--", *LAUNCHER_ARGS]
+    assert installer.main(argv) == 0
+    assert "cre-notify@.service" in {path.name for path in units_dir.iterdir()}
+    calls = no_host_systemd.read_text().splitlines()
+    assert calls == ["daemon-reload", "enable --now cre-series-daily.timer cre-data-age-daily.timer"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="the service account must be non-root")
+@pytest.mark.parametrize("problem", ["missing", "world-readable"])
+def test_install_refuses_an_unusable_notify_env_file(no_host_systemd, tmp_path, capsys, problem):
+    user = pwd.getpwuid(os.geteuid()).pw_name
+    env_file = tmp_path / "notify.env"
+    if problem == "world-readable":
+        env_file.write_text("", encoding="utf-8")
+        env_file.chmod(0o644)
+    units_dir = tmp_path / "units"
+    argv = [*BASE[:2], "--user", user, *BASE[4:], "--notify-env-file", str(env_file),
+            "--install", "--systemd-dir", str(units_dir), "--", *LAUNCHER_ARGS]
+    assert installer.main(argv) == 2
+    assert "--notify-env-file" in capsys.readouterr().err
+    assert not units_dir.exists() and not no_host_systemd.exists()
+
+
 # --- data-age check ----------------------------------------------------------
 
 NOW = datetime(2026, 11, 28, 12, tzinfo=timezone.utc)

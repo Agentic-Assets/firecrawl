@@ -6,6 +6,9 @@ files for review. ``--install`` copies them create-only into the systemd
 directory and reloads systemd; it still enables and starts nothing.
 ``--enable`` (only with ``--install``) runs ``systemctl enable --now`` on the
 timer. Activation needs the approvals in linux/README.md.
+``--notify-env-file`` (optional) adds a failure alert: both services gain
+``OnFailure=cre-notify@%n.service`` and the template below is rendered and
+installed, never enabled.
 
 Units:
   cre-series-<name>.service   Type=oneshot launcher run, no Restart= loop,
@@ -13,6 +16,8 @@ Units:
   cre-series-<name>.timer     OnCalendar schedule, Persistent= catch-up
   cre-data-age-<name>.service read-only series artifact age check
   cre-data-age-<name>.timer   its schedule
+  cre-notify@.service         only with --notify-env-file: oneshot Slack alert
+                              that systemd starts when either service fails
 """
 
 from __future__ import annotations
@@ -22,6 +27,7 @@ import os
 import pwd
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -37,6 +43,8 @@ import cre_series_launcher
 
 LAUNCHER = LINUX_DIR / "cre_series_launcher.py"
 DATA_AGE_CHECK = LINUX_DIR / "cre_data_age_check.py"
+FAILURE_NOTIFY = LINUX_DIR / "cre_failure_notify.py"
+NOTIFY_TEMPLATE = "cre-notify@"
 SYSTEMCTL = "systemctl"
 SYSTEMD_ANALYZE = "systemd-analyze"
 DEFAULT_SYSTEMD_DIR = Path("/etc/systemd/system")
@@ -48,6 +56,7 @@ SETTLE_MARGIN_BOUNDS = (60, 3600)
 DEFAULT_SETTLE_MARGIN_SECONDS = 900
 STOP_TIMEOUT_SECONDS = 120
 DATA_AGE_TIMEOUT_SECONDS = 300
+NOTIFY_TIMEOUT_SECONDS = 60
 MAX_CALENDAR_ENTRIES = 4
 DEFAULT_PYTHON = "/usr/bin/python3"
 DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin"
@@ -63,6 +72,16 @@ class InstallerError(ValueError):
 def _check_text(name: str, value: str) -> str:
     if not value or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         raise InstallerError(f"{name} must be nonempty text without control characters")
+    return value
+
+
+def _check_unit_path(name: str, value: str) -> str:
+    """An absolute path written unquoted into a unit: no specifier, variable or word split."""
+    _check_text(name, value)
+    if not value.startswith("/"):
+        raise InstallerError(f"{name} must be an absolute path")
+    if any(ch.isspace() or ch in "%$\\\"'" for ch in value):
+        raise InstallerError(f"{name} must not contain whitespace, quotes, % or $")
     return value
 
 
@@ -92,6 +111,7 @@ class UnitPlan:
     work_deadline_seconds: int
     data_age_args: tuple[str, ...]
     data_age_calendars: tuple[str, ...]
+    notify_env_file: str | None = None
 
     @property
     def series_unit(self) -> str:
@@ -138,6 +158,8 @@ def _service(
         # restarts or requires Docker.
         "After=network-online.target docker.service",
         "Wants=network-online.target",
+        # The instance is this unit's full name, so the alert names it.
+        *([f"OnFailure={NOTIFY_TEMPLATE}%n.service"] if plan.notify_env_file else []),
         "",
         "[Service]",
         "Type=oneshot",
@@ -162,10 +184,38 @@ def _service(
     return "\n".join(lines)
 
 
+def _notify_template(plan: UnitPlan) -> str:
+    # Started only through OnFailure=; it has no [Install] section, so nothing
+    # can enable it. EnvironmentFile= has no "-" prefix: a missing webhook file
+    # fails this unit loudly instead of skipping the alert.
+    command = " ".join(systemd_quote(word) for word in (plan.python, str(FAILURE_NOTIFY), "--unit"))
+    lines = [
+        "[Unit]",
+        "Description=CRE collector failure alert for %i",
+        "",
+        "[Service]",
+        "Type=oneshot",
+        f"User={plan.user}",
+        f"Group={plan.group}",
+        "UMask=0077",
+        f"EnvironmentFile={plan.notify_env_file}",
+        "Environment=PYTHONUNBUFFERED=1",
+        # "%i" is the one word not passed through systemd_quote: the specifier
+        # must expand to the failed unit's name.
+        f'ExecStart={command} "%i"',
+        f"TimeoutStartSec={NOTIFY_TIMEOUT_SECONDS}",
+        "Restart=no",
+        "NoNewPrivileges=yes",
+        "PrivateTmp=yes",
+        "",
+    ]
+    return "\n".join(lines)
+
+
 def render_units(plan: UnitPlan) -> dict[str, str]:
     series_command = [plan.python, str(LAUNCHER), *plan.launcher_args]
     data_age_command = [plan.python, str(DATA_AGE_CHECK), *plan.data_age_args]
-    return {
+    units = {
         f"{plan.series_unit}.service": _service(
             f"CRE checkpoint series ({plan.name})",
             plan,
@@ -191,6 +241,9 @@ def render_units(plan: UnitPlan) -> dict[str, str]:
             False,
         ),
     }
+    if plan.notify_env_file:
+        units[f"{NOTIFY_TEMPLATE}.service"] = _notify_template(plan)
+    return units
 
 
 def _calendars(values: list[str], option: str) -> tuple[str, ...]:
@@ -221,6 +274,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--path", help=f"unit PATH, must contain node (default: node's dir + {DEFAULT_PATH})")
     parser.add_argument("--data-age-on-calendar", action="append")
     parser.add_argument("--data-age-max-hours", type=int, default=cre_data_age_check.DEFAULT_MAX_AGE_HOURS)
+    parser.add_argument("--notify-env-file",
+                        help="absolute path of a root-readable file holding SLACK_WEBHOOK_URL; "
+                             "adds an OnFailure Slack alert to both services")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--output-dir", type=Path, help="write rendered files here for review")
     mode.add_argument("--install", action="store_true",
@@ -246,8 +302,7 @@ def plan_from_args(argv: list[str]) -> tuple[UnitPlan, argparse.Namespace]:
     split = argv.index("--")
     args = build_parser().parse_args(argv[:split])
     launcher_args = tuple(argv[split + 1 :])
-    if any(ch.isspace() or ord(ch) < 32 or ch in "%$\\\"'" for ch in str(COLLECTOR_DIR)):
-        raise InstallerError("the checkout path must not contain whitespace, quotes, % or $")
+    _check_unit_path("the checkout path", str(COLLECTOR_DIR))
     if not NAME_PATTERN.fullmatch(args.name):
         raise InstallerError("--name must be lowercase letters, digits and hyphens")
     group = args.group or args.user
@@ -274,6 +329,12 @@ def plan_from_args(argv: list[str]) -> tuple[UnitPlan, argparse.Namespace]:
     low_hours, high_hours = cre_data_age_check.MAX_AGE_HOURS_BOUNDS
     if not low_hours <= args.data_age_max_hours <= high_hours:
         raise InstallerError(f"--data-age-max-hours must be between {low_hours} and {high_hours}")
+    notify_env_file = None
+    if args.notify_env_file is not None:
+        notify_env_file = _check_unit_path("--notify-env-file", args.notify_env_file)
+        if os.path.normpath(notify_env_file) == os.path.normpath(invocation.env_file):
+            # The alert unit must never load the database credential.
+            raise InstallerError("--notify-env-file must not be the launcher --env-file")
     data_age_args = (
         "--max-age-hours", str(args.data_age_max_hours),
         "--sources", ",".join(invocation.sources),
@@ -293,6 +354,7 @@ def plan_from_args(argv: list[str]) -> tuple[UnitPlan, argparse.Namespace]:
         data_age_calendars=_calendars(
             args.data_age_on_calendar or ["*-*-* 06:00:00"], "--data-age-on-calendar"
         ),
+        notify_env_file=notify_env_file,
     )
     return plan, args
 
@@ -333,6 +395,19 @@ def write_create_only(directory: Path, units: dict[str, str]) -> list[Path]:
     return written
 
 
+def _check_notify_env_file(path: str) -> None:
+    """Metadata only, never read: a missing alert file would otherwise surface
+    only when a failure needs the alert."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        raise InstallerError("--notify-env-file does not exist") from None
+    if not stat.S_ISREG(info.st_mode):
+        raise InstallerError("--notify-env-file must be a regular file, not a link")
+    if info.st_mode & 0o077:
+        raise InstallerError("--notify-env-file must be mode 0600 or 0400")
+
+
 def _systemctl(*arguments: str) -> None:
     subprocess.run([SYSTEMCTL, *arguments], check=True)
 
@@ -358,6 +433,8 @@ def main(argv: list[str] | None = None) -> int:
             raise InstallerError(f"service user {plan.user!r} does not exist") from None
         if account.pw_uid == 0:
             raise InstallerError("the service user must not be uid 0")
+        if plan.notify_env_file:
+            _check_notify_env_file(plan.notify_env_file)
         for path in write_create_only(args.systemd_dir, units):
             print(f"installed {path}")
         _systemctl("daemon-reload")
