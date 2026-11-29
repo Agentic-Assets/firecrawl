@@ -198,7 +198,7 @@ def test_partial_builder_requires_bound_observation():
         )
 
 
-@pytest.mark.parametrize("source", ["greysteel", "metro-commercial"])
+@pytest.mark.parametrize("source", ["greysteel", "metro-commercial", "nai-hallmark"])
 def test_expected_bindings_derive_from_the_sealed_original_artifact(tmp_path, source):
     _run, path, _artifact, manifest, _report = setup(tmp_path, source=source)
     raw = path.read_bytes()

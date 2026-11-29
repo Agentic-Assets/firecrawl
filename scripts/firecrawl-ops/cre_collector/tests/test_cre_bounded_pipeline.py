@@ -1219,7 +1219,7 @@ def test_settled_ingest_failure_is_singleton_and_peer_continues(tmp_path, monkey
     assert prior < failed < later
 
 
-@pytest.mark.parametrize("source", ["gibson-commercial", "metro-commercial"])
+@pytest.mark.parametrize("source", ["gibson-commercial", "metro-commercial", "nai-hallmark"])
 def test_verified_buildout_partition_preserves_later_unit(tmp_path, monkeypatch, source):
     manifest, events, failures = run_schedule(
         tmp_path, monkeypatch, 2, sources=("savills", source, "hanley"),
