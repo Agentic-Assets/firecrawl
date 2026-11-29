@@ -74,6 +74,20 @@ def test_current_inventory_admission_windows_allowlists_match_shared_registry():
         assert set(re.findall(r"'([^']+)'", match[1])) == allowed
 
 
+def test_buildout_partition_sources_match_registered_observation_sources():
+    from source_fields.buildout import observation_sources
+    from source_fields.buildout_partition_policy import PILOT_SOURCES
+
+    text = (COLLECTOR / "windows" / "Invoke-CreGuardedTier.ps1").read_text()
+    match = re.search(
+        r"function Test-CreBuildoutIdentitySource\s*\{[^{}]*?return @\((.*?)\)\s+-ccontains",
+        text,
+        re.S,
+    )
+    assert match is not None
+    assert set(re.findall(r"'([a-z0-9-]+)'", match[1])) == PILOT_SOURCES == observation_sources()
+
+
 def _collector_switch_source_keys():
     text = (COLLECTOR / "collect.ts").read_text(encoding="utf-8")
     return set(re.findall(r'case "([a-z0-9-]+)":', text))

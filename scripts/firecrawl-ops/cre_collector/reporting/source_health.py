@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
+from source_fields.buildout_partition_policy import PILOT_SOURCES
 
 CONTRACT_VERSION = "producer-freshness-v1"
 PRODUCER_ID = "firecrawl-cre-listings"
@@ -367,7 +368,100 @@ def _load_child(
     return _read_json(candidate)
 
 
+def _paired_pipeline_result(checkpoint, child, source):
+    from reporting.partial_qualification import _exact_json_equal
+
+    result = _mapping(_mapping(_mapping(child.get("pipeline")).get("source_results")).get(source))
+    if result.get("state") != "verified" or not _exact_json_equal(result, checkpoint.get("pipeline_result")):
+        return None
+    return result
+
+
+def _qualified_whole_pipeline_peer(series_dir, manifest, checkpoint, child, source, observation, unit_cache):
+    """A settled broad run can contain both a held Buildout subset and a complete peer."""
+    if (checkpoint.get("state") != "complete" or child is None
+            or child.get("status") not in {"qualified_partial_subset", "failed"}
+            or manifest.get("status") not in {"qualified_partial_subset", "failed"}
+            or checkpoint.get("checkpoint_status") != child.get("status")
+            or checkpoint.get("checkpoint_run") != f"runs/{child.get('run_id')}"):
+        return False
+    from cre_checkpoint_series import (
+        _pipeline_has_unresolved,
+        document_incomplete,
+        pipeline_source_qualified,
+    )
+    from reporting.partial_qualification import buildout_partial_child
+
+    pipeline, config = _mapping(child.get("pipeline")), _mapping(child.get("config"))
+    target = _mapping(manifest.get("database_target"))
+    if (pipeline.get("status") != "partial" or pipeline.get("commit_outcome_unknown") is True
+            or pipeline.get("cursor_recovery_outcome_unknown") is True
+            or config.get("pipeline") is not True or config.get("max_items") != 0
+            or config.get("transactions") != ["sale", "lease"]
+            or config.get("additive") is not True or config.get("mark_missing") is not False
+            or config.get("status_activation") is not False
+            or not target or target != _mapping(child.get("preflight")).get("database_target")
+            or child.get("collector_git_dirty") is not False
+            or child.get("collector_git_sha") != manifest.get("collector_git_sha")
+            or not any(buildout_partial_child(child, key) for key in PILOT_SOURCES)):
+        return False
+    parent_config = _mapping(manifest.get("config"))
+    try:
+        if _pipeline_has_unresolved(child, parent_config) or document_incomplete(child, parent_config):
+            return False
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+    result = _paired_pipeline_result(checkpoint, child, source)
+    peer = _source_checkpoint(child, source)
+    gate = _mapping(peer.get("gate"))
+    readback = _mapping(peer.get("readback"))
+    fingerprint = _mapping(readback.get("inventory_fingerprint"))
+    start, observed, finish = (_parse_timestamp(value) for value in
+        (child.get("started_at"), observation, child.get("finished_at")))
+    if (result is None or result.get("partial") is True or result.get("whole_source_coverage") is False
+            or peer.get("state") != "ingested" or gate.get("verdict") != "ok"
+            or readback.get("ok") is not True
+            or readback.get("whole_source_coverage") is False
+            or fingerprint.get("publicationStatus") != "complete"
+            or None in (start, observed, finish) or not start <= observed <= finish):
+        return False
+    return pipeline_source_qualified(
+        child, source, run_dir=series_dir / checkpoint["checkpoint_run"],
+        parent_started_at=manifest.get("started_at"), parent_finished_at=manifest.get("finished_at") or manifest.get("updated_at"),
+        unit_cache=unit_cache, parent_attempts=checkpoint.get("attempts"),
+    )
+
+
 def _qualified_subset_attempt(checkpoint, child, observation, *, computed_at, source_key=None):
+    if (source_key in PILOT_SOURCES
+            and checkpoint.get("state") == "qualified_partial_subset" and isinstance(child, Mapping)):
+        from reporting.partial_qualification import buildout_partial_child
+
+        source = _source_checkpoint(child, source_key)
+        result = _paired_pipeline_result(checkpoint, child, source_key)
+        start, finish = (_parse_timestamp(value) for value in
+            (child.get("started_at"), child.get("finished_at")))
+        return (
+            buildout_partial_child(child, source_key)
+            and child.get("status") in {"qualified_partial_subset", "failed"}
+            and source.get("state") == "ingested"
+            and result is not None and result.get("qualification") == "qualified_partial_subset"
+            and result.get("partial") is True and result.get("whole_source_coverage") is False
+            and None not in (start, finish) and start <= finish
+            and _within_clock_skew(child.get("finished_at"), computed_at)
+        )
+    if source_key == "interra-realty" and checkpoint.get("state") == "qualified_partial_subset" and isinstance(child, Mapping):
+        from reporting.partial_qualification import interra_partial_child
+
+        start, observed, finished = (_parse_timestamp(value) for value in
+            (child.get("started_at"), observation, child.get("finished_at")))
+        return (
+            interra_partial_child(child)
+            and child.get("status") == "qualified_partial_subset"
+            and _source_checkpoint(child, source_key).get("state") == "ingested"
+            and None not in (start, observed, finished) and start <= observed <= finished
+            and _within_clock_skew(observation, computed_at)
+        )
     if source_key == "nai-global" and checkpoint.get("state") == "qualified_partial_subset" and isinstance(child, Mapping):
         from cre_checkpoint_series import _pipeline_member_report_matches, nai_post_partial_child
 
@@ -507,6 +601,7 @@ def _publication_status(
     *,
     computed_at: object,
     source_key: str | None = None,
+    whole_pipeline_peer: bool = False,
 ) -> str:
     if _qualified_subset_attempt(checkpoint, child, observation, computed_at=computed_at, source_key=source_key):
         return "partial"
@@ -518,12 +613,12 @@ def _publication_status(
     if (
         state != "complete"
         or child is None
-        or child.get("status") != TERMINAL_SUCCESS
+        or (child.get("status") != TERMINAL_SUCCESS and not whole_pipeline_peer)
         or not _within_clock_skew(observation, computed_at)
     ):
         return "unknown"
     scope = _mapping(child.get("scope"))
-    return "partial" if scope.get("whole_source_coverage") is False else "complete"
+    return "partial" if scope.get("whole_source_coverage") is False and not whole_pipeline_peer else "complete"
 
 
 def _successful_values(
@@ -533,12 +628,13 @@ def _successful_values(
     observation: object,
     *,
     computed_at: object,
+    whole_pipeline_peer: bool = False,
 ) -> dict[str, Any] | None:
     if (
         checkpoint.get("state") != "complete"
         or child is None
-        or child.get("status") != TERMINAL_SUCCESS
-        or _mapping(child.get("scope")).get("whole_source_coverage") is False
+        or (not whole_pipeline_peer and (child.get("status") != TERMINAL_SUCCESS
+            or _mapping(child.get("scope")).get("whole_source_coverage") is False))
         or not _within_clock_skew(observation, computed_at)
     ):
         return None
@@ -573,7 +669,7 @@ def _successful_values(
             ),
             "expectedCount": None,
             "observedCount": observed_count,
-            "coverageScope": (_safe_token(scope.get("kind"))),
+            "coverageScope": "collector_registry" if whole_pipeline_peer else _safe_token(scope.get("kind")),
             "limitations": [],
         },
     }
@@ -663,6 +759,7 @@ def build_receipt(
         if isinstance(key, str) and _SAFE_TOKEN.fullmatch(key)
     }
     manifest_sources = _mapping(manifest.get("sources"))
+    unit_cache = {}
     for source, checkpoint_value in manifest_sources.items():
         if (
             not isinstance(source, str)
@@ -683,12 +780,16 @@ def build_receipt(
             if child and not (source in {"colliers", "lyon-stahl"} and checkpoint.get("state") == "qualified_partial_subset")
             else None
         )
+        whole_pipeline_peer = _qualified_whole_pipeline_peer(
+            series_dir, manifest, checkpoint, child, source, observation, unit_cache,
+        )
         success = _successful_values(
             source,
             checkpoint,
             child,
             observation,
             computed_at=current_computed,
+            whole_pipeline_peer=whole_pipeline_peer,
         )
         if success is not None and _is_newer_or_equal(
             success["lastSuccessfulObservationAt"],
@@ -744,6 +845,7 @@ def build_receipt(
                         observation,
                         computed_at=current_computed,
                         source_key=source,
+                        whole_pipeline_peer=whole_pipeline_peer,
                     ),
                 }
             )

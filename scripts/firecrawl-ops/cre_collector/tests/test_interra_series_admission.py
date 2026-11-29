@@ -105,6 +105,60 @@ def test_additive_success_cannot_be_imported_into_ordinary_parent():
     assert series._child_succeeded({"status": series.SUCCESS_STATUS}, config(False))
 
 
+@pytest.mark.parametrize("fault", [None, "attempt", "target", "held_count", "whole_source"])
+def test_mixed_interra_readback_stays_partial(fault):
+    from cre_notification_summary import _artifact_expected_count, _subset_summary_fields
+
+    cfg = config()
+    value = child(cfg)
+    binding = {
+        "schema": "interra-identity-partial-v1",
+        "generation_id": value["run_id"],
+        "artifact_sha256": "b" * 64,
+        "database_target_sha256": "c" * 64,
+        "attempt_id": "d" * 32,
+        "producer_sha": value["collector_git_sha"],
+    }
+    proof = {**binding, "outcome": "exact_commit", "staged_count": 3,
+             "emitted_count": 2, "held_external_ids": ["101"]}
+    readback = {
+        "kind": "interra_identity_partial",
+        "ok": True,
+        "whole_source_coverage": False,
+        "expected_staged_unique": 2,
+        "interra_identity_proof": proof,
+    }
+    value.update(
+        status="qualified_partial_subset",
+        scope={"kind": "collector_registry_verified_subset", "whole_source_coverage": False},
+        preflight={"database_target": {"value": binding["database_target_sha256"]}},
+        sources={"interra-realty": {
+            "artifact": {"sha256": binding["artifact_sha256"], "staged_unique": 3},
+            "gate": {"verdict": "ok_additive_current_inventory"},
+            "ingest": {"attempt_id": binding["attempt_id"], "interra_identity_binding": binding},
+            "readback": readback,
+        }},
+    )
+    if fault == "attempt":
+        proof["attempt_id"] = "e" * 32
+    elif fault == "target":
+        proof["database_target_sha256"] = "e" * 64
+    elif fault == "held_count":
+        proof["held_external_ids"] = ["101", "102"]
+    elif fault == "whole_source":
+        readback["whole_source_coverage"] = True
+
+    assert series._child_succeeded(value, cfg) == (fault is None)
+    assert series._reconciled_state(value, cfg) == (
+        "qualified_partial_subset" if fault is None else "failed_global"
+    )
+    if fault is None:
+        assert _artifact_expected_count(value, "interra-realty", 2) == 3
+        summary = _subset_summary_fields(value, "interra-realty", 2)
+        assert summary["emitted_count"] == 2 and summary["held_count"] == 1
+        assert summary["partial"] is True and summary["whole_source_coverage"] is False
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 def test_stale_reconciliation_preserves_explicit_admission(tmp_path, enabled):
     cfg = config(enabled)

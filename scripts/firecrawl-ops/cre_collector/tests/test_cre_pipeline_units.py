@@ -45,6 +45,76 @@ def full_report():
     }
 
 
+@pytest.mark.parametrize("fault", [None, "identity", "target", "job", "complete_fingerprint", "missing_report"])
+def test_buildout_member_report_qualifies_only_the_bound_partial(fault):
+    from cre_checkpoint_series import _pipeline_member_report_matches
+
+    source = "greysteel"
+    generation = "2026-10-15T120000Z"
+    instant = "2026-10-15T12:01:00Z"
+    scope = {
+        "source_key": source, "generation_id": generation,
+        "artifact_sha256": "a" * 64, "database_target_sha256": "b" * 64,
+        "collector_git_sha": "c" * 40,
+    }
+    attempt = "d" * 32
+    job = "97ba7d88-11d1-53c9-aa83-50215259524b"
+    proof = {
+        **scope, "schema": "buildout-partition-v1", "attempt_id": attempt,
+        "job_id": job,
+        "outcome": "exact_commit", "whole_source_coverage": False,
+        "held_external_ids": ["101"], "emitted_external_ids": ["102", "103"],
+        "staged_count": 3, "emitted_count": 2, "held_count": 1,
+        "sale_count": 1, "lease_count": 1, "both_count": 0,
+    }
+    observation = {
+        "source": source, "generation": generation, "artifact_sha256": scope["artifact_sha256"],
+        "identity_held": 1, "held_external_ids": ["101"], "disappeared": 0,
+    }
+    generation_row = {
+        "source_key": source, "generation_id": generation, "active": "2",
+        "persisted_inventory_observed": "2", "evidence_class": "authoritative_inventory_feed",
+        "earliest_inventory_observed_at": instant, "latest_inventory_observed_at": instant,
+        "earliest_detail_observed_at": None, "latest_detail_observed_at": None,
+    }
+    checkpoint = {
+        "artifact": {"sha256": scope["artifact_sha256"], "staged_unique": 3},
+        "ingest": {
+            "attempt_id": attempt, "buildout_partial_attempt": attempt,
+            "buildout_partial_job_id": job,
+            "buildout_observation": {"scope": {**scope, "staged_external_ids": ["101", "102", "103"]}},
+            "buildout_observation_readback": observation, "buildout_partial_readback": proof,
+        },
+        "readback": {
+            **generation_row, "ok": True, "expected_staged_unique": 2,
+            "latest_inventory_batch_active": 2, "kind": "buildout_identity_partial",
+            "buildout_partition_proof": proof,
+            "inventory_fingerprint": {
+                "sourceId": source, "publicationStatus": "partial", "rowCount": 3,
+                "maxRowUpdatedAt": instant, "maxObservationAt": instant,
+            },
+        },
+    }
+    report = full_report()
+    report["queries"]["freshness_generations"] = [generation_row]
+    report["queries"]["inventory_generation_fingerprints"] = [{
+        "source_key": source, "row_count": "3",
+        "max_row_updated_at": instant, "max_observation_at": instant,
+    }]
+    report["buildout_partition_readbacks"] = {source: dict(proof)}
+    if fault == "identity":
+        report["buildout_partition_readbacks"][source]["emitted_external_ids"] = ["102", "104"]
+    elif fault == "target":
+        report["buildout_partition_readbacks"][source]["database_target_sha256"] = "e" * 64
+    elif fault == "job":
+        report["buildout_partition_readbacks"][source]["job_id"] = "a" * 32
+    elif fault == "complete_fingerprint":
+        checkpoint["readback"]["inventory_fingerprint"]["publicationStatus"] = "complete"
+    elif fault == "missing_report":
+        report.pop("buildout_partition_readbacks")
+    assert _pipeline_member_report_matches(report, checkpoint, source, generation) is (fault is None)
+
+
 def test_pipeline_chains_only_hash_target_generation_sequence_bound_full_post(tmp_path):
     root, manifest = owner(tmp_path)
     before = root / "prior.json"

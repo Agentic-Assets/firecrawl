@@ -4186,6 +4186,8 @@ def build_sql(
     newmark_page_claim=None,
     newmark_page_requires_witness=True,
     buildout_observation_context=None,
+    interra_identity_binding=None,
+    buildout_partial_attempt=None,
 ):
     def daum_marker(payload):
         if not isinstance(payload, dict):
@@ -4403,6 +4405,12 @@ WHERE p.image_id IS NULL;
         for jm in job_meta
     ]
     buildout_observation_fragment = ""
+    partition_before_job = partition_before_guard = partition_held = partition_receipt = ""
+    from source_fields.buildout_partial_receipt import PILOT_SOURCES, partition_sql, replay_fence_sql
+
+    buildout_pilot_jobs = {job["slug"] for job in job_meta} & PILOT_SOURCES
+    if buildout_partial_attempt is not None and buildout_observation_context is None:
+        raise ValueError("Buildout partition requires its admitted observation")
     if buildout_observation_context is not None:
         # The checkpoint caller binds its owner, target and sealed source proof.
         scope = buildout_observation_context.get("scope")
@@ -4417,6 +4425,10 @@ WHERE p.image_id IS NULL;
             raise ValueError("Buildout observation context does not match ingest scope")
         from source_fields.buildout_observation_sql import sql_fragment
         buildout_observation_fragment = sql_fragment(scope, prior, job_meta[0]["job_id"], artifact_run_key)
+        if buildout_partial_attempt is not None:
+            partition_before_job, partition_before_guard, partition_held, partition_receipt = (
+                partition_sql(scope, buildout_partial_attempt)
+            )
     svn_enrichment_ids = set(svn_enrichment_ids)
     if any(not isinstance(value, str) or not value for value in svn_enrichment_ids):
         raise ValueError("invalid SVN enrichment identity")
@@ -4633,6 +4645,9 @@ WHERE p.image_id IS NULL;
     jll_media_title_clear_sql = _jll_hidden_label_sql("m.title")
     w("\\set ON_ERROR_STOP on")
     w("BEGIN;")
+    has_interra = any(job["slug"] == "interra-realty" for job in job_meta)
+    if has_interra or buildout_pilot_jobs:
+        w("SET TRANSACTION ISOLATION LEVEL READ COMMITTED;")
     w(avison_price_sql["definitions"])
     # Large complete-source artifacts (CBRE is ~80 MB of inline COPY data) can
     # legitimately take more than ten minutes to traverse the Supavisor
@@ -4751,6 +4766,14 @@ DO $$ BEGIN
  ) THEN RAISE EXCEPTION 'DAUM fallback artifact already committed; use exact readback'; END IF;
 END $$;
 """)
+    if has_interra:
+        from interra.identity_sql import replay_guard_sql
+
+        w(replay_guard_sql(interra_identity_binding))
+    if buildout_pilot_jobs:
+        w(replay_fence_sql(buildout_pilot_jobs))
+    if partition_before_job:
+        w(partition_before_job)
 
     w("""
 -- Fail loudly if a sourceKey maps to a brokerage slug that is not seeded.
@@ -4784,8 +4807,11 @@ SELECT jm.job_id, b.id,
        jm.discovered, jm.saved, jm.saved, jm.errors, jm.notes,
        jm.artifact_run_key
 FROM _jobmeta jm JOIN credeals.cre_brokerages b ON b.slug = jm.slug
-ON CONFLICT DO NOTHING;
+ON CONFLICT DO NOTHING;""")
+    if buildout_pilot_jobs:
+        w(replay_fence_sql(buildout_pilot_jobs))
 
+    w("""
 -- Provider cards without a stable listing URL are enumeration evidence only.
 -- Keep them out of canonical cre_listings (no fake URL or stable-history
 -- claim), but persist their provisional identity in cre_source_index so the
@@ -4970,6 +4996,13 @@ WHERE s.slug = e.slug
 CREATE TEMP TABLE _src ON COMMIT DROP AS
 SELECT b.id AS brokerage_id, s.*
 FROM _stage s JOIN credeals.cre_brokerages b ON b.slug = s.slug;""")
+    if interra_identity_binding is not None:
+        if (mark_missing_slugs or inventory_only_rows or inventory_only_scopes
+                or len(job_meta) != 1 or job_meta[0]["slug"] != "interra-realty"):
+            raise ValueError("Interra identity holds require additive Interra-only staging")
+        from interra.identity_sql import build_guard_sql, build_receipt_sql
+
+        w(build_guard_sql(rows, interra_identity_binding))
     if daum_identity_guard:
         w(daum_identity_guard)
         w("""
@@ -4989,7 +5022,11 @@ DELETE FROM _src s USING _daum_identity_held h
     observation_slugs = {job["slug"] for job in job_meta} & observation_sources()
     if observation_slugs:
         from source_fields.buildout_observation_sql import identity_guard_sql
+        if partition_before_guard:
+            w(partition_before_guard)
         w(identity_guard_sql(observation_slugs))
+        if partition_held:
+            w(partition_held)
 
     w(f"""
 -- Capture the checkpoint-quality baseline before any listing or child mutation.
@@ -7266,9 +7303,12 @@ BEGIN
 {image_outcome_sql}
   END IF;
 END $$;
-
-COMMIT;
 """)
+    if interra_identity_binding is not None:
+        w(build_receipt_sql(interra_identity_binding))
+    if partition_receipt:
+        w(partition_receipt)
+    w("COMMIT;")
     if jll_guard_binding is not None:
         from cre_jll_guard_result import result_sql
         w(result_sql(jll_guard_binding, "committed"))
@@ -7890,6 +7930,7 @@ def main():
     ap.add_argument("--lyon-partial-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--matthews-targeted-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--checkpoint-ingest-attempt", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--checkpoint-interra-identity-holds", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--newmark-page-attempt", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--newmark-page-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--checkpoint-collector-git-sha", default=None, help=argparse.SUPPRESS)
@@ -7897,6 +7938,7 @@ def main():
     ap.add_argument("--checkpoint-jll-code-sha", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--checkpoint-buildout-observation", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--checkpoint-buildout-observation-sha256", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--checkpoint-buildout-partition", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--checkpoint-jll-transactions", choices=("sale", "lease", "sale,lease"), default=None, help=argparse.SUPPRESS)
     ap.add_argument(
         "--expected-db-target-sha256",
@@ -7942,6 +7984,12 @@ def main():
         ),
     )
     args = ap.parse_args()
+    interra_binding = None
+    inherited_fds = ()
+    if args.checkpoint_interra_identity_holds:
+        from interra.checkpoint import require_active_ingest
+
+        interra_binding, inherited_fds = require_active_ingest(args)
     if args.nai_post_claims:
         try:
             from nai_partial.admission import run_ingest
@@ -8150,6 +8198,9 @@ def main():
     for path in args.inputs:
         with open(path, "rb") as f:
             image_transition_input = f.read()
+        if (interra_binding is not None
+                and hashlib.sha256(image_transition_input).hexdigest() != interra_binding["artifact_sha256"]):
+            raise ValueError("Interra checkpoint artifact changed before staging")
         data = json.loads(image_transition_input)
         # Franklin card subsets require a future, exact guarded claims lane.
         # Never let the regular full/enrichment CLI turn them into lifecycle authority.
@@ -8583,6 +8634,9 @@ def main():
     ]
 
     artifact_run_key, _ = artifact_run_identity(args.inputs)
+    if (interra_binding is not None
+            and artifact_run_key != artifact_run_identity_from_digests([interra_binding["artifact_sha256"]])[0]):
+        raise ValueError("Interra checkpoint job identity differs")
     colliers_first_party_transition = bool(colliers_transition_inputs) and all(
         colliers_transition_inputs
     )
@@ -8670,9 +8724,13 @@ def main():
                 current_code_sha=sha, current_git_dirty=dirty,
                 current_target_sha256=args.expected_db_target_sha256)
             buildout_observation_context = {"scope": scope, "prior": None}
+            if args.checkpoint_buildout_partition:
+                from source_fields.buildout_checkpoint_partition import require_active_ingest as require_buildout_ingest
+
+                inherited_fds = require_buildout_ingest(args, scope)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             sys.exit(f"refusing Buildout observation: {exc}")
-    elif args.checkpoint_buildout_observation_sha256 is not None:
+    elif args.checkpoint_buildout_observation_sha256 is not None or args.checkpoint_buildout_partition:
         sys.exit("refusing observation hash without envelope")
     if lyon_partial_claims is not None:
         from cre_lyon_partial import build_partial_sql
@@ -8719,6 +8777,9 @@ def main():
             newmark_page_claim=newmark_page_claim,
             newmark_page_requires_witness=bool(page_rows),
             buildout_observation_context=buildout_observation_context,
+            interra_identity_binding=interra_binding,
+            buildout_partial_attempt=(args.checkpoint_ingest_attempt
+                                     if args.checkpoint_buildout_partition else None),
         )
 
     print(
@@ -8751,6 +8812,10 @@ def main():
 
     db_url, env_path = load_db_url(args.env_file)
     assert_expected_database_target(db_url, args.expected_db_target_sha256)
+    if interra_binding is not None and require_active_ingest(args) != (interra_binding, inherited_fds):
+        raise ValueError("Interra checkpoint inputs changed before dispatch")
+    if args.checkpoint_buildout_partition and require_buildout_ingest(args, scope) != inherited_fds:
+        raise ValueError("Buildout checkpoint inputs changed before dispatch")
     print(f"credentials: {env_path}", file=sys.stderr)
     psql = find_psql()
     proc = subprocess.run(
@@ -8767,6 +8832,7 @@ def main():
         env=psql_connection_env(db_url),
         stdout=sys.stdout,
         stderr=sys.stderr,
+        **({"pass_fds": inherited_fds} if inherited_fds else {}),
     )
     if not args.keep_artifacts:
         shutil.rmtree(out_dir, ignore_errors=pyramid_guard_binding is None and transwestern_image_transition_binding is None and jll_guard_binding is None)

@@ -1365,7 +1365,10 @@ def run_bounded_pipeline(
                     # A Pyramid write owns a singleton unit. Previously
                     # completed siblings therefore use the normal verified
                     # unit/baseline chain before a source-local rollback.
+                    from source_fields.buildout_checkpoint_partition import selected as buildout_partition_selected
+
                     guarded = next((source for source in ready[:take] if source in {"pyramid-brokerage", "transwestern", "jll", "daum-commercial"}
+                                    or buildout_partition_selected(manifest, source)
                                     or refresh.colliers_partial_candidate(manifest, source)
                                     or (source == "colliers" and
                                         (manifest["sources"][source].get("attempts") or [{}])[-1]
@@ -1500,7 +1503,16 @@ def run_bounded_pipeline(
                             "generation_id": manifest["run_id"],
                             "artifact_sha256": checkpoint["artifact"]["sha256"],
                         }
-                        if refresh.verified_subset_candidate(manifest, source):
+                        from reporting.partial_qualification import buildout_partial_child
+
+                        if buildout_partial_child(manifest, source):
+                            proof = checkpoint["readback"]["buildout_partition_proof"]
+                            state["source_results"][source].update(
+                                qualification="qualified_partial_subset", partial=True,
+                                whole_source_coverage=False,
+                                emitted_count=proof["emitted_count"], held_count=proof["held_count"],
+                            )
+                        elif refresh.verified_subset_candidate(manifest, source):
                             binding = checkpoint.get("gate", {}).get("current_inventory_proof", {})
                             state["source_results"][source].update(
                                 qualification="qualified_partial_subset", partial=True,

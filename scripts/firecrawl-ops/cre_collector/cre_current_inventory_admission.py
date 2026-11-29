@@ -259,23 +259,14 @@ def _ids(values: object) -> list[str]:
     return values
 
 
-def _admit_interra(
+def interra_artifact_binding(
     artifact_path: Path,
     manifest: dict,
-    report: dict,
     *,
     current_code_sha: str,
     current_git_dirty: bool,
-    phase: str,
 ) -> dict:
-    """Validate the exact current artifact plus raw live first_seen at both gates.
-
-    The baseline reason is consumed only from the existing target-bound live
-    gate command. Missing medians alone do not prove baseline absence. The feed
-    receipt is source-owned provenance, not an independent provider count or
-    cryptographic attestation. Stored original bindings must survive aggregate
-    admission; no historical-baseline certificate is granted.
-    """
+    """Validate Interra's exact official inventory and its freshness binding."""
     config = manifest["config"]
     admission = admission_configuration(config, SOURCE)
     require(admission == configuration(SOURCE))
@@ -297,7 +288,6 @@ def _admit_interra(
         and isinstance(target.get("value"), str)
         and re.fullmatch(r"[0-9a-f]{64}", target["value"])
     )
-    require(phase in {"source", "aggregate"})
     info = manifest["sources"][SOURCE]["artifact"]
     require(not artifact_path.is_symlink() and artifact_path.is_file())
     raw = artifact_path.read_bytes()
@@ -426,6 +416,37 @@ def _admit_interra(
     )
     require(sources == {SOURCE} and not any(errors.values()) and conversion_errors == 0)
     require(current.get(SOURCE) == len(emitted))
+    return {
+        "schema": SCHEMA,
+        "scope": SCOPE,
+        "artifact_sha256": actual_hash,
+        "collector_git_sha": current_code_sha,
+        "database_target_sha256": target["value"],
+        "source_policy_sha256": admission["source_policy_sha256"],
+        "generation_id": manifest["run_id"],
+        "generation_started_at": manifest["started_at"],
+        "observed_at": proof["observedAt"],
+        "response_text_sha256": proof["responseTextSha256"],
+        "emitted_native_ids_sha256": proof["emittedNativeIdsSha256"],
+        "emitted_count": len(emitted),
+    }
+
+
+def _admit_interra(
+    artifact_path: Path,
+    manifest: dict,
+    report: dict,
+    *,
+    current_code_sha: str,
+    current_git_dirty: bool,
+    phase: str,
+) -> dict:
+    """Require the exact live first-seen gate in addition to provider evidence."""
+    require(phase in {"source", "aggregate"})
+    binding = interra_artifact_binding(
+        artifact_path, manifest, current_code_sha=current_code_sha,
+        current_git_dirty=current_git_dirty,
+    )
     validate_report_scope(report, manifest, SOURCE, artifact_path)
     summary = report["summary"]
     require(
@@ -450,22 +471,8 @@ def _admit_interra(
     )
     require(
         type(gate.get("current_active")) is int
-        and gate["current_active"] == len(emitted)
+        and gate["current_active"] == binding["emitted_count"]
     )
-    binding = {
-        "schema": SCHEMA,
-        "scope": SCOPE,
-        "artifact_sha256": actual_hash,
-        "collector_git_sha": current_code_sha,
-        "database_target_sha256": target["value"],
-        "source_policy_sha256": admission["source_policy_sha256"],
-        "generation_id": manifest["run_id"],
-        "generation_started_at": manifest["started_at"],
-        "observed_at": proof["observedAt"],
-        "response_text_sha256": proof["responseTextSha256"],
-        "emitted_native_ids_sha256": proof["emittedNativeIdsSha256"],
-        "emitted_count": len(emitted),
-    }
     if phase == "aggregate":
         require(
             manifest["sources"][SOURCE].get("gate", {}).get("current_inventory_proof")

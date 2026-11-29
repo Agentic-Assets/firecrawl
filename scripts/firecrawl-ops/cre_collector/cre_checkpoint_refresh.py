@@ -5947,13 +5947,13 @@ def subset_ingest_arguments(run_dir, manifest, source):
             "--expected-db-target-sha256", manifest_database_target_sha256(manifest)]
 
 
-def _run_nai_owned_command(argv, log_path, manifest):
+def _run_checkpoint_owned_command(argv, log_path, manifest):
     """Inherit the actual foreground authority, never authority from claims."""
     from cre_refresh_pipeline import _OWNER_CHECK, _OWNER_LEASE, require_pipeline_owner
 
     owner = getattr(_OWNER_CHECK.get(), "__self__", None)
     if not isinstance(owner, SharedLock):
-        raise GlobalStageError("NAI partial command lacks its coordinator owner")
+        raise GlobalStageError("checkpoint command lacks its coordinator owner")
     require_pipeline_owner(manifest, _OWNER_LEASE.get())
     owner._require_authority()
     directory = owner._owned_directory_fd()
@@ -5961,7 +5961,7 @@ def _run_nai_owned_command(argv, log_path, manifest):
     if (owner.path.resolve() != canonical_shared_lock_dir().resolve() or owner.authority_fd < 0
             or owner.recovery_sync_fd < 0 or not owner.authority_token
             or owner.authority_generation != owner.lease_token):
-        raise GlobalStageError("NAI partial command authority differs")
+        raise GlobalStageError("checkpoint command authority differs")
     env = safe_process_env()
     env.update({"CRE_TIER_LOCK_AUTHORITY_FD": str(owner.authority_fd),
                 "CRE_TIER_LOCK_SYNC_FD": str(owner.recovery_sync_fd),
@@ -5994,7 +5994,7 @@ def dry_run_source(
             sql_dir,
             require_strict_freshness=source in STRICT_FRESHNESS_SOURCE_KEYS,
         ) + subset_ingest_arguments(run_dir, manifest, source)
-    rc = (_run_nai_owned_command(argv, log_path, manifest) if nai_post_partial_candidate(manifest, source)
+    rc = (_run_checkpoint_owned_command(argv, log_path, manifest) if nai_post_partial_candidate(manifest, source)
           else run_command(argv, log_path, env=safe_process_env()))
     sql_path = sql_dir / "ingest.sql"
     sql_info = None
@@ -6071,6 +6071,25 @@ def buildout_observation_readback(run_dir, manifest, source, env_file):
     return result
 
 
+def record_buildout_observation(run_dir, manifest, source, env_file):
+    """Independently verify the ordinary observation and any mixed commit."""
+    from source_fields.buildout_partial_receipt import run_readback
+
+    checkpoint = manifest["sources"][source]
+    ingest = checkpoint["ingest"]
+    receipt = buildout_observation_readback(run_dir, manifest, source, env_file)
+    attempt = ingest.get("buildout_partial_attempt")
+    if attempt and receipt["identity_held"]:
+        artifact = run_dir / checkpoint["artifact"]["path"]
+        proof = run_readback(artifact, manifest, source, attempt, env_file)
+        if (receipt["disappeared"] != 0
+                or proof["job_id"] != ingest["buildout_partial_job_id"]
+                or set(proof["held_external_ids"]) != set(receipt["held_external_ids"])):
+            raise ValueError("Buildout partial commit and observation differ")
+        ingest["buildout_partial_readback"] = proof
+    ingest["buildout_observation_readback"] = receipt
+
+
 def ingest_source(
     run_dir: Path,
     manifest: dict[str, Any],
@@ -6106,6 +6125,37 @@ def ingest_source(
                        and isinstance(code_sha, str) and re.fullmatch(r"[a-f0-9]{40}", code_sha) is not None)
     if atomic_recovery and not subset:
         argv.extend(["--checkpoint-ingest-attempt", attempt_id])
+    from interra.checkpoint import eligible as interra_hold_eligible, ingest_binding
+    from source_fields.buildout_checkpoint_partition import selected as buildout_partition_selected
+    from source_fields.buildout_partial_receipt import (
+        PartitionEnvelopeExceeded,
+        partition_job_id,
+        prepare_expected_bindings,
+        staged_scope_within_bounds,
+    )
+
+    interra_binding = None
+    buildout_partial_attempt = None
+    buildout_partial_job_id = None
+    if (observation is not None and buildout_partition_selected(manifest, source)
+            and staged_scope_within_bounds(observation["scope"], checkpoint["artifact"].get("bytes"))):
+        try:
+            scope, _ = prepare_expected_bindings(
+                artifact.read_bytes(), manifest, source, producer_sha=code_sha, target_sha=target_sha,
+            )
+        except PartitionEnvelopeExceeded:
+            pass
+        else:
+            if scope != observation["scope"] or not atomic_recovery or subset:
+                raise GlobalStageError("Buildout identity holds lack exact rollback recovery")
+            buildout_partial_attempt = attempt_id
+            buildout_partial_job_id = partition_job_id(scope, attempt_id)
+            argv.append("--checkpoint-buildout-partition")
+    if interra_hold_eligible(manifest, source):
+        if not atomic_recovery or subset:
+            raise GlobalStageError("Interra identity holds lack exact rollback recovery")
+        interra_binding = ingest_binding(artifact, manifest, attempt_id)
+        argv.append("--checkpoint-interra-identity-holds")
     if source == "pyramid-brokerage":
         from cre_pyramid_rollback_result import expected_binding
         if not subset:
@@ -6130,6 +6180,9 @@ def ingest_source(
         **({"buildout_observation": observation} if observation is not None else
            ({"buildout_observation_unavailable": True} if source in observation_sources() else {})),
         **({"attempt_id": attempt_id} if source in {"colliers-main", "transwestern", "pyramid-brokerage", "jll"} or subset or atomic_recovery else {}),
+        **({"interra_identity_binding": interra_binding} if interra_binding is not None else {}),
+        **({"buildout_partial_attempt": buildout_partial_attempt,
+            "buildout_partial_job_id": buildout_partial_job_id} if buildout_partial_attempt else {}),
         "started_at": started,
         "finished_at": None,
         "rc": None,
@@ -6140,7 +6193,8 @@ def ingest_source(
     }
     checkpoint["state"] = "ingesting"
     save_manifest(run_dir, manifest)
-    rc = (_run_nai_owned_command(argv, log_path, manifest) if nai_post_partial_candidate(manifest, source)
+    rc = (_run_checkpoint_owned_command(argv, log_path, manifest)
+          if interra_binding is not None or buildout_partial_attempt or nai_post_partial_candidate(manifest, source)
           else run_command(argv, log_path, env=safe_process_env()))
     checkpoint["ingest"]["finished_at"] = utc_now()
     checkpoint["ingest"]["rc"] = rc
@@ -6273,8 +6327,7 @@ def ingest_source(
         try:
             from cre_refresh_pipeline import _OWNER_LEASE, require_pipeline_owner
             require_pipeline_owner(manifest, _OWNER_LEASE.get())
-            checkpoint["ingest"]["buildout_observation_readback"] = buildout_observation_readback(
-                run_dir, manifest, source, env_file)
+            record_buildout_observation(run_dir, manifest, source, env_file)
             require_pipeline_owner(manifest, _OWNER_LEASE.get())
         except (OSError, ValueError, KeyError, TypeError) as exc:
             checkpoint["state"] = "ingest_recovery_required"
@@ -7021,6 +7074,23 @@ def recover_interrupted_ingest(
             validation["franklin_partial_readback"] = franklin_partial_readback(run_dir, manifest, env_file)
             atomic_write_json(output, validation)
             probe_manifest["sources"][source] = dict(checkpoint)
+        if (checkpoint.get("ingest") or {}).get("interra_identity_binding") and _artifact_run_job_probe_is_exact(
+            validation, expected_matching_jobs=1
+        ):
+            from interra.checkpoint import run_readback
+
+            validation["interra_identity_readback"] = run_readback(run_dir, manifest, env_file)
+            atomic_write_json(run_dir / recovery["validation_path"], validation)
+            probe_manifest = {**manifest, "sources": {source: dict(checkpoint)}}
+        if (checkpoint.get("ingest") or {}).get("buildout_partial_attempt") and _artifact_run_job_probe_is_exact(
+            validation, expected_matching_jobs=1
+        ):
+            record_buildout_observation(run_dir, manifest, source, env_file)
+            proof = checkpoint["ingest"].get("buildout_partial_readback")
+            if proof is not None:
+                validation["buildout_partition_readbacks"] = {source: proof}
+                atomic_write_json(run_dir / recovery["validation_path"], validation)
+            probe_manifest = {**manifest, "sources": {source: dict(checkpoint)}}
         readback = verify_validation_readback(
             run_dir,
             probe_manifest,
@@ -7044,7 +7114,8 @@ def recover_interrupted_ingest(
     )
     recovery["artifact_run_job_match_ok"] = committed_job_exact
     recovery["readback_ok"] = readback["ok"] and committed_job_exact
-    if recovery["readback_ok"] and (checkpoint.get("ingest") or {}).get("buildout_observation"):
+    if (recovery["readback_ok"] and (checkpoint.get("ingest") or {}).get("buildout_observation")
+            and not checkpoint["ingest"].get("buildout_partial_attempt")):
         try:
             checkpoint["ingest"]["buildout_observation_readback"] = buildout_observation_readback(
                 run_dir, manifest, source, env_file)
@@ -7061,7 +7132,10 @@ def recover_interrupted_ingest(
         save_manifest(run_dir, manifest)
         raise GlobalStageError("committed ingest and settlement fence disagree")
     if not recovery["readback_ok"] and (jll_partial_candidate(manifest, source)
-                                            or franklin_partial_candidate(manifest, source)):
+                                            or franklin_partial_candidate(manifest, source)
+                                            or ((any((checkpoint.get("ingest") or {}).get(key) for key in
+                                                     ("interra_identity_binding", "buildout_partial_attempt")))
+                                                and recovery["reason"] != "settled_ingest_failure")):
         # The ordinary generation report omits deleted parents. Its absence
         # cannot establish that this partial transaction rolled back.
         checkpoint["state"] = "ingest_recovery_required"
@@ -7514,8 +7588,32 @@ def verify_validation_readback(
             if not ok:
                 failures.append(source)
             continue
+        interra_proof = None
+        interra_partial = False
+        buildout_proof = None
         try:
             staged = int(artifact["staged_unique"])
+            ingest = checkpoint.get("ingest") or {}
+            if ingest.get("buildout_partial_attempt"):
+                from reporting.partial_qualification import buildout_observation_held_count, buildout_partition_matches
+
+                held = buildout_observation_held_count(checkpoint, source, manifest["run_id"])
+                if held is None or bool(held) != (ingest.get("buildout_partial_readback") is not None):
+                    raise ValueError("Buildout observation held count differs")
+                if held:
+                    buildout_proof = (validation.get("buildout_partition_readbacks") or {}).get(source)
+                    if not buildout_partition_matches(checkpoint, source, manifest["run_id"], buildout_proof):
+                        raise ValueError("Buildout write partition is unverified")
+                    staged = buildout_proof["emitted_count"]
+            if (checkpoint.get("ingest") or {}).get("interra_identity_binding"):
+                from reporting.partial_qualification import interra_readback_matches
+
+                interra_proof = validation.get("interra_identity_readback")
+                if not interra_readback_matches(manifest, interra_proof):
+                    raise ValueError("Interra write partition is unverified")
+                if interra_proof["held_external_ids"]:
+                    staged = interra_proof["emitted_count"]
+                    interra_partial = True
             if source == "daum-commercial" and current_inventory.is_verified_subset(manifest["config"], source):
                 binding = checkpoint["gate"]["current_inventory_proof"]
                 if "target_held" in binding:
@@ -7905,7 +8003,7 @@ def verify_validation_readback(
                     "rowCount": fingerprint_count,
                     "maxRowUpdatedAt": fingerprint_updated.isoformat(),
                     "maxObservationAt": fingerprint_observed.isoformat(),
-                    "publicationStatus": "complete",
+                    "publicationStatus": "partial" if buildout_proof is not None else "complete",
                 }
         checkpoint["readback"] = {
             "ok": ok,
@@ -7955,6 +8053,11 @@ def verify_validation_readback(
                 else None
             ),
             "expected_staged_unique": staged,
+            **({"kind": "interra_identity_partial", "whole_source_coverage": False}
+               if interra_partial else {}),
+            **({"interra_identity_proof": interra_proof} if interra_proof is not None else {}),
+            **({"kind": "buildout_identity_partial", "whole_source_coverage": False,
+                "buildout_partition_proof": buildout_proof} if buildout_proof is not None else {}),
             "inventory_only": inventory_details,
             "inventory_fingerprint": inventory_fingerprint,
             "queue_health": (
@@ -8058,6 +8161,22 @@ def run_final_validation(
         result["colliers_partial_readback"] = colliers_partial_readback(
             run_dir, manifest, env_file, **({"historical_producer_sha": historical_colliers_producer_sha}
                                            if historical_colliers_producer_sha is not None else {}))
+        atomic_write_json(output, result)
+    if (sources is None or "interra-realty" in sources) and (
+        manifest["sources"].get("interra-realty", {}).get("ingest") or {}
+    ).get("interra_identity_binding"):
+        from interra.checkpoint import run_readback
+
+        result["interra_identity_readback"] = run_readback(run_dir, manifest, env_file)
+        atomic_write_json(output, result)
+    buildout_proofs = {
+        source: checkpoint["ingest"]["buildout_partial_readback"]
+        for source, checkpoint in manifest["sources"].items()
+        if (sources is None or source in sources)
+        and (checkpoint.get("ingest") or {}).get("buildout_partial_readback") is not None
+    }
+    if buildout_proofs:
+        result["buildout_partition_readbacks"] = buildout_proofs
         atomic_write_json(output, result)
     readback = (
         verify_validation_readback(run_dir, manifest, result, **({"persist_manifest": False} if not persist_manifest else {}))
@@ -9419,7 +9538,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                 )
             )
-            if any(verified_subset_candidate(manifest, source) for source in manifest["config"]["sources"]):
+            from reporting.partial_qualification import buildout_partial_child, interra_partial_child
+
+            if (interra_partial_child(manifest)
+                    or any(buildout_partial_child(manifest, source) for source in manifest["config"]["sources"])
+                    or any(verified_subset_candidate(manifest, source) for source in manifest["config"]["sources"])):
                 manifest["status"] = current_inventory.DAUM_SUBSET_STATUS
                 manifest["scope"].update(kind="collector_registry_verified_subset", whole_source_coverage=False)
             manifest["finished_at"] = utc_now()
@@ -9544,6 +9667,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             signal.signal(signal.SIGTERM, previous_sigterm)
             if lock.held:
                 save_report(run_dir)
+            from interra.checkpoint import write_outcome_unresolved
+            from source_fields.buildout_checkpoint_partition import write_outcome_unresolved as buildout_outcome_unresolved
+
             if (
                 lock.held
                 and terminal_evidence_saved
@@ -9552,6 +9678,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 and not settlement_unknown
                 and not (manifest.get("pipeline") or {}).get("commit_outcome_unknown", False)
                 and not (manifest.get("pipeline") or {}).get("cursor_recovery_outcome_unknown", False)
+                and not write_outcome_unresolved(run_dir, manifest)
+                and not buildout_outcome_unresolved(run_dir, manifest)
                 and (details is None or details.owned_processes_reaped)
             ):
                 lock.clear_recovery_requirement()

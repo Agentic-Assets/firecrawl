@@ -31,7 +31,11 @@ def test_reusable_reporting_module_has_one_way_dependencies():
             imports.append(node.module or "")
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             assert node.func.id not in {"open", "__import__", "eval", "exec"}
-    assert set(imports) <= {"json", "re", "collections.abc", "typing"}
+    assert set(imports) <= {
+        "json", "re", "collections.abc", "typing", "source_fields.buildout_partition_policy",
+    }
+    policy = ast.parse((ROOT / "source_fields" / "buildout_partition_policy.py").read_text())
+    assert not any(isinstance(node, (ast.Import, ast.ImportFrom)) for node in ast.walk(policy))
 
 
 def test_reporting_consumers_use_shared_source_checks_not_series_internals():

@@ -36,7 +36,7 @@ def incident(tmp_path, monkeypatch):
     monkeypatch.setattr(recovery, "read_cursor", lambda *args: (1565, cursor))
     receipt = {"local_settlement": "confirmed", "status": "failed", "last_checkpoint": {
         "run_id": run_id, "child_invocation_id": "1" * 32}}
-    monkeypatch.setattr(recovery, "read_receipt", lambda *args: receipt)
+    monkeypatch.setattr(recovery, "read_receipt", lambda *args, **kwargs: receipt)
     monkeypatch.setattr(recovery.series, "pipeline_source_qualified", lambda *args, **kwargs: True)
     monkeypatch.setattr(recovery.series, "_expected_child_config", lambda *args: {"pipeline": True})
     before = run / "pipeline" / "unit-0053" / "validation.json"
@@ -104,6 +104,21 @@ def test_bound_local_evidence_qualifies_without_writing(incident):
     series_dir, _, owner, _, _, _ = incident
     result = recovery.qualify(series_dir, owner)
     assert (result["cursor"], result["next_cursor"], result["unit_id"]) == (1565, 1670, "unit-0054")
+
+
+@pytest.mark.parametrize("prefix", ["/external/run/", "../"])
+def test_window_journal_refuses_artifacts_outside_its_run(incident, monkeypatch, prefix):
+    _, run, _, _, _, child = incident
+    journal = child["sources"]["colliers"]["partial_windows"][0]
+    journal["receipt_path"] = "colliers-partial/window-1-receipt.json"
+    worker = journal["checkpoint"]["colliers_partial_worker"]
+    worker["artifact_path"] = f"{prefix}colliers-partial/window-1-artifact.json"
+    monkeypatch.setattr(partial, "_read_private_file", lambda *args: pytest.fail("must refuse before opening files"))
+    assert not recovery.series._colliers_windows_qualified(
+        child, run_dir=run, parent_started_at="2026-11-06T03:00:00Z",
+        parent_finished_at="2026-11-06T05:00:00Z", unit_cache={},
+        allow_running=False, parent_attempts=[{}],
+    )
 
 
 
@@ -377,6 +392,74 @@ def test_ambiguous_history_does_not_hide_unknown_write(incident, monkeypatch, tm
             env_file=None, before_publish=lambda: None, after_publish=lambda: None)
 
 
+
+
+@pytest.mark.parametrize(
+    "damage", [None, "pending_window", "unknown", "changed_cursor", "unsettled", "readback", "changed_attempt",
+               "cursor_uncertain", "reconciliation_required", "unsettled_peer", "new_ingest", "invalid_terminal",
+               "missing_finished"]
+)
+def test_older_manifest_reuses_only_a_published_final_window(incident, monkeypatch, tmp_path, damage):
+    series_dir, run, owner, receipt, cursor, child = incident
+    monkeypatch.setattr(refresh, "__file__", str(tmp_path / "collector.py"))
+    parent = json.loads((series_dir / "manifest.json").read_text())
+    parent["status"] = "other" if damage == "invalid_terminal" else "failed"
+    receipt["status"] = parent["status"]
+    if damage != "missing_finished":
+        receipt["finished_unix_ms"] = 1
+    _write(series_dir / "manifest.json", parent)
+    child["finished_at"] = "2026-11-06T05:00:53Z"
+    source = child["sources"]["colliers"]
+    child["pipeline"].pop("commit_outcome_unknown")
+    child["pipeline"]["active_unit"] = None
+    source["colliers_partial_worker"]["window_index"] = len(source["partial_windows"])
+    source["artifact"]["sha256"] = cursor["artifactSha256"]
+    source["ingest"]["attempt_id"] = source["subset_ingest_attempt_id"] = cursor["attemptId"]
+    source["partial_cursor_settlement"] = {
+        "state": "settled", "next_cursor": cursor["position"],
+        "artifact_sha256": cursor["artifactSha256"], "attempt_id": cursor["attemptId"],
+    }
+    if damage == "pending_window":
+        source["colliers_partial_worker"]["window_index"] += 1
+    elif damage == "unknown":
+        child["pipeline"]["commit_outcome_unknown"] = True
+    elif damage == "unsettled":
+        receipt["local_settlement"] = "unknown"
+    elif damage == "changed_attempt":
+        source["partial_cursor_settlement"]["attempt_id"] = "0" * 32
+    elif damage == "cursor_uncertain":
+        child["pipeline"]["cursor_recovery_outcome_unknown"] = True
+    elif damage == "reconciliation_required":
+        child["pipeline"]["status"] = "reconciliation_required"
+    elif damage == "unsettled_peer":
+        child["sources"]["cbre"] = {"state": "ingest_recovery_required"}
+    elif damage == "new_ingest":
+        source["ingest"]["attempt_id"] = "0" * 32
+    if damage is None:
+        # A realistic long partial-window journal exceeds the old 4 MiB bound.
+        child["synthetic_padding"] = " " * (4 * 1024 * 1024)
+    _write(run / "manifest.json", child)
+
+    qualified = MagicMock(return_value=damage != "readback")
+    monkeypatch.setattr(recovery.series, "pipeline_source_qualified", qualified)
+    if damage == "changed_cursor":
+        reads = iter(((cursor["position"], cursor), (cursor["position"] + 1, cursor)))
+        monkeypatch.setattr(recovery, "read_cursor", lambda *args: next(reads))
+    monkeypatch.setattr(recovery, "recover", lambda *args, **kwargs: pytest.fail("must not recover"))
+    kwargs = {
+        "expected_target": child["preflight"]["database_target"]["value"], "env_file": None,
+        "before_publish": lambda: pytest.fail("must not publish"),
+        "after_publish": lambda: pytest.fail("must not publish"),
+    }
+    if damage:
+        with pytest.raises(refresh.GlobalStageError, match="unknown|changed"):
+            recovery.recover_prior_generation(owner, **kwargs)
+    else:
+        assert recovery.recover_prior_generation(owner, **kwargs) is None
+        qualified.assert_called_once_with(
+            child, "colliers", run_dir=run, parent_started_at=parent["started_at"],
+            parent_finished_at=parent["finished_at"], parent_attempts=parent["sources"]["colliers"]["attempts"],
+        )
 
 
 def test_unrelated_series_symlink_does_not_hold_bound_parent(incident, monkeypatch, tmp_path):
