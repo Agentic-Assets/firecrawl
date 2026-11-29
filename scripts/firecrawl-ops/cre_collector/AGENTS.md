@@ -516,7 +516,13 @@ Key behavior:
   keeps a stored value. `STAGE_VALUE_DOMAINS` is the one table of those types
   and bounds; `tests/test_ingest_stage_contract.py` fails when it drifts from
   `../sql/`. `to_row` truncation of `num_rooms`, `dock_doors`,
-  `drive_in_doors` and `year_built` is unchanged.
+  `drive_in_doors` and `year_built` is unchanged. Guarded partial and subset
+  transactions that cast a domain column out of a jsonb payload (Colliers
+  `units`, NAI `year_built`) take the same check through `stage_json_value()`,
+  which also turns a whole float into an int for an `integer` cast; never copy
+  the bounds into a partial module. JLL, DAUM and Pyramid stage values through
+  the main COPY, and Lyon and Franklin carry no domain column.
+  `tests/test_ingest_partial_stage_domains.py` pins which payloads do.
 - `--dry-run --keep-artifacts DIR` writes SQL without connecting.
 
 Date semantics (ingest scope):
