@@ -520,6 +520,28 @@ foreach ($sourceKey in $buildoutPartialDisplayNames.Keys) {
 }
 $selectedSourceKeys = @($buildout.selected_source_keys)
 $selectedSourceArgument = $selectedSourceKeys -join ','
+$widePartialKeys = @('33-realty','bradford-allen','bull-realty','greysteel','metro-commercial','nai-hallmark','nai-hiffman','nai-isaac','nai-martens','trinity-partners')
+$wideCompleteKeys = @('transwestern','jll-investor','cbre','cbre-dealflow','cushman-wakefield','kidder-mathews','lee-associates','srs','svn','hanley','marcus-millichap','savills')
+$wide = $buildout | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+$wide.per_source_summaries = @(
+    foreach ($key in $widePartialKeys) {
+        $entry = $wide.per_source_summaries[1] | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+        $entry.source_key = $key
+        $entry
+    }
+    foreach ($key in $wideCompleteKeys) {
+        [pscustomobject]@{source_key=$key;verified_listings=500;transaction_breakdown=[pscustomobject]@{sale=300;lease=250;both=50}}
+    }
+)
+$wide.qualified_subset_source_keys = $widePartialKeys
+$wide.failed_source_keys = @('franklin-street','essex-realty','lyon-stahl','berger-commercial','jll','colliers-main')
+$wide.pending_source_keys = @('cawley-chicago','nai-talcor','avison-young','colliers','foundry-commercial','nai-global','pyramid-brokerage','daum-commercial','fortis-net-lease','gibson-commercial','hudson-peters','kiser-group','leibsohn','nai-bergman','nai-dominion','nai-plotkin','pinnacle-rea','tri-commercial','unique-properties','faris-lee','matthews')
+$wideText = Get-CreNotificationText (New-Record) 'Terminal' 1 $wide
+$widePayload = [ordered]@{text=$wideText} | ConvertTo-Json -Compress
+Assert-Cre (([Text.Encoding]::UTF8.GetByteCount($widePayload) -le 4096) -and
+    $wideText.Contains('*Complete brokerages:* 12 | *Qualified subsets:* 10') -and
+    $wideText.Contains('*Failed:* 6 | *Pending:* 21') -and
+    $wideText.Contains('Additional source details are listed in the local CRE audit.')) 'Wide partial notifications preserve totals within the UTF-8 sender limit.'
 $ordinaryBuildout = $buildout | ConvertTo-Json -Depth 10 | ConvertFrom-Json
 $ordinaryBuildout.per_source_summaries[1] = [ordered]@{source_key='gibson-commercial';verified_listings=28}
 $ordinaryBuildout.per_source_summaries[2] = [ordered]@{source_key='greysteel';verified_listings=173}

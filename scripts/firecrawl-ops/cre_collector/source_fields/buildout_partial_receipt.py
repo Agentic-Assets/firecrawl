@@ -26,6 +26,10 @@ MAX_READBACK_BYTES = 24 * 1024 * 1024
 TRANSACTION_TYPES = {"sale", "lease", "sale_or_lease"}
 
 
+class PartitionEnvelopeExceeded(ValueError):
+    """A supported ordinary artifact exceeds the stricter partition bounds."""
+
+
 def _hex(value, length):
     return isinstance(value, str) and re.fullmatch(rf"[a-f0-9]{{{length}}}", value) is not None
 
@@ -44,6 +48,16 @@ def _keys(values, limit=MAX_MEMBERS):
             or len(values) != len(set(values))):
         raise ValueError("Buildout partition identities are invalid")
     return set(values)
+
+
+def staged_scope_within_bounds(scope, artifact_bytes):
+    """Keep ordinary ingestion available outside the partition envelope."""
+    if type(artifact_bytes) is not int or not 0 < artifact_bytes <= MAX_ARTIFACT_BYTES:
+        return False
+    try:
+        return bool(_keys(scope["staged_external_ids"]))
+    except ValueError:
+        return False
 
 
 def _timestamp(value):
@@ -83,16 +97,19 @@ def prepare_expected_bindings(raw, manifest, source, *, producer_sha, target_sha
         if (row.get("external_id") != external or transaction not in TRANSACTION_TYPES
                 or row.get("transaction_type") != transaction
                 or not isinstance(row.get("source_url"), str) or not row["source_url"]
-                or len(row["source_url"].encode()) > MAX_URL_BYTES or not 1 <= len(_keys(ids)) <= 2):
+                or not 1 <= len(_keys(ids)) <= 2):
             raise ValueError("Buildout staged binding differs")
+        if len(row["source_url"].encode()) > MAX_URL_BYTES:
+            raise PartitionEnvelopeExceeded("Buildout staged URL exceeds partition bound")
         native_urls, native_transactions = {}, {}
         for payload, _ in members:
             if not isinstance(payload, Mapping) or payload.get("sourceKey") != source:
                 raise ValueError("Buildout staged native source differs")
             native_id, url = str(payload.get("id")), payload.get("url")
-            if (native_id not in ids or native_id in native_urls or not isinstance(url, str) or not url
-                    or len(url.encode()) > MAX_URL_BYTES):
+            if native_id not in ids or native_id in native_urls or not isinstance(url, str) or not url:
                 raise ValueError("Buildout staged native URL differs")
+            if len(url.encode()) > MAX_URL_BYTES:
+                raise PartitionEnvelopeExceeded("Buildout native URL exceeds partition bound")
             native_urls[native_id] = url
             native_transactions[native_id] = [payload["transactionMode"], payload["transactionType"]]
         if set(native_urls) != set(ids):
