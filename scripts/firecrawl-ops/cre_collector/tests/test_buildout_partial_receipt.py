@@ -11,7 +11,10 @@ from cre_ingest import (
     to_row,
 )
 from source_fields.buildout_partial_receipt import (
+    MAX_ARTIFACT_BYTES,
+    MAX_MEMBERS,
     prepare_expected_bindings,
+    staged_scope_within_bounds,
     validate_partial_readback,
     validate_partition_consistency,
 )
@@ -198,7 +201,7 @@ def test_partial_builder_requires_bound_observation():
         )
 
 
-@pytest.mark.parametrize("source", ["greysteel", "metro-commercial", "nai-hallmark"])
+@pytest.mark.parametrize("source", ["greysteel", "metro-commercial", "nai-hallmark", "nai-isaac", "nai-martens"])
 def test_expected_bindings_derive_from_the_sealed_original_artifact(tmp_path, source):
     _run, path, _artifact, manifest, _report = setup(tmp_path, source=source)
     raw = path.read_bytes()
@@ -216,6 +219,16 @@ def test_expected_bindings_derive_from_the_sealed_original_artifact(tmp_path, so
         prepare_expected_bindings(
             raw + b" ", manifest, source, producer_sha=CODE, target_sha=TARGET
         )
+
+
+def test_partition_selection_preserves_ordinary_path_for_out_of_bounds_scope():
+    allowed = {"staged_external_ids": [str(n) for n in range(MAX_MEMBERS)]}
+    assert staged_scope_within_bounds(allowed, MAX_ARTIFACT_BYTES)
+    assert not staged_scope_within_bounds(allowed, MAX_ARTIFACT_BYTES + 1)
+    assert not staged_scope_within_bounds({"staged_external_ids": []}, 1)
+    assert not staged_scope_within_bounds(
+        {"staged_external_ids": [*allowed["staged_external_ids"], "extra"]}, 1
+    )
 
 
 @pytest.fixture

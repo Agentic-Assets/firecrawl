@@ -6127,15 +6127,15 @@ def ingest_source(
         argv.extend(["--checkpoint-ingest-attempt", attempt_id])
     from interra.checkpoint import eligible as interra_hold_eligible, ingest_binding
     from source_fields.buildout_checkpoint_partition import selected as buildout_partition_selected
+    from source_fields.buildout_partial_receipt import partition_job_id, staged_scope_within_bounds
 
     interra_binding = None
     buildout_partial_attempt = None
     buildout_partial_job_id = None
-    if observation is not None and buildout_partition_selected(manifest, source):
+    if (observation is not None and buildout_partition_selected(manifest, source)
+            and staged_scope_within_bounds(observation["scope"], checkpoint["artifact"].get("bytes"))):
         if not atomic_recovery or subset:
             raise GlobalStageError("Buildout identity holds lack exact rollback recovery")
-        from source_fields.buildout_partial_receipt import partition_job_id
-
         buildout_partial_attempt = attempt_id
         buildout_partial_job_id = partition_job_id(observation["scope"], attempt_id)
         argv.append("--checkpoint-buildout-partition")

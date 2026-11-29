@@ -366,7 +366,13 @@ function Test-CreJllSubsetSummary {
 
 function Test-CreBuildoutIdentitySource {
     param([string]$SourceKey)
-    return @('gibson-commercial','greysteel','metro-commercial','nai-hallmark') -ccontains $SourceKey
+    return @(
+        '33-realty','berger-commercial','bradford-allen','bull-realty','cawley-chicago',
+        'faris-lee','fortis-net-lease','gibson-commercial','greysteel','hudson-peters',
+        'kiser-group','leibsohn','metro-commercial','nai-bergman','nai-dominion',
+        'nai-hallmark','nai-hiffman','nai-isaac','nai-martens','nai-plotkin',
+        'nai-talcor','pinnacle-rea','tri-commercial','trinity-partners','unique-properties'
+    ) -ccontains $SourceKey
 }
 
 function Test-CreSourceSubsetSummary {

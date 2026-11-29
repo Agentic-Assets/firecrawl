@@ -46,6 +46,16 @@ def _keys(values, limit=MAX_MEMBERS):
     return set(values)
 
 
+def staged_scope_within_bounds(scope, artifact_bytes):
+    """Keep ordinary ingestion available outside the partition envelope."""
+    if type(artifact_bytes) is not int or not 0 < artifact_bytes <= MAX_ARTIFACT_BYTES:
+        return False
+    try:
+        return bool(_keys(scope["staged_external_ids"]))
+    except ValueError:
+        return False
+
+
 def _timestamp(value):
     if (not isinstance(value, str) or re.fullmatch(
             r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})", value) is None):
