@@ -58,6 +58,15 @@ for that key and a one-line `--cloud-blocked-override-reason`, both recorded in
 the audit. Never add proxies, stealth tooling, header spoofing or any other way
 around a site's bot check: a blocked source stays excluded on the cloud host.
 
+What the shared stack already does, on every host including Windows: the
+Playwright service loads the `playwright-extra` stealth plugin for every page
+(`apps/playwright-service-ts/browser_context.ts`), `sources/hanley.ts` falls
+back to a scrape with `proxy: "stealth"`, and `hanley.ts` and
+`lib/matthews-transport.ts` send a browser User-Agent. This kit adds none of
+these and configures no proxy (`PROXY_SERVER` stays unset), so `proxy:
+"stealth"` reaches the same local browser. Whether the server keeps the shared
+plugin is an owner decision recorded on the live refresh issue.
+
 ## Automated provisioning
 
 `provision_host.sh` performs the bootstrap below on a fresh Ubuntu 24.04 x86_64
@@ -212,6 +221,26 @@ stale or has no successful result; its timer unit then shows as failed in
 `cre_status.sh --scheduler external` adds the database, lock, API and checkout
 view; its legacy monitor/enrich/weekly warnings are expected on a series-only
 host and are not by themselves a failed series refresh.
+
+## Lean profile (opt-in, trial only)
+
+The collector calls only synchronous `POST /v2/scrape`, which runs inside the
+api process with `skipNuq`. `docker-compose.lean.yaml` therefore drops the five
+NuQ queue workers, halves browser pages to 2, shrinks the unused 8G `/dev/shm`
+and swaps the RabbitMQ management image for the core one. `provision_host.sh`
+does not use it. Adopt it only after this passes on the trial server:
+
+```bash
+sudo python3 linux/lean_ab_trial.py            # prints the plan only
+sudo python3 linux/lean_ab_trial.py --run      # baseline, lean, baseline again
+```
+
+It records peak memory per container and the host's lowest MemAvailable for
+each run, and compares normalized listings. Exit 0 means lean matched wherever
+the two baselines agreed; a source whose baselines differ is reported as
+inconclusive, never as a match. It restarts the stack, so run it before any
+series timer is enabled. The stack unit already starts only `api` and its four
+dependencies; the experimental FoundationDB services stay down.
 
 ## Not ported
 

@@ -28,6 +28,11 @@ override needs the exact key plus a recorded reason.
 - Never start, restart or require Docker; never read or print the env file;
   never pass a database URL on a command line; refuse root.
 - Units are oneshot with no `Restart=`; the work timeout is `TimeoutStartSec`.
+- The stack unit starts `api` only (its four dependencies follow); never an
+  unnamed `up`. `docker-compose.lean.yaml` is opt-in and is adopted only after
+  `lean_ab_trial.py --run` passes on the server. The service user has no Docker
+  access, so the launcher sets `FIRECRAWL_HEALTHCHECK_DOCKER=skip` as host
+  policy, apart from the Windows-identical pins.
 - `provision_host.sh` stops short of activation and `verify_host.sh` is read-only:
   neither may install or enable a series unit, write a database credential or
   run a collection that writes to the database.
