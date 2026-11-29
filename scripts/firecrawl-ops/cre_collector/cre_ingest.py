@@ -723,10 +723,23 @@ def coordinate_or_none(v, limit):
 
 
 def iso_date_or_none(v):
+    """YYYY-MM-DD prefix of ``v`` when it is a real calendar date, else None.
+
+    The prefix is staged into a timestamptz column, so a shape-only match such
+    as ``0000-00-00`` or ``2024-02-30`` would abort the whole ingest
+    transaction. Python's date range (years 1 to 9999) lies inside
+    PostgreSQL's, so every date accepted here is one PostgreSQL accepts.
+    """
     if not v or not isinstance(v, str):
         return None
     m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", v.strip())
-    return m.group(0) if m else None
+    if not m:
+        return None
+    try:
+        datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+    return m.group(0)
 
 
 def clean_text(v, limit=None):
@@ -1148,8 +1161,10 @@ def strict_full_source_scope(
         if isinstance(listing, dict) and listing.get("sourceKey") == source_key
     ]
     transactions = [entry.get("transaction") for entry in matching]
-    if len(matching) != len(expected_transactions) or sorted(transactions) != sorted(
-        expected_transactions
+    if (
+        len(matching) != len(expected_transactions)
+        or not all(isinstance(transaction, str) for transaction in transactions)
+        or sorted(transactions) != sorted(expected_transactions)
     ):
         raise ValueError("source_pass_coverage_mismatch")
     if any(entry.get("supported") is not True for entry in matching):
@@ -1608,10 +1623,23 @@ def _canonical_key(listing) -> "Optional[str]":
     return key
 
 
+# PostgreSQL timestamptz input accepts a UTC offset of whole seconds up to
+# 15:59:59 either way; Python's fromisoformat accepts up to 23:59:59.999999.
+POSTGRES_MAX_UTC_OFFSET = timedelta(hours=15, minutes=59, seconds=59)
+
+
+def _postgres_accepts_utc_offset(parsed):
+    offset = parsed.utcoffset()
+    return offset is None or (
+        offset.microseconds == 0 and abs(offset) <= POSTGRES_MAX_UTC_OFFSET
+    )
+
+
 def parse_source_lastmod(value):
     """Parse a source lastmod / dateModified string to a full-precision ISO-8601
     string (timestamptz-castable), or None. Never day-truncates: whatever
-    precision the source carries is preserved. Returns None when unparseable.
+    precision the source carries is preserved. Returns None when unparseable or
+    when its UTC offset is one PostgreSQL timestamptz input rejects.
 
     Single source of truth for source_lastmod across the ingest upsert and the
     observe-only monitor (cre_monitor imports this so the two agree exactly).
@@ -1623,9 +1651,11 @@ def parse_source_lastmod(value):
         return None
     candidate = s[:-1] + "+00:00" if s.endswith("Z") else s
     try:
-        return datetime.fromisoformat(candidate).isoformat()
+        parsed = datetime.fromisoformat(candidate)
     except ValueError:
         pass
+    else:
+        return parsed.isoformat() if _postgres_accepts_utc_offset(parsed) else None
     m = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?", s)
     if m:
         cand = m.group(0).replace(" ", "T")
@@ -3603,6 +3633,15 @@ def merge_rows(a, b):
     ):
         if a[k] is None and b[k] is not None:
             a[k] = b[k]
+        elif (
+            k in STAGE_VALUE_DOMAINS
+            and b[k] is not None
+            and not stage_value_in_domain(a[k], STAGE_VALUE_DOMAINS[k])
+            and stage_value_in_domain(b[k], STAGE_VALUE_DOMAINS[k])
+        ):
+            # A value the database would reject is cleared before COPY, so it
+            # must not shadow a valid value from the other pass.
+            a[k] = b[k]
     # Coordinates are one observation: never assemble a point from two passes.
     # A complete incoming pair beats an incomplete first pass; otherwise retain
     # the first available observation, including a single available component.
@@ -3756,6 +3795,25 @@ def validate_duplicate_identity_before_merge(a, b):
 # ---------------------------------------------------------------------------
 
 
+# PostgreSQL text and jsonb cannot hold U+0000: a NUL in a text field cuts the
+# psql input line, and the jsonb escape \u0000 is rejected. Either aborts the
+# whole ingest transaction, so every staged string (jsonb keys and values
+# included) carries U+FFFD in its place. Replacing rather than deleting keeps
+# two otherwise-equal identities distinct.
+NUL_REPLACEMENT = "\ufffd"
+
+
+def _replace_nul(value):
+    """Return a JSON value with U+0000 replaced in every string and key."""
+    if isinstance(value, str):
+        return value.replace("\x00", NUL_REPLACEMENT)
+    if isinstance(value, dict):
+        return {_replace_nul(key): _replace_nul(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_replace_nul(item) for item in value]
+    return value
+
+
 def copy_field(v):
     """Encode one value for PostgreSQL COPY text format."""
     if v is None:
@@ -3765,8 +3823,11 @@ def copy_field(v):
     if isinstance(v, float) and v.is_integer():
         v = int(v)
     if isinstance(v, (dict, list)):
-        v = json.dumps(v, ensure_ascii=False, separators=(",", ":"))
-    s = str(v)
+        encoded = json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+        if "\\u0000" in encoded:
+            encoded = json.dumps(_replace_nul(v), ensure_ascii=False, separators=(",", ":"))
+        v = encoded
+    s = str(v).replace("\x00", NUL_REPLACEMENT)
     return (
         s.replace("\\", "\\\\")
         .replace("\t", "\\t")
@@ -3852,6 +3913,99 @@ STAGE_COLS = [
     # Forward geo (AGENTIC-5133): derive_row_geo bundle, written COALESCE-keep.
     *GEO_COLS,
 ]
+
+# Value domains the database enforces on staged cre_listings columns. One value
+# outside its domain makes PostgreSQL reject the COPY or the upsert and abort
+# the whole ingest transaction, losing every source's rows for the run.
+#   integer: the column is `integer` in ../sql/002_cre_listings.sql or
+#            ../sql/012_cre_listing_institutional_cols.sql (and in the _stage
+#            temp table in build_sql), so the value must be a whole int4.
+#   low/high: the column's CHECK bounds in those files, as (bound, inclusive).
+# tests/test_ingest_stage_contract.py parses sql/ and fails when this table
+# drifts from the DDL. Keep every bound here; do not repeat them at call sites.
+STAGE_VALUE_DOMAINS = {
+    "year_built": {"integer": True},
+    "units": {"integer": True},
+    "floors": {"integer": True},
+    "parking_spaces": {"integer": True},
+    "term_min_months": {"integer": True},
+    "term_max_months": {"integer": True},
+    "cap_rate": {"low": (0, False), "high": (0.5, False)},
+    "occupancy_rate": {"low": (0, True), "high": (1, True)},
+    "lease_years_remaining": {"low": (0, True), "high": (99, True)},
+    "price_per_unit": {"low": (0, False)},
+    "grm": {"low": (0, False), "high": (100, False)},
+    "price_per_acre": {"low": (0, False)},
+    "num_rooms": {"integer": True, "low": (0, False)},
+    "revpar": {"low": (0, False)},
+    "clear_height_ft": {"low": (0, False), "high": (200, False)},
+    "dock_doors": {"integer": True, "low": (0, True)},
+    "drive_in_doors": {"integer": True, "low": (0, True)},
+}
+INT4_RANGE = (-(2**31), 2**31 - 1)
+
+
+def stage_value_in_domain(value, domain):
+    """True when PostgreSQL accepts ``value`` for a column with ``domain``."""
+    if value is None:
+        return True
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, float) and not math.isfinite(value):
+        return False
+    if domain.get("integer"):
+        if isinstance(value, float) and not value.is_integer():
+            return False
+        if not INT4_RANGE[0] <= value <= INT4_RANGE[1]:
+            return False
+    low, high = domain.get("low"), domain.get("high")
+    if low is not None and not (value >= low[0] if low[1] else value > low[0]):
+        return False
+    if high is not None and not (value <= high[0] if high[1] else value < high[0]):
+        return False
+    return True
+
+
+def clear_out_of_domain_stage_values(rows):
+    """Clear staged values the database would reject to NULL, in place.
+
+    The row is kept and every other field is unchanged; the source value stays
+    in raw_data, and the COALESCE upsert keeps any stored value. A fractional
+    value for an integer column is cleared, never rounded. Returns
+    ``{source_key: {column: cleared_count}}`` for the caller to log.
+    """
+    cleared = {}
+    for row in rows:
+        for column, domain in STAGE_VALUE_DOMAINS.items():
+            if stage_value_in_domain(row.get(column), domain):
+                continue
+            row[column] = None
+            source_key = (
+                source_key_from_values(row.get("raw_data"), row.get("slug"), row.get("external_id"))
+                or row.get("slug")
+                or "unknown"
+            )
+            per_source = cleared.setdefault(source_key, {})
+            per_source[column] = per_source.get(column, 0) + 1
+    return cleared
+
+
+def stage_json_value(column, value):
+    """Return ``value`` as a guarded jsonb payload may carry it for ``column``.
+
+    For the partial and subset paths that send rows through
+    ``jsonb_to_recordset`` instead of COPY. The domain comes from
+    STAGE_VALUE_DOMAINS, so no call site repeats a bound. A value outside the
+    domain becomes None (never rounded). A whole float for an integer column
+    becomes an int: COPY accepts the text ``5`` that copy_field writes, but a
+    jsonb ``5.0`` fails the ``integer`` cast and would abort the transaction.
+    """
+    domain = STAGE_VALUE_DOMAINS[column]
+    if not stage_value_in_domain(value, domain):
+        return None
+    if domain.get("integer") and isinstance(value, float):
+        return int(value)
+    return value
 
 INVENTORY_ONLY_COLS = [
     "slug",
@@ -7864,6 +8018,8 @@ def main():
     skipped_no_url = 0
     per_source_counts = {}
     source_entries = []  # all sources[] entries across files
+    full_scope_proven = set()  # source keys with a strict full-scope input
+    full_scope_refusals = {}  # source key -> strict_full_source_scope reasons
     started_at = None
     finished_at = None
     finished_at_by_slug = {}
@@ -8186,6 +8342,22 @@ def main():
         brokers_by_idx = {i: b for i, b in enumerate(data.get("brokers") or [])}
         artifact_source_entries = data.get("sources") or []
         source_entries.extend(artifact_source_entries)
+        if args.mark_missing:
+            # Absence retires listings only after an unlimited, exact,
+            # error-free sale+lease enumeration of every pass of the source,
+            # the contract the strict absence consumers share. Every input
+            # that carries a source key must prove it.
+            for source_key in {
+                entry.get("sourceKey")
+                for entry in artifact_source_entries
+                if isinstance(entry, dict) and entry.get("sourceKey") in SOURCE_TO_BROKERAGE
+            }:
+                try:
+                    strict_full_source_scope(data, source_key)
+                except ValueError as exc:
+                    full_scope_refusals.setdefault(source_key, set()).add(str(exc))
+                else:
+                    full_scope_proven.add(source_key)
         if artifact_finished_at:
             for entry in artifact_source_entries:
                 mapping = SOURCE_TO_BROKERAGE.get(entry.get("sourceKey"))
@@ -8306,6 +8478,13 @@ def main():
         r.pop("_modes", None)
         for k in GEO_INPUT_KEYS:
             r.pop(k, None)
+    for source_key, columns in sorted(clear_out_of_domain_stage_values(rows).items()):
+        detail = ", ".join(f"{column}={count}" for column, count in sorted(columns.items()))
+        print(
+            f"warning: {source_key}: cleared {sum(columns.values())} staged value(s) "
+            f"outside their database domain to NULL ({detail})",
+            file=sys.stderr,
+        )
     started_at = started_at or datetime.now(timezone.utc).isoformat()
     finished_at = finished_at or started_at
 
@@ -8362,6 +8541,7 @@ def main():
     for r in rows:
         slug_saved[r["slug"]] = slug_saved.get(r["slug"], 0) + 1
     mark_missing_slugs = set()
+    mark_missing_refusals = {}
     if args.mark_missing:
         for slug, st in slug_stats.items():
             known_keys = SOURCE_KEYS_BY_SLUG.get(slug, {slug})
@@ -8373,25 +8553,67 @@ def main():
                 known_keys <= seen_keys
                 and all(discovered_by_source_key.get(k, 0) > 0 for k in known_keys)
             )
-            if (
-                st["errors"] == 0
-                and slug_saved.get(slug, 0) >= args.mark_missing_floor
-                and has_complete_folded_coverage
-            ):
+            # Every source key seen for the brokerage needs a strict full-scope
+            # input (strict_full_source_scope) and no input that fails it.
+            scope_refusals = sorted(
+                f"{key}: {reason}"
+                for key in seen_keys
+                for reason in (
+                    full_scope_refusals.get(key)
+                    or (() if key in full_scope_proven else ("no_full_scope_input",))
+                )
+            )
+            # An empty pass never proves absence, whatever --mark-missing-floor
+            # says: the strict refresh gate also holds a zero-row source.
+            staged = slug_saved.get(slug, 0)
+            refusals = []
+            if st["errors"] != 0:
+                refusals.append(f"{st['errors']} errored or truncated source pass(es)")
+            if staged == 0:
+                refusals.append("zero staged rows")
+            elif staged < args.mark_missing_floor:
+                refusals.append(
+                    f"{staged} staged row(s) below --mark-missing-floor "
+                    f"{args.mark_missing_floor}"
+                )
+            if not has_complete_folded_coverage:
+                refusals.append("folded source coverage incomplete")
+            if scope_refusals:
+                refusals.append(f"not a full-scope run ({'; '.join(scope_refusals)})")
+            if not refusals:
                 mark_missing_slugs.add(slug)
-            elif len(known_keys) > 1 and not has_complete_folded_coverage:
+                continue
+            mark_missing_refusals[slug] = refusals
+            if len(known_keys) > 1 and not has_complete_folded_coverage:
                 st["notes"].append(
                     "mark-missing skipped: folded source coverage incomplete "
                     f"(saw {sorted(seen_keys)}, need {sorted(known_keys)}; "
                     f"zero-count keys: {sorted(k for k in known_keys if discovered_by_source_key.get(k, 0) == 0)})"
                 )
+            elif st["errors"] == 0 and staged == 0:
+                st["notes"].append("mark-missing skipped: zero staged rows")
+            elif st["errors"] == 0 and scope_refusals:
+                st["notes"].append(
+                    "mark-missing skipped: not a full-scope run "
+                    f"({'; '.join(scope_refusals)})"
+                )
         ineligible = set(slug_stats) - mark_missing_slugs
         if ineligible:
             print(
-                "mark-missing skipped for (errors, below floor, or incomplete folded source coverage): "
+                "mark-missing skipped for (errors, zero or below-floor staged rows, "
+                "not a full-scope run, or incomplete folded source coverage): "
                 f"{sorted(ineligible)}",
                 file=sys.stderr,
             )
+            # Each reason is printed here as well as in the brokerage's job
+            # notes, because a brokerage that staged, discovered and errored
+            # nothing gets no _jobmeta row to carry its note.
+            for slug in sorted(ineligible):
+                print(
+                    f"mark-missing skipped: {slug}: "
+                    f"{', '.join(mark_missing_refusals[slug])}",
+                    file=sys.stderr,
+                )
 
     job_meta = [
         {

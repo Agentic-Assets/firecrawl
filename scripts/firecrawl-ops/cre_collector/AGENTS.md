@@ -495,19 +495,71 @@ Key behavior:
   `cre_listings` so they survive a future hard delete of the source row.
 - **`--mark-missing`: soft-deletes unseen rows (`status='inactive'`,
   `deleted_at=now()`).** Per brokerage, only when every source pass for that
-  brokerage ran error-free, staged `>= --mark-missing-floor` (default 100), and
+  brokerage ran error-free, the brokerage staged at least one row and
+  `>= --mark-missing-floor` (default 100; a floor of 0 never lets an empty pass
+  reconcile), and
   **folded coverage is count-aware and complete**: every folded key (e.g. `cbre` +
   `cbre-dealflow`, `jll` + `jll-investor`, `colliers` + `colliers-main`) must
   appear in the artifact AND have a nonzero `listingsCollected` count
   (`discovered_by_source_key` dict built from `source_entries`). Singletons still
-  short-circuit on `len(known_keys) == 1`.
+  short-circuit on `len(known_keys) == 1`. Every source key of the brokerage
+  must also pass `strict_full_source_scope()` in every input that carries it
+  (mode `full`, `transactions == ["sale","lease"]`, no `maxItemsPerSource`,
+  per-pass count parity), so sale-only, capped or undercounted artifacts and
+  hand-edited copies are refused. Split sale-only and lease-only artifacts are
+  refused too, even when passed together, because each input must carry both
+  passes. The production `--transaction=both --max-items=0` artifact satisfies
+  it. The staged-row and floor checks count the whole brokerage, not each
+  source key: a folded key that stages no listing rows (for example an
+  inventory-only `cbre-dealflow` pass) does not block its brokerage when a
+  sibling key stages rows and the folded `listingsCollected` count is nonzero.
+  Every refused brokerage and its reasons are printed to stderr, and also go
+  in its `_jobmeta` note when it has a job row; a brokerage that staged,
+  discovered and errored nothing has no job row unless it has an
+  inventory-only scope.
   Never use on partial/subset runs.
+- **Staged value domains:** before COPY, `clear_out_of_domain_stage_values()`
+  clears a value in a `STAGE_VALUE_DOMAINS` column that the database would
+  reject (a fraction in an integer column, an int4 overflow, a non-finite
+  number, a value outside a numeric CHECK bound) to NULL, keeps the row and its
+  other fields, never rounds, and prints one per-source warning count to
+  stderr. `merge_rows` never lets such a value from one pass shadow a valid
+  value for the same listing from the other pass, in either order. The source
+  value stays in `raw_data` and the COALESCE upsert keeps a stored value.
+  `STAGE_VALUE_DOMAINS` is the one table of those types and bounds;
+  `tests/test_ingest_stage_contract.py` fails when it drifts from `../sql/`,
+  including a bare or `NOT VALID` CHECK, an `ALTER COLUMN ... TYPE`, or a
+  staged column type the table does not model (`smallint`, `bigint`,
+  `numeric(p,s)`). `to_row` truncation of `num_rooms`, `dock_doors`,
+  `drive_in_doors` and `year_built` is unchanged. Guarded partial and subset
+  transactions that cast a domain column out of a jsonb payload (Colliers
+  `units`, NAI `year_built`) take the same check through `stage_json_value()`,
+  which also turns a whole float into an int for an `integer` cast; never copy
+  the bounds into a partial module. JLL, DAUM and Pyramid stage values through
+  the main COPY, and Lyon and Franklin carry no domain column.
+  `tests/test_ingest_partial_stage_domains.py` pins which payloads do.
+- **Other staged inputs PostgreSQL rejects:** `copy_field()` replaces U+0000
+  with U+FFFD in every staged COPY text value and in every jsonb string and
+  key, including `raw_data`; `iso_date_or_none()` stages `updated_date` only
+  for a real calendar date; `parse_source_lastmod()` returns None for a UTC
+  offset PostgreSQL rejects (fractional seconds, or beyond 15:59:59), so
+  `source_lastmod` falls through to the next valid source date (such as
+  `dateModified`) or stays NULL, and `scraped_at` falls back to the next
+  valid observation time, ending at the artifact clock. `copy_field()` and
+  `parse_source_lastmod()` are shared, so this also applies to
+  `cre_monitor.py` and the backfill scripts that call them. It does not cover
+  the guarded partial payloads or run-level `runMeta` timestamps. Unlike the
+  domain clears, these replacements print no warning, and the replaced NUL
+  is not kept in `raw_data`. Other values outside these cases are not
+  cleared; a lone UTF-16 surrogate in listing text still fails the ingest
+  before COPY (known gap).
 - `--dry-run --keep-artifacts DIR` writes SQL without connecting.
 
 Date semantics (ingest scope):
 - `listing_date`: not populated by bulk collector; leave null unless a source
   proves a true first-listed/on-market field.
-- `updated_date` ← `listing.lastUpdated` (YYYY-MM-DD prefix only).
+- `updated_date` ← `listing.lastUpdated` (YYYY-MM-DD prefix only, and only
+  when it is a real calendar date).
 - `scraped_at` prefers the admitted `detailObservedAt`; a
   source-revision-cache row uses its current-generation `validatedAt`; an
   authoritative-inventory-feed row uses `inventoryObservedAt`. Artifact
