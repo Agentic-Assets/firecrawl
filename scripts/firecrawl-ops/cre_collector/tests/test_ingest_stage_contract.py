@@ -237,8 +237,8 @@ def listings_insert_columns(sql: str) -> list[str]:
     return [c.strip() for c in match.group(1).split(",")]
 
 
-def ddl_text() -> str:
-    return "\n".join(p.read_text(encoding="utf-8") for p in sorted(SQL_DIR.glob("0*.sql")))
+def ddl_text(sql_dir: Path = SQL_DIR) -> str:
+    return "\n".join(p.read_text(encoding="utf-8") for p in sorted(sql_dir.glob("0*.sql")))
 
 
 def ddl_listing_columns() -> set[str]:
@@ -527,50 +527,155 @@ def test_out_of_domain_numeric_inputs_never_reach_copy(tmp_path, field, value, c
     ) in proc.stderr
 
 
-def _ddl_listing_column_types() -> dict[str, str]:
-    text = ddl_text()
+# Staged cre_listings column types STAGE_VALUE_DOMAINS and the COPY encoder
+# model. Any other type on a staged column (smallint, bigint, numeric(p,s),
+# varchar(n), ...) has a range or precision the domain table does not check, so
+# the drift test fails until the table and this set are updated together.
+MODELLED_STAGED_TYPES = frozenset(
+    {"integer", "numeric", "double precision", "text", "char(2)", "boolean", "jsonb", "timestamptz", "text[]"}
+)
+_SQL_TYPE = (
+    r"(double\s+precision|timestamp\s+with(?:out)?\s+time\s+zone|character\s+varying"
+    r"|[a-z][a-z0-9_]*)(\s*\(\s*\d+(?:\s*,\s*\d+)?\s*\))?(\s*\[\s*\])?"
+)
+_TYPE_ALIASES = {
+    "int": "integer",
+    "int4": "integer",
+    "int2": "smallint",
+    "int8": "bigint",
+    "decimal": "numeric",
+    "float8": "double precision",
+    "bool": "boolean",
+    "character": "char",
+    "timestamp with time zone": "timestamptz",
+}
+_TABLE_STATEMENT = re.compile(
+    r"\b(?:CREATE|ALTER)\s+TABLE\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?(?:ONLY\s+)?([A-Za-z_][\w.]*)", re.I
+)
+
+
+def _sql_type(name: str, args: str | None, array: str | None) -> str:
+    name = " ".join(name.lower().split())
+    name = _TYPE_ALIASES.get(name, name)
+    return name + (re.sub(r"\s+", "", args) if args else "") + ("[]" if array else "")
+
+
+def _without_comments(text: str) -> str:
+    return re.sub(r"--[^\n]*", "", text)
+
+
+def _is_listings_table(text: str, position: int) -> bool:
+    """True when the nearest CREATE/ALTER TABLE before ``position`` is cre_listings."""
+    tables = _TABLE_STATEMENT.findall(text, 0, position)
+    return bool(tables) and tables[-1].lower().split(".")[-1] == "cre_listings"
+
+
+def _balanced(text: str, open_paren: int) -> str:
+    depth = 0
+    for index in range(open_paren, len(text)):
+        depth += {"(": 1, ")": -1}.get(text[index], 0)
+        if depth == 0:
+            return text[open_paren + 1 : index]
+    raise AssertionError(f"unbalanced CHECK at {text[open_paren:open_paren + 80]!r}")
+
+
+def _ddl_listing_column_types(text: str) -> dict[str, str]:
+    """cre_listings column types after every CREATE, ADD COLUMN and ALTER COLUMN TYPE."""
+    text = _without_comments(text)
     create = re.search(
         r"CREATE TABLE IF NOT EXISTS credeals\.cre_listings \((.*?)\n\);", text, re.S
     )
     assert create
     types = {}
     for line in create.group(1).splitlines():
-        match = re.match(r"\s*([a-z_]+)\s+([a-z]+)", line.split("--", 1)[0])
+        match = re.match(rf"\s*([a-z_]+)\s+{_SQL_TYPE}", line)
         if match:
-            types[match.group(1)] = match.group(2)
-    for name, sql_type in re.findall(
-        r"ALTER TABLE credeals\.cre_listings\s+ADD COLUMN (?:IF NOT EXISTS )?([a-z_]+)\s+([a-z]+)",
-        text,
-    ):
-        types[name] = sql_type
+            types[match.group(1)] = _sql_type(*match.group(2, 3, 4))
+    add = re.compile(rf"\bADD\s+COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-z_]+)\s+{_SQL_TYPE}", re.I)
+    alter = re.compile(
+        rf"\bALTER\s+(?:COLUMN\s+)?(?!TABLE\b|COLUMN\b)([a-z_]+)\s+(?:SET\s+DATA\s+)?TYPE\s+{_SQL_TYPE}",
+        re.I,
+    )
+    changes = sorted(
+        (match.start(), match) for pattern in (add, alter) for match in pattern.finditer(text)
+    )
+    for position, match in changes:
+        if _is_listings_table(text, position):
+            types[match.group(1).lower()] = _sql_type(*match.group(2, 3, 4))
     return types
 
 
-def _ddl_check_bounds() -> dict[str, dict]:
-    """Numeric CHECK bounds per column, parsed from the sql/ DDL text."""
-    bounds: dict[str, dict] = {}
-    for column, predicate in re.findall(r"CHECK \(([a-z_]+) IS NULL OR \(?(.*?)\)?\)", ddl_text()):
-        for name, op, number in re.findall(r"([a-z_]+) (>=|<=|>|<) ([0-9.]+)", predicate):
-            assert name == column, predicate
-            side = "low" if op.startswith(">") else "high"
-            bounds.setdefault(column, {})[side] = (Decimal(number), op.endswith("="))
+def _check_bounds(column: str, expression: str) -> dict[str, tuple] | None:
+    """Numeric bounds of one CHECK on ``column``, or None when it is not a plain range."""
+    body = " ".join(expression.split())
+    body = re.sub(rf"^{column} IS NULL OR ", "", body, flags=re.I)
+    while body.startswith("(") and body.endswith(")") and _balanced(body, 0) == body[1:-1]:
+        body = body[1:-1].strip()
+    body = re.sub(
+        rf"\b{column} BETWEEN (-?[0-9.]+) AND (-?[0-9.]+)", rf"{column} >= \1 AND {column} <= \2", body, flags=re.I
+    )
+    bounds: dict[str, tuple] = {}
+    for term in re.split(r"\s+AND\s+", body, flags=re.I):
+        match = re.fullmatch(rf"\(?\s*{column}\s*(>=|<=|>|<)\s*(-?[0-9.]+)\s*\)?", term)
+        if not match:
+            return None
+        side = "low" if match.group(1).startswith(">") else "high"
+        if side in bounds:
+            return None
+        bounds[side] = (Decimal(match.group(2)), match.group(1).endswith("="))
     return bounds
 
 
-def test_stage_value_domains_match_the_checked_in_ddl(tmp_path):
+def stage_domain_drift(sql_dir: Path = SQL_DIR) -> list[str]:
+    """Every way the sql/ DDL disagrees with STAGE_VALUE_DOMAINS for staged columns.
+
+    Covers integer columns, unmodelled column types (including ALTER COLUMN
+    TYPE), and every CHECK on cre_listings that names a staged column: named or
+    bare, column or table level, with or without NOT VALID. A CHECK must be an
+    enum registered in CHECKS or a plain numeric range matching the table.
+    """
+    text = _without_comments(ddl_text(sql_dir))
+    staged = set(cre_ingest.STAGE_COLS)
     domains = cre_ingest.STAGE_VALUE_DOMAINS
-    ddl_types = _ddl_listing_column_types()
-    integer_columns = {c for c in cre_ingest.STAGE_COLS if ddl_types.get(c) == "integer"}
-    assert {c for c, d in domains.items() if d.get("integer")} == integer_columns
-    # The _stage temp table declares the same integer columns.
-    listing = _listing("hanley", 0, "sale")
-    _proc, stage_types, _columns, _rows, _record = _single_listing_stage(tmp_path, listing)
-    assert {c for c, t in stage_types.items() if t == "integer"} == integer_columns
-    ddl_bounds = {
-        column: sides
-        for column, sides in _ddl_check_bounds().items()
-        if column in cre_ingest.STAGE_COLS
-    }
+    drift = []
+    types = _ddl_listing_column_types(text)
+    for column in sorted(staged & set(types)):
+        if types[column] not in MODELLED_STAGED_TYPES:
+            drift.append(f"{column}: staged column type {types[column]} is not modelled")
+    integer_columns = {c for c in staged if types.get(c) == "integer"}
+    domain_integers = {c for c, d in domains.items() if d.get("integer")}
+    if integer_columns != domain_integers:
+        drift.append(f"integer columns: DDL {sorted(integer_columns)} != table {sorted(domain_integers)}")
+
+    enum_columns = {column for column, _snippet, _predicate in CHECKS}
+    ddl_bounds: dict[str, dict] = {}
+    for match in re.finditer(r"\bCHECK\s*\(", text, re.I):
+        if re.search(r"\bWITH\s*$", text[: match.start()], re.I) or not _is_listings_table(text, match.start()):
+            continue
+        expression = _balanced(text, match.end() - 1)
+        names = set(re.findall(r"\b[a-z_][a-z0-9_]*\b", re.sub(r"'(?:[^']|'')*'", "''", expression).lower()))
+        referenced = sorted(names & staged)
+        if not referenced:
+            continue
+        shown = " ".join(expression.split())
+        if len(referenced) > 1:
+            drift.append(f"CHECK ({shown}): names several staged columns {referenced}")
+            continue
+        (column,) = referenced
+        if re.fullmatch(
+            rf"\s*(?:{column}\s+IS\s+NULL\s+OR\s+)?\(?\s*{column}\s+IN\s*\(.*\)\s*\)?\s*", expression, re.I | re.S
+        ):
+            if column not in enum_columns:
+                drift.append(f"CHECK ({shown}): enum on {column} is not registered in CHECKS")
+            continue
+        bounds = _check_bounds(column, expression)
+        if bounds is None:
+            drift.append(f"CHECK ({shown}): not a plain numeric range STAGE_VALUE_DOMAINS can model")
+            continue
+        for side, bound in bounds.items():
+            prior = ddl_bounds.setdefault(column, {}).setdefault(side, bound)
+            if prior != bound:
+                drift.append(f"{column}: conflicting {side} bounds {prior} and {bound}")
     table_bounds = {
         column: {
             side: (Decimal(str(domain[side][0])), domain[side][1])
@@ -580,4 +685,59 @@ def test_stage_value_domains_match_the_checked_in_ddl(tmp_path):
         for column, domain in domains.items()
         if "low" in domain or "high" in domain
     }
-    assert table_bounds == ddl_bounds
+    for column in sorted(set(ddl_bounds) | set(table_bounds)):
+        if ddl_bounds.get(column, {}) != table_bounds.get(column, {}):
+            drift.append(
+                f"{column}: DDL CHECK bounds {ddl_bounds.get(column, {})} != "
+                f"STAGE_VALUE_DOMAINS {table_bounds.get(column, {})}"
+            )
+    return drift
+
+
+def test_stage_value_domains_match_the_checked_in_ddl(tmp_path):
+    assert stage_domain_drift() == []
+    # The _stage temp table declares the same integer columns.
+    integer_columns = {c for c, d in cre_ingest.STAGE_VALUE_DOMAINS.items() if d.get("integer")}
+    listing = _listing("hanley", 0, "sale")
+    _proc, stage_types, _columns, _rows, _record = _single_listing_stage(tmp_path, listing)
+    assert {c for c, t in stage_types.items() if t == "integer"} == integer_columns
+
+
+_PROBE_PREFIX = "ALTER TABLE credeals.cre_listings "
+
+
+@pytest.mark.parametrize(
+    "probe,expected",
+    [
+        pytest.param(_PROBE_PREFIX + "ADD CONSTRAINT p CHECK (floors >= 0);", "floors: DDL CHECK bounds", id="bare_check"),
+        pytest.param(_PROBE_PREFIX + "ADD CONSTRAINT p CHECK (floors >= 0) NOT VALID;", "floors: DDL CHECK bounds", id="bare_check_not_valid"),
+        pytest.param(
+            "DO $$ BEGIN\n  " + _PROBE_PREFIX + "\n    ADD CONSTRAINT p CHECK(units > 0) NOT VALID;\nEND $$;",
+            "units: DDL CHECK bounds",
+            id="bare_check_in_do_block",
+        ),
+        pytest.param(_PROBE_PREFIX + "ADD CONSTRAINT p CHECK (floors BETWEEN 0 AND 300);", "floors: DDL CHECK bounds", id="between"),
+        pytest.param(_PROBE_PREFIX + "ADD CONSTRAINT p CHECK (cap_rate >= 0.01);", "cap_rate: conflicting low", id="second_cap_rate_bound"),
+        pytest.param(_PROBE_PREFIX + "ADD CONSTRAINT p CHECK (octet_length(title) < 500);", "not a plain numeric range", id="length_check"),
+        pytest.param(_PROBE_PREFIX + "ADD CONSTRAINT p CHECK (zoning IN ('a', 'b'));", "enum on zoning is not registered", id="unregistered_enum"),
+        pytest.param(_PROBE_PREFIX + "ALTER COLUMN grm TYPE numeric(12,2);", "grm: staged column type numeric(12,2)", id="alter_type_numeric_precision"),
+        pytest.param(_PROBE_PREFIX + "ALTER COLUMN floors TYPE smallint;", "floors: staged column type smallint", id="alter_type_smallint"),
+        pytest.param(_PROBE_PREFIX + "ALTER COLUMN size_sf SET DATA TYPE bigint;", "size_sf: staged column type bigint", id="alter_type_bigint"),
+        pytest.param(_PROBE_PREFIX + "ALTER COLUMN noi TYPE double precision;", None, id="alter_type_modelled_control"),
+        pytest.param(_PROBE_PREFIX + "ALTER COLUMN units TYPE numeric;", "integer columns", id="alter_type_integer_to_numeric"),
+        pytest.param(_PROBE_PREFIX + "ADD COLUMN IF NOT EXISTS probe_count smallint;", None, id="unstaged_smallint_control"),
+        pytest.param(_PROBE_PREFIX + "ADD CONSTRAINT p CHECK (probe_count >= 0) NOT VALID;", None, id="unstaged_bare_check_control"),
+        pytest.param("ALTER TABLE credeals.cre_source_index ADD CONSTRAINT p CHECK (external_id <> '');", None, id="other_table_control"),
+    ],
+)
+def test_stage_domain_drift_catches_each_ddl_change(tmp_path, probe, expected):
+    """Probe migrations in a temporary copy of sql/, never the real directory."""
+    for path in sorted(SQL_DIR.glob("0*.sql")):
+        (tmp_path / path.name).write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+    assert stage_domain_drift(tmp_path) == []
+    (tmp_path / "099_probe.sql").write_text(probe + "\n", encoding="utf-8")
+    drift = stage_domain_drift(tmp_path)
+    if expected is None:
+        assert drift == []
+    else:
+        assert any(expected in message for message in drift), drift
