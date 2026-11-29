@@ -1,4 +1,4 @@
-"""Build and verify exact mixed Buildout write receipts for two pilot feeds."""
+"""Build and verify exact mixed Buildout write receipts for selected feeds."""
 
 import json
 import re
@@ -7,13 +7,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid5
 
+from source_fields.buildout_partition_policy import PILOT_SOURCES
 from source_fields.row_version_witness import (
     CHILD_TABLES,
     MAX_WITNESS_ROWS,
     row_version_witness_sql,
 )
 
-PILOT_SOURCES = frozenset({"gibson-commercial", "greysteel"})
 MARKER = "\nCRE_BUILDOUT_PARTITION_V1:"
 SCHEMA = "buildout-partition-v1"
 MAX_MEMBERS = 1000
