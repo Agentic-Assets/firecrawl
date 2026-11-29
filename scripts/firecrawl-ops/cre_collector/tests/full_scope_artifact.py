@@ -4,8 +4,10 @@ Legacy ``cre_ingest.py --mark-missing`` reconciles a brokerage only when every
 source key passes ``strict_full_source_scope()``: mode ``full``, transactions
 ``["sale", "lease"]``, no per-source cap, an explicit ``truncated`` flag and
 per-pass count parity. Fixtures that test the other eligibility guards (errors,
-truncation, the floor, folded coverage) use this helper so each case is
-refused only for the reason it names. Entries keep their own error,
+truncation, the floor, folded coverage) use this helper so strict scope does
+not refuse them for an unrelated artifact shape. An errored or truncated pass
+is still refused by strict scope as well; test_ingest_mark_missing_scope.py
+stubs strict scope to test the errors guard alone. Entries keep their own error,
 truncation and counts; a sale entry with no lease entry gains an empty lease
 pass, as ``--transaction=both`` writes for a source with no lease listings.
 """
