@@ -13,6 +13,7 @@ from cre_ingest import (
 from source_fields.buildout_partial_receipt import (
     MAX_ARTIFACT_BYTES,
     MAX_MEMBERS,
+    PartitionEnvelopeExceeded,
     prepare_expected_bindings,
     staged_scope_within_bounds,
     validate_partial_readback,
@@ -229,6 +230,23 @@ def test_partition_selection_preserves_ordinary_path_for_out_of_bounds_scope():
     assert not staged_scope_within_bounds(
         {"staged_external_ids": [*allowed["staged_external_ids"], "extra"]}, 1
     )
+
+
+def test_ordinary_artifact_can_exceed_partition_url_bound(tmp_path, monkeypatch):
+    from source_fields import buildout_partial_receipt
+    from source_fields.buildout import prepare_inventory_observation_scope
+
+    source = "nai-isaac"
+    _run, path, _artifact, manifest, _report = setup(tmp_path, source=source)
+    raw = path.read_bytes()
+    scope = prepare_inventory_observation_scope(
+        raw, manifest, source, current_code_sha=CODE,
+        current_git_dirty=False, current_target_sha256=TARGET,
+    )
+    monkeypatch.setattr(buildout_partial_receipt, "MAX_URL_BYTES", 4)
+    assert staged_scope_within_bounds(scope, len(raw))
+    with pytest.raises(PartitionEnvelopeExceeded, match="URL exceeds partition bound"):
+        prepare_expected_bindings(raw, manifest, source, producer_sha=CODE, target_sha=TARGET)
 
 
 @pytest.fixture

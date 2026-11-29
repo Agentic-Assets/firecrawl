@@ -671,6 +671,24 @@ function Get-CreNotificationText {
             else { [char]::ConvertFromUtf32(0x26A0) + [char]0xFE0F }
         $lines = @('', "$statusMark *CRE pipeline | $title*", '', "$bullet *Duration:* $duration", '')
         $members = @($Summary.per_source_summaries)
+        if ($qualifiedSubsets.Count -gt 0) {
+            $lines += "$bullet *Complete brokerages:* $($members.Count - $qualifiedSubsets.Count) | *Qualified subsets:* $($qualifiedSubsets.Count)"
+        }
+        $unverifiableKeys = @()
+        if ($null -ne $Summary.PSObject.Properties['unverifiable_source_keys']) { $unverifiableKeys = @($Summary.unverifiable_source_keys) }
+        $failedCount = @($Summary.failed_source_keys).Count - $unverifiableKeys.Count
+        $unverifiableCount = if ($unverifiableKeys.Count -gt 0) { " | *Unverifiable:* $($unverifiableKeys.Count)" } else { '' }
+        $lines += "$bullet *Failed:* $failedCount$unverifiableCount | *Pending:* $(@($Summary.pending_source_keys).Count)"
+        if ((-not $Summary.complete -or $ExitCode -ne 0) -and -not $subsetOnlyAttention) {
+            $lines += "$bullet Partial result; the selected refresh did not finish successfully. Check the local CRE audit."
+        }
+        if (@($members | Where-Object {
+            $property = $_.PSObject.Properties['transaction_breakdown']
+            $null -ne $property -and $null -ne $property.Value
+        }).Count -gt 0) {
+            $lines += "$bullet Both counts overlap and are included in the For sale and For lease figures."
+        }
+        $lines += ''
         $displayed = @($members | Select-Object -First 20)
         if ($members.Count -gt 20) {
             $buildoutSubsets = @($qualifiedSubsets | Where-Object { Test-CreBuildoutIdentitySource $_.source_key })
@@ -681,7 +699,6 @@ function Get-CreNotificationText {
             }
         }
         $firstMember = $true
-        $hasTransactionFigures = $false
         foreach ($entry in $displayed) {
             if (-not $firstMember) { $lines += '' }
             $firstMember = $false
@@ -718,7 +735,6 @@ function Get-CreNotificationText {
                         $lease = ([long]$property.Value.lease).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
                         $both = ([long]$property.Value.both).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
                         $lines += "    *For sale:* $sale | *For lease:* $lease | *Both:* $both"
-                        $hasTransactionFigures = $true
                     } else {
                         $lines += '    *For sale / lease / both:* unavailable'
                     }
@@ -729,14 +745,12 @@ function Get-CreNotificationText {
                 $both = ([long]$entry.transaction_breakdown.both).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
                 $leaseScope = "whole lease coverage $($entry.whole_lease_coverage)"
                 $unknownLine = if ($null -ne $entry.PSObject.Properties['retained_unknown_tenure_count']) { " | *Unknown tenure:* $($entry.retained_unknown_tenure_count)" } else { '' }
-                $hasTransactionFigures = $true
                 $lines += "$bullet *${broker}:* Verified subset refreshed; $count emitted; $held held`n    *For sale:* $sale | *For lease:* $lease | *Both:* $both$unknownLine`n    $lease verified subset leases; $leaseScope; whole brokerage incomplete."
                 continue
             }
             $scopeLabel = if ($null -ne $entry.PSObject.Properties['verified_inventory_only']) { 'property listings' } else { 'listings' }
             $breakdownProperty = $entry.PSObject.Properties['transaction_breakdown']
             if ($null -ne $breakdownProperty -and $null -ne $breakdownProperty.Value) {
-                $hasTransactionFigures = $true
                 $sale = ([long]$breakdownProperty.Value.sale).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
                 $lease = ([long]$breakdownProperty.Value.lease).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
                 $both = ([long]$breakdownProperty.Value.both).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
@@ -754,18 +768,6 @@ function Get-CreNotificationText {
             $lines += "$bullet $($members.Count - 20) additional verified brokerages are listed in the local CRE audit."
         }
         $lines += ''
-        if ($hasTransactionFigures) {
-            $lines += "$bullet Both counts overlap and are included in the For sale and For lease figures."
-            $lines += ''
-        }
-        if ($qualifiedSubsets.Count -gt 0) {
-            $lines += "$bullet *Complete brokerages:* $($members.Count - $qualifiedSubsets.Count) | *Qualified subsets:* $($qualifiedSubsets.Count)"
-        }
-        $unverifiableKeys = @()
-        if ($null -ne $Summary.PSObject.Properties['unverifiable_source_keys']) { $unverifiableKeys = @($Summary.unverifiable_source_keys) }
-        $failedCount = @($Summary.failed_source_keys).Count - $unverifiableKeys.Count
-        $unverifiableCount = if ($unverifiableKeys.Count -gt 0) { " | *Unverifiable:* $($unverifiableKeys.Count)" } else { '' }
-        $lines += "$bullet *Failed:* $failedCount$unverifiableCount | *Pending:* $(@($Summary.pending_source_keys).Count)"
         foreach ($key in @($Summary.failed_source_keys | Select-Object -First 20)) {
             $broker = (Get-CreBrokerageName $key).Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;')
             if ($null -ne $Summary.PSObject.Properties['unverifiable_source_keys'] -and @($Summary.unverifiable_source_keys) -ccontains $key) {
@@ -778,11 +780,17 @@ function Get-CreNotificationText {
             $broker = (Get-CreBrokerageName $key).Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;')
             $lines += "$bullet *${broker}:* Pending; verified counts unavailable."
         }
-        if ((-not $Summary.complete -or $ExitCode -ne 0) -and -not $subsetOnlyAttention) {
-            $lines += ''
-            $lines += "$bullet Partial result; the selected refresh did not finish successfully. Check the local CRE audit."
+        $text = $lines -join "`n"
+        $payload = [ordered]@{ text = $text } | ConvertTo-Json -Compress
+        if ([Text.Encoding]::UTF8.GetByteCount($payload) -le 4096) { return $text }
+        $details = $text -split "`n"
+        $more = "$bullet Additional source details are listed in the local CRE audit."
+        for ($end = $details.Count - 2; $end -ge 0; $end--) {
+            $text = ($details[0..$end] -join "`n") + "`n$more"
+            $payload = [ordered]@{ text = $text } | ConvertTo-Json -Compress
+            if ([Text.Encoding]::UTF8.GetByteCount($payload) -le 4096) { return $text }
         }
-        return (($lines -join "`n").Substring(0, [Math]::Min(4000, ($lines -join "`n").Length)))
+        return $more
     }
     if ($ExitCode -ne 0) {
         if ($Record.status -eq 'windows_terminal_audit_failed_linux_settlement_unverified') {
