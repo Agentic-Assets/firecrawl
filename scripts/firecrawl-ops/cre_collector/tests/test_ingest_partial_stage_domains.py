@@ -3,7 +3,7 @@
 The main ingest clears values outside ``STAGE_VALUE_DOMAINS`` before COPY
 (tests/test_ingest_stage_contract.py). Seven sources can instead write through
 their own guarded transaction, where rows travel as a jsonb payload into
-``jsonb_to_recordset`` or ``(r->>'col')::type`` casts. A typed domain column
+``jsonb_to_recordset``, ``(r->>'col')::type`` or ``CAST(... AS type)`` casts. A typed domain column
 there aborts the whole transaction on a fractional, non-finite, out-of-int4 or
 out-of-CHECK value, and also on a jsonb ``5.0`` for an ``integer`` column.
 These tests pin which partial payloads carry such a column and prove each one
@@ -40,18 +40,49 @@ PARTIAL_SQL_MODULES = {
 # Domain columns each path's jsonb payload casts to a database type. A new
 # entry here must route through stage_json_value (checked below).
 EXPECTED_TYPED_DOMAIN_COLUMNS = {"colliers": {"units"}, "nai": {"year_built"}}
-SQL_TYPES = r"(?:integer|int4|int|bigint|smallint|numeric|double precision|real)"
+SQL_TYPES = r"(?:integer|int2|int4|int8|int|bigint|smallint|numeric|decimal|double precision|real|float4|float8)"
+
+
+# jsonb_populate_record(set) and json_populate_record(set) cast every payload
+# key to the target row type, so the scan cannot see which domain columns they
+# carry. A partial module that adopts one must route its payload through
+# stage_json_value and extend this scan first.
+POPULATE_RECORD = re.compile(r"\bjsonb?_populate_record(?:set)?\b", re.I)
 
 
 def _typed_domain_columns(text: str) -> set[str]:
     columns = "|".join(cre_ingest.STAGE_VALUE_DOMAINS)
-    pattern = re.compile(rf"\b({columns})\s+{SQL_TYPES}\b|->>'({columns})'\)?::{SQL_TYPES}\b")
-    return {match.group(1) or match.group(2) for match in pattern.finditer(text)}
+    pattern = re.compile(
+        rf"\b({columns})\s+{SQL_TYPES}\b"
+        rf"|->>?\s*'({columns})'\s*\)?\s*::\s*{SQL_TYPES}\b"
+        rf"|\bCAST\s*\(\s*\(?[^()]*?->>?\s*'({columns})'\s*\)?\s+AS\s+{SQL_TYPES}\b",
+        re.I,
+    )
+    return {next(group for group in match.groups() if group) for match in pattern.finditer(text)}
+
+
+@pytest.mark.parametrize(
+    "text,typed",
+    [
+        ("x(units integer, name text)", {"units"}),
+        ("(r->>'units')::int", {"units"}),
+        ("(r -> 'floors') :: integer", {"floors"}),
+        ("CAST(r->>'year_built' AS integer)", {"year_built"}),
+        ("cast((p ->> 'cap_rate') as numeric)", {"cap_rate"}),
+        ("CAST(r->>'title' AS text), (r->>'units')::text", set()),
+    ],
+)
+def test_typed_domain_scan_sees_each_cast_form(text, typed):
+    assert _typed_domain_columns(text) == typed
 
 
 @pytest.mark.parametrize("source", sorted(PARTIAL_SQL_MODULES))
 def test_partial_payload_domain_columns_use_the_shared_check(source):
     texts = [(COLLECTOR / name).read_text() for name in PARTIAL_SQL_MODULES[source]]
+    assert not any(POPULATE_RECORD.search(text) for text in texts), (
+        f"{source}: populate_record casts every payload column; route domain "
+        "columns through stage_json_value and extend this scan"
+    )
     typed = set().union(*(_typed_domain_columns(text) for text in texts))
     assert typed == EXPECTED_TYPED_DOMAIN_COLUMNS.get(source, set())
     joined = "\n".join(texts)
