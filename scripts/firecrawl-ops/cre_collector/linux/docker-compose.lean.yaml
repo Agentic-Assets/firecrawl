@@ -1,0 +1,27 @@
+# Opt-in lean profile for the Linux CRE server. NOT used by provision_host.sh.
+#
+# Each setting below cuts memory the CRE collector does not use. None is
+# adopted until lean_ab_trial.py, run on the trial server, shows the same
+# collector output and records the memory saved (README "Lean profile").
+#
+#   docker compose -f docker-compose.yaml -f docker-compose.loopback.yaml \
+#     -f scripts/firecrawl-ops/cre_collector/linux/docker-compose.lean.yaml up -d --no-build api
+#
+# Why each is safe for this collector (it calls only synchronous POST /v2/scrape,
+# which runs in the api process with skipNuq and never touches NuQ workers):
+services:
+  api:
+    environment:
+      # The five NuQ queue workers serve async crawl/batch jobs the collector
+      # never submits. Zero is a valid count (harness builds an empty list).
+      NUQ_WORKER_COUNT: ${CRE_LEAN_NUQ_WORKER_COUNT:-0}
+  playwright-service:
+    environment:
+      # The launcher runs one source at a time with detail concurrency <= 2.
+      MAX_CONCURRENT_PAGES: ${CRE_LEAN_PLAYWRIGHT_PAGES:-2}
+    # Chromium runs with --disable-dev-shm-usage, so the 8G /dev/shm is unused.
+    shm_size: 256m
+  rabbitmq:
+    # Same broker without the management UI plugin, which nothing calls; the
+    # compose healthcheck (rabbitmq-diagnostics) ships in the core image.
+    image: rabbitmq:3-alpine
