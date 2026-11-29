@@ -3928,6 +3928,24 @@ def clear_out_of_domain_stage_values(rows):
             per_source[column] = per_source.get(column, 0) + 1
     return cleared
 
+
+def stage_json_value(column, value):
+    """Return ``value`` as a guarded jsonb payload may carry it for ``column``.
+
+    For the partial and subset paths that send rows through
+    ``jsonb_to_recordset`` instead of COPY. The domain comes from
+    STAGE_VALUE_DOMAINS, so no call site repeats a bound. A value outside the
+    domain becomes None (never rounded). A whole float for an integer column
+    becomes an int: COPY accepts the text ``5`` that copy_field writes, but a
+    jsonb ``5.0`` fails the ``integer`` cast and would abort the transaction.
+    """
+    domain = STAGE_VALUE_DOMAINS[column]
+    if not stage_value_in_domain(value, domain):
+        return None
+    if domain.get("integer") and isinstance(value, float):
+        return int(value)
+    return value
+
 INVENTORY_ONLY_COLS = [
     "slug",
     "external_id",

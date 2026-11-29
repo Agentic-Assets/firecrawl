@@ -315,7 +315,7 @@ UPDATE credeals.cre_scrape_jobs j SET status='partial',
 def prepare_partial_rows(items, staged, held, preimage, generation, attempt, started_at,
                          finished_at, artifact_finished_at, *, activate_status=False):
     """Build the exact writable/held partition from authenticated inputs."""
-    from cre_ingest import _status_from_signal, to_row
+    from cre_ingest import _status_from_signal, stage_json_value, to_row
 
     _validate_staged(staged)
     if type(activate_status) is not bool:
@@ -364,15 +364,20 @@ def prepare_partial_rows(items, staged, held, preimage, generation, attempt, sta
                     projection[key] = None
                 if "\x00" in value:
                     projection[key] = None
-        for key in ("size_sf", "lot_size_sf", "units"):
+        for key in ("size_sf", "lot_size_sf"):
             if isinstance(projection[key], float) and not math.isfinite(projection[key]):
                 projection[key] = None
-        units = projection["units"]
-        if units is not None:
-            if isinstance(units, bool) or not isinstance(units, (int, float)) or not float(units).is_integer() or not 0 < units <= 2147483647:
-                projection["units"] = None
-            else:
-                projection["units"] = int(units)
+        # units feeds the `units integer` recordset column below, so it takes
+        # the shared STAGE_VALUE_DOMAINS check: an out-of-domain value becomes
+        # NULL and the row is kept. These rows come from the same artifact
+        # listings that main() already maps, clears and warns about by source,
+        # so no second warning is printed here. Ordering: staged_sha256 and the
+        # preimage bind identity only, never this projection, and a clean
+        # value passes through unchanged (a whole float still becomes an int),
+        # so the payload and every hash stay byte-identical for clean rows.
+        # to_row maps units through num_or_none(lo=0), so a value <= 0 never
+        # reaches here; the database itself has no lower bound on units.
+        projection["units"] = stage_json_value("units", projection["units"])
         projection["raw_data"] = {"sourceKey": "colliers", "id": external_id,
                                   "inventoryObservedAt": item["source"]["inventoryObservedAt"],
                                   "detailObservedAt": item["source"]["detailObservedAt"]}
