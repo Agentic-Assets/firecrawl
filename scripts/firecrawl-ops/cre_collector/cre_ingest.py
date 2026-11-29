@@ -1161,8 +1161,10 @@ def strict_full_source_scope(
         if isinstance(listing, dict) and listing.get("sourceKey") == source_key
     ]
     transactions = [entry.get("transaction") for entry in matching]
-    if len(matching) != len(expected_transactions) or sorted(transactions) != sorted(
-        expected_transactions
+    if (
+        len(matching) != len(expected_transactions)
+        or not all(isinstance(transaction, str) for transaction in transactions)
+        or sorted(transactions) != sorted(expected_transactions)
     ):
         raise ValueError("source_pass_coverage_mismatch")
     if any(entry.get("supported") is not True for entry in matching):
@@ -8488,6 +8490,7 @@ def main():
     for r in rows:
         slug_saved[r["slug"]] = slug_saved.get(r["slug"], 0) + 1
     mark_missing_slugs = set()
+    mark_missing_refusals = {}
     if args.mark_missing:
         for slug, st in slug_stats.items():
             known_keys = SOURCE_KEYS_BY_SLUG.get(slug, {slug})
@@ -8512,15 +8515,25 @@ def main():
             # An empty pass never proves absence, whatever --mark-missing-floor
             # says: the strict refresh gate also holds a zero-row source.
             staged = slug_saved.get(slug, 0)
-            if (
-                st["errors"] == 0
-                and staged > 0
-                and staged >= args.mark_missing_floor
-                and has_complete_folded_coverage
-                and not scope_refusals
-            ):
+            refusals = []
+            if st["errors"] != 0:
+                refusals.append(f"{st['errors']} errored or truncated source pass(es)")
+            if staged == 0:
+                refusals.append("zero staged rows")
+            elif staged < args.mark_missing_floor:
+                refusals.append(
+                    f"{staged} staged row(s) below --mark-missing-floor "
+                    f"{args.mark_missing_floor}"
+                )
+            if not has_complete_folded_coverage:
+                refusals.append("folded source coverage incomplete")
+            if scope_refusals:
+                refusals.append(f"not a full-scope run ({'; '.join(scope_refusals)})")
+            if not refusals:
                 mark_missing_slugs.add(slug)
-            elif len(known_keys) > 1 and not has_complete_folded_coverage:
+                continue
+            mark_missing_refusals[slug] = refusals
+            if len(known_keys) > 1 and not has_complete_folded_coverage:
                 st["notes"].append(
                     "mark-missing skipped: folded source coverage incomplete "
                     f"(saw {sorted(seen_keys)}, need {sorted(known_keys)}; "
@@ -8541,6 +8554,15 @@ def main():
                 f"{sorted(ineligible)}",
                 file=sys.stderr,
             )
+            # Each reason is printed here as well as in the brokerage's job
+            # notes, because a brokerage that staged, discovered and errored
+            # nothing gets no _jobmeta row to carry its note.
+            for slug in sorted(ineligible):
+                print(
+                    f"mark-missing skipped: {slug}: "
+                    f"{', '.join(mark_missing_refusals[slug])}",
+                    file=sys.stderr,
+                )
 
     job_meta = [
         {
