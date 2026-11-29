@@ -515,7 +515,8 @@ Key behavior:
   sibling key stages rows and the folded `listingsCollected` count is nonzero.
   Every refused brokerage and its reasons are printed to stderr, and also go
   in its `_jobmeta` note when it has a job row; a brokerage that staged,
-  discovered and errored nothing has no job row.
+  discovered and errored nothing has no job row unless it has an
+  inventory-only scope.
   Never use on partial/subset runs.
 - **Staged value domains:** before COPY, `clear_out_of_domain_stage_values()`
   clears a value in a `STAGE_VALUE_DOMAINS` column that the database would
@@ -542,10 +543,16 @@ Key behavior:
   key, including `raw_data`; `iso_date_or_none()` stages `updated_date` only
   for a real calendar date; `parse_source_lastmod()` returns None for a UTC
   offset PostgreSQL rejects (fractional seconds, or beyond 15:59:59), so
-  `source_lastmod` stays NULL and `scraped_at` falls back to the artifact
-  clock. These cover the main COPY path only, not the guarded partial
-  payloads, and not run-level `runMeta` timestamps. Other values outside
-  these cases are not cleared.
+  `source_lastmod` falls through to the next valid source date (such as
+  `dateModified`) or stays NULL, and `scraped_at` falls back to the next
+  valid observation time, ending at the artifact clock. `copy_field()` and
+  `parse_source_lastmod()` are shared, so this also applies to
+  `cre_monitor.py` and the backfill scripts that call them. It does not cover
+  the guarded partial payloads or run-level `runMeta` timestamps. Unlike the
+  domain clears, these replacements print no warning, and the replaced NUL
+  is not kept in `raw_data`. Other values outside these cases are not
+  cleared; a lone UTF-16 surrogate in listing text still fails the ingest
+  before COPY (known gap).
 - `--dry-run --keep-artifacts DIR` writes SQL without connecting.
 
 Date semantics (ingest scope):
