@@ -3603,6 +3603,15 @@ def merge_rows(a, b):
     ):
         if a[k] is None and b[k] is not None:
             a[k] = b[k]
+        elif (
+            k in STAGE_VALUE_DOMAINS
+            and b[k] is not None
+            and not stage_value_in_domain(a[k], STAGE_VALUE_DOMAINS[k])
+            and stage_value_in_domain(b[k], STAGE_VALUE_DOMAINS[k])
+        ):
+            # A value the database would reject is cleared before COPY, so it
+            # must not shadow a valid value from the other pass.
+            a[k] = b[k]
     # Coordinates are one observation: never assemble a point from two passes.
     # A complete incoming pair beats an incomplete first pass; otherwise retain
     # the first available observation, including a single available component.
