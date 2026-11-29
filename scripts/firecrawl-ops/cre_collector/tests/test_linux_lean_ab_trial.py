@@ -81,6 +81,10 @@ def test_lean_overlay_keeps_to_reviewed_settings() -> None:
     text = (LINUX_DIR / "docker-compose.lean.yaml").read_text(encoding="utf-8")
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
     assert "NUQ_WORKER_COUNT" in code and "MAX_CONCURRENT_PAGES" in code
+    # colliers-main is the only source that calls the browser directly; the lean
+    # page count assumes it never runs on the cloud host.
+    assert "colliers-main" in ab.launcher.CLOUD_BLOCKED_SOURCE_KEYS
+    assert "CRE_LEAN_PLAYWRIGHT_PAGES:-3}" in code
     assert "proxy" not in code.lower() and "ports" not in code
     assert "foundationdb" not in code
     assert "docker-compose.lean" not in (LINUX_DIR / "provision_host.sh").read_text(encoding="utf-8")

@@ -226,7 +226,7 @@ host and are not by themselves a failed series refresh.
 
 The collector calls only synchronous `POST /v2/scrape`, which runs inside the
 api process with `skipNuq`. `docker-compose.lean.yaml` therefore drops the five
-NuQ queue workers, halves browser pages to 2, shrinks the unused 8G `/dev/shm`
+NuQ queue workers, lowers browser pages from 4 to 3, shrinks the unused 8G `/dev/shm`
 and swaps the RabbitMQ management image for the core one. `provision_host.sh`
 does not use it. Adopt it only after this passes on the trial server:
 
@@ -240,7 +240,12 @@ each run, and compares normalized listings. Exit 0 means lean matched wherever
 the two baselines agreed; a source whose baselines differ is reported as
 inconclusive, never as a match. It restarts the stack, so run it before any
 series timer is enabled. The stack unit already starts only `api` and its four
-dependencies; the experimental FoundationDB services stay down.
+dependencies; the experimental FoundationDB services stay down. The queue,
+extract, prefetch and reconciler processes in the api container also go unused
+by this collector, but the harness always starts them; removing them needs a
+harness change and is not attempted here. Because the service user has no
+Docker access, a refresh's resource and observability evidence records Docker
+gaps instead of container figures; those calls never fail the run.
 
 ## Not ported
 

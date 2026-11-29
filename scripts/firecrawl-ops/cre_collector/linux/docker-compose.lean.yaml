@@ -17,8 +17,11 @@ services:
       NUQ_WORKER_COUNT: ${CRE_LEAN_NUQ_WORKER_COUNT:-0}
   playwright-service:
     environment:
-      # The launcher runs one source at a time with detail concurrency <= 2.
-      MAX_CONCURRENT_PAGES: ${CRE_LEAN_PLAYWRIGHT_PAGES:-2}
+      # API scrapes are capped by SELF_HOSTED_CONCURRENCY_LIMIT (default 2) and
+      # use at most one page each. colliers-main, the one source that calls the
+      # browser directly, is cloud-blocked. 3 leaves one page of headroom; when
+      # full, requests queue and time out with 503 rather than run degraded.
+      MAX_CONCURRENT_PAGES: ${CRE_LEAN_PLAYWRIGHT_PAGES:-3}
     # Chromium runs with --disable-dev-shm-usage, so the 8G /dev/shm is unused.
     shm_size: 256m
   rabbitmq:
