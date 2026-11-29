@@ -201,6 +201,9 @@ Add files as `tests/ts/*.test.ts` or `tests/ts/**/*.test.ts`. See `tests/ts/READ
 | `test_shell_scripts_syntax.py` | `bash -n` syntax guard over every `*.sh` in the collector (cre_status, cre_run_tier, cre_daily_update, cre_setup, install_launchd, ...); skips if bash absent |
 | `test_daily_scripts.py` | Disk-management shell helpers: extracts and runs `prune_keep` (cre_daily_update.sh) and `_keep_newest` (cre_run_tier.sh) in a tmp dir; asserts newest-N retention, no-op under threshold, space-safe `OUT_DIR`, and that the `run_*.json` glob spares `last_run_<tier>.json` markers; skips if bash absent |
 | `test_ingest_mark_missing.py` | Folded-coverage `--mark-missing` guard via `cre_ingest.py --dry-run --keep-artifacts` (no DB): parent soft-deletes hold until every sub-source is present (`cbre`+`cbre-dealflow`), fire for complete coverage and singletons (`svn`), and stay blocked when a sub-source pass errored |
+| `test_ingest_stage_contract.py` | Dry-run `_stage` COPY for all 43 cloud-eligible sources against `../sql/` DDL: column order and types, unique `(slug, external_id)`, sale/lease/retry merge, hostile-text round trip, every `cre_listings` CHECK; strict xfails record values PostgreSQL would reject |
+| `test_collect_ingest_dry_run_e2e.py` | Offline `collect.ts` (deny-network preload, recorded route table, Firecrawl `/v2/scrape` fixture) into `cre_ingest.py --dry-run`: Hanley golden staging (`CRE_UPDATE_GOLDEN=1` refreshes `fixtures/collect_ingest_e2e/`), Firecrawl down/503/timeout, changed layout and empty day fail closed, failed passes never reconciled |
+| `test_ingest_mark_missing_scope.py` | Strict xfails: legacy `--mark-missing` still retires on sale-only, capped or undercounted artifacts |
 | `test_om_facts_migration_contract.py` | Static fresh-runner, default-refusal, and disposable-Postgres contract wiring for legacy migration `015` |
 | `test_transwestern_image_outcome.py` | Source-bound receipt, raw-count conservation, exact code/artifact/log binding and full image-state readback |
 | `test_transwestern_image_sql.py` | Pure Transwestern role-evidence, SQL-fragment and image-state query contracts |
@@ -254,6 +257,7 @@ should import those modules directly, not `config.ts` or `collect.ts`.
 | `lib/enrich.test.ts` | batch claim SQL, URL-keyed completion, dead-letter filtering |
 | `lib/geo.test.ts` | `ZipCbsaCrosswalk` (by_zip/by_latlng), `derive_geo` precedence |
 | `lib/harvest.test.ts` | media/link harvesting helpers |
+| `lib/scrape-transport-failures.test.ts` | Firecrawl client: non-JSON 503, bounded 502 retry, `success:false`, empty-HTML success all reject |
 | `lib/parse.test.ts` | `parseLeaseRate`, `parseMoney`, `classify_doc` golden-vector parity |
 | `sources/savills-commercial.test.ts` | `savillsSaleCardIsCommercial`, `mapSavillsLeaseRow`, `savillsTotalItems` |
 
