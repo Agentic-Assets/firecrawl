@@ -689,6 +689,51 @@ test("strict Cushman inventory validates every page shape, total, cardinality, a
   }
 });
 
+test("strict Cushman inventory uses the matching public lease path for observed upgrade-host rows", () => {
+  const upgrade = "https://cw-gbl-gws-rg-prod-upgrade-553080-cm.azurewebsites.net";
+  const rows = [
+    {
+      id: "4b3f5345e13c47a78cdfb598c01a2625",
+      relative_url: "/en/united-states/properties/for-lease/office/ct/danbury/100-mill-plain-road-2a2c2d2f2h/s13581s121901830-l",
+    },
+    {
+      id: "358dad67dbb841a9a047cb8387f5ce2a",
+      relative_url: "/en/united-states/properties/for-lease/office/ct/danbury/100-mill-plain-road/s13581-251489-l",
+    },
+  ].map((row) => ({ ...row, url: upgrade + row.relative_url }));
+  const page = assertCushmanInventoryPage({ total_item: 2, content: rows }, 0, null, true);
+  assertCushmanInventoryReconciled(rows, page.total, true);
+  const listings = rows.map((row) => cushmanBaseRefreshListing(row, "lease"));
+  const expectedIds = rows.map((row) => cushmanCanonicalIdentity(CUSHMAN_HOST + row.relative_url));
+  assert.deepEqual(listings.map((listing) => listing.id), expectedIds);
+  assert.notEqual(listings[0].id, listings[1].id);
+  for (const [index, listing] of listings.entries()) {
+    assert.equal(listing.url, CUSHMAN_HOST + rows[index].relative_url);
+    assert.equal(listing.canonicalUrl, listing.url);
+    assert.equal(listing.rawCushmanApi, rows[index]);
+    assert.equal(listing.preserveChildCollections, true);
+  }
+});
+
+test("strict Cushman inventory refuses unproven upgrade URL substitutions", () => {
+  const upgrade = "https://cw-gbl-gws-rg-prod-upgrade-553080-cm.azurewebsites.net";
+  const path = "/en/united-states/properties/for-lease/office/ct/danbury/100-mill-plain-road/s13581-251489-l";
+  const arbitraryPath = "/en/united-states/search/office/ct/danbury/100-mill-plain-road/s13581-251489-l";
+  for (const row of [
+    { url: upgrade + path },
+    { url: upgrade + path, relative_url: path + "-other" },
+    { url: upgrade + path, relative_url: CUSHMAN_HOST + path },
+    { url: upgrade + path + "?listing=other", relative_url: path },
+    { url: upgrade + arbitraryPath, relative_url: arbitraryPath },
+    { url: "https://other.azurewebsites.net" + path, relative_url: path },
+  ]) {
+    assert.throws(
+      () => assertCushmanInventoryPage({ total_item: 1, content: [{ id: "test", ...row }] }, 0, null, true),
+      /requires a canonical URL-v1 identity/
+    );
+  }
+});
+
 test("strict Cushman inventory rejects repeated pages and requires exact aggregate coverage", () => {
   assert.throws(
     () =>

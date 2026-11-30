@@ -24,6 +24,8 @@ export const CUSHMAN_HOST = "https://www.cushmanwakefield.com";
 export const CUSHMAN_API_BASE = `${CUSHMAN_HOST}/api/properties/search`;
 export const CUSHMAN_ONECAP_HOST = "onecap.cushmanwakefield.com";
 export const CUSHMAN_AZURE_HOST = "cw-prod-gblgws-a-cm.azurewebsites.net";
+const CUSHMAN_UPGRADE_ORIGIN = "https://cw-gbl-gws-rg-prod-upgrade-553080-cm.azurewebsites.net";
+const CUSHMAN_PUBLIC_LEASE_PATH = /^\/en\/united-states\/properties\/for-lease(?:\/[a-z0-9][a-z0-9-]*){5}$/;
 export const CUSHMAN_PAGE_SIZE = 100;
 export const CUSHMAN_QUERY = clean(process.env.CUSHMAN_QUERY ?? null);
 export const CUSHMAN_API_CONCURRENCY = boundedInt(process.env.CUSHMAN_API_CONCURRENCY, 1, 1, CONCURRENCY);
@@ -71,6 +73,20 @@ export function canonicalCushmanUrl(url: string | null): string | null {
   } catch {
     return abs;
   }
+}
+
+function cushmanInventoryUrl(row: any): string | null {
+  const relativePath = row.relative_url;
+  // The first-party feed sometimes emits an upgrade deployment origin.
+  // Use the public lease route only when both feed URL fields name the same path.
+  if (
+    typeof relativePath === "string"
+    && CUSHMAN_PUBLIC_LEASE_PATH.test(relativePath)
+    && row.url === CUSHMAN_UPGRADE_ORIGIN + relativePath
+  ) {
+    return CUSHMAN_HOST + relativePath;
+  }
+  return canonicalCushmanUrl(row.url ?? relativePath);
 }
 
 /**
@@ -457,7 +473,7 @@ export function assertCushmanInventoryPage(
       );
     }
     identities.add(identity);
-    if (!cushmanCanonicalIdentity(canonicalCushmanUrl(row.url ?? row.relative_url))) {
+    if (!cushmanCanonicalIdentity(cushmanInventoryUrl(row))) {
       throw new Error(
         `Cushman strict inventory offset ${offset} row ${index} requires a canonical URL-v1 identity`
       );
@@ -486,7 +502,7 @@ export function assertCushmanInventoryReconciled(
       );
     }
     identities.add(identity);
-    if (!cushmanCanonicalIdentity(canonicalCushmanUrl(row.url ?? row.relative_url))) {
+    if (!cushmanCanonicalIdentity(cushmanInventoryUrl(row))) {
       throw new Error(
         `Cushman strict inventory aggregate row ${index} requires a canonical URL-v1 identity`
       );
@@ -526,7 +542,7 @@ export function baseCushmanExtraFacts(row: any): Record<string, unknown> | undef
 }
 
 export function baseCushmanListing(row: any, tx: Tx): any {
-  const url = canonicalCushmanUrl(row.url ?? row.relative_url);
+  const url = cushmanInventoryUrl(row);
   const providerId = clean(row.id);
   const canonicalIdentity = cushmanCanonicalIdentity(url);
   const street = clean(row.property_street);
