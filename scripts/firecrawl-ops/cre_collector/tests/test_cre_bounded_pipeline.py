@@ -842,21 +842,23 @@ def test_pipeline_oversized_candidate_waits_for_owned_fetches_then_drains_alone(
     assert max(other_publications) < begin
 
 
+@pytest.mark.parametrize("source_failure", [None, SOURCES[0]])
 def test_pipeline_global_db_fault_records_stop_and_no_false_success(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, source_failure
 ):
-    import json
-
     with pytest.raises(refresh.GlobalStageError, match="synthetic DB fault"):
-        run_schedule(tmp_path, monkeypatch, 2, db_failure=True)
+        run_schedule(tmp_path, monkeypatch, 2, failure=source_failure, db_failure=True)
     manifest = json.loads(
         (tmp_path / "2026-10-15T120000Z" / "manifest.json").read_text()
     )
     assert manifest["pipeline"]["status"] == "reconciliation_required"
-    assert all(
-        result["state"] == "failed"
-        for result in manifest["pipeline"]["source_results"].values()
-    )
+    assert manifest["pipeline"]["source_results"] == {
+        source: {
+            "state": "failed",
+            "reason": "collection failed" if source == source_failure else "global pipeline stop",
+        }
+        for source in SOURCES
+    }
     assert manifest["pipeline"]["units"][0]["state"] == "failed"
     assert manifest["pipeline"]["commit_outcome_unknown"] is False
 

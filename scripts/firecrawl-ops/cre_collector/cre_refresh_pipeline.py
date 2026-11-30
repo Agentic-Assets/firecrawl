@@ -1601,8 +1601,11 @@ def run_bounded_pipeline(
             if dispatch_pending and not refresh._cleanup_unknown_in_chain(exc):
                 refresh._raise_unsettled_dispatch(exc)
         for source in selected:
-            if state["source_results"].get(source, {}).get("state") != "verified":
-                manifest["sources"][source]["pipeline_stage"] = "failed"
+            result_state = state["source_results"].get(source, {}).get("state")
+            if result_state == "verified":
+                continue
+            manifest["sources"][source]["pipeline_stage"] = "failed"
+            if result_state != "failed":
                 state["source_results"][source] = {
                     "state": "failed",
                     "reason": "global pipeline stop",

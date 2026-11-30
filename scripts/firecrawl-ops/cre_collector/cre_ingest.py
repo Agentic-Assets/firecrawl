@@ -8243,7 +8243,9 @@ def main():
             isinstance(entry, dict) and isinstance(entry.get("currentInventoryProof"), dict)
             and entry["currentInventoryProof"].get("schema") in ("pyramid-verified-subset-v1", "pyramid-incomplete-v2")
             for entry in data.get("sources", []))
-        if is_pyramid_subset != (pyramid_subset_claims is not None):
+        # Validated claims can also partition a complete source artifact when
+        # the target identity probe finds holds or native identity transitions.
+        if is_pyramid_subset and pyramid_subset_claims is None:
             sys.exit("refusing Pyramid subset without its guarded claims")
         if pyramid_subset_claims is not None and hashlib.sha256(image_transition_input).hexdigest() != pyramid_subset_claims["binding"]["artifact_sha256"]:
             sys.exit("Pyramid subset artifact changed after gate revalidation")
