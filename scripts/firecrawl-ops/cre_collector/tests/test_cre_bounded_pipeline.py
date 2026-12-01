@@ -47,6 +47,7 @@ def run_schedule(
     free_bytes=None,
     attempts_this_run=1,
     terminal_code=None,
+    terminal_http_status=None,
     failure_once=None,
     deterministic_clock=False,
     pyramid_partial=False,
@@ -184,8 +185,8 @@ def run_schedule(
             checkpoint["state"] = "collect_failed"
             if terminal_code:
                 checkpoint["terminal_collection_failure"] = {"code": terminal_code}
-                if item.source == "pyramid-brokerage":
-                    checkpoint["terminal_collection_failure"]["http_status"] = 403
+                if terminal_http_status is not None:
+                    checkpoint["terminal_collection_failure"]["http_status"] = terminal_http_status
             return False
         return True
 
@@ -926,22 +927,27 @@ def test_zero_pending_queue_still_refuses_low_disk(tmp_path, monkeypatch):
     assert manifest["pipeline"]["status"] == "reconciliation_required"
 
 
-@pytest.mark.parametrize("source,code,attempts", [
-    ("pyramid-brokerage", refresh.PYRAMID_DENIED_FAILURE_CODE, 1),
-    ("colliers-main", "COLLIERS_MAIN_BOOTSTRAP_HTTP_403", 1),
-    ("avison-young", refresh.AVISON_YOUNG_TERMINAL_FAILURE_CODE, 1),
-    ("colliers-main", refresh.AVISON_YOUNG_TERMINAL_FAILURE_CODE, 3),
-    ("cbre", "COLLIERS_MAIN_BOOTSTRAP_HTTP_403", 3),
-    ("colliers-main", None, 3),
+@pytest.mark.parametrize("source,code,http_status,attempts", [
+    ("pyramid-brokerage", refresh.PYRAMID_DENIED_FAILURE_CODE, 403, 1),
+    ("colliers-main", "COLLIERS_MAIN_BOOTSTRAP_HTTP_403", 403, 1),
+    ("colliers-main", "COLLIERS_MAIN_HTTP_429", 429, 1),
+    ("colliers-main", "COLLIERS_MAIN_HTTP_429", 503, 3),
+    ("cbre", "COLLIERS_MAIN_HTTP_429", 429, 3),
+    ("avison-young", refresh.AVISON_YOUNG_TERMINAL_FAILURE_CODE, 404, 1),
+    ("colliers-main", refresh.AVISON_YOUNG_TERMINAL_FAILURE_CODE, 404, 3),
+    ("cbre", "COLLIERS_MAIN_BOOTSTRAP_HTTP_403", 403, 3),
+    ("colliers-main", None, None, 3),
 ])
 def test_pipeline_terminal_source_refusal_does_not_retry_or_block_peer(
-    tmp_path, monkeypatch, source, code, attempts
+    tmp_path, monkeypatch, source, code, http_status, attempts
 ):
     manifest, events, failures = run_schedule(
         tmp_path, monkeypatch, 2, sources=(source, "hanley"), failure=source,
-        terminal_code=code, attempts_this_run=3,
+        terminal_code=code, terminal_http_status=http_status, attempts_this_run=3,
     )
     assert failures == [source]
+    assert manifest["pipeline"]["status"] == "partial"
+    assert manifest["pipeline"].get("commit_outcome_unknown") is not True
     assert len([event for event in events if event[:2] == ("start", source)]) == attempts
     assert manifest["pipeline"]["source_results"][source]["state"] == "failed"
     assert manifest["sources"][source]["artifact"] is None
