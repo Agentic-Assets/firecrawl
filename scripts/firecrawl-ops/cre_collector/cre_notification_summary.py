@@ -1111,6 +1111,19 @@ def verified_pipeline_summary(
                 pending.append(source)
                 continue
             require(state == "verified")
+            from reporting.partial_qualification import (
+                colliers_main_held_candidate,
+                colliers_main_held_summary,
+            )
+
+            colliers_main_candidate = source == "colliers-main" and (
+                parent_entry.get("state") == "qualified_partial_subset"
+                or colliers_main_held_candidate(checkpoint, result)
+            )
+            if colliers_main_candidate and parent_entry.get("state") != "qualified_partial_subset":
+                failed.append(source)
+                unverifiable.append(source)
+                continue
             source_artifact = checkpoint.get("artifact")
             source_readback = checkpoint.get("readback")
             source_ingest = checkpoint.get("ingest")
@@ -1199,7 +1212,7 @@ def verified_pipeline_summary(
                     or (source == "pyramid-brokerage" and __import__("cre_checkpoint_series").pyramid_partial_child(child))
                     or jll_partial_candidate or colliers_partial_candidate or lyon_partial_candidate
                     or franklin_partial_candidate or nai_partial_candidate
-                    or buildout_partition_candidate) else "complete"))
+                    or buildout_partition_candidate or colliers_main_candidate) else "complete"))
                 and parent_entry.get("pipeline_result") == result
                 and parent_entry.get("checkpoint_status") == child.get("status"))
             )
@@ -1458,7 +1471,7 @@ def verified_pipeline_summary(
                 breakdown["measurement"] = "current_staged_inventory_transaction_types"
                 qualified.append((source, partition["emitted_count"], checkpoint, unit, 0, summary, breakdown))
                 continue
-            jll_summary = jll_breakdown = None
+            source_summary = jll_breakdown = None
             if jll_partial_candidate:
                 from cre_checkpoint_series import _pipeline_member_report_matches, jll_partial_child
 
@@ -1486,9 +1499,9 @@ def verified_pipeline_summary(
                     )
                     if jll_proven:
                         inventory_only = _verified_inventory_only(source, artifact, readback, child["started_at"])
-                        jll_summary = _subset_summary_fields(child, source, count)
+                        source_summary = _subset_summary_fields(child, source, count)
                         jll_breakdown = _jll_emitted_breakdown(child, source, count)
-                        require(jll_summary.get("partial") is True and jll_breakdown is not None)
+                        require(source_summary.get("partial") is True and jll_breakdown is not None)
                         require(artifact["staged_unique"] == _artifact_expected_count(child, source, count))
                 except (KeyError, TypeError, ValueError, AttributeError, IndexError):
                     jll_proven = False
@@ -1527,20 +1540,35 @@ def verified_pipeline_summary(
                 and artifact.get("staged_unique") == expected_artifact_count
                 and artifact.get("rejected_by_ingest") == 0
             )
+            if colliers_main_candidate:
+                from cre_checkpoint_series import _pipeline_member_report_matches
+
+                held = colliers_main_held_summary(checkpoint, run_id, result=result)
+                try:
+                    proved = held is not None and _pipeline_member_report_matches(
+                        validated_units[unit_id], checkpoint, source, run_id,
+                    )
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    proved = False
+                if not proved:
+                    failed.append(source)
+                    unverifiable.append(source)
+                    continue
+                source_summary = {"measurement": "generation_exact_verified_subset", **held}
             if not jll_partial_candidate:
                 inventory_only = _verified_inventory_only(
                     source, artifact, readback, child["started_at"]
                 )
-            qualified.append((source, count, checkpoint, unit, inventory_only, jll_summary, jll_breakdown))
+            qualified.append((source, count, checkpoint, unit, inventory_only, source_summary, jll_breakdown))
 
         for descriptor, name, limit, raw in snapshots:
             require(safe._read_at(descriptor, name, limit)[0] == raw)
 
         result_rows = []
         total_artifact_bytes = 0
-        for source, count, checkpoint, unit, inventory_only, jll_summary, jll_breakdown in qualified:
+        for source, count, checkpoint, unit, inventory_only, source_summary, jll_breakdown in qualified:
             row = {"source_key": source, "verified_listings": count}
-            row.update(jll_summary if jll_summary is not None else _subset_summary_fields(child, source, count))
+            row.update(source_summary if source_summary is not None else _subset_summary_fields(child, source, count))
             if inventory_only:
                 row["verified_inventory_only"] = inventory_only
             breakdown = None

@@ -21,6 +21,67 @@ def _exact_json_equal(left: Any, right: Any) -> bool:
         return False
 
 
+def colliers_main_held_candidate(checkpoint: Mapping[str, Any], result=None) -> bool:
+    readback = checkpoint.get("readback") or {}
+    result = result or {}
+    return (
+        "colliers_main_held" in (checkpoint.get("artifact") or {})
+        or "colliers_main_held" in readback
+        or readback.get("whole_source_coverage") is False
+        or (checkpoint.get("gate") or {}).get("baseline_update_safe") is False
+        or result.get("partial") is True
+        or result.get("whole_source_coverage") is False
+        or any(key in result for key in ("unavailable_count", "identity_conflict_count"))
+    )
+
+
+def colliers_main_held_artifact(artifact: Mapping[str, Any], run_id: str):
+    """Return an exact held proof, or None when absent or malformed."""
+    binding = artifact.get("colliers_main_held")
+    if not isinstance(run_id, str) or not run_id or not isinstance(binding, Mapping):
+        return None
+    digest = artifact.get("sha256")
+    unavailable = binding.get("unavailable_count")
+    conflicts = binding.get("identity_conflict_count")
+    if (
+        not isinstance(digest, str) or re.fullmatch(r"[a-f0-9]{64}", digest) is None
+        or type(unavailable) is not int or unavailable < 0
+        or type(conflicts) is not int or conflicts < 0
+        or unavailable + conflicts <= 0
+        or not _exact_json_equal(binding, {"artifact_sha256": digest, "generation_id": run_id,
+                                           "unavailable_count": unavailable, "identity_conflict_count": conflicts})
+    ):
+        return None
+    return binding
+
+
+def colliers_main_held_summary(checkpoint: Mapping[str, Any], run_id: str, *, result=None):
+    artifact = checkpoint.get("artifact") or {}
+    binding = colliers_main_held_artifact(artifact, run_id)
+    readback = checkpoint.get("readback") or {}
+    gate = checkpoint.get("gate") or {}
+    count = artifact.get("staged_unique")
+    if (
+        binding is None or type(count) is not int or count <= 0
+        or gate.get("mark_missing_safe") is not False or gate.get("baseline_update_safe") is not False
+        or readback.get("ok") is not True or readback.get("generation_id") != run_id
+        or readback.get("whole_source_coverage") is not False
+        or not _exact_json_equal(count, readback.get("expected_staged_unique"))
+        or not _exact_json_equal(count, readback.get("latest_inventory_batch_active"))
+        or not _exact_json_equal(binding, readback.get("colliers_main_held"))
+    ):
+        return None
+    unavailable, conflicts = binding["unavailable_count"], binding["identity_conflict_count"]
+    fields = {
+        "qualification": "qualified_partial_subset", "partial": True, "whole_source_coverage": False,
+        "emitted_count": count, "held_count": unavailable + conflicts,
+        "unavailable_count": unavailable, "identity_conflict_count": conflicts,
+    }
+    if result is not None and any(not _exact_json_equal(result.get(key), value) for key, value in fields.items()):
+        return None
+    return fields
+
+
 def interra_readback_matches(child: Mapping[str, Any], proof: Any) -> bool:
     """Bind the exact Interra database partition to one admitted write attempt."""
     try:

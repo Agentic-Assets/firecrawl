@@ -929,8 +929,16 @@ enables its first-party Coveo bulk-detail path with
 The per-page renderer is the fallback when that path is not selected. Its
 detail concurrency, start interval and challenge cooldown do not tune the
 bulk-detail path. Confirm the selected transport before estimating run time.
-An enabled bulk-path error fails collection; it does not silently retry through
-the renderer. Targeted `--enrich-input` work still uses per-item rendered reads
+An enabled bulk-path error fails collection. A successful Coveo batch with an
+exact, bounded shortfall can proceed only when every missing sitemap ID also
+returns zero in its own current Coveo query and its exact official property
+URL returns a fresh final HTTP 404 property-not-found page. The collector
+retains those observations with the artifact. They carry no listing, retirement
+or baseline-update authority. When a unique exact Coveo native ID has two
+different first-party property paths, the collector retains both paths and the
+record digest and holds that listing. Valid peers retain their usual first-party
+evidence requirements. A complete sitemap census with held paths can qualify
+only as additive partial coverage. Targeted `--enrich-input` work still uses per-item rendered reads
 and global collection concurrency, so bulk-path admission and provider-specific
 detail knobs do not establish that incremental path's capacity.
 

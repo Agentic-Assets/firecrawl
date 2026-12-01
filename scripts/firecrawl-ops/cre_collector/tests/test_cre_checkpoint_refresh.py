@@ -8,7 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import cre_checkpoint_refresh as refresh
@@ -5221,6 +5221,99 @@ def test_recover_interrupted_ingest_accepts_only_exact_readback(tmp_path, monkey
     assert checkpoint["ingest_recovery"]["readback_ok"] is True
 
 
+@pytest.mark.parametrize("outcome", ["committed", "duplicate", "stale_binding", "rollback"])
+def test_recover_colliers_main_reproof_preserves_original_generation(tmp_path, monkeypatch, outcome):
+    source = "colliers-main"
+    run_dir = tmp_path / "colliers-main-interrupted"
+    manifest = refresh.new_manifest(run_dir, git_sha="abc", git_dirty=False,
+                                    sources=(source, "svn"), page_cap=400, concurrency=3)
+    generation = run_dir.name
+    started = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=2)
+    observed = (started + timedelta(seconds=16)).isoformat()
+    finished = (started + timedelta(seconds=30)).isoformat()
+    started = started.isoformat()
+    manifest["started_at"] = started
+    payload = strict_artifact(source=source, detail_scope="first_party_detail_api",
+                              generation=generation, generation_started_at=started)
+    payload["runMeta"].update(startedAt=started, finishedAt=finished)
+    for row, native_id in zip(payload["listings"], ["usa11111", "usa22222"], strict=True):
+        row.update(id=native_id, url=f"https://www.colliers.com/en/properties/active/{native_id}",
+                   inventoryObservedAt=observed, detailObservedAt=observed)
+    unavailable = {
+        "schema": "colliers-main-unavailable-v1", "id": "usa33333",
+        "url": "https://www.colliers.com/en/properties/old/usa33333",
+        "finalUrl": "https://www.colliers.com/en/properties/old/usa33333",
+        "sourceRevision": None, "inventoryObservedAt": observed, "detailObservedAt": observed,
+        "httpStatus": 404, "coveoExactQueryCount": 0, "responseBodySha256": "a" * 64,
+    }
+    for entry in payload["sources"]:
+        entry.update(totalAvailableOnSource=3, retainedObservations=[dict(unavailable)])
+    path = run_dir / "sources" / f"{source}.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(payload))
+    artifact = refresh.validate_source_artifact(
+        path, source, started, require_strict_freshness=True,
+        expected_generation_id=generation, expected_generation_started_at=started,
+    )
+    artifact.update(path=f"sources/{source}.json", attempt_started_at=started)
+    checkpoint = manifest["sources"][source]
+    checkpoint.update(state="ingesting", artifact=artifact, ingest={"rc": None},
+                      gate={"mark_missing_safe": False, "baseline_update_safe": False})
+    if outcome == "duplicate":
+        for entry in payload["sources"]:
+            entry["retainedObservations"].append(dict(unavailable))
+        path.write_text(json.dumps(payload))
+        artifact["sha256"] = refresh.sha256_file(path)
+        artifact["colliers_main_held"]["artifact_sha256"] = artifact["sha256"]
+    elif outcome == "stale_binding":
+        artifact["colliers_main_held"]["generation_id"] = "old-generation"
+
+    exact_commit = outcome != "rollback"
+    generation_row = freshness_generation_row(
+        source, generation_id=generation, detail_scopes=["first_party_detail_api"],
+        **{f"{boundary}_{kind}_observed_at": observed
+           for boundary in ("earliest", "latest") for kind in ("inventory", "detail")},
+    )
+    validation = {"queries": {
+        "freshness_generations": [generation_row] if exact_commit else [],
+        "inventory_only_index": [],
+        "artifact_run_jobs": [{"matching_jobs": "1" if exact_commit else "0"}],
+        "inventory_generation_fingerprints": [
+            {
+                "source_key": key, "row_count": "2" if key == source else "0",
+                "active_row_count": "2", "classified_row_count": "2", "unclassified_row_count": "0",
+                "max_row_updated_at": observed, "max_observation_at": observed,
+            }
+            for key in refresh.SOURCE_KEYS
+        ],
+    }}
+
+    def fake_run(argv, _log, **_kwargs):
+        output = Path(argv[argv.index("--out") + 1])
+        refresh.atomic_write_json(output, validation)
+        return 0
+
+    monkeypatch.setattr(refresh, "run_command", fake_run)
+    if outcome == "committed":
+        refresh.recover_interrupted_ingest(run_dir, manifest, source, None)
+        assert checkpoint["state"] == "ingested"
+        assert checkpoint["ingest_recovery"]["readback_ok"] is True
+        assert checkpoint["readback"]["colliers_main_held"] == artifact["colliers_main_held"]
+        assert checkpoint["readback"]["inventory_fingerprint"]["publicationStatus"] == "partial"
+        assert checkpoint["readback"]["whole_source_coverage"] is False
+    elif outcome == "rollback":
+        with pytest.raises(refresh.GlobalStageError, match="rolled back"):
+            refresh.recover_interrupted_ingest(run_dir, manifest, source, None)
+        assert checkpoint["state"] == "dry_run_passed"
+        assert checkpoint["ingest_recovery"]["outcome"] == "exact_rollback"
+    else:
+        with pytest.raises(refresh.GlobalStageError, match="manual recovery"):
+            refresh.recover_interrupted_ingest(run_dir, manifest, source, None)
+        assert checkpoint["state"] == "ingest_recovery_required"
+        assert "held artifact proof changed" in checkpoint["ingest_recovery"]["readback_error"]
+    assert manifest["sources"]["svn"]["state"] == "pending"
+
+
 def test_recover_interrupted_ingest_never_replays_on_mismatch(tmp_path, monkeypatch):
     run_dir = tmp_path / "run"
     manifest = refresh.new_manifest(
@@ -6937,3 +7030,70 @@ def test_wsl_refuses_legacy_missing_cpu_guard_policy(tmp_path, monkeypatch):
             cpu_sustain_seconds=refresh.LEGACY_CPU_SUSTAIN_SECONDS,
             cpu_sample_seconds=refresh.LEGACY_CPU_SAMPLE_SECONDS)
     assert "host_cpu_guard" not in json.loads(path.read_text())["config"]
+
+
+@pytest.mark.parametrize("tamper", [
+    None, "cohort", "duplicate", "positive_overlap", "404_redirect", "404_status",
+    "count", "stale", "conflict_same_path", "foreign_coveo", "wrong_coveo_id",
+])
+def test_colliers_main_binds_exact_held_members_separately_from_positives(tmp_path, tamper):
+    source = "colliers-main"
+    payload = strict_artifact(source=source, detail_scope="first_party_detail_api")
+    for row, native_id in zip(payload["listings"], ["usa11111", "usa22222"], strict=True):
+        row.update(id=native_id, url=f"https://www.colliers.com/en/properties/x/{native_id}")
+    root = "https://www.colliers.com/en/properties"
+    unavailable = {
+        "schema": "colliers-main-unavailable-v1", "id": "usa33333",
+        "url": f"{root}/old/usa33333",
+        "finalUrl": f"{root}/old/usa33333",
+        "sourceRevision": None, "inventoryObservedAt": "2026-07-29T12:00:31Z",
+        "detailObservedAt": "2026-07-29T12:00:47Z",
+        "httpStatus": 404, "coveoExactQueryCount": 0, "responseBodySha256": "a" * 64,
+    }
+    conflict = {
+        "schema": "colliers-main-path-conflict-v1", "id": "usa44444",
+        "url": f"{root}/property-│-2222/usa44444",
+        "coveoUrl": "https://cmimport.colliers.com/en/properties/property-%E2%94%82-3333/usa44444",
+        "sourceRevision": "2026-07-29",
+        "inventoryObservedAt": unavailable["inventoryObservedAt"],
+        "detailObservedAt": unavailable["detailObservedAt"],
+        "coveoRecordSha256": "b" * 64,
+    }
+    if tamper == "duplicate":
+        conflict = dict(unavailable)
+    elif tamper == "positive_overlap":
+        unavailable.update(id="usa11111", url=f"{root}/old/usa11111", finalUrl=f"{root}/old/usa11111")
+    elif tamper == "404_redirect":
+        unavailable["finalUrl"] = f"{root}/different/usa33333"
+    elif tamper == "404_status":
+        unavailable["httpStatus"] = 403
+    elif tamper == "stale":
+        unavailable["detailObservedAt"] = "2026-07-29T12:00:01Z"
+    elif tamper == "conflict_same_path":
+        conflict["coveoUrl"] = "https://cmimport.colliers.com/en/properties/property-%E2%94%82-2222/usa44444"
+    elif tamper == "foreign_coveo":
+        conflict["coveoUrl"] = "https://example.com/en/properties/another/usa44444"
+    elif tamper == "wrong_coveo_id":
+        conflict["coveoUrl"] = f"{root}/different/usa55555"
+    for entry in payload["sources"]:
+        entry.update(totalAvailableOnSource=3 if tamper == "count" else 4,
+                     retainedObservations=[dict(unavailable), dict(conflict)])
+    if tamper == "cohort":
+        payload["sources"][1]["retainedObservations"].pop()
+    path = write_artifact(tmp_path, payload)
+    def check():
+        return refresh.validate_source_artifact(
+            path, source, ATTEMPT, require_strict_freshness=True,
+            expected_generation_id="refresh-generation-1",
+            expected_generation_started_at="2026-07-29T12:00:00Z",
+        )
+    if tamper is None:
+        stats = check()
+        assert stats["staged_unique"] == 2
+        assert stats["colliers_main_held"] == {
+            "artifact_sha256": stats["sha256"], "generation_id": "refresh-generation-1",
+            "unavailable_count": 1, "identity_conflict_count": 1,
+        }
+    else:
+        with pytest.raises(refresh.ArtifactValidationError, match="Colliers Main held evidence"):
+            check()

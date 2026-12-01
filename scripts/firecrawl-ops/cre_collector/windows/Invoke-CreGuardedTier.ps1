@@ -391,6 +391,14 @@ function Test-CreSourceSubsetSummary {
             if (-not ($Summary.$field -is [int] -or $Summary.$field -is [long]) -or
                 $Summary.$field -lt 0 -or $Summary.$field -gt $limit) { return $false }
         }
+        if ($SourceKey -ceq 'colliers-main') {
+            foreach ($field in @('unavailable_count','identity_conflict_count')) {
+                if (-not ($Summary.$field -is [int] -or $Summary.$field -is [long]) -or
+                    $Summary.$field -lt 0 -or $Summary.$field -gt 500000) { return $false }
+            }
+            if ($Summary.held_count -le 0 -or $Summary.emitted_count -le 0 -or
+                $Summary.held_count -ne ($Summary.unavailable_count + $Summary.identity_conflict_count)) { return $false }
+        }
         if ($SourceKey -ceq 'interra-realty') {
             if (-not ($Summary.inventory_count -is [int] -or $Summary.inventory_count -is [long]) -or
                 $Summary.inventory_count -gt 500000 -or $Summary.emitted_count -le 0 -or $Summary.held_count -le 0 -or
@@ -516,12 +524,17 @@ function Get-CreVerifiedSummary {
                 if ($selectedSourceKeys -cnotcontains $entry.source_key -or
                     -not ($entry.verified_listings -is [int] -or $entry.verified_listings -is [long]) -or
                     $entry.verified_listings -lt 0 -or $entry.verified_listings -gt 500000) { return $null }
-                $subsetMarked = $null -ne $entry.PSObject.Properties['partial'] -or
+                if ($entry.source_key -cne 'colliers-main' -and
+                    ($null -ne $entry.PSObject.Properties['unavailable_count'] -or
+                     $null -ne $entry.PSObject.Properties['identity_conflict_count'])) { return $null }
+                $subsetMarked = $null -ne $entry.PSObject.Properties['unavailable_count'] -or
+                    $null -ne $entry.PSObject.Properties['identity_conflict_count'] -or
+                    $null -ne $entry.PSObject.Properties['partial'] -or
                     $null -ne $entry.PSObject.Properties['held_count'] -or $null -ne $entry.PSObject.Properties['emitted_count'] -or
                     $null -ne $entry.PSObject.Properties['qualification'] -or
                     ($null -ne $entry.PSObject.Properties['measurement'] -and $entry.measurement -ceq 'generation_exact_verified_subset')
                 $buildoutSubset = $subsetMarked -and (Test-CreBuildoutIdentitySource $entry.source_key)
-                $sourceBoundSubset = $buildoutSubset -or @('colliers','lyon-stahl','franklin-street','nai-global') -ccontains $entry.source_key
+                $sourceBoundSubset = $buildoutSubset -or @('colliers','colliers-main','lyon-stahl','franklin-street','nai-global') -ccontains $entry.source_key
                 $expectsSubset = ($subsetRequested -and $entry.source_key -ceq 'daum-commercial') -or
                     ($subsetMarked -and $entry.source_key -ceq 'pyramid-brokerage' -and $pyramidAdmitted) -or
                     ($subsetMarked -and $entry.source_key -ceq 'jll-investor') -or
@@ -575,7 +588,7 @@ function Get-CreVerifiedSummary {
                 $unverifiableKeys = @($summary.unverifiable_source_keys)
                 if (@($unverifiableKeys | Sort-Object -Unique).Count -ne $unverifiableKeys.Count) { return $null }
                 foreach ($key in $unverifiableKeys) {
-                    if ((@('jll-investor','colliers','lyon-stahl','franklin-street','nai-global') -cnotcontains $key -and
+                    if ((@('jll-investor','colliers','colliers-main','lyon-stahl','franklin-street','nai-global') -cnotcontains $key -and
                          -not (Test-CreBuildoutIdentitySource $key)) -or
                         @($summary.failed_source_keys) -cnotcontains $key) { return $null }
                 }
@@ -711,9 +724,14 @@ function Get-CreNotificationText {
                     continue
                 }
                 $buildoutSubset = Test-CreBuildoutIdentitySource $entry.source_key
-                if ($buildoutSubset -or @('colliers','lyon-stahl','franklin-street','nai-global') -ccontains $entry.source_key) {
+                if ($buildoutSubset -or @('colliers','colliers-main','lyon-stahl','franklin-street','nai-global') -ccontains $entry.source_key) {
                     if ($buildoutSubset) {
                         $lines += "$bullet *$broker* $count listings verified. $held held for identity conflicts. Brokerage coverage is incomplete."
+                    } elseif ($entry.source_key -ceq 'colliers-main') {
+                        $reasons = @()
+                        if ($entry.unavailable_count -gt 0) { $reasons += "$($entry.unavailable_count) confirmed unavailable (HTTP 404)" }
+                        if ($entry.identity_conflict_count -gt 0) { $reasons += "$($entry.identity_conflict_count) held for conflicting property paths" }
+                        $lines += "$bullet *${broker}:* $count listings verified. $($reasons -join ', '). Brokerage coverage is incomplete."
                     } else {
                         $lines += "$bullet *${broker}:* Verified subset refreshed; $count emitted; $held held; whole brokerage incomplete."
                     }

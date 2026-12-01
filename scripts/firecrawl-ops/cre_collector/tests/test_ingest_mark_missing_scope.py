@@ -39,6 +39,53 @@ def test_full_unlimited_both_transaction_snapshot_is_reconciled(tmp_path):
     assert _run(tmp_path, artifact) == ["hanley"]
 
 
+def test_colliers_main_unavailable_members_retire_nothing_and_cannot_update_baseline(
+    tmp_path, monkeypatch
+):
+    import json
+
+    import cre_gate
+
+    rows = [
+        _listing(source, index, transaction)
+        for source in ("colliers", "colliers-main")
+        for transaction, offset in (("sale", 0), ("lease", 6))
+        for index in range(offset, offset + 6)
+    ]
+    artifact = _artifact(rows)
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    assert _run(clean, artifact) == ["colliers"]
+
+    for entry in artifact["sources"]:
+        if entry["sourceKey"] == "colliers-main":
+            entry["retainedObservations"] = [{
+                "schema": "colliers-main-unavailable-v1",
+                "httpStatus": 404,
+                "id": "usa1152859",
+            }]
+    unavailable = tmp_path / "unavailable"
+    unavailable.mkdir()
+    assert _run(unavailable, artifact) == []
+
+    updates = []
+    baseline = {source: {"median": 12, "last": 12} for source in ("colliers", "colliers-main")}
+    monkeypatch.setattr(cre_gate, "read_baseline", lambda *_: (baseline, "unused", "unused"))
+    monkeypatch.setattr(cre_gate, "run_baseline_sql", lambda _psql, _url, sql: updates.append(sql))
+    report_path = unavailable / "gate.json"
+    monkeypatch.setattr(sys, "argv", [
+        "cre_gate.py", "--in", str(unavailable / "artifact.json"), "--apply",
+        "--floor", FLOOR, "--update-baseline", "--out", str(report_path),
+    ])
+    cre_gate.main()
+    report = json.loads(report_path.read_text())
+    assert report["per_source"]["colliers-main"]["verdict"] == "ok"
+    assert report["per_source"]["colliers-main"]["mark_missing_safe"] is False
+    assert report["per_brokerage"]["colliers"]["mark_missing_safe"] is False
+    assert report["summary"]["baseline_update_sources"] == ["colliers"]
+    assert len(updates) == 1 and "colliers-main" not in updates[0]
+
+
 def _capped(artifact: dict) -> dict:
     artifact["runMeta"]["maxItemsPerSource"] = 6
     return artifact

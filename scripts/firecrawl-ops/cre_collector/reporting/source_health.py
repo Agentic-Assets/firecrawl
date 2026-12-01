@@ -433,6 +433,21 @@ def _qualified_whole_pipeline_peer(series_dir, manifest, checkpoint, child, sour
 
 
 def _qualified_subset_attempt(checkpoint, child, observation, *, computed_at, source_key=None):
+    if source_key == "colliers-main" and checkpoint.get("state") == "qualified_partial_subset" and isinstance(child, Mapping):
+        from reporting.partial_qualification import colliers_main_held_summary
+
+        source = _source_checkpoint(child, source_key)
+        result = _paired_pipeline_result(checkpoint, child, source_key)
+        start, observed, finish = (_parse_timestamp(value) for value in
+            (child.get("started_at"), observation, child.get("finished_at")))
+        return (
+            child.get("status") in {"qualified_partial_subset", "failed"}
+            and source.get("state") == "ingested"
+            and result is not None
+            and colliers_main_held_summary(source, child.get("run_id"), result=result) is not None
+            and None not in (start, observed, finish) and start <= observed <= finish
+            and _within_clock_skew(observation, computed_at)
+        )
     if (source_key in PILOT_SOURCES
             and checkpoint.get("state") == "qualified_partial_subset" and isinstance(child, Mapping)):
         from reporting.partial_qualification import buildout_partial_child

@@ -12,13 +12,21 @@ const preload=String.raw`
 import fs from 'node:fs';
 const mode=process.env.MAIN_OFFLINE_MODE;
 const ids=['usa10001','usa10002','usa10003'];
-const urls=ids.map(id=>'https://www.colliers.com/en/properties/synthetic/'+id);
-const calls={scrape:0,batch:0,waits:[]};
+const urls=ids.map((id,index)=>'https://www.colliers.com/en/properties/'+(index===1?'retail’s-listing/':'synthetic/')+id);
+const calls={scrape:0,batch:0,detail:0,waits:[]};
 const real=globalThis.setTimeout;
 globalThis.setTimeout=(fn,ms,...args)=>{if([2500,5000,15000,30000].includes(ms)){calls.waits.push(ms);return real(fn,0,...args);}return real(fn,ms,...args);};
-globalThis.fetch=async(input)=>{
+globalThis.fetch=async(input,options)=>{
  const url=String(input);
  if(url.endsWith('/v2/scrape')){
+  const target=JSON.parse(options.body).url;
+  if(new URL(target).href===new URL(urls[1]).href){
+   calls.detail++;
+   const statusCode=mode==="shortfall-ambiguous-200"?200:mode==="shortfall-denied"?403:404;
+   const finalUrl=new URL(mode==="shortfall-redirect"?urls[2]:urls[1]).href;
+   const metadata={statusCode,sourceURL:urls[1],url:finalUrl,title:"Property Not Found | Colliers"};
+   return new Response(JSON.stringify({success:true,data:{rawHtml:"<main>Property Not Found</main>",markdown:"Property Not Found",metadata}}));
+  }
   calls.scrape++;
   const rawHtml=mode==='discovery-failure'?'not a sitemap':'<urlset>'+urls.map(url=>'<url><loc>'+url+'</loc></url>').join('')+'</urlset>';
   return new Response(JSON.stringify({success:true,data:{rawHtml}}));
@@ -27,7 +35,23 @@ globalThis.fetch=async(input)=>{
   calls.batch++;
   if(mode==='bootstrap-failure')return new Response(JSON.stringify({error:'Bootstrap returned HTTP429',bootstrapStatus:429}),{status:502});
   const results=ids.map((id,i)=>({clickUri:urls[i],raw:{propertyz32xid:id.toUpperCase(),propertyz32xtitle:'Synthetic '+id,forz32xsale:i===1?'0':'1',forz32xlease:i===0?'0':'1',propertyz32xstatus:'Available'}}));
-  return new Response(JSON.stringify({bootstrapStatus:200,responses:[{status:200,body:JSON.stringify({totalCount:3,results})}]}));
+  if(mode.startsWith("path-conflict")){
+   const origin=mode==="path-conflict-foreign"?"https://foreign.example":"https://cmimport.colliers.com";
+   const tail=mode==="path-conflict-separate-id"?ids[2]:ids[1];
+   results[1].clickUri=origin+"/en/properties/retail’s-current-offering/"+tail;
+   if(mode==="path-conflict-duplicate")results[2]=results[1];
+  }
+  if(mode.startsWith("shortfall")){
+   const request=JSON.parse(options.body).requests[0];
+   const query=new URLSearchParams(request.body);
+   if(query.get("numberOfResults")==="1"){
+    const singleton=mode==="shortfall-singleton-present"?[results[1]]:[];
+    return new Response(JSON.stringify({bootstrapStatus:200,responses:[{status:200,body:JSON.stringify({totalCount:singleton.length,results:singleton})}]}));
+   }
+   results.splice(1,1);
+  }
+  const totalCount=mode==="shortfall-count-disagreement"?3:results.length;
+  return new Response(JSON.stringify({bootstrapStatus:200,responses:[{status:200,body:JSON.stringify({totalCount,results})}]}));
  }
  throw Error('Unexpected offline endpoint');
 };
@@ -73,6 +97,81 @@ test("actual Main collector shares complete inventory with unchanged transaction
   assert.deepEqual(x.artifact.listings.map((r:any)=>[r.id,r.transactionMode]),[["usa10001","sale"],["usa10003","sale"],["usa10002","lease"],["usa10003","lease"]]);
  }
 });
+
+test("actual Main collector retains the exact 404 member and refreshes reconciled peers",()=>{
+ const x=run("shortfall-confirmed-404");
+ assert.equal(x.status,0,x.stderr);
+ assert.equal(x.calls.detail,1);
+ assert.equal(x.calls.batch,2);
+ assert.deepEqual(x.artifact.listings.map((r:any)=>[r.id,r.transactionMode]),[["usa10001","sale"],["usa10003","sale"],["usa10003","lease"]]);
+ for(const entry of x.artifact.sources){
+  assert.equal(entry.totalAvailableOnSource,3);
+  assert.equal(entry.truncated,false);
+  const [held]=entry.retainedObservations;
+  assert.equal(entry.retainedObservations.length,1);
+  assert.equal(held.schema,"colliers-main-unavailable-v1");
+  assert.equal(held.id,"usa10002");
+  assert.equal(held.url,"https://www.colliers.com/en/properties/retail’s-listing/usa10002");
+  assert.equal(held.finalUrl,"https://www.colliers.com/en/properties/retail%E2%80%99s-listing/usa10002");
+  assert.match(held.responseBodySha256,/^[a-f0-9]{64}$/);
+  assert.equal(held.httpStatus,404);
+  assert.equal(held.coveoExactQueryCount,0);
+  assert.ok(held.inventoryObservedAt<=held.detailObservedAt);
+ }
+});
+
+for(const [mode, detail] of [
+ ["shortfall-ambiguous-200",1],
+ ["shortfall-redirect",1],
+ ["shortfall-denied",1],
+ ["shortfall-singleton-present",0],
+ ["shortfall-count-disagreement",0],
+] as const){
+ test(`actual Main collector fails closed for ${mode}`,()=>{
+  const x=run(mode);
+  assert.equal(x.status,1,x.stderr);
+  assert.equal(x.calls.detail,detail);
+  assert.equal(x.artifact,null);
+  assert.match(x.stderr,/colliers-main\/sale FAILED/);
+  assert.match(x.stderr,/colliers-main\/lease FAILED/);
+ });
+}
+
+test("actual Main collector holds an exact native ID whose official Coveo path differs",()=>{
+ const x=run("path-conflict");
+ assert.equal(x.status,0,x.stderr);
+ assert.equal(x.calls.detail,0);
+ assert.equal(x.calls.batch,1);
+ assert.deepEqual(x.artifact.listings.map((r:any)=>[r.id,r.transactionMode]),[["usa10001","sale"],["usa10003","sale"],["usa10003","lease"]]);
+ for(const source of x.artifact.sources){
+  assert.equal(source.totalAvailableOnSource,3);
+  assert.equal(source.truncated,false);
+  const [held]=source.retainedObservations;
+  assert.equal(source.retainedObservations.length,1);
+  assert.equal(held.schema,"colliers-main-path-conflict-v1");
+  assert.equal(held.id,"usa10002");
+  assert.equal(held.url,"https://www.colliers.com/en/properties/retail’s-listing/usa10002");
+  assert.equal(held.coveoUrl,"https://cmimport.colliers.com/en/properties/retail’s-current-offering/usa10002");
+  assert.match(held.coveoRecordSha256,/^[a-f0-9]{64}$/);
+  assert.ok(held.inventoryObservedAt<=held.detailObservedAt);
+ }
+ assert.deepEqual(x.artifact.sources[0].retainedObservations,x.artifact.sources[1].retainedObservations);
+});
+
+for(const [mode,reason] of [
+ ["path-conflict-duplicate",/duplicate/],
+ ["path-conflict-separate-id",/click identity does not match sitemap/],
+ ["path-conflict-foreign",/click identity does not match sitemap/],
+] as const){
+ test(`actual Main collector refuses ${mode}`,()=>{
+  const x=run(mode);
+  assert.equal(x.status,1,x.stderr);
+  assert.equal(x.calls.detail,0);
+  assert.equal(x.calls.batch,1);
+  assert.equal(x.artifact,null);
+  assert.match(x.stderr,reason);
+ });
+}
 
 test("Main retains the exact shared rejection while a fresh generation or max can acquire again",()=>{
  const dir=mkdtempSync(join(tmpdir(),"cre-main-rejection-"));
