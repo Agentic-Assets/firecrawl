@@ -3,6 +3,7 @@ import { observationNow } from "../lib/observation-clock.js";
 import * as cheerio from "cheerio";
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { createHash } from "node:crypto";
 import { brokerRef } from "../lib/broker.js";
 import { CONCURRENCY } from "../lib/config.js";
 import { decodeHtmlEntities, dedupeStrings, extractSitemapUrlEntries } from "../lib/html.js";
@@ -243,9 +244,11 @@ export function reconcileColliersMainCoveoExperts(
 
 export function reconcileColliersMainCoveoResults(
   entries: ColliersMainEntry[],
-  results: CoveoResult[]
+  results: CoveoResult[],
+  allowMissing = false
 ): Map<string, CoveoResult> {
   const expected = new Map(entries.map((entry) => [entry.id.toLowerCase(), entry]));
+  if (expected.size !== entries.length) throw new Error("Colliers Coveo sitemap batch contains duplicate identifiers");
   const actual = new Map<string, CoveoResult>();
   for (const result of results) {
     const id = clean(result.raw?.propertyz32xid ?? result.raw?.ftitle16556 ?? result.title)?.toLowerCase();
@@ -265,7 +268,7 @@ export function reconcileColliersMainCoveoResults(
     actual.set(id, result);
   }
   const missing = [...expected.keys()].filter((id) => !actual.has(id));
-  if (missing.length) throw new Error(`Colliers Coveo missing ${missing.length} sitemap id(s): ${missing.slice(0, 5).join(", ")}`);
+  if (missing.length && !allowMissing) throw new Error(`Colliers Coveo missing ${missing.length} sitemap id(s): ${missing.slice(0, 5).join(", ")}`);
   return actual;
 }
 
@@ -712,22 +715,81 @@ export async function postColliersMainBrowserBatch(
   throw lastError ?? new Error("Colliers browser batch transport returned no payload");
 }
 
+async function confirmColliersMainUnavailable(entry: ColliersMainEntry) {
+  const url = new URL(entry.url);
+  if (
+    url.origin !== COLLIERS_MAIN_HOST || url.username || url.password || url.search || url.hash
+    || !url.pathname.toLowerCase().startsWith("/en/properties/")
+    || colliersMainIdFromUrl(url.href) !== entry.id || !entry.inventoryObservedAt
+  ) {
+    throw new Error("Colliers unavailable candidate lacks an exact official sitemap identity");
+  }
+  await acquireColliersMainDetailStart();
+  const detail = await scrapeDoc(entry.url, { maxAge: 0, timeout: 45_000, singleAttempt: true });
+  const metadata = detail.metadata;
+  const sameUrl = (value: unknown) =>
+    typeof value === "string" && URL.canParse(value) && new URL(value).href === url.href;
+  if (
+    metadata?.statusCode !== 404 || !sameUrl(metadata.sourceURL) || !sameUrl(metadata.url)
+    || clean(metadata.title) !== "Property Not Found | Colliers"
+    || !detail.rawHtml.trim() || colliersMainIsChallenge(detail) || colliersMainJsonLd(detail.rawHtml)
+  ) {
+    throw new Error("Colliers sitemap member did not return an exact official property 404");
+  }
+  return {
+    schema: "colliers-main-unavailable-v1",
+    id: entry.id,
+    url: entry.url,
+    finalUrl: metadata.url as string,
+    sourceRevision: entry.lastmod,
+    inventoryObservedAt: entry.inventoryObservedAt,
+    detailObservedAt: observationNow(),
+    httpStatus: 404,
+    coveoExactQueryCount: 0,
+    responseBodySha256: createHash("sha256").update(detail.rawHtml).digest("hex"),
+  };
+}
+
 export async function colliersMainCoveoEnrichAll(entries: ColliersMainEntry[]): Promise<any[]> {
-  const resultSets: CoveoResult[] = [];
-  for (const group of chunks(chunks(entries, COLLIERS_MAIN_COVEO_BATCH_SIZE), COLLIERS_MAIN_COVEO_REQUESTS_PER_SESSION)) {
+  const reconciled = new Map<string, CoveoResult>();
+  const missing: ColliersMainEntry[] = [];
+  const batches = chunks(entries, COLLIERS_MAIN_COVEO_BATCH_SIZE);
+  for (const group of chunks(batches, COLLIERS_MAIN_COVEO_REQUESTS_PER_SESSION)) {
     const payloads = await postColliersMainBrowserBatch(group.map((batch) => colliersMainCoveoQueryBody(batch.map((e) => e.id), "property")));
-    payloads.forEach((payload, index) => {
-      if (payload.totalCount !== group[index].length || payload.results.length !== group[index].length) {
+    for (const [index, payload] of payloads.entries()) {
+      const batch = group[index];
+      const returned = payload.results.length;
+      const shortfall = returned < batch.length;
+      if (
+        payload.totalCount !== returned || returned > batch.length
+        || (shortfall && (!requireFreshDetails() || returned === 0))
+      ) {
         throw new Error(
-          `Colliers Coveo property batch count mismatch: requested ${group[index].length}, ` +
+          `Colliers Coveo property batch count mismatch: requested ${batch.length}, ` +
           `provider total ${typeof payload.totalCount === "number" ? payload.totalCount : "<non-numeric>"} (type ${typeof payload.totalCount}), ` +
-          `returned ${payload.results.length}`
+          `returned ${returned}`
         );
       }
-      resultSets.push(...payload.results);
-    });
+      const matches = reconcileColliersMainCoveoResults(batch, payload.results, shortfall);
+      for (const [id, result] of matches) reconciled.set(id, result);
+      missing.push(...batch.filter((entry) => !matches.has(entry.id.toLowerCase())));
+      if (missing.length > COLLIERS_MAIN_COVEO_REQUESTS_PER_SESSION) {
+        throw new Error("Colliers Coveo missing property count exceeds one confirmation session");
+      }
+    }
   }
-  const reconciled = reconcileColliersMainCoveoResults(entries, resultSets);
+  const unavailable = new Map<string, Awaited<ReturnType<typeof confirmColliersMainUnavailable>>>();
+  if (missing.length) {
+    const rechecks = await postColliersMainBrowserBatch(missing.map((entry) =>
+      colliersMainCoveoQueryBody([entry.id], "property")));
+    if (rechecks.some((result) => result.totalCount !== 0 || result.results.length !== 0)) {
+      throw new Error("Colliers Coveo exact property recheck disagrees with the inventory batch");
+    }
+    for (const entry of missing) {
+      unavailable.set(entry.id.toLowerCase(), await confirmColliersMainUnavailable(entry));
+    }
+  }
+  const resultSets = [...reconciled.values()];
   const expertIds = [...new Set(resultSets.flatMap((result) => {
     const value = result.raw?.relatedz32xez120xperts;
     return (Array.isArray(value) ? value : String(value ?? "").split(";"))
@@ -754,9 +816,12 @@ export async function colliersMainCoveoEnrichAll(entries: ColliersMainEntry[]): 
     });
   }
   const expertMap = reconcileColliersMainCoveoExperts(expertIds, expertResults, true);
-  return entries.map((entry) =>
-    mapColliersMainCoveoListing(entry, reconciled.get(entry.id.toLowerCase())!, expertMap)
-  );
+  return entries.map((entry) => {
+    const id = entry.id.toLowerCase();
+    const result = reconciled.get(id);
+    if (result) return mapColliersMainCoveoListing(entry, result, expertMap);
+    return { id: entry.id, url: entry.url, skip: "not_found", colliersMainUnavailable: unavailable.get(id)! };
+  });
 }
 
 /** Test hook for a discovery cache that must never cross test cases. */
@@ -1561,6 +1626,7 @@ export async function srcColliersMain(tx: Tx, max: number, monitor: boolean): Pr
   const all = await colliersMainEnrichAll(max);
   const ok = all.filter((l) => l && l.url && !l.detailError && !l.skip);
   const notFound = all.filter((l) => l?.skip === "not_found").length;
+  const unavailable = all.flatMap((listing) => listing?.colliersMainUnavailable ? [listing.colliersMainUnavailable] : []);
   const noData = all.filter((l) => l?.skip === "no_structured_data").length;
   const errored = all.filter((l) => l?.detailError).length;
   const wantSale = (l: any) => l.transactionType === "Sale" || l.transactionType === "Sale/Lease";
@@ -1574,6 +1640,7 @@ export async function srcColliersMain(tx: Tx, max: number, monitor: boolean): Pr
       : "Public colliers.com XML sitemap discovery (/sitemap -> en ?type=properties) plus per-listing detail render through local Firecrawl; RealEstateListing JSON-LD + markdown parse",
     totalAvailable: colliersMainSitemapCache ? colliersMainSitemapCache.length : null,
     listings,
+    ...(unavailable.length ? { retainedObservations: unavailable } : {}),
     truncated: colliersMainResultTruncated(
       colliersMainEnrichedStats,
       max,

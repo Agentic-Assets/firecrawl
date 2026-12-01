@@ -1106,8 +1106,17 @@ def to_inventory_only_row(listing, observed_at):
     }
 
 
+def colliers_main_retains_observations(entries):
+    return any(
+        isinstance(entry, dict) and entry.get("sourceKey") == "colliers-main"
+        and entry.get("retainedObservations")
+        for entry in entries
+    )
+
+
 def strict_full_source_scope(
-    data, source_key, *, required_transactions=("sale", "lease")
+    data, source_key, *, required_transactions=("sale", "lease"),
+    allow_colliers_main_unavailable=False,
 ):
     """Validate one unlimited, exact, successful full-source enumeration.
 
@@ -1160,6 +1169,9 @@ def strict_full_source_scope(
         for listing in listings
         if isinstance(listing, dict) and listing.get("sourceKey") == source_key
     ]
+    if (source_key == "colliers-main" and not allow_colliers_main_unavailable
+            and colliers_main_retains_observations(matching)):
+        raise ValueError("colliers_main_retained_unavailable_members")
     transactions = [entry.get("transaction") for entry in matching]
     if (
         len(matching) != len(expected_transactions)
@@ -1220,7 +1232,8 @@ def trusted_colliers_first_party_transition(
             require_strict_freshness=True,
             now=current,
         )
-        scope = strict_full_source_scope(data, "colliers-main")
+        # The transition affects only staged, positively proven listings.
+        scope = strict_full_source_scope(data, "colliers-main", allow_colliers_main_unavailable=True)
     except ValueError:
         return False
     finished = parse_strict_freshness_timestamp(
