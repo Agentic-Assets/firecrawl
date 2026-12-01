@@ -308,6 +308,11 @@ provenance. Native IDs and output keys must each be unique within an emitted
 source pass; changed paths never authorize aliases or rekeys. These recipes do
 not establish current availability, change strict detail/lifecycle checks or
 admit absent-baseline writes. Foundry's missing explicit status remains held.
+For a Foundry detail explicitly marked `Available`, a single `For Sale`,
+`For Lease`, or `For Sublease` phrase at the end of the property title can
+supply tenure when the only H1 and unique same-URL `RealEstateListing` name
+agree and no property note contradicts the title. Record the title as the
+tenure source. Resolve the exact property identity before applying this rule.
 
 Foundry emits one JSON stderr `foundry_held_observation` event (schema
 `foundry-held-observation-v1`) per completed held parse, before later source
