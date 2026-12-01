@@ -44,12 +44,21 @@ def test_essex_projection_refuses_incomplete_or_mixed_artifacts(change):
 def test_probe_parser_requires_one_complete_typed_result():
     from cre_essex_identity import classify_probe_result
 
-    good = {"brokerages": "1", "staged": "1", "joined": "1", "claims": "1", "invalid": "0", "conflicts": "2"}
-    assert classify_probe_result([good], 1) == 2
+    staged = {"properties/example", "properties/peer"}
+    good = {"brokerages": "1", "staged": "2", "joined": "2", "claims": "2", "invalid": "0",
+            "conflicts": "2", "held_external_ids": '["properties/example"]'}
+    assert classify_probe_result([good], staged) == (2, ["properties/example"])
+    clear = dict(good, conflicts="0", held_external_ids="[]")
+    assert classify_probe_result([clear], staged) == (0, [])
     for value in ([], [dict(good, brokerages="0")], [dict(good, staged="0")],
-                  [dict(good, invalid="1")], [dict(good, conflicts="unknown")]):
+                  [dict(good, invalid="1")], [dict(good, conflicts="unknown")],
+                  [dict(good, conflicts="0")], [dict(good, held_external_ids="[]")],
+                  [dict(good, held_external_ids='["properties/other"]')],
+                  [dict(good, held_external_ids='["properties/example","properties/example"]')],
+                  [dict(good, held_external_ids='["properties/peer","properties/example"]')],
+                  [dict(good, held_external_ids="null")]):
         with pytest.raises(ValueError):
-            classify_probe_result(value, 1)
+            classify_probe_result(value, staged)
 
 
 def test_readonly_psql_runner_kills_stalled_process_at_wall_timeout(tmp_path, monkeypatch):
@@ -87,11 +96,12 @@ def test_preseal_accepts_only_bound_clear_or_holds_proven_conflict(tmp_path, mon
     def command(argv, log, **_kwargs):
         log.parent.mkdir(parents=True, exist_ok=True)
         log.write_text("closed synthetic probe\n")
-        report = {"schema": "cre-essex-preseal-identity-v1", "source": "essex-realty",
+        report = {"schema": "cre-essex-preseal-identity-v2", "source": "essex-realty",
                   "artifact_sha256": digest, "generation_id": "generation", "producer_sha": "a" * 40,
                   "database_target_sha256": "b" * 64, "staged_count": 1,
                   "staged_sha256": projection_digest(stage_essex_identity(artifact())),
-                  "conflicts": conflicts, "verdict": "hold" if conflicts else "clear"}
+                  "conflicts": conflicts, "verdict": "hold" if conflicts else "clear",
+                  "held_external_ids": ["properties/example"] if conflicts else []}
         (tmp_path / "gates" / "essex-realty-identity-preseal.json").write_text(json.dumps(report))
         if expected is None:
             coverage.write_text("changed coverage")
@@ -107,6 +117,8 @@ def test_preseal_accepts_only_bound_clear_or_holds_proven_conflict(tmp_path, mon
         assert manifest["sources"]["essex-realty"]["state"] == "gate_blocked"
         assert manifest["sources"]["essex-realty"]["identity_preseal"]["verdict"] == "hold"
         assert manifest["sources"]["essex-realty"]["identity_preseal"]["conflicts"] == conflicts
+        assert manifest["sources"]["essex-realty"]["identity_preseal"]["held_count"] == 1
+        assert manifest["sources"]["essex-realty"]["identity_preseal"]["identity_clear_count"] == 0
 
 
 def test_preseal_query_failure_is_global_not_a_hold(tmp_path, monkeypatch):

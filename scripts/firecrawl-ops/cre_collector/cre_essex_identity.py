@@ -7,6 +7,9 @@ import re
 from pathlib import Path
 
 
+PRESEAL_IDENTITY_SCHEMA = "cre-essex-preseal-identity-v2"
+
+
 def incoming_claims_sql():
     return """SELECT s.brokerage_id, s.external_id, s.source_url,
            s.title, s.address, s.city, s.state, s.transaction_type, s.description,
@@ -59,7 +62,7 @@ def historical_claims_sql():
 
 
 def historical_conflicts_sql():
-    return """SELECT s.brokerage_id
+    return """SELECT s.brokerage_id, s.external_id
     FROM _essex_identity_claims s
     JOIN _essex_historical_identity_claims t ON t.brokerage_id = s.brokerage_id
     WHERE (t.source_url = s.source_url AND t.external_id IS DISTINCT FROM s.external_id)
@@ -109,20 +112,36 @@ def stage_essex_identity(artifact):
     return result
 
 
-def classify_probe_result(rows, expected):
-    fields = {"brokerages", "staged", "joined", "claims", "invalid", "conflicts"}
-    if (type(expected) is not int or expected <= 0 or not isinstance(rows, list) or len(rows) != 1
-            or not isinstance(rows[0], dict) or set(rows[0]) != fields):
+def validate_held_external_ids(held, conflicts, staged):
+    """The historic join can report several pairs for one staged member."""
+    if (type(conflicts) is not int or conflicts < 0 or not isinstance(held, list)
+            or len(held) > min(len(staged), conflicts)
+            or any(not isinstance(key, str) or key not in staged for key in held)
+            or held != sorted(set(held)) or bool(held) != bool(conflicts)):
+        raise ValueError("Essex historical conflict membership differs")
+    return held
+
+
+def classify_probe_result(rows, staged):
+    counts = {"brokerages", "staged", "joined", "claims", "invalid", "conflicts"}
+    if (not staged or not isinstance(rows, list) or len(rows) != 1
+            or not isinstance(rows[0], dict) or set(rows[0]) != counts | {"held_external_ids"}):
         raise ValueError("Essex probe result shape differs")
     values = {}
-    for name, raw in rows[0].items():
+    for name in counts:
+        raw = rows[0][name]
         if not isinstance(raw, str) or not raw.isdecimal():
             raise ValueError("Essex probe count malformed")
         values[name] = int(raw)
-    if (values["brokerages"] != 1 or any(values[name] != expected for name in ("staged", "joined", "claims"))
+    if (values["brokerages"] != 1 or any(values[name] != len(staged) for name in ("staged", "joined", "claims"))
             or values["invalid"] != 0):
         raise ValueError("Essex probe scope differs")
-    return values["conflicts"]
+    try:
+        held = json.loads(rows[0]["held_external_ids"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Essex probe membership is malformed") from exc
+    conflicts = values["conflicts"]
+    return conflicts, validate_held_external_ids(held, conflicts, staged)
 
 
 def projection_digest(rows):
@@ -143,12 +162,16 @@ WITH _stage AS (
 ), _src AS (
   SELECT b.id AS brokerage_id, s.* FROM _stage s JOIN credeals.cre_brokerages b ON b.slug = s.slug
 ), _essex_identity_claims AS ({incoming_claims_sql()}),
-_essex_historical_identity_claims AS ({historical_claims_sql()})
+_essex_historical_identity_claims AS ({historical_claims_sql()}),
+_essex_conflicts AS ({historical_conflicts_sql()})
 SELECT (SELECT count(*) FROM credeals.cre_brokerages WHERE slug = 'essex-realty') AS brokerages,
        (SELECT count(*) FROM _stage) AS staged, (SELECT count(*) FROM _src) AS joined,
        (SELECT count(*) FROM _essex_identity_claims) AS claims,
        (SELECT count(*) FROM ({invalid_incoming_sql()}) AS invalid_claims) AS invalid,
-       (SELECT count(*) FROM ({historical_conflicts_sql()}) AS historical_conflicts) AS conflicts"""
+       (SELECT count(*) FROM _essex_conflicts) AS conflicts,
+       COALESCE((SELECT jsonb_agg(external_id ORDER BY external_id COLLATE "C")
+                 FROM (SELECT DISTINCT external_id FROM _essex_conflicts) AS held),
+                '[]'::jsonb) AS held_external_ids"""
 
 
 def run_probe(artifact_path, artifact_sha256, generation, producer, target_sha256, env_file):
@@ -177,15 +200,15 @@ def run_probe(artifact_path, artifact_sha256, generation, producer, target_sha25
     result = _run_psql_script(find_psql(), db_url, sql, timeout=45)
     if result.returncode != 0:
         raise RuntimeError("Essex read-only identity probe failed")
-    conflicts = classify_probe_result(parse_tsv(result.stdout), len(rows))
+    conflicts, held = classify_probe_result(parse_tsv(result.stdout), {row["external_id"] for row in rows})
     current_url, _ = load_db_url(env_file)
     if (database_target_fingerprint_from_url(current_url).get("value") != target_sha256
             or read_file(artifact_path) != raw or git_identity() != (producer, False)):
         raise ValueError("Essex probe input or target changed")
-    return {"schema": "cre-essex-preseal-identity-v1", "source": "essex-realty",
+    return {"schema": PRESEAL_IDENTITY_SCHEMA, "source": "essex-realty",
             "artifact_sha256": artifact_sha256, "generation_id": generation, "producer_sha": producer,
             "database_target_sha256": target_sha256, "staged_count": len(rows),
-            "staged_sha256": projection_digest(rows), "conflicts": conflicts,
+            "staged_sha256": projection_digest(rows), "conflicts": conflicts, "held_external_ids": held,
             "verdict": "hold" if conflicts else "clear"}
 
 

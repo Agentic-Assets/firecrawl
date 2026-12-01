@@ -185,9 +185,19 @@ def main():
                       'raw_data': page(candidate_url, '101'), 'title': 'Title', 'address': 'Address',
                       'city': 'City', 'state': 'IL', 'transaction_type': 'sale', 'description': 'Description'}]
         result = sql('BEGIN TRANSACTION READ ONLY;\n' + identity.probe_sql(projected) + ';\nROLLBACK;')
-        if result.stdout.strip() != '1|1|1|1|0|0':
+        if result.stdout.strip() != '1|1|1|1|0|0|[]':
             raise AssertionError('actual preseal query did not agree with generated guard')
         lines.append('PASS actual preseal query and transaction guard agree')
+        peer_url = BASE + 'properties/peer/'
+        peer = dict(projected[0], external_id='properties/peer', source_url=peer_url,
+                    raw_data=page(peer_url, '201'))
+        for slug in ('alias-one', 'alias-two'):
+            history('properties/' + slug, BASE + 'properties/' + slug + '/', ('101',))
+        result = sql('BEGIN TRANSACTION READ ONLY;\n' + identity.probe_sql([*projected, peer]) + ';\nROLLBACK;')
+        if result.stdout.strip() != '1|2|2|2|0|2|["properties/foo"]':
+            raise AssertionError('the preseal must return one distinct held identity for two historic pairs')
+        lines.append('PASS two conflict pairs bind one staged hold and retain one eligible peer')
+        sql("DELETE FROM credeals.cre_listings WHERE external_id IN ('properties/alias-one', 'properties/alias-two');")
         sql("INSERT INTO credeals.cre_source_index (brokerage_id, external_id, source_key, url, observation_present, soft_deleted) VALUES (1, 'properties/foo', 'essex-realty', "
             + literal(candidate_url) + ", true, false);")
         if inspect_count() != 1:
