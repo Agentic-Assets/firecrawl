@@ -41,3 +41,17 @@ export function explicitFoundryTenures(notes: readonly string[]): Tx[] {
   }
   return [...tenures];
 }
+
+/** An unambiguous terminal tenure phrase on the same available property's title. */
+export function foundryTitleTenure(title: string, notes: readonly string[]): Tx | null {
+  const marker = /\bfor\s+(sale|lease|sublease)$/i.exec(title);
+  if (!marker) return null;
+  const prefix = title.slice(0, marker.index);
+  if (/\b(?:sale|lease|sublease|sold|leased|closed|withdrawn|unavailable|not|no|formerly|previously)\b/i.test(prefix)) {
+    return null;
+  }
+
+  const tenure: Tx = marker[1].toLowerCase() === "sale" ? "sale" : "lease";
+  const contrary = tenure === "sale" ? /\bfor\s+(?:lease|sublease)\b/i : /\bfor\s+sale\b/i;
+  return notes.some((note) => contrary.test(note)) ? null : tenure;
+}
