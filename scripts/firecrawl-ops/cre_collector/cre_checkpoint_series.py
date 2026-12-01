@@ -1962,12 +1962,19 @@ def admit_series_invocation(
 
 
 def _verified_pipeline_source_state(child, source, config):
+    """Classify scope only after pipeline_source_qualified verifies the evidence."""
+    # A stopped Colliers run may qualify through its archived windows while
+    # the current window still awaits readback.
+    colliers_subset = source == "colliers" and (
+        bool(child["sources"][source].get("partial_windows"))
+        or colliers_partial_child(child)
+    )
     partial = (
         (source == "daum-commercial" and current_subset(config))
         or (source == "pyramid-brokerage" and pyramid_partial_child(child))
         or (source == "jll-investor" and jll_partial_child(child))
         or (source == "franklin-street" and franklin_partial_child(child))
-        or (source == "colliers" and colliers_partial_child(child))
+        or colliers_subset
         or (source == "lyon-stahl" and lyon_partial_child(child))
         or (source == "nai-global" and nai_post_partial_child(child))
         or buildout_partial_child(child, source)
