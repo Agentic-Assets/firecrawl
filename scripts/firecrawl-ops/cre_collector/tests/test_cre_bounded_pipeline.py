@@ -929,6 +929,11 @@ def test_zero_pending_queue_still_refuses_low_disk(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("source,code,http_status,attempts", [
     ("pyramid-brokerage", refresh.PYRAMID_DENIED_FAILURE_CODE, 403, 1),
+    ("kidder-mathews", refresh.KIDDER_TERMINAL_CODE, 401, 1),
+    ("kidder-mathews", refresh.KIDDER_TERMINAL_CODE, 403, 1),
+    ("kidder-mathews", refresh.KIDDER_TERMINAL_CODE, 429, 1),
+    ("kidder-mathews", refresh.KIDDER_TERMINAL_CODE, 503, 3),
+    ("cbre", refresh.KIDDER_TERMINAL_CODE, 403, 3),
     ("colliers-main", "COLLIERS_MAIN_BOOTSTRAP_HTTP_403", 403, 1),
     ("colliers-main", "COLLIERS_MAIN_HTTP_429", 429, 1),
     ("colliers-main", "COLLIERS_MAIN_HTTP_429", 503, 3),

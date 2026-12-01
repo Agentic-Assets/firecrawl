@@ -152,6 +152,11 @@ COHORT_SETTLED_FAILURE_EXIT = 80
 COHORT_SETTLED_INTERRUPT_EXIT = 81
 COHORT_SETTLED_AVISON_TERMINAL_404_EXIT = 82
 COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT = 83
+KIDDER_TERMINAL_EXITS = {401: 92, 403: 93, 429: 94}
+KIDDER_CLEANUP_UNKNOWN_EXIT = 95
+COHORT_SETTLED_KIDDER_EXITS = {401: 96, 403: 97, 429: 98}
+COHORT_KIDDER_CLEANUP_UNKNOWN_EXIT = 99
+KIDDER_TERMINAL_CODE = "KIDDER_INVENTORY_HTTP_TERMINAL"
 PYRAMID_GUARD_SETTLED_EXIT = 86
 DAUM_ALL_HELD_SETTLED_EXIT = 87
 COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT = 89
@@ -169,8 +174,18 @@ COHORT_SETTLED_EXIT_CODES = frozenset(
         0, COHORT_SETTLED_FAILURE_EXIT, COHORT_SETTLED_INTERRUPT_EXIT,
         COHORT_SETTLED_AVISON_TERMINAL_404_EXIT, COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT,
         COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT, *COHORT_SETTLED_PYRAMID_DENIED_EXITS.values(),
+        *COHORT_SETTLED_KIDDER_EXITS.values(),
     }
 )
+
+
+def cohort_exit_proves_settlement(source: str, rc: int | None) -> bool:
+    """Require source ownership for Kidder and Colliers rate-limit receipts."""
+    if rc in COHORT_SETTLED_KIDDER_EXITS.values():
+        return source == "kidder-mathews"
+    if rc == COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT:
+        return source == "colliers-main"
+    return rc in COHORT_SETTLED_EXIT_CODES
 
 
 def _cleanup_unknown_in_chain(error: BaseException | None) -> bool:
@@ -4081,6 +4096,15 @@ def run_cohort_collection_worker(
         attempt_log,
         env=env,
     )
+    if source == "kidder-mathews":
+        for status, exit_code in KIDDER_TERMINAL_EXITS.items():
+            if rc == exit_code:
+                return COHORT_SETTLED_KIDDER_EXITS[status]
+        if rc == KIDDER_CLEANUP_UNKNOWN_EXIT:
+            return COHORT_KIDDER_CLEANUP_UNKNOWN_EXIT
+        # Only this worker converts a raw result into a settlement receipt.
+        if rc in COHORT_SETTLED_KIDDER_EXITS.values():
+            return 1
     if source == "avison-young" and rc == AVISON_YOUNG_TERMINAL_404_EXIT_CODE:
         return COHORT_SETTLED_AVISON_TERMINAL_404_EXIT
     if source == "pyramid-brokerage":
@@ -4190,7 +4214,7 @@ def _terminate_cohort_processes(active: Iterable[CohortCollectionProcess]) -> No
     for item in processes:
         try:
             nested_settlement_known &= (
-                item.process.returncode in COHORT_SETTLED_EXIT_CODES
+                cohort_exit_proves_settlement(item.source, item.process.returncode)
             )
         except (Exception, KeyboardInterrupt):  # noqa: BLE001 - missing proof stays unknown
             nested_settlement_known = False
@@ -4418,8 +4442,7 @@ def _finalize_cohort_collection(
         item.owned_group = OwnedProcessGroup.from_spawn(item.process)
     if not getattr(item.owned_group, "gone", False):
         _require_completed_group_settlement(item.owned_group)
-    if (rc not in COHORT_SETTLED_EXIT_CODES
-            or (rc == COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT and item.source != "colliers-main")):
+    if not cohort_exit_proves_settlement(item.source, rc):
         raise ProcessCleanupUnknown(
             f"cohort worker exit {rc} does not prove nested command settlement"
         )
@@ -4489,7 +4512,12 @@ def _finalize_cohort_collection(
             return True
         checkpoint["state"] = "collect_failed"
         terminal = None
-        if item.source == "avison-young" and rc == COHORT_SETTLED_AVISON_TERMINAL_404_EXIT:
+        if item.source == "kidder-mathews":
+            for status, exit_code in COHORT_SETTLED_KIDDER_EXITS.items():
+                if rc == exit_code:
+                    terminal = {"code": KIDDER_TERMINAL_CODE, "http_status": status}
+                    break
+        elif item.source == "avison-young" and rc == COHORT_SETTLED_AVISON_TERMINAL_404_EXIT:
             terminal = {"code": AVISON_YOUNG_TERMINAL_FAILURE_CODE, "http_status": 404}
         elif item.source == "colliers-main" and rc == COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT:
             terminal = {"code": COLLIERS_MAIN_BOOTSTRAP_FAILURE_CODE, "http_status": 403}
@@ -4505,7 +4533,9 @@ def _finalize_cohort_collection(
             item.attempt["terminal_failure"] = terminal
             checkpoint["terminal_collection_failure"] = terminal
             item.attempt["error"] = (
-                "typed terminal required-detail HTTP 404; see private attempt log"
+                "typed terminal Kidder inventory response; see private attempt log"
+                if item.source == "kidder-mathews"
+                else "typed terminal required-detail HTTP 404; see private attempt log"
                 if item.source == "avison-young"
                 else "typed terminal Pyramid access denial; see private attempt log"
                 if item.source == "pyramid-brokerage"
@@ -5429,7 +5459,9 @@ def collect_colliers_main_chunks(
 def has_terminal_collection_failure(source: str, checkpoint: Mapping[str, Any]) -> bool:
     terminal = checkpoint.get("terminal_collection_failure")
     return isinstance(terminal, Mapping) and (
-        (source == "avison-young" and terminal.get("code") == AVISON_YOUNG_TERMINAL_FAILURE_CODE)
+        (source == "kidder-mathews" and terminal.get("code") == KIDDER_TERMINAL_CODE
+         and type(terminal.get("http_status")) is int and terminal["http_status"] in (401, 403, 429))
+        or (source == "avison-young" and terminal.get("code") == AVISON_YOUNG_TERMINAL_FAILURE_CODE)
         or (source == "colliers-main" and terminal.get("code") == COLLIERS_MAIN_BOOTSTRAP_FAILURE_CODE)
         or (source == "colliers-main" and terminal.get("code") == COLLIERS_MAIN_RATE_LIMIT_FAILURE_CODE
             and type(terminal.get("http_status")) is int and terminal["http_status"] == 429)
@@ -5570,6 +5602,11 @@ def collect_source(
             )
         attempt["rc"] = rc
         attempt["finished_at"] = utc_now()
+        if source == "kidder-mathews" and rc == KIDDER_CLEANUP_UNKNOWN_EXIT:
+            attempt["error"] = "Kidder inventory response cleanup unknown"
+            checkpoint["state"] = "collect_infrastructure_failed"
+            save_manifest(run_dir, manifest)
+            raise ProcessCleanupUnknown("Kidder inventory response cleanup unknown")
         mark_source_document_settlement(manifest, attempt)
         if attempt.get("native_source_evidence"):
             from source_evidence import native_pages
@@ -5591,7 +5628,12 @@ def collect_source(
                     return partial
             checkpoint["state"] = "collect_failed"
             terminal = None
-            if source == "avison-young" and rc == AVISON_YOUNG_TERMINAL_404_EXIT_CODE:
+            if source == "kidder-mathews":
+                for status, exit_code in KIDDER_TERMINAL_EXITS.items():
+                    if rc == exit_code:
+                        terminal = {"code": KIDDER_TERMINAL_CODE, "http_status": status}
+                        break
+            elif source == "avison-young" and rc == AVISON_YOUNG_TERMINAL_404_EXIT_CODE:
                 terminal = {"code": AVISON_YOUNG_TERMINAL_FAILURE_CODE, "http_status": 404}
             elif source == "colliers-main" and rc == COLLIERS_MAIN_BOOTSTRAP_DENIED_EXIT_CODE:
                 terminal = {"code": COLLIERS_MAIN_BOOTSTRAP_FAILURE_CODE, "http_status": 403}
@@ -5607,7 +5649,9 @@ def collect_source(
                 attempt["terminal_failure"] = terminal
                 checkpoint["terminal_collection_failure"] = terminal
                 attempt["error"] = (
-                    "typed terminal required-detail HTTP 404; see private attempt log"
+                    "typed terminal Kidder inventory response; see private attempt log"
+                    if source == "kidder-mathews"
+                    else "typed terminal required-detail HTTP 404; see private attempt log"
                     if source == "avison-young"
                     else "typed terminal Pyramid access denial; see private attempt log"
                     if source == "pyramid-brokerage"
@@ -9166,6 +9210,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 daum_verified_subset=args.admit_daum_verified_subset,
                 daum_subset_policy=args.daum_subset_policy,
             )
+            if (args._cohort_collect_source == "kidder-mathews"
+                    and worker_rc in {*COHORT_SETTLED_KIDDER_EXITS.values(), COHORT_KIDDER_CLEANUP_UNKNOWN_EXIT}):
+                return worker_rc
             if worker_rc == COHORT_SETTLED_AVISON_TERMINAL_404_EXIT:
                 return worker_rc
             if (
