@@ -57,6 +57,7 @@ globalThis.fetch=async(input,options)=>{
    }
   }
   if(mode==="many-missing-properties")results.splice(3);
+  if(mode==="many-missing-all")results.splice(0);
   const totalCount=mode==="shortfall-count-disagreement"?3:results.length;
   return new Response(JSON.stringify({bootstrapStatus:200,responses:[{status:200,body:JSON.stringify({totalCount,results})}]}));
  }
@@ -195,13 +196,32 @@ test("actual Main collector keeps verified peers with seventeen path conflicts a
  }
 });
 
-test("actual Main collector refuses seventeen missing IDs before any confirmation requests",()=>{
+test("actual Main collector holds seventeen unconfirmed index omissions without extra requests",()=>{
  const x=run("many-missing-properties");
+ assert.equal(x.status,0,x.stderr);
+ assert.equal(x.calls.detail,0);
+ assert.equal(x.calls.batch,1);
+ assert.deepEqual(x.artifact.listings.map((r:any)=>[r.id,r.transactionMode]),[["usa10001","sale"],["usa10003","sale"],["usa10002","lease"],["usa10003","lease"]]);
+ const held=x.artifact.sources[0].retainedObservations;
+ assert.deepEqual(held,x.artifact.sources[1].retainedObservations);
+ assert.deepEqual(held.map((row:any)=>row.id),Array.from({length:17},(_,i)=>`usa${10004+i}`));
+ for(const row of held){
+  assert.equal(row.schema,"colliers-main-unconfirmed-index-omission-v1");
+  assert.ok(row.url.endsWith(`/${row.id}`));
+  assert.ok(row.inventoryObservedAt<=row.indexObservedAt);
+  assert.deepEqual([row.batchIndex,row.batchRequested,row.batchReturned],[0,20,3]);
+  assert.equal(row.httpStatus,undefined);
+ }
+ assert.ok(x.artifact.sources.every((row:any)=>row.totalAvailableOnSource===20&&!row.truncated));
+});
+
+test("actual Main collector still refuses an empty property index response",()=>{
+ const x=run("many-missing-all");
  assert.equal(x.status,1,x.stderr);
  assert.equal(x.calls.detail,0);
  assert.equal(x.calls.batch,1);
  assert.equal(x.artifact,null);
- assert.match(x.stderr,/17 missing sitemap IDs above the confirmation limit of 16 \(0 path conflicts observed\)/);
+ assert.match(x.stderr,/property batch count mismatch: requested 20, provider total 0/);
 });
 
 for(const [mode,reason] of [

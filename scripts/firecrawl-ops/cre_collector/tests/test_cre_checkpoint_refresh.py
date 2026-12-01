@@ -7097,3 +7097,66 @@ def test_colliers_main_binds_exact_held_members_separately_from_positives(tmp_pa
     else:
         with pytest.raises(refresh.ArtifactValidationError, match="Colliers Main held evidence"):
             check()
+
+
+@pytest.mark.parametrize("tamper", [
+    None, "too_few", "overlap", "batch_total", "impossible_batch", "wrong_shortfall", "batch_time",
+    "boolean", "stale", "foreign", "false_404", "one_tenure",
+])
+def test_colliers_main_binds_unconfirmed_index_omission_counts(tmp_path, tamper):
+    source = "colliers-main"
+    payload = strict_artifact(source=source, detail_scope="first_party_detail_api")
+    root = "https://www.colliers.com/en/properties"
+    for row, native_id in zip(payload["listings"], ["usa11111", "usa22222"], strict=True):
+        row.update(id=native_id, url=f"{root}/x/{native_id}")
+    omitted_count = 16 if tamper == "too_few" else 17
+    observations = [{
+        "schema": "colliers-main-unconfirmed-index-omission-v1", "id": f"usa{30000 + index}",
+        "url": f"{root}/unconfirmed/usa{30000 + index}", "sourceRevision": None,
+        "inventoryObservedAt": "2026-07-29T12:00:31Z", "indexObservedAt": "2026-07-29T12:00:47Z",
+        "batchIndex": 0, "batchRequested": omitted_count + 2, "batchReturned": 2,
+    } for index in range(omitted_count)]
+    if tamper == "overlap":
+        observations[0].update(id="usa11111", url=f"{root}/x/usa11111")
+    elif tamper == "batch_total":
+        for row in observations:
+            row.update(batchRequested=20, batchReturned=3)
+    elif tamper == "impossible_batch":
+        for row in observations:
+            row["batchIndex"] = 1
+    elif tamper == "wrong_shortfall":
+        for row in observations:
+            row["batchReturned"] = 1
+    elif tamper == "batch_time":
+        observations[0]["indexObservedAt"] = "2026-07-29T12:00:46Z"
+    elif tamper == "boolean":
+        observations[0]["batchIndex"] = False
+    elif tamper == "stale":
+        observations[0]["indexObservedAt"] = "2026-07-29T12:00:01Z"
+    elif tamper == "foreign":
+        observations[0]["url"] = "https://example.test/en/properties/unconfirmed/usa30000"
+    elif tamper == "false_404":
+        observations[0]["httpStatus"] = 404
+    for entry in payload["sources"]:
+        entry.update(totalAvailableOnSource=omitted_count + 2, retainedObservations=[dict(row) for row in observations])
+    if tamper == "one_tenure":
+        payload["sources"][1]["retainedObservations"].pop()
+    path = write_artifact(tmp_path, payload)
+
+    def check():
+        return refresh.validate_source_artifact(
+            path, source, ATTEMPT, require_strict_freshness=True,
+            expected_generation_id="refresh-generation-1",
+            expected_generation_started_at="2026-07-29T12:00:00Z",
+        )
+
+    if tamper is None:
+        result = check()
+        assert result["staged_unique"] == 2
+        assert result["colliers_main_held"] == {
+            "artifact_sha256": result["sha256"], "generation_id": "refresh-generation-1",
+            "unavailable_count": 0, "identity_conflict_count": 0, "unconfirmed_count": 17,
+        }
+    else:
+        with pytest.raises(refresh.ArtifactValidationError, match="Colliers Main held evidence"):
+            check()

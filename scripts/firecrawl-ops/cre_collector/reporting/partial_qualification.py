@@ -10,6 +10,8 @@ from typing import Any
 
 from source_fields.buildout_partition_policy import PILOT_SOURCES
 
+COLLIERS_MAIN_INDEX_CONFIRMATION_LIMIT = 16
+
 
 def _exact_json_equal(left: Any, right: Any) -> bool:
     """Compare persisted JSON without Python's bool/number equality aliasing."""
@@ -31,7 +33,7 @@ def colliers_main_held_candidate(checkpoint: Mapping[str, Any], result=None) -> 
         or (checkpoint.get("gate") or {}).get("baseline_update_safe") is False
         or result.get("partial") is True
         or result.get("whole_source_coverage") is False
-        or any(key in result for key in ("unavailable_count", "identity_conflict_count"))
+        or any(key in result for key in ("unavailable_count", "identity_conflict_count", "unconfirmed_count"))
     )
 
 
@@ -43,14 +45,21 @@ def colliers_main_held_artifact(artifact: Mapping[str, Any], run_id: str):
     digest = artifact.get("sha256")
     unavailable = binding.get("unavailable_count")
     conflicts = binding.get("identity_conflict_count")
+    unconfirmed = binding.get("unconfirmed_count", 0)
     if (
         not isinstance(digest, str) or re.fullmatch(r"[a-f0-9]{64}", digest) is None
         or type(unavailable) is not int or unavailable < 0
         or type(conflicts) is not int or conflicts < 0
-        or unavailable + conflicts <= 0
-        or not _exact_json_equal(binding, {"artifact_sha256": digest, "generation_id": run_id,
-                                           "unavailable_count": unavailable, "identity_conflict_count": conflicts})
+        or type(unconfirmed) is not int or unconfirmed < 0
+        or (unconfirmed and (unconfirmed <= COLLIERS_MAIN_INDEX_CONFIRMATION_LIMIT or unavailable))
+        or unavailable + conflicts + unconfirmed <= 0
     ):
+        return None
+    expected = {"artifact_sha256": digest, "generation_id": run_id,
+                "unavailable_count": unavailable, "identity_conflict_count": conflicts}
+    if unconfirmed:
+        expected["unconfirmed_count"] = unconfirmed
+    if not _exact_json_equal(binding, expected):
         return None
     return binding
 
@@ -72,13 +81,19 @@ def colliers_main_held_summary(checkpoint: Mapping[str, Any], run_id: str, *, re
     ):
         return None
     unavailable, conflicts = binding["unavailable_count"], binding["identity_conflict_count"]
+    unconfirmed = binding.get("unconfirmed_count", 0)
     fields = {
         "qualification": "qualified_partial_subset", "partial": True, "whole_source_coverage": False,
-        "emitted_count": count, "held_count": unavailable + conflicts,
+        "emitted_count": count, "held_count": unavailable + conflicts + unconfirmed,
         "unavailable_count": unavailable, "identity_conflict_count": conflicts,
     }
-    if result is not None and any(not _exact_json_equal(result.get(key), value) for key, value in fields.items()):
-        return None
+    if unconfirmed:
+        fields["unconfirmed_count"] = unconfirmed
+    if result is not None:
+        if ("unconfirmed_count" in result) != bool(unconfirmed):
+            return None
+        if any(not _exact_json_equal(result.get(key), value) for key, value in fields.items()):
+            return None
     return fields
 
 

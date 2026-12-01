@@ -3077,7 +3077,7 @@ def _colliers_main_held_counts(entries, listings, *, started, finished, cutoff, 
     """Verify the held IDs cover the same omitted members in both transaction passes."""
     from urllib.parse import quote, urlsplit
 
-    from reporting.partial_qualification import _exact_json_equal
+    from reporting.partial_qualification import COLLIERS_MAIN_INDEX_CONFIRMATION_LIMIT, _exact_json_equal
 
     if not any("retainedObservations" in entry for entry in entries):
         return {}
@@ -3105,33 +3105,60 @@ def _colliers_main_held_counts(entries, listings, *, started, finished, cutoff, 
         encoded = quote(url.path, safe="/%:@!$&'()*+,;=-._~")
         return url.hostname, encoded
 
-    unavailable = conflicts = 0
+    unavailable = conflicts = unconfirmed = 0
     held = set()
+    omitted_batches = {}
     try:
         for row in observations:
             native_id = row["id"]
             observed = parse_iso8601(row["inventoryObservedAt"], field="inventoryObservedAt")
-            detail = parse_iso8601(row["detailObservedAt"], field="detailObservedAt")
+            schema = row["schema"]
+            observation_field = (
+                "indexObservedAt" if schema == "colliers-main-unconfirmed-index-omission-v1" else "detailObservedAt"
+            )
+            resolution_observed = parse_iso8601(row[observation_field], field=observation_field)
             if (not re.fullmatch(r"usa[0-9]{5,}", native_id) or native_id in held
-                    or not max(started, cutoff) <= observed <= detail <= finished
+                    or not max(started, cutoff) <= observed <= resolution_observed <= finished
                     or (row["sourceRevision"] is not None and not isinstance(row["sourceRevision"], str))):
                 raise ValueError("held property has invalid identity or observation times")
             original = owned_path(row["url"], native_id, inventory=True)
-            if row["schema"] == "colliers-main-unavailable-v1":
+            if schema == "colliers-main-unavailable-v1":
                 if (type(row["httpStatus"]) is not int or row["httpStatus"] != 404
                         or type(row["coveoExactQueryCount"]) is not int or row["coveoExactQueryCount"] != 0
                         or original != owned_path(row["finalUrl"], native_id, inventory=True)
                         or not re.fullmatch(r"[a-f0-9]{64}", row["responseBodySha256"])):
                     raise ValueError("unavailable property lacks an exact 404 receipt")
                 unavailable += 1
-            elif row["schema"] == "colliers-main-path-conflict-v1":
+            elif schema == "colliers-main-path-conflict-v1":
                 if (original[1] == owned_path(row["coveoUrl"], native_id, inventory=False)[1]
                         or not re.fullmatch(r"[a-f0-9]{64}", row["coveoRecordSha256"])):
                     raise ValueError("held path conflict lacks distinct owned URLs")
                 conflicts += 1
+            elif schema == "colliers-main-unconfirmed-index-omission-v1":
+                batch = row["batchIndex"]
+                requested = row["batchRequested"]
+                returned = row["batchReturned"]
+                if (set(row) != {"schema", "id", "url", "sourceRevision", "inventoryObservedAt",
+                                 "indexObservedAt", "batchIndex", "batchRequested", "batchReturned"}
+                        or type(batch) is not int or batch < 0
+                        or type(requested) is not int or type(returned) is not int
+                        or not 0 < returned < requested <= 250):
+                    raise ValueError("unconfirmed index omission lacks a reconciled batch shortfall")
+                signature = (resolution_observed, requested, returned)
+                captured, omitted = omitted_batches.get(batch, (signature, 0))
+                if captured != signature:
+                    raise ValueError("unconfirmed index omission batch observations disagree")
+                omitted_batches[batch] = (signature, omitted + 1)
+                unconfirmed += 1
             else:
                 raise ValueError("held receipt schema is unknown")
             held.add(native_id)
+        if unconfirmed and (unconfirmed <= COLLIERS_MAIN_INDEX_CONFIRMATION_LIMIT or unavailable):
+            raise ValueError("unconfirmed index omissions do not match the confirmation budget outcome")
+        sitemap_count = staged + len(held)
+        for batch, ((_, requested, returned), omitted) in omitted_batches.items():
+            if requested != min(250, sitemap_count - batch * 250) or omitted != requested - returned:
+                raise ValueError("unconfirmed index omission batch counts do not reconcile")
         positives = {row["id"].lower() for row in listings}
         if (held & positives or len(positives) != staged
                 or any(type(entry.get("totalAvailableOnSource")) is not int
@@ -3139,7 +3166,10 @@ def _colliers_main_held_counts(entries, listings, *, started, finished, cutoff, 
             raise ValueError("positive and held identities do not reconcile to the sitemap count")
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise ArtifactValidationError(f"invalid Colliers Main held evidence: {exc}") from exc
-    return {"unavailable_count": unavailable, "identity_conflict_count": conflicts}
+    counts = {"unavailable_count": unavailable, "identity_conflict_count": conflicts}
+    if unconfirmed:
+        counts["unconfirmed_count"] = unconfirmed
+    return counts
 
 
 def _validate_source_artifact_local(

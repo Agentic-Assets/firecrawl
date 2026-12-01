@@ -817,9 +817,15 @@ export async function colliersMainCoveoEnrichAll(entries: ColliersMainEntry[]): 
   const reconciled = new Map<string, CoveoResult>();
   const pathConflicts = new Map<string, ColliersMainPathConflict>();
   const strict = requireFreshDetails();
-  const missing: ColliersMainEntry[] = [];
+  const missing = new Map<string, {
+    entry: ColliersMainEntry;
+    indexObservedAt: string;
+    batchIndex: number;
+    batchRequested: number;
+    batchReturned: number;
+  }>();
   const batches = chunks(entries, COLLIERS_MAIN_COVEO_BATCH_SIZE);
-  for (const group of chunks(batches, COLLIERS_MAIN_COVEO_REQUESTS_PER_SESSION)) {
+  for (const [groupIndex, group] of chunks(batches, COLLIERS_MAIN_COVEO_REQUESTS_PER_SESSION).entries()) {
     const payloads = await postColliersMainBrowserBatch(group.map((batch) => colliersMainCoveoQueryBody(batch.map((e) => e.id), "property")));
     for (const [index, payload] of payloads.entries()) {
       const batch = group[index];
@@ -842,25 +848,30 @@ export async function colliersMainCoveoEnrichAll(entries: ColliersMainEntry[]): 
       for (const [id, result] of matches) {
         if (!pathConflicts.has(id)) reconciled.set(id, result);
       }
-      missing.push(...batch.filter((entry) => !matches.has(entry.id.toLowerCase())));
-      // Only missing IDs need confirmation requests. Path conflicts are
-      // retained from already reconciled results without further requests.
-      if (missing.length > COLLIERS_MAIN_COVEO_REQUESTS_PER_SESSION) {
-        throw new Error(
-          `Colliers Coveo found ${missing.length} missing sitemap IDs above the confirmation limit of ` +
-          `${COLLIERS_MAIN_COVEO_REQUESTS_PER_SESSION} (${pathConflicts.size} path conflicts observed)`
-        );
+      if (shortfall) {
+        const indexObservedAt = observationNow();
+        const batchIndex = groupIndex * COLLIERS_MAIN_COVEO_REQUESTS_PER_SESSION + index;
+        for (const entry of batch) {
+          const id = entry.id.toLowerCase();
+          if (!matches.has(id)) {
+            missing.set(id, { entry, indexObservedAt, batchIndex, batchRequested: batch.length, batchReturned: returned });
+          }
+        }
       }
     }
   }
   const unavailable = new Map<string, Awaited<ReturnType<typeof confirmColliersMainUnavailable>>>();
-  if (missing.length) {
-    const rechecks = await postColliersMainBrowserBatch(missing.map((entry) =>
+  // A large shortfall does not establish individual unavailability. Preserve
+  // the omitted sitemap members without increasing confirmation traffic.
+  const confirmationDeferred = missing.size > COLLIERS_MAIN_COVEO_REQUESTS_PER_SESSION;
+  if (missing.size && !confirmationDeferred) {
+    const candidates = Array.from(missing.values(), ({ entry }) => entry);
+    const rechecks = await postColliersMainBrowserBatch(candidates.map((entry) =>
       colliersMainCoveoQueryBody([entry.id], "property")));
     if (rechecks.some((result) => result.totalCount !== 0 || result.results.length !== 0)) {
       throw new Error("Colliers Coveo exact property recheck disagrees with the inventory batch");
     }
-    for (const entry of missing) {
+    for (const entry of candidates) {
       unavailable.set(entry.id.toLowerCase(), await confirmColliersMainUnavailable(entry));
     }
   }
@@ -897,6 +908,25 @@ export async function colliersMainCoveoEnrichAll(entries: ColliersMainEntry[]): 
     if (result) return mapColliersMainCoveoListing(entry, result, expertMap);
     const conflict = pathConflicts.get(id);
     if (conflict) return { id: entry.id, url: entry.url, skip: "path_conflict", colliersMainRetainedObservation: conflict };
+    if (confirmationDeferred) {
+      const { indexObservedAt, batchIndex, batchRequested, batchReturned } = missing.get(id)!;
+      return {
+        id: entry.id,
+        url: entry.url,
+        skip: "unconfirmed_index_omission",
+        colliersMainRetainedObservation: {
+          schema: "colliers-main-unconfirmed-index-omission-v1",
+          id: entry.id,
+          url: entry.url,
+          sourceRevision: entry.lastmod,
+          inventoryObservedAt: entry.inventoryObservedAt,
+          indexObservedAt,
+          batchIndex,
+          batchRequested,
+          batchReturned,
+        },
+      };
+    }
     return { id: entry.id, url: entry.url, skip: "not_found", colliersMainRetainedObservation: unavailable.get(id)! };
   });
 }
@@ -1706,6 +1736,7 @@ export async function srcColliersMain(tx: Tx, max: number, monitor: boolean): Pr
   const retained = all.flatMap((listing) =>
     listing?.colliersMainRetainedObservation ? [listing.colliersMainRetainedObservation] : []);
   const pathConflicts = all.filter((listing) => listing?.skip === "path_conflict").length;
+  const unconfirmedIndexOmissions = all.filter((listing) => listing?.skip === "unconfirmed_index_omission").length;
   const noData = all.filter((l) => l?.skip === "no_structured_data").length;
   const errored = all.filter((l) => l?.detailError).length;
   const wantSale = (l: any) => l.transactionType === "Sale" || l.transactionType === "Sale/Lease";
@@ -1729,6 +1760,7 @@ export async function srcColliersMain(tx: Tx, max: number, monitor: boolean): Pr
       `Main colliers.com folded into the colliers brokerage as colliers-main with main: id prefix; SalesTracker rows untouched. ` +
       `${ok.length} live detail-enriched listing(s) of ${all.length} sitemap URL(s) scanned, ${notFound} expired/not-found and ${noData} no-structured-data (tombstoned), ${errored} detail error(s). ` +
       (pathConflicts ? `${pathConflicts} Coveo path conflict(s) held with source evidence. ` : "") +
+      (unconfirmedIndexOmissions ? `${unconfirmedIndexOmissions} Coveo index omissions held without confirmation. ` : "") +
       `Sale pass returns Sale + Sale/Lease; lease pass returns Lease + Sale/Lease. ` +
       (colliersMainCoveoEnabled()
         ? "Documents, images, and contacts come from public first-party Coveo records; no authentication, consent token, visitor token, or gated document path is used."
