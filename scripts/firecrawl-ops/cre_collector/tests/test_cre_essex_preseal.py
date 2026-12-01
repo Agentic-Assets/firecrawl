@@ -61,6 +61,85 @@ def test_probe_parser_requires_one_complete_typed_result():
             classify_probe_result(value, staged)
 
 
+def _two_member_artifact():
+    value = artifact()
+    peer = copy.deepcopy(value["listings"][0])
+    url = "https://essexrealtygroup.com/properties/peer/"
+    peer.update(id="properties/peer", url=url)
+    peer["essexWordpressPage"].update(id="201", canonicalUrl=url)
+    value["listings"].append(peer)
+    return value
+
+
+@pytest.mark.parametrize("change", [
+    "none", "report_bytes", "wrong_member", "stage_order", "stage_fact",
+    "artifact", "generation", "producer", "target", "coverage", "schema",
+    "duplicate_key", "all_held", "clear",
+])
+def test_essex_peer_projection_is_reproved_from_the_same_full_cohort(change):
+    from cre_essex_identity import bind_preseal_report, projection_digest, stage_essex_identity
+
+    value = _two_member_artifact()
+    rows = stage_essex_identity(value)
+    binding = {
+        "artifact_sha256": hashlib.sha256(json.dumps(value).encode()).hexdigest(),
+        "generation_id": "generation",
+        "producer_sha": "a" * 40,
+        "database_target_sha256": "b" * 64,
+    }
+    coverage = "c" * 64
+    report = {
+        **binding, "schema": "cre-essex-preseal-identity-v2", "source": "essex-realty",
+        "staged_count": 2, "staged_sha256": projection_digest(rows),
+        "conflicts": 2, "held_external_ids": ["properties/example"], "verdict": "hold",
+    }
+    report_raw = json.dumps(report).encode()
+    bound, held, partition = bind_preseal_report(rows, report_raw, binding, coverage)
+    assert bound == report
+    assert held == ["properties/example"]
+    assert partition["staged_sha256"] == projection_digest(rows)
+    assert partition["held_staged_sha256"] == projection_digest(rows[:1])
+    assert partition["peer_staged_sha256"] == projection_digest(rows[1:])
+    assert partition["preseal_report_sha256"] == hashlib.sha256(report_raw).hexdigest()
+    assert partition["coverage_gate_sha256"] == coverage
+    assert partition["held_count"] == 1 and partition["peer_count"] == 1
+    assert partition["whole_source_coverage"] is False
+    assert partition["write_authorized"] is False
+    assert "listings" not in partition and "runMeta" not in partition
+
+    if change == "none":
+        assert bind_preseal_report(rows, report_raw, binding, coverage, expected_partition=partition)[2] == partition
+        return
+    if change == "wrong_member":
+        report["held_external_ids"] = ["properties/peer"]
+    elif change == "stage_order":
+        rows = rows[::-1]
+        report["staged_sha256"] = projection_digest(rows)
+    elif change == "stage_fact":
+        rows[1]["description"] = "changed peer fact"
+        report["staged_sha256"] = projection_digest(rows)
+    elif change in {"artifact", "generation", "producer", "target"}:
+        field = {"artifact": "artifact_sha256", "generation": "generation_id",
+                 "producer": "producer_sha", "target": "database_target_sha256"}[change]
+        replacement = {"artifact": "d" * 64, "generation": "new", "producer": "e" * 40, "target": "f" * 64}[change]
+        binding[field] = report[field] = replacement
+    elif change == "coverage":
+        coverage = "d" * 64
+    elif change == "schema":
+        report["schema"] = "cre-essex-preseal-identity-v1"
+    elif change == "all_held":
+        report["held_external_ids"] = ["properties/example", "properties/peer"]
+    elif change == "clear":
+        report.update(conflicts=0, held_external_ids=[], verdict="clear")
+    report_raw = json.dumps(report).encode()
+    if change == "report_bytes":
+        report_raw += b" "
+    elif change == "duplicate_key":
+        report_raw = report_raw[:-1] + b', "staged_count": 2}'
+    with pytest.raises(ValueError, match="Essex"):
+        bind_preseal_report(rows, report_raw, binding, coverage, expected_partition=partition)
+
+
 def test_readonly_psql_runner_kills_stalled_process_at_wall_timeout(tmp_path, monkeypatch):
     import cre_validate
 
@@ -73,13 +152,15 @@ def test_readonly_psql_runner_kills_stalled_process_at_wall_timeout(tmp_path, mo
         cre_validate._run_psql_script(str(executable), "unused", "SELECT 1;", timeout=0.1)
 
 
-@pytest.mark.parametrize("conflicts,expected", [(0, True), (2, False), (3, None)])
-def test_preseal_accepts_only_bound_clear_or_holds_proven_conflict(tmp_path, monkeypatch, conflicts, expected):
+@pytest.mark.parametrize("conflicts,expected,peer", [(0, True, False), (2, False, False),
+                                                           (2, False, True), (3, None, False)])
+def test_preseal_accepts_only_bound_clear_or_holds_proven_conflict(tmp_path, monkeypatch, conflicts, expected, peer):
     import cre_checkpoint_refresh as refresh
     import cre_refresh_pipeline as pipeline
     from cre_essex_identity import projection_digest, stage_essex_identity
 
-    raw = json.dumps(artifact()).encode()
+    value = _two_member_artifact() if peer else artifact()
+    raw = json.dumps(value).encode()
     source = tmp_path / "essex.json"
     source.write_bytes(raw)
     digest = hashlib.sha256(raw).hexdigest()
@@ -98,8 +179,8 @@ def test_preseal_accepts_only_bound_clear_or_holds_proven_conflict(tmp_path, mon
         log.write_text("closed synthetic probe\n")
         report = {"schema": "cre-essex-preseal-identity-v2", "source": "essex-realty",
                   "artifact_sha256": digest, "generation_id": "generation", "producer_sha": "a" * 40,
-                  "database_target_sha256": "b" * 64, "staged_count": 1,
-                  "staged_sha256": projection_digest(stage_essex_identity(artifact())),
+                  "database_target_sha256": "b" * 64, "staged_count": len(value["listings"]),
+                  "staged_sha256": projection_digest(stage_essex_identity(value)),
                   "conflicts": conflicts, "verdict": "hold" if conflicts else "clear",
                   "held_external_ids": ["properties/example"] if conflicts else []}
         (tmp_path / "gates" / "essex-realty-identity-preseal.json").write_text(json.dumps(report))
@@ -118,7 +199,18 @@ def test_preseal_accepts_only_bound_clear_or_holds_proven_conflict(tmp_path, mon
         assert manifest["sources"]["essex-realty"]["identity_preseal"]["verdict"] == "hold"
         assert manifest["sources"]["essex-realty"]["identity_preseal"]["conflicts"] == conflicts
         assert manifest["sources"]["essex-realty"]["identity_preseal"]["held_count"] == 1
-        assert manifest["sources"]["essex-realty"]["identity_preseal"]["identity_clear_count"] == 0
+        diagnostic = manifest["sources"]["essex-realty"]["identity_preseal"]
+        assert diagnostic["identity_clear_count"] == int(peer)
+        assert manifest["sources"]["essex-realty"]["gate"] == {"verdict": "ok"}
+        if peer:
+            partition = diagnostic["peer_partition"]
+            assert partition["peer_count"] == partition["held_count"] == 1
+            assert partition["write_authorized"] is False
+            assert partition["preseal_report_sha256"] == diagnostic["sha256"]
+            assert partition["coverage_gate_sha256"] == coverage_digest
+            assert source.read_bytes() == raw
+        else:
+            assert "peer_partition" not in diagnostic
 
 
 def test_preseal_query_failure_is_global_not_a_hold(tmp_path, monkeypatch):

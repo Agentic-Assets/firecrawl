@@ -8,6 +8,7 @@ from pathlib import Path
 
 
 PRESEAL_IDENTITY_SCHEMA = "cre-essex-preseal-identity-v2"
+PEER_PARTITION_SCHEMA = "cre-essex-peer-partition-v1"
 
 
 def incoming_claims_sql():
@@ -147,6 +148,63 @@ def classify_probe_result(rows, staged):
 def projection_digest(rows):
     raw = json.dumps(rows, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     return hashlib.sha256(raw).hexdigest()
+
+
+def bind_preseal_report(rows, report_raw, binding, coverage_sha256, *, expected_partition=None):
+    """Bind historical holds and a non-writable peer projection to the original cohort.
+
+    The caller owns the raw artifact and coverage snapshots. Reproof uses those
+    same snapshots and the saved partition. The transaction's separate checks
+    for incoming conflicts, changed history and write eligibility still apply.
+    """
+    def unique_fields(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("Essex pre-seal report has a duplicate field")
+            result[key] = value
+        return result
+
+    result = json.loads(report_raw, object_pairs_hook=unique_fields)
+    expected = {"schema", "source", "artifact_sha256", "generation_id", "producer_sha",
+                "database_target_sha256", "staged_count", "staged_sha256", "conflicts",
+                "verdict", "held_external_ids"}
+    staged_sha256 = projection_digest(rows)
+    if (
+        not isinstance(coverage_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", coverage_sha256) is None
+        or not isinstance(result, dict) or set(result) != expected
+        or result["schema"] != PRESEAL_IDENTITY_SCHEMA or result["source"] != "essex-realty"
+        or set(binding) != {"artifact_sha256", "generation_id", "producer_sha", "database_target_sha256"}
+        or any(result[key] != value for key, value in binding.items())
+        or not rows or type(result["staged_count"]) is not int or result["staged_count"] != len(rows)
+        or result["staged_sha256"] != staged_sha256
+        or type(result["conflicts"]) is not int or result["conflicts"] < 0
+        or result["verdict"] != ("hold" if result["conflicts"] else "clear")
+    ):
+        raise ValueError("Essex pre-seal report binding differs")
+    staged = {row["external_id"] for row in rows}
+    if len(staged) != len(rows):
+        raise ValueError("Essex stage has duplicate identities")
+    held = validate_held_external_ids(result["held_external_ids"], result["conflicts"], staged)
+    partition = None
+    if 0 < len(held) < len(rows):
+        held_ids = set(held)
+        held_rows = [row for row in rows if row["external_id"] in held_ids]
+        peer_rows = [row for row in rows if row["external_id"] not in held_ids]
+        partition = {
+            "schema": PEER_PARTITION_SCHEMA, "source": "essex-realty", **binding,
+            "coverage_gate_sha256": coverage_sha256,
+            "preseal_report_sha256": hashlib.sha256(report_raw).hexdigest(),
+            "staged_count": len(rows), "staged_sha256": staged_sha256,
+            "held_count": len(held_rows), "held_staged_sha256": projection_digest(held_rows),
+            "peer_count": len(peer_rows), "peer_staged_sha256": projection_digest(peer_rows),
+            "whole_source_coverage": False, "write_authorized": False,
+        }
+    if expected_partition is not None and (
+        partition is None or projection_digest(partition) != projection_digest(expected_partition)
+    ):
+        raise ValueError("Essex sealed peer partition no longer matches")
+    return result, held, partition
 
 
 def probe_sql(rows):

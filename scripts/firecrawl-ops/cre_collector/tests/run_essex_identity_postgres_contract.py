@@ -197,6 +197,50 @@ def main():
         if result.stdout.strip() != '1|2|2|2|0|2|["properties/foo"]':
             raise AssertionError('the preseal must return one distinct held identity for two historic pairs')
         lines.append('PASS two conflict pairs bind one staged hold and retain one eligible peer')
+
+        cohort = [*projected, peer]
+        external_ids = {row['external_id'] for row in cohort}
+        binding = {'artifact_sha256': 'a' * 64, 'generation_id': 'fixture-generation',
+                   'producer_sha': 'b' * 40, 'database_target_sha256': 'c' * 64}
+        coverage_digest = 'd' * 64
+
+        def locked_preseal_report():
+            result = sql('BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED READ ONLY;\n'
+                         + cre_ingest.lifecycle_transaction_lock_sql() + '\n'
+                         + identity.probe_sql(cohort) + ';\nROLLBACK;')
+            columns = ('brokerages', 'staged', 'joined', 'claims', 'invalid', 'conflicts', 'held_external_ids')
+            row = dict(zip(columns, result.stdout.strip().splitlines()[-1].split('|'), strict=True))
+            conflicts, held = identity.classify_probe_result([row], external_ids)
+            return json.dumps({
+                'schema': identity.PRESEAL_IDENTITY_SCHEMA, 'source': 'essex-realty', **binding,
+                'staged_count': len(cohort), 'staged_sha256': identity.projection_digest(cohort),
+                'conflicts': conflicts, 'held_external_ids': held, 'verdict': 'hold' if conflicts else 'clear',
+            }, sort_keys=True).encode()
+
+        raw = locked_preseal_report()
+        report, held, partition = identity.bind_preseal_report(cohort, raw, binding, coverage_digest)
+        assert held == ['properties/foo'] and partition['peer_count'] == 1
+        assert partition['peer_staged_sha256'] == identity.projection_digest([peer])
+        assert partition['write_authorized'] is False
+        assert identity.bind_preseal_report(
+            cohort, locked_preseal_report(), binding, coverage_digest, expected_partition=partition,
+        )[2] == partition
+        for slug in ('alias-one', 'alias-two'):
+            alias = 'properties/' + slug
+            new_raw = json.dumps(page(BASE + alias + '/', '201'))
+            sql('UPDATE credeals.cre_listings SET raw_data = ' + literal(new_raw)
+                + '::jsonb WHERE external_id = ' + literal(alias) + ';')
+        changed = locked_preseal_report()
+        changed_report, changed_held, _ = identity.bind_preseal_report(cohort, changed, binding, coverage_digest)
+        assert changed_held == ['properties/peer'] and changed_report['conflicts'] == report['conflicts']
+        try:
+            identity.bind_preseal_report(cohort, changed, binding, coverage_digest, expected_partition=partition)
+        except ValueError as error:
+            if 'sealed peer partition' not in str(error):
+                raise
+        else:
+            raise AssertionError('same-count historical turnover qualified the original Essex partition')
+        lines.append('PASS exact historical membership reproof under lifecycle lock detects same-count turnover')
         sql("DELETE FROM credeals.cre_listings WHERE external_id IN ('properties/alias-one', 'properties/alias-two');")
         sql("INSERT INTO credeals.cre_source_index (brokerage_id, external_id, source_key, url, observation_present, soft_deleted) VALUES (1, 'properties/foo', 'essex-realty', "
             + literal(candidate_url) + ", true, false);")
