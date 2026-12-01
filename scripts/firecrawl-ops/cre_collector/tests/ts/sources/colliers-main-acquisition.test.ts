@@ -34,7 +34,7 @@ globalThis.fetch=async(input,options)=>{
  if(url.endsWith('/browser-batch-fetch')){
   calls.batch++;
   if(mode==='bootstrap-failure')return new Response(JSON.stringify({error:'Bootstrap returned HTTP503',bootstrapStatus:503}),{status:502});
-  if(mode==='bootstrap-rate-limit')return new Response(JSON.stringify({error:'Bootstrap returned HTTP429 PRIVATE_PROVIDER_DETAIL',bootstrapStatus:429}),{status:502});
+  if(mode==='bootstrap-rate-limit')return new Response(JSON.stringify({error:'Bootstrap returned HTTP 429',bootstrapStatus:429,diagnostic:'PRIVATE_PROVIDER_DETAIL'}),{status:502});
   const results=ids.map((id,i)=>({clickUri:urls[i],raw:{propertyz32xid:id.toUpperCase(),propertyz32xtitle:'Synthetic '+id,forz32xsale:i===1?'0':'1',forz32xlease:i===0?'0':'1',propertyz32xstatus:'Available'}}));
   if(mode.startsWith("path-conflict")){
    const origin=mode==="path-conflict-foreign"?"https://foreign.example":"https://cmimport.colliers.com";
