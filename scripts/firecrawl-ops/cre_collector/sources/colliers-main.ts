@@ -674,6 +674,7 @@ export function mapColliersMainCoveoListing(
 }
 
 export const COLLIERS_MAIN_BOOTSTRAP_DENIED_EXIT_CODE = 79;
+export const COLLIERS_MAIN_RATE_LIMIT_EXIT_CODE = 88;
 
 export class ColliersMainBootstrapDeniedError extends Error {
   readonly code = "COLLIERS_MAIN_BOOTSTRAP_HTTP_403";
@@ -681,6 +682,15 @@ export class ColliersMainBootstrapDeniedError extends Error {
   constructor() {
     super("Colliers browser bootstrap returned HTTP 403");
     this.name = "ColliersMainBootstrapDeniedError";
+  }
+}
+
+export class ColliersMainRateLimitedError extends Error {
+  readonly code = "COLLIERS_MAIN_HTTP_429";
+
+  constructor(readonly stage: "bootstrap" | "transport" | "inner") {
+    super(`Colliers browser ${stage} returned HTTP 429`);
+    this.name = "ColliersMainRateLimitedError";
   }
 }
 
@@ -699,18 +709,28 @@ export async function postColliersMainBrowserBatch(
           requests: requestBodies.map((body) => ({ url: COLLIERS_MAIN_COVEO_SEARCH_URL, method: "POST",
             headers: { "content-type": "application/x-www-form-urlencoded; charset=UTF-8", accept: "application/json" }, body })) }),
       });
+      if (response.status === 429) {
+        void response.body?.cancel().catch(() => {});
+        throw new ColliersMainRateLimitedError("transport");
+      }
       const responseText = await response.text();
       if (!response.ok) {
-        let bootstrapDenied = false;
+        let bootstrapStatus: unknown;
+        let bootstrapError: string | undefined;
         try {
           const failure = JSON.parse(responseText);
-          bootstrapDenied = failure !== null && typeof failure === "object"
-            && !Array.isArray(failure) && failure.bootstrapStatus === 403
-            && typeof failure.error === "string" && !("responses" in failure);
+          if (failure !== null && typeof failure === "object" && !Array.isArray(failure)
+              && typeof failure.error === "string" && !("responses" in failure)) {
+            bootstrapStatus = failure.bootstrapStatus;
+            bootstrapError = failure.error;
+          }
         } catch { /* An untyped response keeps the existing status retry policy. */ }
-        if (bootstrapDenied) throw new ColliersMainBootstrapDeniedError();
-        retryable = response.status === 429 || response.status >= 500 ||
-          /(?:HTTP|bootstrapStatus)[^\d]*429/i.test(responseText);
+        if (bootstrapStatus === 403) throw new ColliersMainBootstrapDeniedError();
+        // The browser route also reports bootstrapStatus for an off-origin redirect.
+        if (response.status === 502 && bootstrapStatus === 429 && bootstrapError === "Bootstrap returned HTTP 429") {
+          throw new ColliersMainRateLimitedError("bootstrap");
+        }
+        retryable = response.status >= 500;
         throw new Error(
           `Colliers browser batch transport returned HTTP ${response.status}: ${responseText.slice(0, 300)}`
         );
@@ -722,9 +742,12 @@ export async function postColliersMainBrowserBatch(
       if (!Array.isArray(payload?.responses) || payload.responses.length !== requestBodies.length) {
         throw new Error("Colliers browser batch transport returned malformed response accounting");
       }
+      if (payload.responses.some((item: any) => item?.status === 429 && typeof item.body === "string")) {
+        throw new ColliersMainRateLimitedError("inner");
+      }
       const innerFailure = payload.responses.find((item: any) => item?.status !== 200 || typeof item?.body !== "string");
       if (innerFailure) {
-        retryable = innerFailure.status === 0 || innerFailure.status === 429 || innerFailure.status >= 500;
+        retryable = innerFailure.status === 0 || innerFailure.status >= 500;
         throw new Error(`Colliers Coveo inner request returned HTTP ${String(innerFailure.status)}`);
       }
       return payload.responses.map((item: any, index: number) => {
@@ -736,7 +759,9 @@ export async function postColliersMainBrowserBatch(
         return parsed;
       });
     } catch (error) {
-      if (error instanceof ColliersMainBootstrapDeniedError) throw error;
+      if (error instanceof ColliersMainBootstrapDeniedError || error instanceof ColliersMainRateLimitedError) {
+        throw error;
+      }
       lastError = error instanceof Error ? error : new Error(String(error));
       // A rejected local fetch has no response status, so retry it as a bounded
       // transport failure. Deterministic validation and 4xx failures remain terminal.

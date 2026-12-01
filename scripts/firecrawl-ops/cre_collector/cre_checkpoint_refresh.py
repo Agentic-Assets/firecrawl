@@ -154,18 +154,21 @@ COHORT_SETTLED_AVISON_TERMINAL_404_EXIT = 82
 COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT = 83
 PYRAMID_GUARD_SETTLED_EXIT = 86
 DAUM_ALL_HELD_SETTLED_EXIT = 87
+COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT = 89
 PYRAMID_DENIED_EXITS = {401: 76, 403: 77}
 COHORT_SETTLED_PYRAMID_DENIED_EXITS = {401: 84, 403: 85}
 PYRAMID_DENIED_FAILURE_CODE = "PYRAMID_HTTP_ACCESS_DENIED"
 COLLIERS_MAIN_BOOTSTRAP_DENIED_EXIT_CODE = 79
+COLLIERS_MAIN_RATE_LIMIT_EXIT_CODE = 88
 COLLIERS_MAIN_BOOTSTRAP_FAILURE_CODE = "COLLIERS_MAIN_BOOTSTRAP_HTTP_403"
+COLLIERS_MAIN_RATE_LIMIT_FAILURE_CODE = "COLLIERS_MAIN_HTTP_429"
 AVISON_YOUNG_TERMINAL_404_EXIT_CODE = 78
 AVISON_YOUNG_TERMINAL_FAILURE_CODE = "AVISON_YOUNG_REQUIRED_DETAIL_HTTP_404"
 COHORT_SETTLED_EXIT_CODES = frozenset(
     {
         0, COHORT_SETTLED_FAILURE_EXIT, COHORT_SETTLED_INTERRUPT_EXIT,
         COHORT_SETTLED_AVISON_TERMINAL_404_EXIT, COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT,
-        *COHORT_SETTLED_PYRAMID_DENIED_EXITS.values(),
+        COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT, *COHORT_SETTLED_PYRAMID_DENIED_EXITS.values(),
     }
 )
 
@@ -4059,10 +4062,14 @@ def run_cohort_collection_worker(
             "see sibling chunk logs for commands and output.\n",
             encoding="utf-8",
         )
-        return (
-            COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT
-            if rc == COLLIERS_MAIN_BOOTSTRAP_DENIED_EXIT_CODE else rc
-        )
+        if rc == COLLIERS_MAIN_BOOTSTRAP_DENIED_EXIT_CODE:
+            return COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT
+        if rc == COLLIERS_MAIN_RATE_LIMIT_EXIT_CODE:
+            return COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT
+        # The nested collector cannot emit the coordinator-only settlement code.
+        if rc == COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT:
+            return 1
+        return rc
     rc = run_command(
         build_collect_argv(
             source,
@@ -4411,7 +4418,8 @@ def _finalize_cohort_collection(
         item.owned_group = OwnedProcessGroup.from_spawn(item.process)
     if not getattr(item.owned_group, "gone", False):
         _require_completed_group_settlement(item.owned_group)
-    if rc not in COHORT_SETTLED_EXIT_CODES:
+    if (rc not in COHORT_SETTLED_EXIT_CODES
+            or (rc == COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT and item.source != "colliers-main")):
         raise ProcessCleanupUnknown(
             f"cohort worker exit {rc} does not prove nested command settlement"
         )
@@ -4485,6 +4493,8 @@ def _finalize_cohort_collection(
             terminal = {"code": AVISON_YOUNG_TERMINAL_FAILURE_CODE, "http_status": 404}
         elif item.source == "colliers-main" and rc == COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT:
             terminal = {"code": COLLIERS_MAIN_BOOTSTRAP_FAILURE_CODE, "http_status": 403}
+        elif item.source == "colliers-main" and rc == COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT:
+            terminal = {"code": COLLIERS_MAIN_RATE_LIMIT_FAILURE_CODE, "http_status": 429}
         elif item.source == "pyramid-brokerage":
             for status, exit_code in COHORT_SETTLED_PYRAMID_DENIED_EXITS.items():
                 if rc == exit_code:
@@ -4499,6 +4509,8 @@ def _finalize_cohort_collection(
                 if item.source == "avison-young"
                 else "typed terminal Pyramid access denial; see private attempt log"
                 if item.source == "pyramid-brokerage"
+                else "typed terminal Colliers Main HTTP 429; see private attempt log"
+                if terminal["http_status"] == 429
                 else "typed terminal browser bootstrap HTTP 403; see private attempt log"
             )
         save_manifest(run_dir, manifest)
@@ -5419,6 +5431,8 @@ def has_terminal_collection_failure(source: str, checkpoint: Mapping[str, Any]) 
     return isinstance(terminal, Mapping) and (
         (source == "avison-young" and terminal.get("code") == AVISON_YOUNG_TERMINAL_FAILURE_CODE)
         or (source == "colliers-main" and terminal.get("code") == COLLIERS_MAIN_BOOTSTRAP_FAILURE_CODE)
+        or (source == "colliers-main" and terminal.get("code") == COLLIERS_MAIN_RATE_LIMIT_FAILURE_CODE
+            and type(terminal.get("http_status")) is int and terminal["http_status"] == 429)
         or (source == "pyramid-brokerage" and terminal.get("code") == PYRAMID_DENIED_FAILURE_CODE
             and terminal.get("http_status") in (401, 403))
     )
@@ -5581,6 +5595,8 @@ def collect_source(
                 terminal = {"code": AVISON_YOUNG_TERMINAL_FAILURE_CODE, "http_status": 404}
             elif source == "colliers-main" and rc == COLLIERS_MAIN_BOOTSTRAP_DENIED_EXIT_CODE:
                 terminal = {"code": COLLIERS_MAIN_BOOTSTRAP_FAILURE_CODE, "http_status": 403}
+            elif source == "colliers-main" and rc == COLLIERS_MAIN_RATE_LIMIT_EXIT_CODE:
+                terminal = {"code": COLLIERS_MAIN_RATE_LIMIT_FAILURE_CODE, "http_status": 429}
             elif source == "pyramid-brokerage":
                 for status, exit_code in PYRAMID_DENIED_EXITS.items():
                     if rc == exit_code:
@@ -5595,6 +5611,8 @@ def collect_source(
                     if source == "avison-young"
                     else "typed terminal Pyramid access denial; see private attempt log"
                     if source == "pyramid-brokerage"
+                    else "typed terminal Colliers Main HTTP 429; see private attempt log"
+                    if terminal["http_status"] == 429
                     else "typed terminal browser bootstrap HTTP 403; see private attempt log"
                 )
                 save_manifest(run_dir, manifest)
@@ -9152,7 +9170,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return worker_rc
             if (
                 args._cohort_collect_source == "colliers-main"
-                and worker_rc == COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT
+                and worker_rc in (COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT,
+                                  COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT)
             ):
                 return worker_rc
             if (args._cohort_collect_source == "pyramid-brokerage"

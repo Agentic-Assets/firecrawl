@@ -1,7 +1,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import {mkdtempSync,readFileSync,writeFileSync,rmSync} from "node:fs";
+import {existsSync,mkdtempSync,readFileSync,writeFileSync,rmSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {spawnSync} from "node:child_process";
@@ -33,7 +33,8 @@ globalThis.fetch=async(input,options)=>{
  }
  if(url.endsWith('/browser-batch-fetch')){
   calls.batch++;
-  if(mode==='bootstrap-failure')return new Response(JSON.stringify({error:'Bootstrap returned HTTP429',bootstrapStatus:429}),{status:502});
+  if(mode==='bootstrap-failure')return new Response(JSON.stringify({error:'Bootstrap returned HTTP503',bootstrapStatus:503}),{status:502});
+  if(mode==='bootstrap-rate-limit')return new Response(JSON.stringify({error:'Bootstrap returned HTTP 429',bootstrapStatus:429,diagnostic:'PRIVATE_PROVIDER_DETAIL'}),{status:502});
   const results=ids.map((id,i)=>({clickUri:urls[i],raw:{propertyz32xid:id.toUpperCase(),propertyz32xtitle:'Synthetic '+id,forz32xsale:i===1?'0':'1',forz32xlease:i===0?'0':'1',propertyz32xstatus:'Available'}}));
   if(mode.startsWith("path-conflict")){
    const origin=mode==="path-conflict-foreign"?"https://foreign.example":"https://cmimport.colliers.com";
@@ -73,7 +74,7 @@ function run(mode:string) {
   Object.assign(env,{COLLIERS_MAIN_COVEO_ENABLE:"1",CRE_REFRESH_GENERATION:"offline-main",CRE_REFRESH_STARTED_AT:new Date().toISOString(),CRE_REQUIRE_FRESH_DETAILS:"1",MAIN_OFFLINE_MODE:mode,MAIN_OFFLINE_CALLS:calls});
   const child=spawnSync(process.execPath,["--import","tsx","--import",loader,"collect.ts","--source","colliers-main","--transaction","both","--max-items","0","--out",output],{cwd:root,env,encoding:"utf8",timeout:15000});
   assert.equal(child.error,undefined);
-  return {status:child.status,stderr:child.stderr,calls:JSON.parse(readFileSync(calls,"utf8")),artifact:child.status===0?JSON.parse(readFileSync(output,"utf8")):null};
+  return {status:child.status,stderr:child.stderr,calls:JSON.parse(readFileSync(calls,"utf8")),artifact:existsSync(output)?JSON.parse(readFileSync(output,"utf8")):null};
  } finally {rmSync(dir,{recursive:true,force:true});}
 }
 
@@ -85,6 +86,21 @@ test("actual Main collector shares an exhausted bootstrap failure across both tr
  assert.deepEqual(x.calls.waits,[15000,30000]);
  assert.match(x.stderr,/colliers-main\/sale FAILED/);
  assert.match(x.stderr,/colliers-main\/lease FAILED/);
+});
+test("actual Main collector stops at an outer 502 bootstrap rate limit",()=>{
+ const x=run("bootstrap-rate-limit");
+ assert.equal(x.status,88,x.stderr);
+ assert.equal(x.calls.scrape,1);
+ assert.equal(x.calls.batch,1);
+ assert.equal(x.calls.detail,0);
+ assert.deepEqual(x.calls.waits,[]);
+ assert.equal(x.artifact,null);
+ assert.doesNotMatch(x.stderr,/collecting colliers-main\/lease|PRIVATE_PROVIDER_DETAIL/);
+ const marker=x.stderr.split("\n").find(line=>line.startsWith('{"event"'));
+ assert.ok(marker);
+ assert.deepEqual(JSON.parse(marker),{
+  event:"colliers_main_terminal_rate_limit",code:"COLLIERS_MAIN_HTTP_429",http_status:429,stage:"bootstrap",
+ });
 });
 test("actual Main collector shares failed discovery before any batch starts",()=>{
  const x=run("discovery-failure");
