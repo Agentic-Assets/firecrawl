@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import time
 from contextlib import ExitStack
 from datetime import datetime
@@ -21,6 +22,9 @@ import cre_stop_guarded_tier as safe
 from source_fields.buildout_partition_policy import PILOT_SOURCES
 
 COLLECTOR = Path(__file__).resolve().parent
+sys.path.insert(0, str(COLLECTOR.parent))
+from limits_and_budgets import CRE_NOTIFICATION_PIPELINE_CHILD_MANIFEST_MAX_BYTES
+
 SERIES_ID = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z")
 RUN_ID = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z-[0-9a-f]{12}")
 HEX_ID = re.compile(r"[0-9a-f]{32}")
@@ -918,7 +922,9 @@ def verified_pipeline_summary(
         )
         runs = directory(series_fd, "runs")
         child_fd = directory(runs, run_id)
-        child = read(child_fd, "manifest.json")
+        child = read(
+            child_fd, "manifest.json", CRE_NOTIFICATION_PIPELINE_CHILD_MANIFEST_MAX_BYTES
+        )
         require(
             type(child.get("schema_version")) is int
             and child["schema_version"] == 2
