@@ -80,13 +80,15 @@ from cre_resource_recovery import (
 )
 from cre_series_control import SeriesControlError, SeriesWorkStopped
 from reporting.partial_qualification import (
+    _exact_json_equal,
     buildout_observation_held_count,
     buildout_partial_child,
     buildout_partition_matches,
-    _exact_json_equal,
+    colliers_main_held_candidate,
+    colliers_main_held_summary,
     colliers_partial_child,
-    interra_partial_child,
     franklin_partial_child,
+    interra_partial_child,
     lyon_partial_child,
     partial_member_report_matches,
 )
@@ -1975,6 +1977,10 @@ def _verified_pipeline_source_state(child, source, config):
         or (source == "jll-investor" and jll_partial_child(child))
         or (source == "franklin-street" and franklin_partial_child(child))
         or colliers_subset
+        or (
+            source == "colliers-main"
+            and colliers_main_held_summary(child["sources"][source], child["run_id"])
+        )
         or (source == "lyon-stahl" and lyon_partial_child(child))
         or (source == "nai-global" and nai_post_partial_child(child))
         or buildout_partial_child(child, source)
@@ -2393,10 +2399,13 @@ def _pipeline_member_report_matches(
         if row.get("source_key") == source
     ]
     fingerprint = readback["inventory_fingerprint"]
+    colliers_main_partial = source == "colliers-main" and colliers_main_held_candidate(checkpoint)
+    if colliers_main_partial and colliers_main_held_summary(checkpoint, run_id) is None:
+        return False
     if (
         len(fingerprint_rows) != 1
         or fingerprint["sourceId"] != source
-        or fingerprint["publicationStatus"] != ("partial" if partition is not None else "complete")
+        or fingerprint["publicationStatus"] != ("partial" if partition is not None or colliers_main_partial else "complete")
         or type(fingerprint["rowCount"]) is not int
         or int(fingerprint_rows[0]["row_count"]) != fingerprint["rowCount"]
     ):
@@ -2684,6 +2693,9 @@ def pipeline_source_qualified(
             lyon_partial = key == "lyon-stahl" and lyon_partial_child(child)
             nai_partial = key == "nai-global" and nai_post_partial_child(child)
             buildout_partial = buildout_partial_child(child, key)
+            colliers_main_partial = key == "colliers-main" and colliers_main_held_candidate(checkpoint, proof)
+            if colliers_main_partial and colliers_main_held_summary(checkpoint, run_id, result=proof) is None:
+                return False
             if (checkpoint.get("ingest") or {}).get("buildout_partial_readback") is not None and not buildout_partial:
                 return False
             if ((checkpoint.get("artifact") or {}).get("nai_post_partial") is True
@@ -2711,7 +2723,7 @@ def pipeline_source_qualified(
                 return False
             if ((current_subset(child.get("config") or {}) and key == "daum-commercial")
                     or any((pyramid_partial, jll_partial, franklin_partial, colliers_partial,
-                            lyon_partial, nai_partial, buildout_partial))):
+                            lyon_partial, nai_partial, buildout_partial, colliers_main_partial))):
                 if (proof.get("qualification") != "qualified_partial_subset"
                     or proof.get("partial") is not True
                     or proof.get("whole_source_coverage") is not False

@@ -635,6 +635,30 @@ Assert-Cre ($sourceText.Contains('*Colliers:* Verified subset refreshed; 7 emitt
     $sourceText.Contains('*Buildout pending:* 5 | *Source observations held:* 2') -and $sourceText.Contains('properties may overlap') -and
     $sourceText.Contains('*For sale / lease / both:* unavailable') -and
     $sourceText.Contains('*Newmark:* 100 listings verified') -and $sourceText.Contains('*Savills:* Failed')) 'Partial counts and known zero remain distinct from unavailable transaction counts.'
+$savedSelectedSourceKeys = $selectedSourceKeys
+$savedSelectedSourceArgument = $selectedSourceArgument
+$selectedSourceKeys = @('colliers-main','savills')
+$selectedSourceArgument = $selectedSourceKeys -join ','
+$colliersMain = New-Summary
+$colliersMain['selected_source_keys'] = $selectedSourceKeys
+$colliersMain['per_source_summaries'] = @(
+    [ordered]@{source_key='colliers-main';verified_listings=9;emitted_count=9;held_count=3;unavailable_count=2;identity_conflict_count=1;measurement='generation_exact_verified_subset';qualification='qualified_partial_subset';partial=$true;whole_source_coverage=$false;transaction_breakdown=[ordered]@{sale=3;lease=7;both=1;measurement='current_staged_inventory_transaction_types'}})
+$colliersMain['qualified_subset_source_keys'] = @('colliers-main')
+$colliersMain['failed_source_keys'] = @('savills')
+$colliersMain['pending_source_keys'] = @()
+$colliersMain['complete'] = $false
+Save-Summary $colliersMain
+$colliersMainRead = Get-CreVerifiedSummary (New-Record) 'colliers-main-held'
+Assert-Cre ($null -ne $colliersMainRead) 'Colliers Main exact held-count summary is accepted.'
+$colliersMainText = Get-CreNotificationText (New-Record) 'Terminal' 1 $colliersMainRead
+Assert-Cre ($colliersMainText.Contains('*Colliers Main:* 9 listings verified. 2 confirmed unavailable (HTTP 404), 1 held for conflicting property paths. Brokerage coverage is incomplete.') -and
+    $colliersMainText.Contains('*For sale:* 3 | *For lease:* 7 | *Both:* 1')) 'Colliers Main reports verified positives and the distinct held reasons.'
+$colliersMain['per_source_summaries'][0]['unavailable_count'] = 0
+Save-Summary $colliersMain
+Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'colliers-main-held-tampered')) 'Colliers Main rejects counts that do not account for all held members.'
+$selectedSourceKeys = $savedSelectedSourceKeys
+$selectedSourceArgument = $savedSelectedSourceArgument
+
 $stoppedSource = $mixedSources | ConvertTo-Json -Depth 10 | ConvertFrom-Json
 $stoppedSource.per_source_summaries[0].terminal_stop = 'source_stopped'
 Save-Summary $stoppedSource

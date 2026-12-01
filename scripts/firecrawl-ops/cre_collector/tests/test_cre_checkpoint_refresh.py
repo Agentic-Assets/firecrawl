@@ -6937,3 +6937,70 @@ def test_wsl_refuses_legacy_missing_cpu_guard_policy(tmp_path, monkeypatch):
             cpu_sustain_seconds=refresh.LEGACY_CPU_SUSTAIN_SECONDS,
             cpu_sample_seconds=refresh.LEGACY_CPU_SAMPLE_SECONDS)
     assert "host_cpu_guard" not in json.loads(path.read_text())["config"]
+
+
+@pytest.mark.parametrize("tamper", [
+    None, "cohort", "duplicate", "positive_overlap", "404_redirect", "404_status",
+    "count", "stale", "conflict_same_path", "foreign_coveo", "wrong_coveo_id",
+])
+def test_colliers_main_binds_exact_held_members_separately_from_positives(tmp_path, tamper):
+    source = "colliers-main"
+    payload = strict_artifact(source=source, detail_scope="first_party_detail_api")
+    for row, native_id in zip(payload["listings"], ["usa11111", "usa22222"], strict=True):
+        row.update(id=native_id, url=f"https://www.colliers.com/en/properties/x/{native_id}")
+    root = "https://www.colliers.com/en/properties"
+    unavailable = {
+        "schema": "colliers-main-unavailable-v1", "id": "usa33333",
+        "url": f"{root}/old/usa33333",
+        "finalUrl": f"{root}/old/usa33333",
+        "sourceRevision": None, "inventoryObservedAt": "2026-07-29T12:00:31Z",
+        "detailObservedAt": "2026-07-29T12:00:47Z",
+        "httpStatus": 404, "coveoExactQueryCount": 0, "responseBodySha256": "a" * 64,
+    }
+    conflict = {
+        "schema": "colliers-main-path-conflict-v1", "id": "usa44444",
+        "url": f"{root}/property-│-2222/usa44444",
+        "coveoUrl": "https://cmimport.colliers.com/en/properties/property-%E2%94%82-3333/usa44444",
+        "sourceRevision": "2026-07-29",
+        "inventoryObservedAt": unavailable["inventoryObservedAt"],
+        "detailObservedAt": unavailable["detailObservedAt"],
+        "coveoRecordSha256": "b" * 64,
+    }
+    if tamper == "duplicate":
+        conflict = dict(unavailable)
+    elif tamper == "positive_overlap":
+        unavailable.update(id="usa11111", url=f"{root}/old/usa11111", finalUrl=f"{root}/old/usa11111")
+    elif tamper == "404_redirect":
+        unavailable["finalUrl"] = f"{root}/different/usa33333"
+    elif tamper == "404_status":
+        unavailable["httpStatus"] = 403
+    elif tamper == "stale":
+        unavailable["detailObservedAt"] = "2026-07-29T12:00:01Z"
+    elif tamper == "conflict_same_path":
+        conflict["coveoUrl"] = "https://cmimport.colliers.com/en/properties/property-%E2%94%82-2222/usa44444"
+    elif tamper == "foreign_coveo":
+        conflict["coveoUrl"] = "https://example.com/en/properties/another/usa44444"
+    elif tamper == "wrong_coveo_id":
+        conflict["coveoUrl"] = f"{root}/different/usa55555"
+    for entry in payload["sources"]:
+        entry.update(totalAvailableOnSource=3 if tamper == "count" else 4,
+                     retainedObservations=[dict(unavailable), dict(conflict)])
+    if tamper == "cohort":
+        payload["sources"][1]["retainedObservations"].pop()
+    path = write_artifact(tmp_path, payload)
+    def check():
+        return refresh.validate_source_artifact(
+            path, source, ATTEMPT, require_strict_freshness=True,
+            expected_generation_id="refresh-generation-1",
+            expected_generation_started_at="2026-07-29T12:00:00Z",
+        )
+    if tamper is None:
+        stats = check()
+        assert stats["staged_unique"] == 2
+        assert stats["colliers_main_held"] == {
+            "artifact_sha256": stats["sha256"], "generation_id": "refresh-generation-1",
+            "unavailable_count": 1, "identity_conflict_count": 1,
+        }
+    else:
+        with pytest.raises(refresh.ArtifactValidationError, match="Colliers Main held evidence"):
+            check()

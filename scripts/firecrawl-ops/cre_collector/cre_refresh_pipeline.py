@@ -1487,6 +1487,19 @@ def run_bounded_pipeline(
                         raise refresh.GlobalStageError(
                             "pipeline member lacks exact readback"
                         )
+                    from reporting.partial_qualification import (
+                        buildout_partial_child,
+                        colliers_main_held_candidate,
+                        colliers_main_held_summary,
+                    )
+
+                    colliers_main_summary = {}
+                    if "colliers-main" in sealed:
+                        checkpoint = manifest["sources"]["colliers-main"]
+                        if colliers_main_held_candidate(checkpoint):
+                            colliers_main_summary = colliers_main_held_summary(checkpoint, manifest["run_id"])
+                            if colliers_main_summary is None:
+                                raise refresh.GlobalStageError("Colliers Main held readback is unverified")
                     unit.update(state="verified", finished_at=refresh.utc_now())
                     for source in sealed:
                         checkpoint = manifest["sources"][source]
@@ -1503,9 +1516,9 @@ def run_bounded_pipeline(
                             "generation_id": manifest["run_id"],
                             "artifact_sha256": checkpoint["artifact"]["sha256"],
                         }
-                        from reporting.partial_qualification import buildout_partial_child
-
-                        if buildout_partial_child(manifest, source):
+                        if source == "colliers-main":
+                            state["source_results"][source].update(colliers_main_summary)
+                        elif buildout_partial_child(manifest, source):
                             proof = checkpoint["readback"]["buildout_partition_proof"]
                             state["source_results"][source].update(
                                 qualification="qualified_partial_subset", partial=True,

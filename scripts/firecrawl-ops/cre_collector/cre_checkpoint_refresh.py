@@ -3055,6 +3055,75 @@ def validate_source_artifact(
     })
 
 
+def _colliers_main_held_counts(entries, listings, *, started, finished, cutoff, staged, strict_scope):
+    """Verify the held IDs cover the same omitted members in both transaction passes."""
+    from urllib.parse import quote, urlsplit
+
+    from reporting.partial_qualification import _exact_json_equal
+
+    if not any("retainedObservations" in entry for entry in entries):
+        return {}
+    if not strict_scope or len(entries) != 2:
+        raise ArtifactValidationError("Colliers Main held evidence requires both strict transaction passes")
+    observations = entries[0].get("retainedObservations")
+    if (
+        not isinstance(observations, list) or not observations
+        or not _exact_json_equal(observations, entries[1].get("retainedObservations"))
+    ):
+        raise ArtifactValidationError("Colliers Main held evidence differs between transaction passes")
+
+    def owned_path(raw, native_id, *, inventory):
+        url = urlsplit(raw)
+        hosts = {"www.colliers.com"} if inventory else {"www.colliers.com", "cmimport.colliers.com"}
+        segments = url.path.split("/")
+        if (
+            not isinstance(raw, str) or "?" in raw or "#" in raw or url.scheme != "https"
+            or url.hostname not in hosts or url.port not in (None, 443)
+            or url.username is not None or url.password is not None
+            or not url.path.lower().startswith("/en/properties/")
+            or segments[-1].lower() != native_id or any(segment in {".", ".."} for segment in segments)
+        ):
+            raise ValueError("URL does not identify the expected Colliers Main property")
+        encoded = quote(url.path, safe="/%:@!$&'()*+,;=-._~")
+        return url.hostname, encoded
+
+    unavailable = conflicts = 0
+    held = set()
+    try:
+        for row in observations:
+            native_id = row["id"]
+            observed = parse_iso8601(row["inventoryObservedAt"], field="inventoryObservedAt")
+            detail = parse_iso8601(row["detailObservedAt"], field="detailObservedAt")
+            if (not re.fullmatch(r"usa[0-9]{5,}", native_id) or native_id in held
+                    or not max(started, cutoff) <= observed <= detail <= finished
+                    or (row["sourceRevision"] is not None and not isinstance(row["sourceRevision"], str))):
+                raise ValueError("held property has invalid identity or observation times")
+            original = owned_path(row["url"], native_id, inventory=True)
+            if row["schema"] == "colliers-main-unavailable-v1":
+                if (type(row["httpStatus"]) is not int or row["httpStatus"] != 404
+                        or type(row["coveoExactQueryCount"]) is not int or row["coveoExactQueryCount"] != 0
+                        or original != owned_path(row["finalUrl"], native_id, inventory=True)
+                        or not re.fullmatch(r"[a-f0-9]{64}", row["responseBodySha256"])):
+                    raise ValueError("unavailable property lacks an exact 404 receipt")
+                unavailable += 1
+            elif row["schema"] == "colliers-main-path-conflict-v1":
+                if (original[1] == owned_path(row["coveoUrl"], native_id, inventory=False)[1]
+                        or not re.fullmatch(r"[a-f0-9]{64}", row["coveoRecordSha256"])):
+                    raise ValueError("held path conflict lacks distinct owned URLs")
+                conflicts += 1
+            else:
+                raise ValueError("held receipt schema is unknown")
+            held.add(native_id)
+        positives = {row["id"].lower() for row in listings}
+        if (held & positives or len(positives) != staged
+                or any(type(entry.get("totalAvailableOnSource")) is not int
+                       or entry["totalAvailableOnSource"] != staged + len(held) for entry in entries)):
+            raise ValueError("positive and held identities do not reconcile to the sitemap count")
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise ArtifactValidationError(f"invalid Colliers Main held evidence: {exc}") from exc
+    return {"unavailable_count": unavailable, "identity_conflict_count": conflicts}
+
+
 def _validate_source_artifact_local(
     path: Path,
     expected_source: str,
@@ -3740,6 +3809,15 @@ def _validate_source_artifact_local(
         raise ArtifactValidationError("artifact has no usable unique rows")
     artifact_sha256 = sha256_file(path)
     artifact_bytes = path.stat().st_size
+    if expected_source == "colliers-main":
+        held = _colliers_main_held_counts(
+            entries, listings, started=started, finished=finished, cutoff=observation_cutoff,
+            staged=stats["staged_unique"], strict_scope=strict_freshness and bool(generation_id),
+        )
+        if held:
+            stats["colliers_main_held"] = {
+                **held, "artifact_sha256": artifact_sha256, "generation_id": generation_id,
+            }
     breakdown = stats.get("transaction_breakdown")
     if isinstance(breakdown, dict):
         stats["transaction_breakdown"] = {
@@ -5909,6 +5987,8 @@ def gate_source(
             if "current_inventory_proof" in per_source
             else {}
         ),
+        **({"baseline_update_safe": False} if source == "colliers-main"
+           and per_source.get("baseline_update_safe") is False else {}),
         # A transaction subset can prove additive freshness for the selected
         # rows, but can never authorize whole-source lifecycle deletion.
         "mark_missing_safe": (
@@ -7591,7 +7671,20 @@ def verify_validation_readback(
         interra_proof = None
         interra_partial = False
         buildout_proof = None
+        colliers_main_held = None
         try:
+            if source == "colliers-main":
+                from reporting.partial_qualification import (
+                    colliers_main_held_artifact,
+                    colliers_main_held_candidate,
+                )
+
+                if colliers_main_held_candidate(checkpoint):
+                    colliers_main_held = colliers_main_held_artifact(artifact, manifest["run_id"])
+                    gate = checkpoint.get("gate") or {}
+                    if (colliers_main_held is None or gate.get("mark_missing_safe") is not False
+                            or gate.get("baseline_update_safe") is not False):
+                        raise ValueError("Colliers Main held artifact or coverage proof differs")
             staged = int(artifact["staged_unique"])
             ingest = checkpoint.get("ingest") or {}
             if ingest.get("buildout_partial_attempt"):
@@ -8003,7 +8096,7 @@ def verify_validation_readback(
                     "rowCount": fingerprint_count,
                     "maxRowUpdatedAt": fingerprint_updated.isoformat(),
                     "maxObservationAt": fingerprint_observed.isoformat(),
-                    "publicationStatus": "partial" if buildout_proof is not None else "complete",
+                    "publicationStatus": "partial" if buildout_proof or colliers_main_held else "complete",
                 }
         checkpoint["readback"] = {
             "ok": ok,
@@ -8058,6 +8151,8 @@ def verify_validation_readback(
             **({"interra_identity_proof": interra_proof} if interra_proof is not None else {}),
             **({"kind": "buildout_identity_partial", "whole_source_coverage": False,
                 "buildout_partition_proof": buildout_proof} if buildout_proof is not None else {}),
+            **({"colliers_main_held": colliers_main_held, "whole_source_coverage": False}
+               if colliers_main_held is not None else {}),
             "inventory_only": inventory_details,
             "inventory_fingerprint": inventory_fingerprint,
             "queue_health": (
@@ -9538,9 +9633,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                 )
             )
-            from reporting.partial_qualification import buildout_partial_child, interra_partial_child
+            from reporting.partial_qualification import (
+                buildout_partial_child,
+                colliers_main_held_summary,
+                interra_partial_child,
+            )
 
             if (interra_partial_child(manifest)
+                    or colliers_main_held_summary(manifest["sources"].get("colliers-main", {}), manifest["run_id"])
                     or any(buildout_partial_child(manifest, source) for source in manifest["config"]["sources"])
                     or any(verified_subset_candidate(manifest, source) for source in manifest["config"]["sources"])):
                 manifest["status"] = current_inventory.DAUM_SUBSET_STATUS
