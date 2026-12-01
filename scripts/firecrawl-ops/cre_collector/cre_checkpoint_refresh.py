@@ -5460,7 +5460,7 @@ def has_terminal_collection_failure(source: str, checkpoint: Mapping[str, Any]) 
     terminal = checkpoint.get("terminal_collection_failure")
     return isinstance(terminal, Mapping) and (
         (source == "kidder-mathews" and terminal.get("code") == KIDDER_TERMINAL_CODE
-         and terminal.get("http_status") in (401, 403, 429))
+         and type(terminal.get("http_status")) is int and terminal["http_status"] in (401, 403, 429))
         or (source == "avison-young" and terminal.get("code") == AVISON_YOUNG_TERMINAL_FAILURE_CODE)
         or (source == "colliers-main" and terminal.get("code") == COLLIERS_MAIN_BOOTSTRAP_FAILURE_CODE)
         or (source == "colliers-main" and terminal.get("code") == COLLIERS_MAIN_RATE_LIMIT_FAILURE_CODE

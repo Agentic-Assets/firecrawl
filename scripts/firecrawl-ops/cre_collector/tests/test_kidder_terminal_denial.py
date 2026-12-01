@@ -32,6 +32,13 @@ class KidderTerminalTests(unittest.TestCase):
                     "code": refresh.KIDDER_TERMINAL_CODE, "http_status": status, "attempt_number": 1})
                 self.assertTrue(refresh.has_terminal_collection_failure("kidder-mathews", checkpoint))
 
+    def test_terminal_receipt_requires_exact_integer_http_status(self):
+        for status in (401.0, 403.0, 429.0, "401", "403", "429"):
+            with self.subTest(status=status):
+                self.assertFalse(refresh.has_terminal_collection_failure("kidder-mathews", {
+                    "terminal_collection_failure": {"code": refresh.KIDDER_TERMINAL_CODE, "http_status": status},
+                }))
+
     def test_unknown_cleanup_keeps_global_fence(self):
         manifest = self.manifest()
         with patch.object(refresh, "run_command", return_value=refresh.KIDDER_CLEANUP_UNKNOWN_EXIT) as command:
