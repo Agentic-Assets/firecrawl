@@ -588,6 +588,32 @@ def test_pipeline_reports_only_qualified_source_from_one_shared_child(evidence):
     assert "total_verified_listings" not in result
 
 
+@pytest.mark.parametrize(
+    ("manifest_bytes", "accepted"),
+    [(1_322_627, True), (summary.CRE_NOTIFICATION_PIPELINE_CHILD_MANIFEST_MAX_BYTES + 1, False)],
+    ids=["observed-broad-run-size", "over-child-manifest-budget"],
+)
+def test_pipeline_child_manifest_has_its_own_bounded_budget(evidence, manifest_bytes, accepted):
+    setup = pipeline_evidence(evidence)
+    child_manifest = evidence["files"]["child"]
+    raw = child_manifest.read_bytes()
+    child_manifest.write_bytes(raw.ljust(manifest_bytes, b" "))
+    assert child_manifest.stat().st_size == manifest_bytes
+
+    if not accepted:
+        with pytest.raises(summary.safe.StopRefused, match="oversized local evidence"):
+            read_pipeline(evidence)
+        return
+
+    result = read_pipeline(evidence)
+    assert result["verified"] is True
+    assert result["complete"] is False
+    assert result["failed_source_keys"] == [setup["source2"]]
+    assert [(row["source_key"], row["verified_listings"]) for row in result["per_source_summaries"]] == [
+        (SOURCE, 3)
+    ]
+
+
 def test_pipeline_uses_large_bound_staging_stats_without_reading_payload(
     evidence, monkeypatch
 ):
