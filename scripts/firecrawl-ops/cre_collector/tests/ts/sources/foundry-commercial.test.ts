@@ -428,6 +428,34 @@ test("Foundry recognizes a single explicit transaction in the matching property 
   }
 });
 
+test("Foundry uses explicit title tenure when its stated city and state match the listing address", () => {
+  // These title and address layouts appeared in the retained Foundry attempt.
+  const url = "https://www.foundrycommercial.com/property/example/";
+  for (const [title, street, transaction, opposite, expected] of [
+    ["Religious Property for Sale in Belmont, NH", "304 Laconia Road, Belmont, NH, USA", "sale", "lease", "Sale"],
+    ["Religious/Educational Space for Lease in Palm Springs, CA", "1020 East Ramon Road, Palm Springs, CA, USA", "lease", "sale", "Lease"],
+  ] as const) {
+    const fixture = foundryFixture({ path: "example", status: "Available", title });
+    const html = fixture.replace("5430 Wade Park Boulevard, Raleigh, NC, USA", street);
+    assert.notEqual(html, fixture);
+    const result = parseFoundryCommercialDetail(html, url, transaction, { strict: true });
+    assert.equal(result.kind, "accepted");
+    assert.equal(result.listing.transactionType, expected);
+    assert.equal(result.listing.extraFacts.providerTenureSource, "property_title");
+    assert.equal(parseFoundryCommercialDetail(html, url, opposite, { strict: true }).kind, "other_tenure");
+  }
+
+  for (const title of [
+    "Building 2 For Lease in Durham, NC",
+    "Building 2 For Lease in Raleigh, VA",
+    "Building 2 For Lease in Downtown Raleigh, NC",
+    "Building 2 For Lease in Raleigh, NC or For Sale",
+    "Building 2 is Not For Lease in Raleigh, NC",
+  ]) {
+    const html = foundryFixture({ path: "example", status: "Available", title });
+    assert.equal(parseFoundryCommercialDetail(html, url, "lease", { strict: true }).kind, "held", title);
+  }
+});
 test("Foundry leaves unavailable, ambiguous, and mismatched title evidence held or rejected", () => {
   const url = "https://www.foundrycommercial.com/property/example/";
   const title = "Building 2 For Lease";

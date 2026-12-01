@@ -260,12 +260,14 @@ export function parseFoundryCommercialDetail(
   if (status.disposition === "held") {
     return heldOutcome(status.reason);
   }
+  const entity = listing?.mainEntity ?? {};
+  const address = foundryAddress(entity?.address);
   const noteTenures = status.tenures.length ? status.tenures : explicitFoundryTenures(notes);
   const titleTenure = !noteTenures.length && status.status === "available"
     && heading && headings.length === 1 && clean(listing?.name) === heading
     && listingNodes.length === 1 && listingUrl && foundryUrl(listingUrl, "detail")
     && samePage(listingUrl, requestedUrl)
-    ? foundryTitleTenure(heading, notes)
+    ? foundryTitleTenure(heading, notes, address)
     : null;
   const tenures = titleTenure ? [titleTenure] : noteTenures;
   if (!tenures.length) {
@@ -279,11 +281,9 @@ export function parseFoundryCommercialDetail(
     };
   }
 
-  const entity = listing?.mainEntity ?? {};
   const name = clean(listing?.name) ?? metaContent($, "og:title") ?? heading;
   if (!name) return { kind: "rejected", reason: "property page has no listing name",
     ...(!observationShell ? { pageContext: captureFoundryPageContext(html, requestedUrl, context.detailObservedAt) } : {}) };
-  const address = foundryAddress(entity?.address);
   const facts = foundryFactMap($);
   const priceText = fact(facts, /^(?:asking |sale |list )?price$/i);
   const floorSize = numeric(entity?.floorSize?.value);
