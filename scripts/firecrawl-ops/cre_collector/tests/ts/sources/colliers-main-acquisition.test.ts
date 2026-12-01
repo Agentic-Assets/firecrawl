@@ -35,6 +35,12 @@ globalThis.fetch=async(input,options)=>{
   calls.batch++;
   if(mode==='bootstrap-failure')return new Response(JSON.stringify({error:'Bootstrap returned HTTP429',bootstrapStatus:429}),{status:502});
   const results=ids.map((id,i)=>({clickUri:urls[i],raw:{propertyz32xid:id.toUpperCase(),propertyz32xtitle:'Synthetic '+id,forz32xsale:i===1?'0':'1',forz32xlease:i===0?'0':'1',propertyz32xstatus:'Available'}}));
+  if(mode.startsWith("path-conflict")){
+   const origin=mode==="path-conflict-foreign"?"https://foreign.example":"https://cmimport.colliers.com";
+   const tail=mode==="path-conflict-separate-id"?ids[2]:ids[1];
+   results[1].clickUri=origin+"/en/properties/retail’s-current-offering/"+tail;
+   if(mode==="path-conflict-duplicate")results[2]=results[1];
+  }
   if(mode.startsWith("shortfall")){
    const request=JSON.parse(options.body).requests[0];
    const query=new URLSearchParams(request.body);
@@ -128,6 +134,42 @@ for(const [mode, detail] of [
   assert.equal(x.artifact,null);
   assert.match(x.stderr,/colliers-main\/sale FAILED/);
   assert.match(x.stderr,/colliers-main\/lease FAILED/);
+ });
+}
+
+test("actual Main collector holds an exact native ID whose official Coveo path differs",()=>{
+ const x=run("path-conflict");
+ assert.equal(x.status,0,x.stderr);
+ assert.equal(x.calls.detail,0);
+ assert.equal(x.calls.batch,1);
+ assert.deepEqual(x.artifact.listings.map((r:any)=>[r.id,r.transactionMode]),[["usa10001","sale"],["usa10003","sale"],["usa10003","lease"]]);
+ for(const source of x.artifact.sources){
+  assert.equal(source.totalAvailableOnSource,3);
+  assert.equal(source.truncated,false);
+  const [held]=source.retainedObservations;
+  assert.equal(source.retainedObservations.length,1);
+  assert.equal(held.schema,"colliers-main-path-conflict-v1");
+  assert.equal(held.id,"usa10002");
+  assert.equal(held.url,"https://www.colliers.com/en/properties/retail’s-listing/usa10002");
+  assert.equal(held.coveoUrl,"https://cmimport.colliers.com/en/properties/retail’s-current-offering/usa10002");
+  assert.match(held.coveoRecordSha256,/^[a-f0-9]{64}$/);
+  assert.ok(held.inventoryObservedAt<=held.detailObservedAt);
+ }
+ assert.deepEqual(x.artifact.sources[0].retainedObservations,x.artifact.sources[1].retainedObservations);
+});
+
+for(const [mode,reason] of [
+ ["path-conflict-duplicate",/duplicate/],
+ ["path-conflict-separate-id",/click identity does not match sitemap/],
+ ["path-conflict-foreign",/click identity does not match sitemap/],
+] as const){
+ test(`actual Main collector refuses ${mode}`,()=>{
+  const x=run(mode);
+  assert.equal(x.status,1,x.stderr);
+  assert.equal(x.calls.detail,0);
+  assert.equal(x.calls.batch,1);
+  assert.equal(x.artifact,null);
+  assert.match(x.stderr,reason);
  });
 }
 

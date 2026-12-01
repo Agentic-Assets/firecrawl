@@ -242,10 +242,42 @@ export function reconcileColliersMainCoveoExperts(
   return actual;
 }
 
+function identifyColliersMainCoveoPathConflict(
+  entry: ColliersMainEntry,
+  result: CoveoResult,
+  entryUrl: URL,
+  resultUrl: URL,
+) {
+  const id = entry.id.toLowerCase();
+  const isNativePropertyPath = (url: URL) =>
+    !url.username && !url.password && !url.port && !url.search && !url.hash
+    && url.pathname.toLowerCase().startsWith("/en/properties/")
+    && url.pathname.toLowerCase().endsWith(`/${id}`);
+  if (
+    !entry.inventoryObservedAt || entryUrl.origin !== COLLIERS_MAIN_HOST
+    || !isNativePropertyPath(entryUrl) || !isNativePropertyPath(resultUrl)
+    || clean(result.raw?.propertyz32xid)?.toLowerCase() !== id
+  ) {
+    return null;
+  }
+  return {
+    schema: "colliers-main-path-conflict-v1",
+    id,
+    url: entry.url,
+    coveoUrl: result.clickUri!,
+    sourceRevision: entry.lastmod,
+    inventoryObservedAt: entry.inventoryObservedAt,
+    detailObservedAt: observationNow(),
+    coveoRecordSha256: createHash("sha256").update(JSON.stringify(result)).digest("hex"),
+  };
+}
+
+type ColliersMainPathConflict = NonNullable<ReturnType<typeof identifyColliersMainCoveoPathConflict>>;
+
 export function reconcileColliersMainCoveoResults(
   entries: ColliersMainEntry[],
   results: CoveoResult[],
-  allowMissing = false
+  options: { allowMissing?: boolean; pathConflicts?: Map<string, ColliersMainPathConflict> } = {},
 ): Map<string, CoveoResult> {
   const expected = new Map(entries.map((entry) => [entry.id.toLowerCase(), entry]));
   if (expected.size !== entries.length) throw new Error("Colliers Coveo sitemap batch contains duplicate identifiers");
@@ -259,16 +291,22 @@ export function reconcileColliersMainCoveoResults(
     if (!result.clickUri) throw new Error(`Colliers Coveo ${id} lacks clickUri`);
     const resultUrl = new URL(result.clickUri);
     const entryUrl = new URL(entry.url);
-    if (
-      !COLLIERS_COVEO_CLICK_ORIGINS.has(resultUrl.origin)
-      || resultUrl.pathname.toLowerCase() !== entryUrl.pathname.toLowerCase()
-    ) {
+    if (!COLLIERS_COVEO_CLICK_ORIGINS.has(resultUrl.origin)) {
       throw new Error(`Colliers Coveo ${id} click identity does not match sitemap`);
+    }
+    if (resultUrl.pathname.toLowerCase() !== entryUrl.pathname.toLowerCase()) {
+      const pathConflicts = options.pathConflicts;
+      const conflict = pathConflicts
+        && identifyColliersMainCoveoPathConflict(entry, result, entryUrl, resultUrl);
+      if (!pathConflicts || !conflict) {
+        throw new Error(`Colliers Coveo ${id} click identity does not match sitemap`);
+      }
+      pathConflicts.set(id, conflict);
     }
     actual.set(id, result);
   }
   const missing = [...expected.keys()].filter((id) => !actual.has(id));
-  if (missing.length && !allowMissing) throw new Error(`Colliers Coveo missing ${missing.length} sitemap id(s): ${missing.slice(0, 5).join(", ")}`);
+  if (missing.length && !options.allowMissing) throw new Error(`Colliers Coveo missing ${missing.length} sitemap id(s): ${missing.slice(0, 5).join(", ")}`);
   return actual;
 }
 
@@ -752,6 +790,8 @@ async function confirmColliersMainUnavailable(entry: ColliersMainEntry) {
 
 export async function colliersMainCoveoEnrichAll(entries: ColliersMainEntry[]): Promise<any[]> {
   const reconciled = new Map<string, CoveoResult>();
+  const pathConflicts = new Map<string, ColliersMainPathConflict>();
+  const strict = requireFreshDetails();
   const missing: ColliersMainEntry[] = [];
   const batches = chunks(entries, COLLIERS_MAIN_COVEO_BATCH_SIZE);
   for (const group of chunks(batches, COLLIERS_MAIN_COVEO_REQUESTS_PER_SESSION)) {
@@ -762,7 +802,7 @@ export async function colliersMainCoveoEnrichAll(entries: ColliersMainEntry[]): 
       const shortfall = returned < batch.length;
       if (
         payload.totalCount !== returned || returned > batch.length
-        || (shortfall && (!requireFreshDetails() || returned === 0))
+        || (shortfall && (!strict || returned === 0))
       ) {
         throw new Error(
           `Colliers Coveo property batch count mismatch: requested ${batch.length}, ` +
@@ -770,11 +810,16 @@ export async function colliersMainCoveoEnrichAll(entries: ColliersMainEntry[]): 
           `returned ${returned}`
         );
       }
-      const matches = reconcileColliersMainCoveoResults(batch, payload.results, shortfall);
-      for (const [id, result] of matches) reconciled.set(id, result);
+      const matches = reconcileColliersMainCoveoResults(batch, payload.results, {
+        allowMissing: shortfall,
+        pathConflicts: strict ? pathConflicts : undefined,
+      });
+      for (const [id, result] of matches) {
+        if (!pathConflicts.has(id)) reconciled.set(id, result);
+      }
       missing.push(...batch.filter((entry) => !matches.has(entry.id.toLowerCase())));
-      if (missing.length > COLLIERS_MAIN_COVEO_REQUESTS_PER_SESSION) {
-        throw new Error("Colliers Coveo missing property count exceeds one confirmation session");
+      if (missing.length + pathConflicts.size > COLLIERS_MAIN_COVEO_REQUESTS_PER_SESSION) {
+        throw new Error("Colliers Coveo exceptional property count exceeds one confirmation session");
       }
     }
   }
@@ -820,7 +865,9 @@ export async function colliersMainCoveoEnrichAll(entries: ColliersMainEntry[]): 
     const id = entry.id.toLowerCase();
     const result = reconciled.get(id);
     if (result) return mapColliersMainCoveoListing(entry, result, expertMap);
-    return { id: entry.id, url: entry.url, skip: "not_found", colliersMainUnavailable: unavailable.get(id)! };
+    const conflict = pathConflicts.get(id);
+    if (conflict) return { id: entry.id, url: entry.url, skip: "path_conflict", colliersMainRetainedObservation: conflict };
+    return { id: entry.id, url: entry.url, skip: "not_found", colliersMainRetainedObservation: unavailable.get(id)! };
   });
 }
 
@@ -1626,7 +1673,9 @@ export async function srcColliersMain(tx: Tx, max: number, monitor: boolean): Pr
   const all = await colliersMainEnrichAll(max);
   const ok = all.filter((l) => l && l.url && !l.detailError && !l.skip);
   const notFound = all.filter((l) => l?.skip === "not_found").length;
-  const unavailable = all.flatMap((listing) => listing?.colliersMainUnavailable ? [listing.colliersMainUnavailable] : []);
+  const retained = all.flatMap((listing) =>
+    listing?.colliersMainRetainedObservation ? [listing.colliersMainRetainedObservation] : []);
+  const pathConflicts = all.filter((listing) => listing?.skip === "path_conflict").length;
   const noData = all.filter((l) => l?.skip === "no_structured_data").length;
   const errored = all.filter((l) => l?.detailError).length;
   const wantSale = (l: any) => l.transactionType === "Sale" || l.transactionType === "Sale/Lease";
@@ -1640,7 +1689,7 @@ export async function srcColliersMain(tx: Tx, max: number, monitor: boolean): Pr
       : "Public colliers.com XML sitemap discovery (/sitemap -> en ?type=properties) plus per-listing detail render through local Firecrawl; RealEstateListing JSON-LD + markdown parse",
     totalAvailable: colliersMainSitemapCache ? colliersMainSitemapCache.length : null,
     listings,
-    ...(unavailable.length ? { retainedObservations: unavailable } : {}),
+    ...(retained.length ? { retainedObservations: retained } : {}),
     truncated: colliersMainResultTruncated(
       colliersMainEnrichedStats,
       max,
@@ -1649,6 +1698,7 @@ export async function srcColliersMain(tx: Tx, max: number, monitor: boolean): Pr
     note:
       `Main colliers.com folded into the colliers brokerage as colliers-main with main: id prefix; SalesTracker rows untouched. ` +
       `${ok.length} live detail-enriched listing(s) of ${all.length} sitemap URL(s) scanned, ${notFound} expired/not-found and ${noData} no-structured-data (tombstoned), ${errored} detail error(s). ` +
+      (pathConflicts ? `${pathConflicts} Coveo path conflict(s) held with source evidence. ` : "") +
       `Sale pass returns Sale + Sale/Lease; lease pass returns Lease + Sale/Lease. ` +
       (colliersMainCoveoEnabled()
         ? "Documents, images, and contacts come from public first-party Coveo records; no authentication, consent token, visitor token, or gated document path is used."
