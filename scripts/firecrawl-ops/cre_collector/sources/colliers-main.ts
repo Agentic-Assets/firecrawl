@@ -818,8 +818,13 @@ export async function colliersMainCoveoEnrichAll(entries: ColliersMainEntry[]): 
         if (!pathConflicts.has(id)) reconciled.set(id, result);
       }
       missing.push(...batch.filter((entry) => !matches.has(entry.id.toLowerCase())));
-      if (missing.length + pathConflicts.size > COLLIERS_MAIN_COVEO_REQUESTS_PER_SESSION) {
-        throw new Error("Colliers Coveo exceptional property count exceeds one confirmation session");
+      // Only missing IDs need confirmation requests. Path conflicts are
+      // retained from already reconciled results without further requests.
+      if (missing.length > COLLIERS_MAIN_COVEO_REQUESTS_PER_SESSION) {
+        throw new Error(
+          `Colliers Coveo found ${missing.length} missing sitemap IDs above the confirmation limit of ` +
+          `${COLLIERS_MAIN_COVEO_REQUESTS_PER_SESSION} (${pathConflicts.size} path conflicts observed)`
+        );
       }
     }
   }
