@@ -46,10 +46,12 @@ export type KidderMappingContext = {
 
 let kidderCache: KidderInventoryResult | null = null;
 let strictInventoryRequest: { key: string; promise: Promise<KidderInventoryResult> } | null = null;
-export const KIDDER_INVENTORY_TERMINAL_EXIT = { 401: 72, 403: 74, 429: 75 } as const;
-export const KIDDER_CLEANUP_UNKNOWN_EXIT = 73;
+export const KIDDER_INVENTORY_TERMINAL_EXIT = { 401: 92, 403: 93, 429: 94 } as const;
+export const KIDDER_CLEANUP_UNKNOWN_EXIT = 95;
 export class KidderSettledInventoryDenial extends Error {
-  constructor(message: string, readonly status: number) { super(message); }
+  constructor(message: string, readonly status: keyof typeof KIDDER_INVENTORY_TERMINAL_EXIT) {
+    super(message);
+  }
 }
 export class KidderInventoryCleanupUnknown extends Error {}
 const kidderCacheDisposition = new WeakMap<object, CacheDisposition>();
@@ -182,12 +184,13 @@ export async function kidderFetchCompleteInventory(
       signal: controller.signal,
     });
     if (!response.ok) {
-      const message = "Kidder complete inventory HTTP " + response.status;
-      if ([401, 403, 429].includes(response.status)) {
+      const { status } = response;
+      const message = "Kidder complete inventory HTTP " + status;
+      if (status === 401 || status === 403 || status === 429) {
         if (!await cancelResponseBody(response.body, 1000)) {
           throw new KidderInventoryCleanupUnknown(message + "; response cleanup was not confirmed");
         }
-        throw new KidderSettledInventoryDenial(message, response.status);
+        throw new KidderSettledInventoryDenial(message, status);
       }
       throw new Error(message);
     }

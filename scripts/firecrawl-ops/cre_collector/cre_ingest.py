@@ -723,10 +723,23 @@ def coordinate_or_none(v, limit):
 
 
 def iso_date_or_none(v):
+    """YYYY-MM-DD prefix of ``v`` when it is a real calendar date, else None.
+
+    The prefix is staged into a timestamptz column, so a shape-only match such
+    as ``0000-00-00`` or ``2024-02-30`` would abort the whole ingest
+    transaction. Python's date range (years 1 to 9999) lies inside
+    PostgreSQL's, so every date accepted here is one PostgreSQL accepts.
+    """
     if not v or not isinstance(v, str):
         return None
     m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", v.strip())
-    return m.group(0) if m else None
+    if not m:
+        return None
+    try:
+        datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+    return m.group(0)
 
 
 def clean_text(v, limit=None):
@@ -1093,8 +1106,17 @@ def to_inventory_only_row(listing, observed_at):
     }
 
 
+def colliers_main_retains_observations(entries):
+    return any(
+        isinstance(entry, dict) and entry.get("sourceKey") == "colliers-main"
+        and entry.get("retainedObservations")
+        for entry in entries
+    )
+
+
 def strict_full_source_scope(
-    data, source_key, *, required_transactions=("sale", "lease")
+    data, source_key, *, required_transactions=("sale", "lease"),
+    allow_colliers_main_unavailable=False,
 ):
     """Validate one unlimited, exact, successful full-source enumeration.
 
@@ -1147,9 +1169,14 @@ def strict_full_source_scope(
         for listing in listings
         if isinstance(listing, dict) and listing.get("sourceKey") == source_key
     ]
+    if (source_key == "colliers-main" and not allow_colliers_main_unavailable
+            and colliers_main_retains_observations(matching)):
+        raise ValueError("colliers_main_retained_unavailable_members")
     transactions = [entry.get("transaction") for entry in matching]
-    if len(matching) != len(expected_transactions) or sorted(transactions) != sorted(
-        expected_transactions
+    if (
+        len(matching) != len(expected_transactions)
+        or not all(isinstance(transaction, str) for transaction in transactions)
+        or sorted(transactions) != sorted(expected_transactions)
     ):
         raise ValueError("source_pass_coverage_mismatch")
     if any(entry.get("supported") is not True for entry in matching):
@@ -1205,7 +1232,8 @@ def trusted_colliers_first_party_transition(
             require_strict_freshness=True,
             now=current,
         )
-        scope = strict_full_source_scope(data, "colliers-main")
+        # The transition affects only staged, positively proven listings.
+        scope = strict_full_source_scope(data, "colliers-main", allow_colliers_main_unavailable=True)
     except ValueError:
         return False
     finished = parse_strict_freshness_timestamp(
@@ -1608,10 +1636,23 @@ def _canonical_key(listing) -> "Optional[str]":
     return key
 
 
+# PostgreSQL timestamptz input accepts a UTC offset of whole seconds up to
+# 15:59:59 either way; Python's fromisoformat accepts up to 23:59:59.999999.
+POSTGRES_MAX_UTC_OFFSET = timedelta(hours=15, minutes=59, seconds=59)
+
+
+def _postgres_accepts_utc_offset(parsed):
+    offset = parsed.utcoffset()
+    return offset is None or (
+        offset.microseconds == 0 and abs(offset) <= POSTGRES_MAX_UTC_OFFSET
+    )
+
+
 def parse_source_lastmod(value):
     """Parse a source lastmod / dateModified string to a full-precision ISO-8601
     string (timestamptz-castable), or None. Never day-truncates: whatever
-    precision the source carries is preserved. Returns None when unparseable.
+    precision the source carries is preserved. Returns None when unparseable or
+    when its UTC offset is one PostgreSQL timestamptz input rejects.
 
     Single source of truth for source_lastmod across the ingest upsert and the
     observe-only monitor (cre_monitor imports this so the two agree exactly).
@@ -1623,9 +1664,11 @@ def parse_source_lastmod(value):
         return None
     candidate = s[:-1] + "+00:00" if s.endswith("Z") else s
     try:
-        return datetime.fromisoformat(candidate).isoformat()
+        parsed = datetime.fromisoformat(candidate)
     except ValueError:
         pass
+    else:
+        return parsed.isoformat() if _postgres_accepts_utc_offset(parsed) else None
     m = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?", s)
     if m:
         cand = m.group(0).replace(" ", "T")
@@ -3038,7 +3081,16 @@ def to_row(listing, brokers_by_idx, scraped_at, field_candidates=None, building_
     # already drops a non-numeric salePriceUsd, and parse_money only matches a real
     # "$N" token, so a phrase like "Subject to Offer" never promotes to a number.
     # No extra branch needed; the existing numeric clamps cover it.
-    if is_sale_psf_text(sale_price_text):
+    newmark_ambiguous_price = (
+        source_key == "newmark"
+        and listing.get("newmarkNimPriceRejected") == "ambiguous_price_basis"
+    )
+    if newmark_ambiguous_price:
+        # Do not re-promote a rejected NIM range/rate through the shared
+        # salePriceText per-square-foot fallback. Keep the text in raw_data.
+        sale_price = None
+        price_per_sf = None
+    elif is_sale_psf_text(sale_price_text):
         # The new CBRE source-price context may retain a dollar symbol whose
         # currency is unverified. Preserve its text without inventing USD/SF.
         if rcm_fields.permits_psf_inference(source_key, listing, sale_price_text):
@@ -3594,6 +3646,15 @@ def merge_rows(a, b):
     ):
         if a[k] is None and b[k] is not None:
             a[k] = b[k]
+        elif (
+            k in STAGE_VALUE_DOMAINS
+            and b[k] is not None
+            and not stage_value_in_domain(a[k], STAGE_VALUE_DOMAINS[k])
+            and stage_value_in_domain(b[k], STAGE_VALUE_DOMAINS[k])
+        ):
+            # A value the database would reject is cleared before COPY, so it
+            # must not shadow a valid value from the other pass.
+            a[k] = b[k]
     # Coordinates are one observation: never assemble a point from two passes.
     # A complete incoming pair beats an incomplete first pass; otherwise retain
     # the first available observation, including a single available component.
@@ -3747,6 +3808,25 @@ def validate_duplicate_identity_before_merge(a, b):
 # ---------------------------------------------------------------------------
 
 
+# PostgreSQL text and jsonb cannot hold U+0000: a NUL in a text field cuts the
+# psql input line, and the jsonb escape \u0000 is rejected. Either aborts the
+# whole ingest transaction, so every staged string (jsonb keys and values
+# included) carries U+FFFD in its place. Replacing rather than deleting keeps
+# two otherwise-equal identities distinct.
+NUL_REPLACEMENT = "\ufffd"
+
+
+def _replace_nul(value):
+    """Return a JSON value with U+0000 replaced in every string and key."""
+    if isinstance(value, str):
+        return value.replace("\x00", NUL_REPLACEMENT)
+    if isinstance(value, dict):
+        return {_replace_nul(key): _replace_nul(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_replace_nul(item) for item in value]
+    return value
+
+
 def copy_field(v):
     """Encode one value for PostgreSQL COPY text format."""
     if v is None:
@@ -3756,8 +3836,11 @@ def copy_field(v):
     if isinstance(v, float) and v.is_integer():
         v = int(v)
     if isinstance(v, (dict, list)):
-        v = json.dumps(v, ensure_ascii=False, separators=(",", ":"))
-    s = str(v)
+        encoded = json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+        if "\\u0000" in encoded:
+            encoded = json.dumps(_replace_nul(v), ensure_ascii=False, separators=(",", ":"))
+        v = encoded
+    s = str(v).replace("\x00", NUL_REPLACEMENT)
     return (
         s.replace("\\", "\\\\")
         .replace("\t", "\\t")
@@ -3843,6 +3926,99 @@ STAGE_COLS = [
     # Forward geo (AGENTIC-5133): derive_row_geo bundle, written COALESCE-keep.
     *GEO_COLS,
 ]
+
+# Value domains the database enforces on staged cre_listings columns. One value
+# outside its domain makes PostgreSQL reject the COPY or the upsert and abort
+# the whole ingest transaction, losing every source's rows for the run.
+#   integer: the column is `integer` in ../sql/002_cre_listings.sql or
+#            ../sql/012_cre_listing_institutional_cols.sql (and in the _stage
+#            temp table in build_sql), so the value must be a whole int4.
+#   low/high: the column's CHECK bounds in those files, as (bound, inclusive).
+# tests/test_ingest_stage_contract.py parses sql/ and fails when this table
+# drifts from the DDL. Keep every bound here; do not repeat them at call sites.
+STAGE_VALUE_DOMAINS = {
+    "year_built": {"integer": True},
+    "units": {"integer": True},
+    "floors": {"integer": True},
+    "parking_spaces": {"integer": True},
+    "term_min_months": {"integer": True},
+    "term_max_months": {"integer": True},
+    "cap_rate": {"low": (0, False), "high": (0.5, False)},
+    "occupancy_rate": {"low": (0, True), "high": (1, True)},
+    "lease_years_remaining": {"low": (0, True), "high": (99, True)},
+    "price_per_unit": {"low": (0, False)},
+    "grm": {"low": (0, False), "high": (100, False)},
+    "price_per_acre": {"low": (0, False)},
+    "num_rooms": {"integer": True, "low": (0, False)},
+    "revpar": {"low": (0, False)},
+    "clear_height_ft": {"low": (0, False), "high": (200, False)},
+    "dock_doors": {"integer": True, "low": (0, True)},
+    "drive_in_doors": {"integer": True, "low": (0, True)},
+}
+INT4_RANGE = (-(2**31), 2**31 - 1)
+
+
+def stage_value_in_domain(value, domain):
+    """True when PostgreSQL accepts ``value`` for a column with ``domain``."""
+    if value is None:
+        return True
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, float) and not math.isfinite(value):
+        return False
+    if domain.get("integer"):
+        if isinstance(value, float) and not value.is_integer():
+            return False
+        if not INT4_RANGE[0] <= value <= INT4_RANGE[1]:
+            return False
+    low, high = domain.get("low"), domain.get("high")
+    if low is not None and not (value >= low[0] if low[1] else value > low[0]):
+        return False
+    if high is not None and not (value <= high[0] if high[1] else value < high[0]):
+        return False
+    return True
+
+
+def clear_out_of_domain_stage_values(rows):
+    """Clear staged values the database would reject to NULL, in place.
+
+    The row is kept and every other field is unchanged; the source value stays
+    in raw_data, and the COALESCE upsert keeps any stored value. A fractional
+    value for an integer column is cleared, never rounded. Returns
+    ``{source_key: {column: cleared_count}}`` for the caller to log.
+    """
+    cleared = {}
+    for row in rows:
+        for column, domain in STAGE_VALUE_DOMAINS.items():
+            if stage_value_in_domain(row.get(column), domain):
+                continue
+            row[column] = None
+            source_key = (
+                source_key_from_values(row.get("raw_data"), row.get("slug"), row.get("external_id"))
+                or row.get("slug")
+                or "unknown"
+            )
+            per_source = cleared.setdefault(source_key, {})
+            per_source[column] = per_source.get(column, 0) + 1
+    return cleared
+
+
+def stage_json_value(column, value):
+    """Return ``value`` as a guarded jsonb payload may carry it for ``column``.
+
+    For the partial and subset paths that send rows through
+    ``jsonb_to_recordset`` instead of COPY. The domain comes from
+    STAGE_VALUE_DOMAINS, so no call site repeats a bound. A value outside the
+    domain becomes None (never rounded). A whole float for an integer column
+    becomes an int: COPY accepts the text ``5`` that copy_field writes, but a
+    jsonb ``5.0`` fails the ``integer`` cast and would abort the transaction.
+    """
+    domain = STAGE_VALUE_DOMAINS[column]
+    if not stage_value_in_domain(value, domain):
+        return None
+    if domain.get("integer") and isinstance(value, float):
+        return int(value)
+    return value
 
 INVENTORY_ONLY_COLS = [
     "slug",
@@ -4023,6 +4199,8 @@ def build_sql(
     newmark_page_claim=None,
     newmark_page_requires_witness=True,
     buildout_observation_context=None,
+    interra_identity_binding=None,
+    buildout_partial_attempt=None,
 ):
     def daum_marker(payload):
         if not isinstance(payload, dict):
@@ -4240,6 +4418,12 @@ WHERE p.image_id IS NULL;
         for jm in job_meta
     ]
     buildout_observation_fragment = ""
+    partition_before_job = partition_before_guard = partition_held = partition_receipt = ""
+    from source_fields.buildout_partial_receipt import PILOT_SOURCES, partition_sql, replay_fence_sql
+
+    buildout_pilot_jobs = {job["slug"] for job in job_meta} & PILOT_SOURCES
+    if buildout_partial_attempt is not None and buildout_observation_context is None:
+        raise ValueError("Buildout partition requires its admitted observation")
     if buildout_observation_context is not None:
         # The checkpoint caller binds its owner, target and sealed source proof.
         scope = buildout_observation_context.get("scope")
@@ -4254,6 +4438,10 @@ WHERE p.image_id IS NULL;
             raise ValueError("Buildout observation context does not match ingest scope")
         from source_fields.buildout_observation_sql import sql_fragment
         buildout_observation_fragment = sql_fragment(scope, prior, job_meta[0]["job_id"], artifact_run_key)
+        if buildout_partial_attempt is not None:
+            partition_before_job, partition_before_guard, partition_held, partition_receipt = (
+                partition_sql(scope, buildout_partial_attempt)
+            )
     svn_enrichment_ids = set(svn_enrichment_ids)
     if any(not isinstance(value, str) or not value for value in svn_enrichment_ids):
         raise ValueError("invalid SVN enrichment identity")
@@ -4470,6 +4658,9 @@ WHERE p.image_id IS NULL;
     jll_media_title_clear_sql = _jll_hidden_label_sql("m.title")
     w("\\set ON_ERROR_STOP on")
     w("BEGIN;")
+    has_interra = any(job["slug"] == "interra-realty" for job in job_meta)
+    if has_interra or buildout_pilot_jobs:
+        w("SET TRANSACTION ISOLATION LEVEL READ COMMITTED;")
     w(avison_price_sql["definitions"])
     # Large complete-source artifacts (CBRE is ~80 MB of inline COPY data) can
     # legitimately take more than ten minutes to traverse the Supavisor
@@ -4588,6 +4779,14 @@ DO $$ BEGIN
  ) THEN RAISE EXCEPTION 'DAUM fallback artifact already committed; use exact readback'; END IF;
 END $$;
 """)
+    if has_interra:
+        from interra.identity_sql import replay_guard_sql
+
+        w(replay_guard_sql(interra_identity_binding))
+    if buildout_pilot_jobs:
+        w(replay_fence_sql(buildout_pilot_jobs))
+    if partition_before_job:
+        w(partition_before_job)
 
     w("""
 -- Fail loudly if a sourceKey maps to a brokerage slug that is not seeded.
@@ -4621,8 +4820,11 @@ SELECT jm.job_id, b.id,
        jm.discovered, jm.saved, jm.saved, jm.errors, jm.notes,
        jm.artifact_run_key
 FROM _jobmeta jm JOIN credeals.cre_brokerages b ON b.slug = jm.slug
-ON CONFLICT DO NOTHING;
+ON CONFLICT DO NOTHING;""")
+    if buildout_pilot_jobs:
+        w(replay_fence_sql(buildout_pilot_jobs))
 
+    w("""
 -- Provider cards without a stable listing URL are enumeration evidence only.
 -- Keep them out of canonical cre_listings (no fake URL or stable-history
 -- claim), but persist their provisional identity in cre_source_index so the
@@ -4807,6 +5009,13 @@ WHERE s.slug = e.slug
 CREATE TEMP TABLE _src ON COMMIT DROP AS
 SELECT b.id AS brokerage_id, s.*
 FROM _stage s JOIN credeals.cre_brokerages b ON b.slug = s.slug;""")
+    if interra_identity_binding is not None:
+        if (mark_missing_slugs or inventory_only_rows or inventory_only_scopes
+                or len(job_meta) != 1 or job_meta[0]["slug"] != "interra-realty"):
+            raise ValueError("Interra identity holds require additive Interra-only staging")
+        from interra.identity_sql import build_guard_sql, build_receipt_sql
+
+        w(build_guard_sql(rows, interra_identity_binding))
     if daum_identity_guard:
         w(daum_identity_guard)
         w("""
@@ -4826,7 +5035,11 @@ DELETE FROM _src s USING _daum_identity_held h
     observation_slugs = {job["slug"] for job in job_meta} & observation_sources()
     if observation_slugs:
         from source_fields.buildout_observation_sql import identity_guard_sql
+        if partition_before_guard:
+            w(partition_before_guard)
         w(identity_guard_sql(observation_slugs))
+        if partition_held:
+            w(partition_held)
 
     w(f"""
 -- Capture the checkpoint-quality baseline before any listing or child mutation.
@@ -7103,9 +7316,12 @@ BEGIN
 {image_outcome_sql}
   END IF;
 END $$;
-
-COMMIT;
 """)
+    if interra_identity_binding is not None:
+        w(build_receipt_sql(interra_identity_binding))
+    if partition_receipt:
+        w(partition_receipt)
+    w("COMMIT;")
     if jll_guard_binding is not None:
         from cre_jll_guard_result import result_sql
         w(result_sql(jll_guard_binding, "committed"))
@@ -7727,6 +7943,7 @@ def main():
     ap.add_argument("--lyon-partial-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--matthews-targeted-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--checkpoint-ingest-attempt", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--checkpoint-interra-identity-holds", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--newmark-page-attempt", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--newmark-page-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--checkpoint-collector-git-sha", default=None, help=argparse.SUPPRESS)
@@ -7734,6 +7951,7 @@ def main():
     ap.add_argument("--checkpoint-jll-code-sha", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--checkpoint-buildout-observation", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--checkpoint-buildout-observation-sha256", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--checkpoint-buildout-partition", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--checkpoint-jll-transactions", choices=("sale", "lease", "sale,lease"), default=None, help=argparse.SUPPRESS)
     ap.add_argument(
         "--expected-db-target-sha256",
@@ -7779,6 +7997,12 @@ def main():
         ),
     )
     args = ap.parse_args()
+    interra_binding = None
+    inherited_fds = ()
+    if args.checkpoint_interra_identity_holds:
+        from interra.checkpoint import require_active_ingest
+
+        interra_binding, inherited_fds = require_active_ingest(args)
     if args.nai_post_claims:
         try:
             from nai_partial.admission import run_ingest
@@ -7807,6 +8031,8 @@ def main():
     skipped_no_url = 0
     per_source_counts = {}
     source_entries = []  # all sources[] entries across files
+    full_scope_proven = set()  # source keys with a strict full-scope input
+    full_scope_refusals = {}  # source key -> strict_full_source_scope reasons
     started_at = None
     finished_at = None
     finished_at_by_slug = {}
@@ -7985,6 +8211,9 @@ def main():
     for path in args.inputs:
         with open(path, "rb") as f:
             image_transition_input = f.read()
+        if (interra_binding is not None
+                and hashlib.sha256(image_transition_input).hexdigest() != interra_binding["artifact_sha256"]):
+            raise ValueError("Interra checkpoint artifact changed before staging")
         data = json.loads(image_transition_input)
         # Franklin card subsets require a future, exact guarded claims lane.
         # Never let the regular full/enrichment CLI turn them into lifecycle authority.
@@ -8027,7 +8256,9 @@ def main():
             isinstance(entry, dict) and isinstance(entry.get("currentInventoryProof"), dict)
             and entry["currentInventoryProof"].get("schema") in ("pyramid-verified-subset-v1", "pyramid-incomplete-v2")
             for entry in data.get("sources", []))
-        if is_pyramid_subset != (pyramid_subset_claims is not None):
+        # Validated claims can also partition a complete source artifact when
+        # the target identity probe finds holds or native identity transitions.
+        if is_pyramid_subset and pyramid_subset_claims is None:
             sys.exit("refusing Pyramid subset without its guarded claims")
         if pyramid_subset_claims is not None and hashlib.sha256(image_transition_input).hexdigest() != pyramid_subset_claims["binding"]["artifact_sha256"]:
             sys.exit("Pyramid subset artifact changed after gate revalidation")
@@ -8126,6 +8357,22 @@ def main():
         brokers_by_idx = {i: b for i, b in enumerate(data.get("brokers") or [])}
         artifact_source_entries = data.get("sources") or []
         source_entries.extend(artifact_source_entries)
+        if args.mark_missing:
+            # Absence retires listings only after an unlimited, exact,
+            # error-free sale+lease enumeration of every pass of the source,
+            # the contract the strict absence consumers share. Every input
+            # that carries a source key must prove it.
+            for source_key in {
+                entry.get("sourceKey")
+                for entry in artifact_source_entries
+                if isinstance(entry, dict) and entry.get("sourceKey") in SOURCE_TO_BROKERAGE
+            }:
+                try:
+                    strict_full_source_scope(data, source_key)
+                except ValueError as exc:
+                    full_scope_refusals.setdefault(source_key, set()).add(str(exc))
+                else:
+                    full_scope_proven.add(source_key)
         if artifact_finished_at:
             for entry in artifact_source_entries:
                 mapping = SOURCE_TO_BROKERAGE.get(entry.get("sourceKey"))
@@ -8246,6 +8493,13 @@ def main():
         r.pop("_modes", None)
         for k in GEO_INPUT_KEYS:
             r.pop(k, None)
+    for source_key, columns in sorted(clear_out_of_domain_stage_values(rows).items()):
+        detail = ", ".join(f"{column}={count}" for column, count in sorted(columns.items()))
+        print(
+            f"warning: {source_key}: cleared {sum(columns.values())} staged value(s) "
+            f"outside their database domain to NULL ({detail})",
+            file=sys.stderr,
+        )
     started_at = started_at or datetime.now(timezone.utc).isoformat()
     finished_at = finished_at or started_at
 
@@ -8302,6 +8556,7 @@ def main():
     for r in rows:
         slug_saved[r["slug"]] = slug_saved.get(r["slug"], 0) + 1
     mark_missing_slugs = set()
+    mark_missing_refusals = {}
     if args.mark_missing:
         for slug, st in slug_stats.items():
             known_keys = SOURCE_KEYS_BY_SLUG.get(slug, {slug})
@@ -8313,25 +8568,67 @@ def main():
                 known_keys <= seen_keys
                 and all(discovered_by_source_key.get(k, 0) > 0 for k in known_keys)
             )
-            if (
-                st["errors"] == 0
-                and slug_saved.get(slug, 0) >= args.mark_missing_floor
-                and has_complete_folded_coverage
-            ):
+            # Every source key seen for the brokerage needs a strict full-scope
+            # input (strict_full_source_scope) and no input that fails it.
+            scope_refusals = sorted(
+                f"{key}: {reason}"
+                for key in seen_keys
+                for reason in (
+                    full_scope_refusals.get(key)
+                    or (() if key in full_scope_proven else ("no_full_scope_input",))
+                )
+            )
+            # An empty pass never proves absence, whatever --mark-missing-floor
+            # says: the strict refresh gate also holds a zero-row source.
+            staged = slug_saved.get(slug, 0)
+            refusals = []
+            if st["errors"] != 0:
+                refusals.append(f"{st['errors']} errored or truncated source pass(es)")
+            if staged == 0:
+                refusals.append("zero staged rows")
+            elif staged < args.mark_missing_floor:
+                refusals.append(
+                    f"{staged} staged row(s) below --mark-missing-floor "
+                    f"{args.mark_missing_floor}"
+                )
+            if not has_complete_folded_coverage:
+                refusals.append("folded source coverage incomplete")
+            if scope_refusals:
+                refusals.append(f"not a full-scope run ({'; '.join(scope_refusals)})")
+            if not refusals:
                 mark_missing_slugs.add(slug)
-            elif len(known_keys) > 1 and not has_complete_folded_coverage:
+                continue
+            mark_missing_refusals[slug] = refusals
+            if len(known_keys) > 1 and not has_complete_folded_coverage:
                 st["notes"].append(
                     "mark-missing skipped: folded source coverage incomplete "
                     f"(saw {sorted(seen_keys)}, need {sorted(known_keys)}; "
                     f"zero-count keys: {sorted(k for k in known_keys if discovered_by_source_key.get(k, 0) == 0)})"
                 )
+            elif st["errors"] == 0 and staged == 0:
+                st["notes"].append("mark-missing skipped: zero staged rows")
+            elif st["errors"] == 0 and scope_refusals:
+                st["notes"].append(
+                    "mark-missing skipped: not a full-scope run "
+                    f"({'; '.join(scope_refusals)})"
+                )
         ineligible = set(slug_stats) - mark_missing_slugs
         if ineligible:
             print(
-                "mark-missing skipped for (errors, below floor, or incomplete folded source coverage): "
+                "mark-missing skipped for (errors, zero or below-floor staged rows, "
+                "not a full-scope run, or incomplete folded source coverage): "
                 f"{sorted(ineligible)}",
                 file=sys.stderr,
             )
+            # Each reason is printed here as well as in the brokerage's job
+            # notes, because a brokerage that staged, discovered and errored
+            # nothing gets no _jobmeta row to carry its note.
+            for slug in sorted(ineligible):
+                print(
+                    f"mark-missing skipped: {slug}: "
+                    f"{', '.join(mark_missing_refusals[slug])}",
+                    file=sys.stderr,
+                )
 
     job_meta = [
         {
@@ -8352,6 +8649,9 @@ def main():
     ]
 
     artifact_run_key, _ = artifact_run_identity(args.inputs)
+    if (interra_binding is not None
+            and artifact_run_key != artifact_run_identity_from_digests([interra_binding["artifact_sha256"]])[0]):
+        raise ValueError("Interra checkpoint job identity differs")
     colliers_first_party_transition = bool(colliers_transition_inputs) and all(
         colliers_transition_inputs
     )
@@ -8439,9 +8739,13 @@ def main():
                 current_code_sha=sha, current_git_dirty=dirty,
                 current_target_sha256=args.expected_db_target_sha256)
             buildout_observation_context = {"scope": scope, "prior": None}
+            if args.checkpoint_buildout_partition:
+                from source_fields.buildout_checkpoint_partition import require_active_ingest as require_buildout_ingest
+
+                inherited_fds = require_buildout_ingest(args, scope)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             sys.exit(f"refusing Buildout observation: {exc}")
-    elif args.checkpoint_buildout_observation_sha256 is not None:
+    elif args.checkpoint_buildout_observation_sha256 is not None or args.checkpoint_buildout_partition:
         sys.exit("refusing observation hash without envelope")
     if lyon_partial_claims is not None:
         from cre_lyon_partial import build_partial_sql
@@ -8488,6 +8792,9 @@ def main():
             newmark_page_claim=newmark_page_claim,
             newmark_page_requires_witness=bool(page_rows),
             buildout_observation_context=buildout_observation_context,
+            interra_identity_binding=interra_binding,
+            buildout_partial_attempt=(args.checkpoint_ingest_attempt
+                                     if args.checkpoint_buildout_partition else None),
         )
 
     print(
@@ -8520,6 +8827,10 @@ def main():
 
     db_url, env_path = load_db_url(args.env_file)
     assert_expected_database_target(db_url, args.expected_db_target_sha256)
+    if interra_binding is not None and require_active_ingest(args) != (interra_binding, inherited_fds):
+        raise ValueError("Interra checkpoint inputs changed before dispatch")
+    if args.checkpoint_buildout_partition and require_buildout_ingest(args, scope) != inherited_fds:
+        raise ValueError("Buildout checkpoint inputs changed before dispatch")
     print(f"credentials: {env_path}", file=sys.stderr)
     psql = find_psql()
     proc = subprocess.run(
@@ -8536,6 +8847,7 @@ def main():
         env=psql_connection_env(db_url),
         stdout=sys.stdout,
         stderr=sys.stderr,
+        **({"pass_fds": inherited_fds} if inherited_fds else {}),
     )
     if not args.keep_artifacts:
         shutil.rmtree(out_dir, ignore_errors=pyramid_guard_binding is None and transwestern_image_transition_binding is None and jll_guard_binding is None)

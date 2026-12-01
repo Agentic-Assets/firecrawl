@@ -81,8 +81,9 @@ override's path in the host's ignored `local/machine.md`.
 
 `unless-stopped` respects a manual stop, including across an engine restart;
 it does not make a deliberately stopped stack ready for collection. The
-foreground Windows launcher waits briefly for the local API and then refuses
-dispatch if unavailable. It never restarts Docker. Task scheduling requires
+foreground Windows series launcher can request startup for an absent Desktop
+and waits briefly for the local API before admitting collection.
+Task scheduling requires
 separate [native run acceptance](guarded-incremental-tiers.md#windows-task-scheduler-installation-and-acceptance).
 Verified startup settings and a manual scrape do not prove reboot/login
 recovery; record that test separately when actually observed.

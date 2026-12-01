@@ -1,5 +1,5 @@
 <# Offline native proof: shipped launcher body, synthetic admission and WSL
-   executable only. No actual WSL, provider, database or scheduler is called. #>
+   executable only. No actual Docker, WSL, provider, database or scheduler is called. #>
 [CmdletBinding()]
 param([string]$ProofDirectory)
 Set-StrictMode -Version Latest
@@ -39,6 +39,40 @@ $ast = [Management.Automation.Language.Parser]::ParseInput($launcherText, [ref]$
 Assert-True ($errors.Count -eq 0) 'Launcher must parse.'
 $admission = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-CreAdmission' }, $true))[0]
 $readiness = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Wait-CreLocalApi' }, $true))[0]
+$dockerStart = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Request-CreDockerDesktopStart' }, $true))[0]
+& {
+    . ([scriptblock]::Create($dockerStart.Extent.Text))
+    $fixtureProgramFiles = Join-Path $ProofDirectory 'program-files'
+    $dockerCli = Join-Path $fixtureProgramFiles 'Docker/Docker/resources/bin/docker.exe'
+    $originalProgramFiles = $env:ProgramFiles
+    $flags = @{ present = $true; exits = $true; exitCode = 0; calls = 0; kills = 0; disposals = 0 }
+    function Get-Process { param($Name, $ErrorAction) if ($flags.present) { return 'desktop' } }
+    function Start-Process {
+        param($FilePath, $ArgumentList, $WindowStyle, [switch]$PassThru)
+        Assert-True ($FilePath -eq $dockerCli -and ($ArgumentList -join ' ') -ceq 'desktop start --detach --timeout 1' -and
+            $WindowStyle -ceq 'Hidden' -and $PassThru) 'Only the installed CLI may request a hidden detached start.'
+        $flags.calls++
+        $fixture = [pscustomobject]@{ Flags = $flags; HasExited = $flags.exits; ExitCode = $flags.exitCode }
+        $fixture | Add-Member ScriptMethod WaitForExit { param($timeout) if ($timeout -ne 1234) { throw 'Wrong CLI wait bound' }; return $this.Flags.exits }
+        $fixture | Add-Member ScriptMethod Kill { $this.Flags.kills++ }
+        $fixture | Add-Member ScriptMethod Dispose { $this.Flags.disposals++ }
+        return $fixture
+    }
+    try {
+        $env:ProgramFiles = $fixtureProgramFiles
+        Assert-True ((Request-CreDockerDesktopStart 1234) -ceq 'desktop_present') 'Existing Desktop must not be restarted.'
+        $flags.present = $false
+        Assert-True ((Request-CreDockerDesktopStart 1234) -ceq 'cli_unavailable' -and $flags.calls -eq 0) 'Missing installation must not use another CLI.'
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $dockerCli))
+        [IO.File]::WriteAllText($dockerCli, '')
+        Assert-True ((Request-CreDockerDesktopStart 1234) -ceq 'requested') 'A successful CLI exit is a start request.'
+        $flags.exitCode = 1
+        Assert-True ((Request-CreDockerDesktopStart 1234) -ceq 'request_failed') 'Retain the CLI failure.'
+        $flags.exits = $false
+        Assert-True ((Request-CreDockerDesktopStart 1234) -ceq 'request_timed_out') 'A stuck CLI must be bounded.'
+        Assert-True ($flags.calls -eq 3 -and $flags.kills -eq 1 -and $flags.disposals -eq 3) 'Only the timed-out helper is stopped and each handle is disposed.'
+    } finally { $env:ProgramFiles = $originalProgramFiles }
+}
 $sha = 'a' * 40
 $series = @('-Tier', 'series', '-Source', 'all', '-ExpectedSha', $sha, '-WorkDeadlineSeconds', '3600', '-AcknowledgeDatabaseWrites')
 $quotedRepo = '/home/synthetic space/quote''s "directory"/firecrawl'
@@ -87,6 +121,9 @@ $cases = @(
     @{ Name = 'memory-telemetry-error'; Args = $series; Exit = 1; Dispatch = $false; Denied = $true; TelemetryError = $true },
     @{ Name = 'denied'; Args = $series; Exit = 1; Dispatch = $false; Denied = $true },
     @{ Name = 'readiness-unavailable'; Args = $series; Exit = 1; Dispatch = $false; ReadinessDenied = $true },
+    @{ Name = 'docker-cold-start'; Args = $series; Exit = 0; Dispatch = $true; DockerStart = 'requested'; Recovers = $true },
+    @{ Name = 'docker-start-failed'; Args = $series; Exit = 1; Dispatch = $false; DockerStart = 'request_failed'; ReadinessDenied = $true },
+    @{ Name = 'docker-already-present'; Args = $series; Exit = 1; Dispatch = $false; DockerStart = 'desktop_present'; ReadinessDenied = $true },
     @{ Name = 'bad-budget'; Args = @('-Tier', 'series', '-Source', 'all', '-ExpectedSha', $sha, '-WorkDeadlineSeconds', '29', '-AcknowledgeDatabaseWrites'); Exit = 1; Dispatch = $false },
     @{ Name = 'too-large-budget'; Args = @('-Tier', 'series', '-Source', 'all', '-ExpectedSha', $sha, '-WorkDeadlineSeconds', '86401', '-AcknowledgeDatabaseWrites'); Exit = 1; Dispatch = $false },
     @{ Name = 'source-list'; Args = @('-Tier', 'series', '-Source', 'jll,hanley', '-ExpectedSha', $sha, '-WorkDeadlineSeconds', '30', '-AcknowledgeDatabaseWrites'); Exit = 1; Dispatch = $false },
@@ -152,6 +189,7 @@ foreach ($case in $cases) {
     $resolverPath = Join-Path $caseRoot 'resolved'
     $readinessPath = Join-Path $caseRoot 'readiness'
     $admissionPath = Join-Path $caseRoot 'admission'
+    $dockerPath = Join-Path $caseRoot 'docker-start'
     $env:CRE_TEST_ARGV = $argvPath
     $env:CRE_TEST_EXIT = if ($case.ContainsKey('Native')) { $case.Native } else { '0' }
     $admitted = if ($case.ContainsKey('Denied')) { '$false' } else { '$true' }
@@ -164,9 +202,14 @@ foreach ($case in $cases) {
     $stub = "function Get-CreAdmission { if (-not `$CheckOnly -and -not [IO.File]::Exists('" + $readinessPath.Replace("'", "''") + "')) { throw 'Readiness must precede fresh admission' }; " + $counter + $observation + " }"
     $stub += "`nfunction Get-Command { param(`$Name, `$CommandType, `$ErrorAction) if (`$Name -ne 'wsl.exe') { throw 'Unexpected executable resolution' }; [IO.File]::WriteAllText('" + $resolverPath.Replace("'", "''") + "','resolved'); [pscustomobject]@{ Source='" + $fixtureExe.Replace("'", "''") + "' } }"
     $source = $launcherText.Substring(0, $admission.Extent.StartOffset) + $stub + $launcherText.Substring($admission.Extent.EndOffset)
-    $ready = if ($case.ContainsKey('ReadinessDenied')) { '$false' } else { '$true' }
-    $readyStub = "function Wait-CreLocalApi { [IO.File]::WriteAllText('" + $readinessPath.Replace("'", "''") + "','probed'); return [ordered]@{ ready = $ready; scope = 'synthetic' } }"
+    $dockerLiteral = $dockerPath.Replace("'", "''")
+    $ready = if ($case.ContainsKey('Recovers')) { "[IO.File]::Exists('$dockerLiteral')" } elseif ($case.ContainsKey('ReadinessDenied')) { '$false' } else { '$true' }
+    $responded = if ($case.ContainsKey('DockerStart')) { $ready } else { '$true' }
+    $readyStub = "function Wait-CreLocalApi { [IO.File]::WriteAllText('" + $readinessPath.Replace("'", "''") + "','probed'); return [ordered]@{ ready = ($ready); receivedHttpResponse = ($responded); scope = 'synthetic' } }"
     $source = $source.Replace($readiness.Extent.Text, $readyStub)
+    $dockerOutcome = if ($case.ContainsKey('DockerStart')) { $case.DockerStart } else { 'unexpected' }
+    $dockerStub = "function Request-CreDockerDesktopStart { param([int]`$TimeoutMilliseconds) if (`$TimeoutMilliseconds -le 0 -or `$TimeoutMilliseconds -gt 10000) { throw 'Unbounded start request' }; [IO.File]::AppendAllText('$dockerLiteral','x'); return '$dockerOutcome' }"
+    $source = $source.Replace($dockerStart.Extent.Text, $dockerStub)
     if ($case.ContainsKey('AuditFailure')) {
         $source = $source.Replace('    $temporary = $Path +', "    if (`$Record.status -ceq 'startup_admission_waiting') { throw 'Synthetic waiting audit failure' }`n    `$temporary = `$Path +")
     }
@@ -175,6 +218,12 @@ foreach ($case in $cases) {
     $result = [CreWindowsCapture.Capture]::Run($hostExecutable, (@('-NoProfile', '-NonInteractive', '-File', $scriptFile) + $case.Args), (Join-Path $caseRoot 'stdout'), (Join-Path $caseRoot 'stderr'), $null)
     Assert-True (-not $result.Failed -and $result.NativeExitCode -eq $case.Exit) ("Unexpected host result: " + $case.Name)
     Assert-True ([IO.File]::Exists($argvPath) -eq $case.Dispatch) ("Unexpected dispatch: " + $case.Name)
+    Assert-True ([IO.File]::Exists($dockerPath) -eq $case.ContainsKey('DockerStart')) ("Unexpected Docker start check: " + $case.Name)
+    if ($case.ContainsKey('DockerStart')) {
+        Assert-True ([IO.File]::ReadAllText($dockerPath) -ceq 'x') 'Only one start check is allowed.'
+        $dockerAudit = Get-ChildItem (Join-Path $caseRoot 'out/windows-launcher') -Filter '*.json' | Get-Content -Raw | ConvertFrom-Json
+        Assert-True ($dockerAudit.startupAdmission.dockerStart -ceq $case.DockerStart) 'Audit must preserve the Docker startup outcome.'
+    }
     if ($case.ContainsKey('CpuRecovery')) {
         $sampleCount = [int][IO.File]::ReadAllText($admissionPath)
         $expectedSamples = if ($case.ContainsKey('AuditFailure')) { 1 } else { 2 }

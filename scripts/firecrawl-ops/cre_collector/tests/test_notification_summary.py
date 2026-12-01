@@ -588,6 +588,32 @@ def test_pipeline_reports_only_qualified_source_from_one_shared_child(evidence):
     assert "total_verified_listings" not in result
 
 
+@pytest.mark.parametrize(
+    ("manifest_bytes", "accepted"),
+    [(1_322_627, True), (summary.CRE_NOTIFICATION_PIPELINE_CHILD_MANIFEST_MAX_BYTES + 1, False)],
+    ids=["observed-broad-run-size", "over-child-manifest-budget"],
+)
+def test_pipeline_child_manifest_has_its_own_bounded_budget(evidence, manifest_bytes, accepted):
+    setup = pipeline_evidence(evidence)
+    child_manifest = evidence["files"]["child"]
+    raw = child_manifest.read_bytes()
+    child_manifest.write_bytes(raw.ljust(manifest_bytes, b" "))
+    assert child_manifest.stat().st_size == manifest_bytes
+
+    if not accepted:
+        with pytest.raises(summary.safe.StopRefused, match="oversized local evidence"):
+            read_pipeline(evidence)
+        return
+
+    result = read_pipeline(evidence)
+    assert result["verified"] is True
+    assert result["complete"] is False
+    assert result["failed_source_keys"] == [setup["source2"]]
+    assert [(row["source_key"], row["verified_listings"]) for row in result["per_source_summaries"]] == [
+        (SOURCE, 3)
+    ]
+
+
 def test_pipeline_uses_large_bound_staging_stats_without_reading_payload(
     evidence, monkeypatch
 ):
@@ -2030,3 +2056,70 @@ def test_colliers_multiwindow_notification_counts_verified_units_and_keeps_peer(
     rows = {row["source_key"]: row for row in result["per_source_summaries"]}
     assert "colliers" not in rows and "colliers" in result["unverifiable_source_keys"]
     assert "cbre" in rows
+
+
+@pytest.mark.parametrize("tamper", ["none", "complete", "missing_reproof", "stale_reproof", "missing_report", "complete_claim", "missing_gate"])
+def test_colliers_main_summary_requires_exact_unavailable_reproof(evidence, tamper):
+    source = "colliers-main"
+    setup = pipeline_evidence(evidence, primary_source=source)
+    parent, child = setup["parent"], setup["child"]
+    checkpoint = child["sources"][source]
+    artifact, readback = checkpoint["artifact"], checkpoint["readback"]
+    result = child["pipeline"]["source_results"][source]
+    held = {"artifact_sha256": artifact["sha256"], "generation_id": RUN, "unavailable_count": 2, "identity_conflict_count": 1}
+    if tamper != "complete":
+        artifact["colliers_main_held"] = held
+        checkpoint["gate"] = {"verdict": "ok", "mark_missing_safe": False, "baseline_update_safe": False}
+        readback["colliers_main_held"] = dict(held)
+        readback["whole_source_coverage"] = False
+        result.update(qualification="qualified_partial_subset", partial=True, whole_source_coverage=False,
+                      emitted_count=3, unavailable_count=2, identity_conflict_count=1, held_count=3)
+        parent["sources"][source]["state"] = "qualified_partial_subset"
+        clock = child["started_at"]
+        clocks = {key: clock for key in ("earliest_inventory_observed_at", "latest_inventory_observed_at",
+                                         "earliest_detail_observed_at", "latest_detail_observed_at")}
+        readback.update(clocks, evidence_class="strict_detail")
+        readback["inventory_fingerprint"] = {"sourceId": source, "publicationStatus": "partial", "rowCount": 3,
+                                             "maxRowUpdatedAt": clock, "maxObservationAt": clock}
+        path = evidence["series"] / "runs" / RUN / result["validation_path"]
+        report = json.loads(path.read_text())
+        report["queries"]["freshness_generations"] = [{
+            "source_key": source, "generation_id": RUN, "active": "3", "persisted_inventory_observed": "3",
+            "evidence_class": "strict_detail", **clocks,
+        }]
+        report["queries"]["inventory_generation_fingerprints"] = [{
+            "source_key": source, "row_count": "3", "max_row_updated_at": clock, "max_observation_at": clock,
+        }]
+        if tamper == "missing_report":
+            report["queries"]["freshness_generations"] = []
+        raw = json.dumps(report, separators=(",", ":")).encode()
+        path.write_bytes(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        result["validation_sha256"] = digest
+        child["pipeline"]["units"][0]["validation_sha256"] = digest
+    if tamper == "missing_reproof":
+        del readback["colliers_main_held"]
+    elif tamper == "stale_reproof":
+        readback["colliers_main_held"]["generation_id"] = "stale"
+    elif tamper == "complete_claim":
+        parent["sources"][source]["state"] = "complete"
+    elif tamper == "missing_gate":
+        del checkpoint["gate"]["baseline_update_safe"]
+    evidence["save"]()
+    observed = read_pipeline(evidence, source_keys=[source, setup["source2"]])
+    by_source = {row["source_key"]: row for row in observed["per_source_summaries"]}
+    if tamper in {"none", "complete"}:
+        assert by_source[source]["verified_listings"] == 3
+        if tamper == "none":
+            assert observed["qualified_subset_source_keys"] == [source]
+            assert by_source[source]["partial"] is True
+            assert by_source[source]["whole_source_coverage"] is False
+            assert by_source[source]["unavailable_count"] == 2
+            assert by_source[source]["identity_conflict_count"] == 1
+        else:
+            assert observed["qualified_subset_source_keys"] == []
+            assert not by_source[source].get("partial")
+    else:
+        assert source in observed["failed_source_keys"]
+        assert source in observed["unverifiable_source_keys"]
+        assert source not in by_source

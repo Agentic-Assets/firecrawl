@@ -32,6 +32,9 @@ import pytest
         "advance_partial",
         "restore_partial",
         "repin_settled_failure",
+        "repin_transient_failure",
+        "repin_persistent_failure",
+        "repin_retry_budget",
         "repin_unsettled",
         "repin_reconcile_failure",
         "restore_settled_failure",
@@ -73,6 +76,20 @@ def test_foreground_source_flow(tmp_path, monkeypatch, capsys, failure):
     import cre_reviewed_update as update
     import cre_reviewed_update_images as direct
     import cre_runtime_maintenance_images as image_helpers
+
+    repin_pauses = []
+    repin_elapsed = 0
+    if failure in {
+        "repin_transient_failure", "repin_persistent_failure", "repin_retry_budget"
+    }:
+        monkeypatch.setattr(
+            update,
+            "time",
+            types.SimpleNamespace(
+                monotonic=lambda: time.monotonic() + repin_elapsed + sum(repin_pauses),
+                sleep=repin_pauses.append,
+            ),
+        )
 
     development, native, runtime = (
         tmp_path / name for name in ("development", "native", "runtime")
@@ -189,6 +206,7 @@ def test_foreground_source_flow(tmp_path, monkeypatch, capsys, failure):
         return original_run(argv, *args, **kwargs)
 
     def fake_native(argv, log_path, *, env=None):
+        nonlocal repin_elapsed
         args = {
             argv[i]: argv[i + 1]
             for i in range(len(argv) - 1)
@@ -320,16 +338,34 @@ def test_foreground_source_flow(tmp_path, monkeypatch, capsys, failure):
         elif stage == "Repin":
             assert state["held"]
             state["pin"] = data["new_sha"]
-            if failure in {"repin_settled_failure", "repin_reconcile_failure"}:
+            if failure in {
+                "repin_settled_failure",
+                "repin_reconcile_failure",
+                "repin_transient_failure",
+                "repin_persistent_failure",
+                "repin_retry_budget",
+            }:
                 return completed_failure()
             if failure == "repin_unsettled":
                 return 1
             result = {"stage": stage, "complete": True}
         elif stage == "CompleteRepin":
             assert state["held"]
+            attempt_outputs = state.setdefault("repin_outputs", set())
+            paths = {Path(args["-Output"]), Path(args["-FailureOutput"]), log_path}
+            assert len(paths) == 3 and attempt_outputs.isdisjoint(paths)
+            attempt_outputs.update(paths)
             state["pin"] = data["new_sha"]
             if failure == "repin_reconcile_failure":
                 return 1
+            if failure == "repin_retry_budget":
+                repin_elapsed = 165
+                return completed_failure()
+            if failure == "repin_persistent_failure" or (
+                failure == "repin_transient_failure"
+                and state["calls"].count("CompleteRepin") == 1
+            ):
+                return completed_failure()
             result = {"stage": stage, "complete": True}
         elif stage == "CompleteRestore":
             assert state["pin"] == data["new_sha"]
@@ -558,12 +594,16 @@ def test_foreground_source_flow(tmp_path, monkeypatch, capsys, failure):
         assert state["calls"] == []
         assert git(native, "rev-parse", "HEAD") == old
         assert git(runtime, "rev-parse", "HEAD") == old
-    elif failure in {"repin_settled_failure", "restore_settled_failure"}:
+    elif failure in {
+        "repin_settled_failure",
+        "repin_transient_failure",
+        "restore_settled_failure",
+    }:
         result = update.run_source_update(selected, **args)
         assert result["selected"] == selected
         assert result["status"] == "completed"
         assert result["reconciled_after"] == (
-            "repin" if failure == "repin_settled_failure" else "restore"
+            "restore" if failure == "restore_settled_failure" else "repin"
         )
     elif failure == "ignored_collision":
         with pytest.raises(RuntimeError):
@@ -646,8 +686,25 @@ def test_foreground_source_flow(tmp_path, monkeypatch, capsys, failure):
         assert lock.exists()
         if failure == "restore_reconcile_failure":
             assert state["successor"]
-    if failure in {"repin_settled_failure", "restore_settled_failure"}:
+        else:
+            assert state["calls"].count("CompleteRepin") == 1
+    if failure == "repin_persistent_failure":
+        assert lock.exists() and state["held"] and not state.get("successor")
+        assert state["calls"].count("CompleteRepin") == 3
+        assert repin_pauses == [20, 20]
+    if failure == "repin_retry_budget":
+        assert lock.exists() and state["held"] and not state.get("successor")
+        assert state["calls"].count("CompleteRepin") == 1
+        assert repin_pauses == []
+    if failure in {
+        "repin_settled_failure",
+        "repin_transient_failure",
+        "restore_settled_failure",
+    }:
         assert not lock.exists() and state["successor"]
         assert state["calls"][-2:] == ["CompleteRestore", "VerifyRestored"]
         if failure == "repin_settled_failure":
-            assert "CompleteRepin" in state["calls"]
+            assert state["calls"].count("CompleteRepin") == 1
+        if failure == "repin_transient_failure":
+            assert state["calls"].count("CompleteRepin") == 2
+            assert repin_pauses == [20]

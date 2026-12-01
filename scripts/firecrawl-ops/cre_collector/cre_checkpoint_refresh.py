@@ -152,40 +152,40 @@ COHORT_SETTLED_FAILURE_EXIT = 80
 COHORT_SETTLED_INTERRUPT_EXIT = 81
 COHORT_SETTLED_AVISON_TERMINAL_404_EXIT = 82
 COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT = 83
-COHORT_SETTLED_KIDDER_EXITS = {401: 88, 403: 90, 429: 91}
-COHORT_KIDDER_CLEANUP_UNKNOWN_EXIT = 89
-KIDDER_TERMINAL_EXITS = {401: 72, 403: 74, 429: 75}
-KIDDER_CLEANUP_UNKNOWN_EXIT = 73
+KIDDER_TERMINAL_EXITS = {401: 92, 403: 93, 429: 94}
+KIDDER_CLEANUP_UNKNOWN_EXIT = 95
+COHORT_SETTLED_KIDDER_EXITS = {401: 96, 403: 97, 429: 98}
+COHORT_KIDDER_CLEANUP_UNKNOWN_EXIT = 99
 KIDDER_TERMINAL_CODE = "KIDDER_INVENTORY_HTTP_TERMINAL"
 PYRAMID_GUARD_SETTLED_EXIT = 86
 DAUM_ALL_HELD_SETTLED_EXIT = 87
+COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT = 89
 PYRAMID_DENIED_EXITS = {401: 76, 403: 77}
 COHORT_SETTLED_PYRAMID_DENIED_EXITS = {401: 84, 403: 85}
 PYRAMID_DENIED_FAILURE_CODE = "PYRAMID_HTTP_ACCESS_DENIED"
 COLLIERS_MAIN_BOOTSTRAP_DENIED_EXIT_CODE = 79
+COLLIERS_MAIN_RATE_LIMIT_EXIT_CODE = 88
 COLLIERS_MAIN_BOOTSTRAP_FAILURE_CODE = "COLLIERS_MAIN_BOOTSTRAP_HTTP_403"
+COLLIERS_MAIN_RATE_LIMIT_FAILURE_CODE = "COLLIERS_MAIN_HTTP_429"
 AVISON_YOUNG_TERMINAL_404_EXIT_CODE = 78
 AVISON_YOUNG_TERMINAL_FAILURE_CODE = "AVISON_YOUNG_REQUIRED_DETAIL_HTTP_404"
 COHORT_SETTLED_EXIT_CODES = frozenset(
     {
         0, COHORT_SETTLED_FAILURE_EXIT, COHORT_SETTLED_INTERRUPT_EXIT,
         COHORT_SETTLED_AVISON_TERMINAL_404_EXIT, COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT,
+        COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT, *COHORT_SETTLED_PYRAMID_DENIED_EXITS.values(),
         *COHORT_SETTLED_KIDDER_EXITS.values(),
-        *COHORT_SETTLED_PYRAMID_DENIED_EXITS.values(),
     }
 )
 
 
 def cohort_exit_proves_settlement(source: str, rc: int | None) -> bool:
-    """Only the source owner may assert its source-specific settled outcome."""
-    if rc in {0, COHORT_SETTLED_FAILURE_EXIT, COHORT_SETTLED_INTERRUPT_EXIT}:
-        return True
-    return (
-        (source == "avison-young" and rc == COHORT_SETTLED_AVISON_TERMINAL_404_EXIT)
-        or (source == "colliers-main" and rc == COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT)
-        or (source == "pyramid-brokerage" and rc in COHORT_SETTLED_PYRAMID_DENIED_EXITS.values())
-        or (source == "kidder-mathews" and rc in COHORT_SETTLED_KIDDER_EXITS.values())
-    )
+    """Require source ownership for Kidder and Colliers rate-limit receipts."""
+    if rc in COHORT_SETTLED_KIDDER_EXITS.values():
+        return source == "kidder-mathews"
+    if rc == COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT:
+        return source == "colliers-main"
+    return rc in COHORT_SETTLED_EXIT_CODES
 
 
 def _cleanup_unknown_in_chain(error: BaseException | None) -> bool:
@@ -1355,7 +1355,10 @@ class SharedLock:
 
     @staticmethod
     def _authority_fields(descriptor: int) -> tuple[int, str, str, bool] | None:
-        raw = SharedLock._safe_authority_bytes(descriptor)
+        return SharedLock._authority_fields_bytes(SharedLock._safe_authority_bytes(descriptor))
+
+    @staticmethod
+    def _authority_fields_bytes(raw: bytes) -> tuple[int, str, str, bool] | None:
         if not raw.strip():
             return None
         try:
@@ -1586,7 +1589,10 @@ class SharedLock:
 
     @staticmethod
     def _authority_reclaim_state(descriptor: int) -> _AuthorityReclaimState | None:
-        raw = SharedLock._safe_authority_bytes(descriptor)
+        return SharedLock._authority_reclaim_state_bytes(SharedLock._safe_authority_bytes(descriptor))
+
+    @staticmethod
+    def _authority_reclaim_state_bytes(raw: bytes) -> _AuthorityReclaimState | None:
         try:
             parts = raw.decode("utf-8").strip().split()
         except UnicodeDecodeError as exc:
@@ -3067,6 +3073,75 @@ def validate_source_artifact(
     })
 
 
+def _colliers_main_held_counts(entries, listings, *, started, finished, cutoff, staged, strict_scope):
+    """Verify the held IDs cover the same omitted members in both transaction passes."""
+    from urllib.parse import quote, urlsplit
+
+    from reporting.partial_qualification import _exact_json_equal
+
+    if not any("retainedObservations" in entry for entry in entries):
+        return {}
+    if not strict_scope or len(entries) != 2:
+        raise ArtifactValidationError("Colliers Main held evidence requires both strict transaction passes")
+    observations = entries[0].get("retainedObservations")
+    if (
+        not isinstance(observations, list) or not observations
+        or not _exact_json_equal(observations, entries[1].get("retainedObservations"))
+    ):
+        raise ArtifactValidationError("Colliers Main held evidence differs between transaction passes")
+
+    def owned_path(raw, native_id, *, inventory):
+        url = urlsplit(raw)
+        hosts = {"www.colliers.com"} if inventory else {"www.colliers.com", "cmimport.colliers.com"}
+        segments = url.path.split("/")
+        if (
+            not isinstance(raw, str) or "?" in raw or "#" in raw or url.scheme != "https"
+            or url.hostname not in hosts or url.port not in (None, 443)
+            or url.username is not None or url.password is not None
+            or not url.path.lower().startswith("/en/properties/")
+            or segments[-1].lower() != native_id or any(segment in {".", ".."} for segment in segments)
+        ):
+            raise ValueError("URL does not identify the expected Colliers Main property")
+        encoded = quote(url.path, safe="/%:@!$&'()*+,;=-._~")
+        return url.hostname, encoded
+
+    unavailable = conflicts = 0
+    held = set()
+    try:
+        for row in observations:
+            native_id = row["id"]
+            observed = parse_iso8601(row["inventoryObservedAt"], field="inventoryObservedAt")
+            detail = parse_iso8601(row["detailObservedAt"], field="detailObservedAt")
+            if (not re.fullmatch(r"usa[0-9]{5,}", native_id) or native_id in held
+                    or not max(started, cutoff) <= observed <= detail <= finished
+                    or (row["sourceRevision"] is not None and not isinstance(row["sourceRevision"], str))):
+                raise ValueError("held property has invalid identity or observation times")
+            original = owned_path(row["url"], native_id, inventory=True)
+            if row["schema"] == "colliers-main-unavailable-v1":
+                if (type(row["httpStatus"]) is not int or row["httpStatus"] != 404
+                        or type(row["coveoExactQueryCount"]) is not int or row["coveoExactQueryCount"] != 0
+                        or original != owned_path(row["finalUrl"], native_id, inventory=True)
+                        or not re.fullmatch(r"[a-f0-9]{64}", row["responseBodySha256"])):
+                    raise ValueError("unavailable property lacks an exact 404 receipt")
+                unavailable += 1
+            elif row["schema"] == "colliers-main-path-conflict-v1":
+                if (original[1] == owned_path(row["coveoUrl"], native_id, inventory=False)[1]
+                        or not re.fullmatch(r"[a-f0-9]{64}", row["coveoRecordSha256"])):
+                    raise ValueError("held path conflict lacks distinct owned URLs")
+                conflicts += 1
+            else:
+                raise ValueError("held receipt schema is unknown")
+            held.add(native_id)
+        positives = {row["id"].lower() for row in listings}
+        if (held & positives or len(positives) != staged
+                or any(type(entry.get("totalAvailableOnSource")) is not int
+                       or entry["totalAvailableOnSource"] != staged + len(held) for entry in entries)):
+            raise ValueError("positive and held identities do not reconcile to the sitemap count")
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise ArtifactValidationError(f"invalid Colliers Main held evidence: {exc}") from exc
+    return {"unavailable_count": unavailable, "identity_conflict_count": conflicts}
+
+
 def _validate_source_artifact_local(
     path: Path,
     expected_source: str,
@@ -3752,6 +3827,15 @@ def _validate_source_artifact_local(
         raise ArtifactValidationError("artifact has no usable unique rows")
     artifact_sha256 = sha256_file(path)
     artifact_bytes = path.stat().st_size
+    if expected_source == "colliers-main":
+        held = _colliers_main_held_counts(
+            entries, listings, started=started, finished=finished, cutoff=observation_cutoff,
+            staged=stats["staged_unique"], strict_scope=strict_freshness and bool(generation_id),
+        )
+        if held:
+            stats["colliers_main_held"] = {
+                **held, "artifact_sha256": artifact_sha256, "generation_id": generation_id,
+            }
     breakdown = stats.get("transaction_breakdown")
     if isinstance(breakdown, dict):
         stats["transaction_breakdown"] = {
@@ -3993,10 +4077,14 @@ def run_cohort_collection_worker(
             "see sibling chunk logs for commands and output.\n",
             encoding="utf-8",
         )
-        return (
-            COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT
-            if rc == COLLIERS_MAIN_BOOTSTRAP_DENIED_EXIT_CODE else rc
-        )
+        if rc == COLLIERS_MAIN_BOOTSTRAP_DENIED_EXIT_CODE:
+            return COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT
+        if rc == COLLIERS_MAIN_RATE_LIMIT_EXIT_CODE:
+            return COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT
+        # The nested collector cannot emit the coordinator-only settlement code.
+        if rc == COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT:
+            return 1
+        return rc
     rc = run_command(
         build_collect_argv(
             source,
@@ -4012,8 +4100,11 @@ def run_cohort_collection_worker(
         for status, exit_code in KIDDER_TERMINAL_EXITS.items():
             if rc == exit_code:
                 return COHORT_SETTLED_KIDDER_EXITS[status]
-    if source == "kidder-mathews" and rc == KIDDER_CLEANUP_UNKNOWN_EXIT:
-        return COHORT_KIDDER_CLEANUP_UNKNOWN_EXIT
+        if rc == KIDDER_CLEANUP_UNKNOWN_EXIT:
+            return COHORT_KIDDER_CLEANUP_UNKNOWN_EXIT
+        # Only this worker converts a raw result into a settlement receipt.
+        if rc in COHORT_SETTLED_KIDDER_EXITS.values():
+            return 1
     if source == "avison-young" and rc == AVISON_YOUNG_TERMINAL_404_EXIT_CODE:
         return COHORT_SETTLED_AVISON_TERMINAL_404_EXIT
     if source == "pyramid-brokerage":
@@ -4430,6 +4521,8 @@ def _finalize_cohort_collection(
             terminal = {"code": AVISON_YOUNG_TERMINAL_FAILURE_CODE, "http_status": 404}
         elif item.source == "colliers-main" and rc == COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT:
             terminal = {"code": COLLIERS_MAIN_BOOTSTRAP_FAILURE_CODE, "http_status": 403}
+        elif item.source == "colliers-main" and rc == COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT:
+            terminal = {"code": COLLIERS_MAIN_RATE_LIMIT_FAILURE_CODE, "http_status": 429}
         elif item.source == "pyramid-brokerage":
             for status, exit_code in COHORT_SETTLED_PYRAMID_DENIED_EXITS.items():
                 if rc == exit_code:
@@ -4446,6 +4539,8 @@ def _finalize_cohort_collection(
                 if item.source == "avison-young"
                 else "typed terminal Pyramid access denial; see private attempt log"
                 if item.source == "pyramid-brokerage"
+                else "typed terminal Colliers Main HTTP 429; see private attempt log"
+                if terminal["http_status"] == 429
                 else "typed terminal browser bootstrap HTTP 403; see private attempt log"
             )
         save_manifest(run_dir, manifest)
@@ -5368,6 +5463,8 @@ def has_terminal_collection_failure(source: str, checkpoint: Mapping[str, Any]) 
          and terminal.get("http_status") in (401, 403, 429))
         or (source == "avison-young" and terminal.get("code") == AVISON_YOUNG_TERMINAL_FAILURE_CODE)
         or (source == "colliers-main" and terminal.get("code") == COLLIERS_MAIN_BOOTSTRAP_FAILURE_CODE)
+        or (source == "colliers-main" and terminal.get("code") == COLLIERS_MAIN_RATE_LIMIT_FAILURE_CODE
+            and type(terminal.get("http_status")) is int and terminal["http_status"] == 429)
         or (source == "pyramid-brokerage" and terminal.get("code") == PYRAMID_DENIED_FAILURE_CODE
             and terminal.get("http_status") in (401, 403))
     )
@@ -5540,6 +5637,8 @@ def collect_source(
                 terminal = {"code": AVISON_YOUNG_TERMINAL_FAILURE_CODE, "http_status": 404}
             elif source == "colliers-main" and rc == COLLIERS_MAIN_BOOTSTRAP_DENIED_EXIT_CODE:
                 terminal = {"code": COLLIERS_MAIN_BOOTSTRAP_FAILURE_CODE, "http_status": 403}
+            elif source == "colliers-main" and rc == COLLIERS_MAIN_RATE_LIMIT_EXIT_CODE:
+                terminal = {"code": COLLIERS_MAIN_RATE_LIMIT_FAILURE_CODE, "http_status": 429}
             elif source == "pyramid-brokerage":
                 for status, exit_code in PYRAMID_DENIED_EXITS.items():
                     if rc == exit_code:
@@ -5556,6 +5655,8 @@ def collect_source(
                     if source == "avison-young"
                     else "typed terminal Pyramid access denial; see private attempt log"
                     if source == "pyramid-brokerage"
+                    else "typed terminal Colliers Main HTTP 429; see private attempt log"
+                    if terminal["http_status"] == 429
                     else "typed terminal browser bootstrap HTTP 403; see private attempt log"
                 )
                 save_manifest(run_dir, manifest)
@@ -5948,6 +6049,8 @@ def gate_source(
             if "current_inventory_proof" in per_source
             else {}
         ),
+        **({"baseline_update_safe": False} if source == "colliers-main"
+           and per_source.get("baseline_update_safe") is False else {}),
         # A transaction subset can prove additive freshness for the selected
         # rows, but can never authorize whole-source lifecycle deletion.
         "mark_missing_safe": (
@@ -5986,13 +6089,13 @@ def subset_ingest_arguments(run_dir, manifest, source):
             "--expected-db-target-sha256", manifest_database_target_sha256(manifest)]
 
 
-def _run_nai_owned_command(argv, log_path, manifest):
+def _run_checkpoint_owned_command(argv, log_path, manifest):
     """Inherit the actual foreground authority, never authority from claims."""
     from cre_refresh_pipeline import _OWNER_CHECK, _OWNER_LEASE, require_pipeline_owner
 
     owner = getattr(_OWNER_CHECK.get(), "__self__", None)
     if not isinstance(owner, SharedLock):
-        raise GlobalStageError("NAI partial command lacks its coordinator owner")
+        raise GlobalStageError("checkpoint command lacks its coordinator owner")
     require_pipeline_owner(manifest, _OWNER_LEASE.get())
     owner._require_authority()
     directory = owner._owned_directory_fd()
@@ -6000,7 +6103,7 @@ def _run_nai_owned_command(argv, log_path, manifest):
     if (owner.path.resolve() != canonical_shared_lock_dir().resolve() or owner.authority_fd < 0
             or owner.recovery_sync_fd < 0 or not owner.authority_token
             or owner.authority_generation != owner.lease_token):
-        raise GlobalStageError("NAI partial command authority differs")
+        raise GlobalStageError("checkpoint command authority differs")
     env = safe_process_env()
     env.update({"CRE_TIER_LOCK_AUTHORITY_FD": str(owner.authority_fd),
                 "CRE_TIER_LOCK_SYNC_FD": str(owner.recovery_sync_fd),
@@ -6033,7 +6136,7 @@ def dry_run_source(
             sql_dir,
             require_strict_freshness=source in STRICT_FRESHNESS_SOURCE_KEYS,
         ) + subset_ingest_arguments(run_dir, manifest, source)
-    rc = (_run_nai_owned_command(argv, log_path, manifest) if nai_post_partial_candidate(manifest, source)
+    rc = (_run_checkpoint_owned_command(argv, log_path, manifest) if nai_post_partial_candidate(manifest, source)
           else run_command(argv, log_path, env=safe_process_env()))
     sql_path = sql_dir / "ingest.sql"
     sql_info = None
@@ -6110,6 +6213,25 @@ def buildout_observation_readback(run_dir, manifest, source, env_file):
     return result
 
 
+def record_buildout_observation(run_dir, manifest, source, env_file):
+    """Independently verify the ordinary observation and any mixed commit."""
+    from source_fields.buildout_partial_receipt import run_readback
+
+    checkpoint = manifest["sources"][source]
+    ingest = checkpoint["ingest"]
+    receipt = buildout_observation_readback(run_dir, manifest, source, env_file)
+    attempt = ingest.get("buildout_partial_attempt")
+    if attempt and receipt["identity_held"]:
+        artifact = run_dir / checkpoint["artifact"]["path"]
+        proof = run_readback(artifact, manifest, source, attempt, env_file)
+        if (receipt["disappeared"] != 0
+                or proof["job_id"] != ingest["buildout_partial_job_id"]
+                or set(proof["held_external_ids"]) != set(receipt["held_external_ids"])):
+            raise ValueError("Buildout partial commit and observation differ")
+        ingest["buildout_partial_readback"] = proof
+    ingest["buildout_observation_readback"] = receipt
+
+
 def ingest_source(
     run_dir: Path,
     manifest: dict[str, Any],
@@ -6145,6 +6267,37 @@ def ingest_source(
                        and isinstance(code_sha, str) and re.fullmatch(r"[a-f0-9]{40}", code_sha) is not None)
     if atomic_recovery and not subset:
         argv.extend(["--checkpoint-ingest-attempt", attempt_id])
+    from interra.checkpoint import eligible as interra_hold_eligible, ingest_binding
+    from source_fields.buildout_checkpoint_partition import selected as buildout_partition_selected
+    from source_fields.buildout_partial_receipt import (
+        PartitionEnvelopeExceeded,
+        partition_job_id,
+        prepare_expected_bindings,
+        staged_scope_within_bounds,
+    )
+
+    interra_binding = None
+    buildout_partial_attempt = None
+    buildout_partial_job_id = None
+    if (observation is not None and buildout_partition_selected(manifest, source)
+            and staged_scope_within_bounds(observation["scope"], checkpoint["artifact"].get("bytes"))):
+        try:
+            scope, _ = prepare_expected_bindings(
+                artifact.read_bytes(), manifest, source, producer_sha=code_sha, target_sha=target_sha,
+            )
+        except PartitionEnvelopeExceeded:
+            pass
+        else:
+            if scope != observation["scope"] or not atomic_recovery or subset:
+                raise GlobalStageError("Buildout identity holds lack exact rollback recovery")
+            buildout_partial_attempt = attempt_id
+            buildout_partial_job_id = partition_job_id(scope, attempt_id)
+            argv.append("--checkpoint-buildout-partition")
+    if interra_hold_eligible(manifest, source):
+        if not atomic_recovery or subset:
+            raise GlobalStageError("Interra identity holds lack exact rollback recovery")
+        interra_binding = ingest_binding(artifact, manifest, attempt_id)
+        argv.append("--checkpoint-interra-identity-holds")
     if source == "pyramid-brokerage":
         from cre_pyramid_rollback_result import expected_binding
         if not subset:
@@ -6169,6 +6322,9 @@ def ingest_source(
         **({"buildout_observation": observation} if observation is not None else
            ({"buildout_observation_unavailable": True} if source in observation_sources() else {})),
         **({"attempt_id": attempt_id} if source in {"colliers-main", "transwestern", "pyramid-brokerage", "jll"} or subset or atomic_recovery else {}),
+        **({"interra_identity_binding": interra_binding} if interra_binding is not None else {}),
+        **({"buildout_partial_attempt": buildout_partial_attempt,
+            "buildout_partial_job_id": buildout_partial_job_id} if buildout_partial_attempt else {}),
         "started_at": started,
         "finished_at": None,
         "rc": None,
@@ -6179,7 +6335,8 @@ def ingest_source(
     }
     checkpoint["state"] = "ingesting"
     save_manifest(run_dir, manifest)
-    rc = (_run_nai_owned_command(argv, log_path, manifest) if nai_post_partial_candidate(manifest, source)
+    rc = (_run_checkpoint_owned_command(argv, log_path, manifest)
+          if interra_binding is not None or buildout_partial_attempt or nai_post_partial_candidate(manifest, source)
           else run_command(argv, log_path, env=safe_process_env()))
     checkpoint["ingest"]["finished_at"] = utc_now()
     checkpoint["ingest"]["rc"] = rc
@@ -6312,8 +6469,7 @@ def ingest_source(
         try:
             from cre_refresh_pipeline import _OWNER_LEASE, require_pipeline_owner
             require_pipeline_owner(manifest, _OWNER_LEASE.get())
-            checkpoint["ingest"]["buildout_observation_readback"] = buildout_observation_readback(
-                run_dir, manifest, source, env_file)
+            record_buildout_observation(run_dir, manifest, source, env_file)
             require_pipeline_owner(manifest, _OWNER_LEASE.get())
         except (OSError, ValueError, KeyError, TypeError) as exc:
             checkpoint["state"] = "ingest_recovery_required"
@@ -7029,6 +7185,24 @@ def recover_interrupted_ingest(
                 }
             },
         }
+        if source == "colliers-main":
+            from reporting.partial_qualification import (
+                colliers_main_held_artifact,
+                colliers_main_held_candidate,
+            )
+
+            if colliers_main_held_candidate(checkpoint):
+                held = colliers_main_held_artifact(artifact_info, manifest["run_id"])
+                reproof = _manifest_checkpoint_artifact_valid(run_dir, manifest, source)
+                gate = checkpoint.get("gate") or {}
+                if (
+                    held is None or reproof is None or reproof[1].get("colliers_main_held") != held
+                    or gate.get("baseline_update_safe") is not False
+                    or gate.get("mark_missing_safe") is not False
+                ):
+                    raise ValueError("Colliers Main held artifact proof changed")
+                probe_manifest["run_id"] = manifest["run_id"]
+                probe_manifest["sources"][source]["gate"] = gate
         if source == "daum-commercial" and current_inventory.is_verified_subset(manifest["config"], source):
             from cre_daum_current_inventory import ingest_subset_context
 
@@ -7060,6 +7234,23 @@ def recover_interrupted_ingest(
             validation["franklin_partial_readback"] = franklin_partial_readback(run_dir, manifest, env_file)
             atomic_write_json(output, validation)
             probe_manifest["sources"][source] = dict(checkpoint)
+        if (checkpoint.get("ingest") or {}).get("interra_identity_binding") and _artifact_run_job_probe_is_exact(
+            validation, expected_matching_jobs=1
+        ):
+            from interra.checkpoint import run_readback
+
+            validation["interra_identity_readback"] = run_readback(run_dir, manifest, env_file)
+            atomic_write_json(run_dir / recovery["validation_path"], validation)
+            probe_manifest = {**manifest, "sources": {source: dict(checkpoint)}}
+        if (checkpoint.get("ingest") or {}).get("buildout_partial_attempt") and _artifact_run_job_probe_is_exact(
+            validation, expected_matching_jobs=1
+        ):
+            record_buildout_observation(run_dir, manifest, source, env_file)
+            proof = checkpoint["ingest"].get("buildout_partial_readback")
+            if proof is not None:
+                validation["buildout_partition_readbacks"] = {source: proof}
+                atomic_write_json(run_dir / recovery["validation_path"], validation)
+            probe_manifest = {**manifest, "sources": {source: dict(checkpoint)}}
         readback = verify_validation_readback(
             run_dir,
             probe_manifest,
@@ -7083,7 +7274,8 @@ def recover_interrupted_ingest(
     )
     recovery["artifact_run_job_match_ok"] = committed_job_exact
     recovery["readback_ok"] = readback["ok"] and committed_job_exact
-    if recovery["readback_ok"] and (checkpoint.get("ingest") or {}).get("buildout_observation"):
+    if (recovery["readback_ok"] and (checkpoint.get("ingest") or {}).get("buildout_observation")
+            and not checkpoint["ingest"].get("buildout_partial_attempt")):
         try:
             checkpoint["ingest"]["buildout_observation_readback"] = buildout_observation_readback(
                 run_dir, manifest, source, env_file)
@@ -7100,7 +7292,10 @@ def recover_interrupted_ingest(
         save_manifest(run_dir, manifest)
         raise GlobalStageError("committed ingest and settlement fence disagree")
     if not recovery["readback_ok"] and (jll_partial_candidate(manifest, source)
-                                            or franklin_partial_candidate(manifest, source)):
+                                            or franklin_partial_candidate(manifest, source)
+                                            or ((any((checkpoint.get("ingest") or {}).get(key) for key in
+                                                     ("interra_identity_binding", "buildout_partial_attempt")))
+                                                and recovery["reason"] != "settled_ingest_failure")):
         # The ordinary generation report omits deleted parents. Its absence
         # cannot establish that this partial transaction rolled back.
         checkpoint["state"] = "ingest_recovery_required"
@@ -7553,8 +7748,45 @@ def verify_validation_readback(
             if not ok:
                 failures.append(source)
             continue
+        interra_proof = None
+        interra_partial = False
+        buildout_proof = None
+        colliers_main_held = None
         try:
+            if source == "colliers-main":
+                from reporting.partial_qualification import (
+                    colliers_main_held_artifact,
+                    colliers_main_held_candidate,
+                )
+
+                if colliers_main_held_candidate(checkpoint):
+                    colliers_main_held = colliers_main_held_artifact(artifact, manifest["run_id"])
+                    gate = checkpoint.get("gate") or {}
+                    if (colliers_main_held is None or gate.get("mark_missing_safe") is not False
+                            or gate.get("baseline_update_safe") is not False):
+                        raise ValueError("Colliers Main held artifact or coverage proof differs")
             staged = int(artifact["staged_unique"])
+            ingest = checkpoint.get("ingest") or {}
+            if ingest.get("buildout_partial_attempt"):
+                from reporting.partial_qualification import buildout_observation_held_count, buildout_partition_matches
+
+                held = buildout_observation_held_count(checkpoint, source, manifest["run_id"])
+                if held is None or bool(held) != (ingest.get("buildout_partial_readback") is not None):
+                    raise ValueError("Buildout observation held count differs")
+                if held:
+                    buildout_proof = (validation.get("buildout_partition_readbacks") or {}).get(source)
+                    if not buildout_partition_matches(checkpoint, source, manifest["run_id"], buildout_proof):
+                        raise ValueError("Buildout write partition is unverified")
+                    staged = buildout_proof["emitted_count"]
+            if (checkpoint.get("ingest") or {}).get("interra_identity_binding"):
+                from reporting.partial_qualification import interra_readback_matches
+
+                interra_proof = validation.get("interra_identity_readback")
+                if not interra_readback_matches(manifest, interra_proof):
+                    raise ValueError("Interra write partition is unverified")
+                if interra_proof["held_external_ids"]:
+                    staged = interra_proof["emitted_count"]
+                    interra_partial = True
             if source == "daum-commercial" and current_inventory.is_verified_subset(manifest["config"], source):
                 binding = checkpoint["gate"]["current_inventory_proof"]
                 if "target_held" in binding:
@@ -7944,7 +8176,7 @@ def verify_validation_readback(
                     "rowCount": fingerprint_count,
                     "maxRowUpdatedAt": fingerprint_updated.isoformat(),
                     "maxObservationAt": fingerprint_observed.isoformat(),
-                    "publicationStatus": "complete",
+                    "publicationStatus": "partial" if buildout_proof or colliers_main_held else "complete",
                 }
         checkpoint["readback"] = {
             "ok": ok,
@@ -7994,6 +8226,13 @@ def verify_validation_readback(
                 else None
             ),
             "expected_staged_unique": staged,
+            **({"kind": "interra_identity_partial", "whole_source_coverage": False}
+               if interra_partial else {}),
+            **({"interra_identity_proof": interra_proof} if interra_proof is not None else {}),
+            **({"kind": "buildout_identity_partial", "whole_source_coverage": False,
+                "buildout_partition_proof": buildout_proof} if buildout_proof is not None else {}),
+            **({"colliers_main_held": colliers_main_held, "whole_source_coverage": False}
+               if colliers_main_held is not None else {}),
             "inventory_only": inventory_details,
             "inventory_fingerprint": inventory_fingerprint,
             "queue_health": (
@@ -8097,6 +8336,22 @@ def run_final_validation(
         result["colliers_partial_readback"] = colliers_partial_readback(
             run_dir, manifest, env_file, **({"historical_producer_sha": historical_colliers_producer_sha}
                                            if historical_colliers_producer_sha is not None else {}))
+        atomic_write_json(output, result)
+    if (sources is None or "interra-realty" in sources) and (
+        manifest["sources"].get("interra-realty", {}).get("ingest") or {}
+    ).get("interra_identity_binding"):
+        from interra.checkpoint import run_readback
+
+        result["interra_identity_readback"] = run_readback(run_dir, manifest, env_file)
+        atomic_write_json(output, result)
+    buildout_proofs = {
+        source: checkpoint["ingest"]["buildout_partial_readback"]
+        for source, checkpoint in manifest["sources"].items()
+        if (sources is None or source in sources)
+        and (checkpoint.get("ingest") or {}).get("buildout_partial_readback") is not None
+    }
+    if buildout_proofs:
+        result["buildout_partition_readbacks"] = buildout_proofs
         atomic_write_json(output, result)
     readback = (
         verify_validation_readback(run_dir, manifest, result, **({"persist_manifest": False} if not persist_manifest else {}))
@@ -8962,7 +9217,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return worker_rc
             if (
                 args._cohort_collect_source == "colliers-main"
-                and worker_rc == COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT
+                and worker_rc in (COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT,
+                                  COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT)
             ):
                 return worker_rc
             if (args._cohort_collect_source == "pyramid-brokerage"
@@ -9461,7 +9717,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                 )
             )
-            if any(verified_subset_candidate(manifest, source) for source in manifest["config"]["sources"]):
+            from reporting.partial_qualification import (
+                buildout_partial_child,
+                colliers_main_held_summary,
+                interra_partial_child,
+            )
+
+            if (interra_partial_child(manifest)
+                    or colliers_main_held_summary(manifest["sources"].get("colliers-main", {}), manifest["run_id"])
+                    or any(buildout_partial_child(manifest, source) for source in manifest["config"]["sources"])
+                    or any(verified_subset_candidate(manifest, source) for source in manifest["config"]["sources"])):
                 manifest["status"] = current_inventory.DAUM_SUBSET_STATUS
                 manifest["scope"].update(kind="collector_registry_verified_subset", whole_source_coverage=False)
             manifest["finished_at"] = utc_now()
@@ -9586,6 +9851,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             signal.signal(signal.SIGTERM, previous_sigterm)
             if lock.held:
                 save_report(run_dir)
+            from interra.checkpoint import write_outcome_unresolved
+            from source_fields.buildout_checkpoint_partition import write_outcome_unresolved as buildout_outcome_unresolved
+
             if (
                 lock.held
                 and terminal_evidence_saved
@@ -9594,6 +9862,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 and not settlement_unknown
                 and not (manifest.get("pipeline") or {}).get("commit_outcome_unknown", False)
                 and not (manifest.get("pipeline") or {}).get("cursor_recovery_outcome_unknown", False)
+                and not write_outcome_unresolved(run_dir, manifest)
+                and not buildout_outcome_unresolved(run_dir, manifest)
                 and (details is None or details.owned_processes_reaped)
             ):
                 lock.clear_recovery_requirement()

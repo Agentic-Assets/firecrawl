@@ -105,11 +105,15 @@ def manifest(tmp_path, sources=("colliers-main",), **kwargs):
     )
 
 
-def test_serial_terminal_denial_stops_chunks_attempts_and_resume(tmp_path, monkeypatch):
+RATE_LIMIT = "COLLIERS_MAIN_HTTP_429"
+
+
+@pytest.mark.parametrize("raw,code,status", [(79, CODE, 403), (88, RATE_LIMIT, 429)])
+def test_serial_terminal_denial_stops_chunks_attempts_and_resume(tmp_path, monkeypatch, raw, code, status):
     current = manifest(tmp_path)
     calls = []
     monkeypatch.setattr(refresh, "collector_runtime_dependency_error", lambda: None)
-    monkeypatch.setattr(refresh, "run_command", lambda *a, **k: calls.append(a) or 79)
+    monkeypatch.setattr(refresh, "run_command", lambda *a, **k: calls.append(a) or raw)
     for _ in range(2):
         assert (
             refresh.collect_source(
@@ -130,10 +134,11 @@ def test_serial_terminal_denial_stops_chunks_attempts_and_resume(tmp_path, monke
     assert checkpoint["state"] == "collect_failed"
     assert checkpoint["artifact"] is None
     assert checkpoint["terminal_collection_failure"] == {
-        "code": CODE,
-        "http_status": 403,
+        "code": code,
+        "http_status": status,
         "attempt_number": 1,
     }
+    assert checkpoint["attempts"][0]["terminal_failure"] == checkpoint["terminal_collection_failure"]
     assert not refresh._cohort_needs_collection(
         tmp_path, current, "colliers-main", attempts_before=0, attempts_this_run=3
     )
@@ -141,7 +146,10 @@ def test_serial_terminal_denial_stops_chunks_attempts_and_resume(tmp_path, monke
 
 @pytest.mark.parametrize(
     "source,raw,expected",
-    [("colliers-main", 79, 83), ("cbre", 79, 79), ("colliers-main", 1, 1)],
+    [
+        ("colliers-main", 79, 83), ("cbre", 79, 79), ("colliers-main", 1, 1),
+        ("colliers-main", 88, 89), ("cbre", 88, 88), ("colliers-main", 89, 1),
+    ],
 )
 def test_worker_maps_only_colliers_reserved_exit_including_chunk_return(
     tmp_path, monkeypatch, source, raw, expected
@@ -165,11 +173,14 @@ def current_time():
     return "2026-10-19T14:47:00+00:00"
 
 
-@pytest.mark.parametrize("source,expected", [("colliers-main", 83), ("cbre", 80)])
-def test_worker_cli_preserves_settled_denial_marker(
-    tmp_path, monkeypatch, source, expected
+@pytest.mark.parametrize("source,worker_rc,expected", [
+    ("colliers-main", 83, 83), ("cbre", 83, 80),
+    ("colliers-main", 89, 89), ("cbre", 89, 80), ("colliers-main", 88, 80),
+])
+def test_worker_cli_preserves_only_exact_settled_denial_marker(
+    tmp_path, monkeypatch, source, worker_rc, expected
 ):
-    monkeypatch.setattr(refresh, "run_cohort_collection_worker", lambda *a, **k: 83)
+    monkeypatch.setattr(refresh, "run_cohort_collection_worker", lambda *a, **k: worker_rc)
     argv = refresh.build_cohort_collect_worker_argv(
         source,
         tmp_path / "out.json",
@@ -182,11 +193,12 @@ def test_worker_cli_preserves_settled_denial_marker(
         transactions=("sale", "lease"),
     )
     assert refresh.main(argv[2:]) == expected
-    assert 83 in refresh.COHORT_SETTLED_EXIT_CODES
+    assert expected in refresh.COHORT_SETTLED_EXIT_CODES
 
 
+@pytest.mark.parametrize("rc,code,status", [(83, CODE, 403), (89, RATE_LIMIT, 429)])
 def test_terminal_cohort_frees_exclusive_lane_and_allows_peer_collection(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, rc, code, status
 ):
     current = manifest(tmp_path, ("colliers-main", "hanley"), source_workers=2)
     started = []
@@ -209,7 +221,7 @@ def test_terminal_cohort_frees_exclusive_lane_and_allows_peer_collection(
         current["sources"][source]["state"] = "collecting"
 
         class Process:
-            returncode = 83 if source == "colliers-main" else 0
+            returncode = rc if source == "colliers-main" else 0
 
             def poll(self):
                 return self.returncode
@@ -255,16 +267,16 @@ def test_terminal_cohort_frees_exclusive_lane_and_allows_peer_collection(
         source_workers=2,
     ) == ["colliers-main"]
     assert started == ["colliers-main", "hanley"]
-    assert (
-        current["sources"]["colliers-main"]["terminal_collection_failure"]["code"]
-        == CODE
-    )
+    assert current["sources"]["colliers-main"]["terminal_collection_failure"] == {
+        "code": code, "http_status": status, "attempt_number": 1,
+    }
     assert current["sources"]["colliers-main"]["artifact"] is None
+    assert current["sources"]["colliers-main"]["attempts"][0]["rc"] == rc
     assert current["sources"]["hanley"]["state"] == "validated"
 
 
 @pytest.mark.parametrize(
-    "source,rc", [("cbre", 79), ("cbre", 83), ("colliers-main", 1)]
+    "source,rc", [("cbre", 79), ("cbre", 83), ("colliers-main", 1), ("cbre", 88), ("colliers-main", 89)]
 )
 def test_untyped_or_other_source_exit_retains_retry_eligibility(
     tmp_path, monkeypatch, source, rc
@@ -305,3 +317,42 @@ def test_terminal_marker_is_source_bound(tmp_path, source, code):
     assert refresh._cohort_needs_collection(
         tmp_path, current, source, attempts_before=0, attempts_this_run=3
     )
+
+
+@pytest.mark.parametrize("source,status", [("cbre", 429), ("colliers-main", 403), ("colliers-main", "429"),
+                                         ("colliers-main", 429.0), ("colliers-main", None)])
+def test_rate_limit_marker_is_bound_to_colliers_and_integer_http_status(source, status):
+    marker = {"code": RATE_LIMIT, "http_status": status}
+    assert not refresh.has_terminal_collection_failure(source, {"terminal_collection_failure": marker})
+
+
+@pytest.mark.parametrize("source,rc,nested_settled", [
+    ("colliers-main", 89, False), ("colliers-main", 88, True), ("cbre", 89, True),
+])
+def test_rate_limit_marker_cannot_replace_exact_process_settlement(tmp_path, monkeypatch, source, rc, nested_settled):
+    current = manifest(tmp_path, (source,))
+    attempt = {"number": 1, "started_at": current["started_at"], "finished_at": None,
+               "temporary_artifact": "collector.tmp"}
+    checkpoint = current["sources"][source]
+    checkpoint.update(state="collecting", attempts=[attempt])
+
+    class Process:
+        def poll(self):
+            return rc
+
+    def require_nested_settlement(_group):
+        if not nested_settled:
+            raise refresh.ProcessCleanupUnknown("nested process remains unverified")
+
+    monkeypatch.setattr(refresh, "_require_completed_group_settlement", require_nested_settlement)
+    item = refresh.CohortCollectionProcess(
+        source=source, process=Process(), log_handle=io.StringIO(),
+        tmp_artifact=tmp_path / "collector.tmp", attempt=attempt,
+        attempt_started_at=attempt["started_at"], owned_group=object(),
+    )
+    with pytest.raises(refresh.ProcessCleanupUnknown):
+        refresh._finalize_cohort_collection(tmp_path, current, item, candidate_only=True)
+    assert checkpoint["state"] == "collecting"
+    assert attempt["finished_at"] is None
+    assert "terminal_collection_failure" not in checkpoint
+    assert "terminal_failure" not in attempt

@@ -24,7 +24,8 @@ import { srcCbreDealflow } from "./sources/cbre-dealflow.js";
 import { srcColliers } from "./sources/colliers.js";
 import {
   COLLIERS_MAIN_BOOTSTRAP_DENIED_EXIT_CODE,
-  ColliersMainBootstrapDeniedError, srcColliersMain,
+  COLLIERS_MAIN_RATE_LIMIT_EXIT_CODE,
+  ColliersMainBootstrapDeniedError, ColliersMainRateLimitedError, srcColliersMain,
 } from "./sources/colliers-main.js";
 import { API_URL, OUT_PATH, PAGE_CAP, flags } from "./lib/config.js";
 import { srcCushman } from "./sources/cushman-wakefield.js";
@@ -36,8 +37,10 @@ import { srcHanley } from "./sources/hanley.js";
 import { srcInterraRealty } from "./sources/interra-realty.js";
 import { preserveJllSubleaseFact, srcJll } from "./sources/jll.js";
 import { srcJllInvestor } from "./sources/jll-investor.js";
-import { srcKidderMathews, KidderSettledInventoryDenial, KidderInventoryCleanupUnknown,
-  KIDDER_INVENTORY_TERMINAL_EXIT, KIDDER_CLEANUP_UNKNOWN_EXIT } from "./sources/kidder-mathews.js";
+import {
+  KIDDER_CLEANUP_UNKNOWN_EXIT, KIDDER_INVENTORY_TERMINAL_EXIT,
+  KidderInventoryCleanupUnknown, KidderSettledInventoryDenial, srcKidderMathews,
+} from "./sources/kidder-mathews.js";
 import { preserveLyonStahlOffers, srcLyonStahl } from "./sources/lyon-stahl.js";
 import { srcLyonSearchPartial } from "./sources/lyon-search-observation.js";
 import { srcMarcusMillichap } from "./sources/marcus-millichap.js";
@@ -331,10 +334,10 @@ async function main() {
           process.exitCode = KIDDER_CLEANUP_UNKNOWN_EXIT;
           return;
         }
-        if (key === "kidder-mathews" && err instanceof KidderSettledInventoryDenial && [401, 403, 429].includes(err.status)) {
+        if (key === "kidder-mathews" && err instanceof KidderSettledInventoryDenial) {
           console.error(`  ${key}/${tx} FAILED: inventory HTTP ${err.status}`);
           if (requestedSources.length === 1) {
-            process.exitCode = KIDDER_INVENTORY_TERMINAL_EXIT[err.status as 401 | 403 | 429];
+            process.exitCode = KIDDER_INVENTORY_TERMINAL_EXIT[err.status];
             return;
           }
           sources.push({ sourceKey: key, transaction: tx, supported: true, error: `inventory HTTP ${err.status}` });
@@ -356,6 +359,17 @@ async function main() {
           }));
           process.exitCode = COLLIERS_MAIN_BOOTSTRAP_DENIED_EXIT_CODE;
           return;
+        }
+        if (key === "colliers-main" && err instanceof ColliersMainRateLimitedError) {
+          console.error(JSON.stringify({
+            event: "colliers_main_terminal_rate_limit", code: err.code, http_status: 429, stage: err.stage,
+          }));
+          if (!MONITOR && requestedSources.length === 1) {
+            process.exitCode = COLLIERS_MAIN_RATE_LIMIT_EXIT_CODE;
+            return;
+          }
+          sources.push({ sourceKey: key, transaction: tx, supported: true, error: err.message });
+          break;
         }
         if (key === "avison-young") {
           if (isAvisonYoungTerminalSourceError(err)) {

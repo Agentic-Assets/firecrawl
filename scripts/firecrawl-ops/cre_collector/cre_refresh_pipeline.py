@@ -1365,7 +1365,10 @@ def run_bounded_pipeline(
                     # A Pyramid write owns a singleton unit. Previously
                     # completed siblings therefore use the normal verified
                     # unit/baseline chain before a source-local rollback.
+                    from source_fields.buildout_checkpoint_partition import selected as buildout_partition_selected
+
                     guarded = next((source for source in ready[:take] if source in {"pyramid-brokerage", "transwestern", "jll", "daum-commercial"}
+                                    or buildout_partition_selected(manifest, source)
                                     or refresh.colliers_partial_candidate(manifest, source)
                                     or (source == "colliers" and
                                         (manifest["sources"][source].get("attempts") or [{}])[-1]
@@ -1484,6 +1487,19 @@ def run_bounded_pipeline(
                         raise refresh.GlobalStageError(
                             "pipeline member lacks exact readback"
                         )
+                    from reporting.partial_qualification import (
+                        buildout_partial_child,
+                        colliers_main_held_candidate,
+                        colliers_main_held_summary,
+                    )
+
+                    colliers_main_summary = {}
+                    if "colliers-main" in sealed:
+                        checkpoint = manifest["sources"]["colliers-main"]
+                        if colliers_main_held_candidate(checkpoint):
+                            colliers_main_summary = colliers_main_held_summary(checkpoint, manifest["run_id"])
+                            if colliers_main_summary is None:
+                                raise refresh.GlobalStageError("Colliers Main held readback is unverified")
                     unit.update(state="verified", finished_at=refresh.utc_now())
                     for source in sealed:
                         checkpoint = manifest["sources"][source]
@@ -1500,7 +1516,16 @@ def run_bounded_pipeline(
                             "generation_id": manifest["run_id"],
                             "artifact_sha256": checkpoint["artifact"]["sha256"],
                         }
-                        if refresh.verified_subset_candidate(manifest, source):
+                        if source == "colliers-main":
+                            state["source_results"][source].update(colliers_main_summary)
+                        elif buildout_partial_child(manifest, source):
+                            proof = checkpoint["readback"]["buildout_partition_proof"]
+                            state["source_results"][source].update(
+                                qualification="qualified_partial_subset", partial=True,
+                                whole_source_coverage=False,
+                                emitted_count=proof["emitted_count"], held_count=proof["held_count"],
+                            )
+                        elif refresh.verified_subset_candidate(manifest, source):
                             binding = checkpoint.get("gate", {}).get("current_inventory_proof", {})
                             state["source_results"][source].update(
                                 qualification="qualified_partial_subset", partial=True,
@@ -1589,8 +1614,11 @@ def run_bounded_pipeline(
             if dispatch_pending and not refresh._cleanup_unknown_in_chain(exc):
                 refresh._raise_unsettled_dispatch(exc)
         for source in selected:
-            if state["source_results"].get(source, {}).get("state") != "verified":
-                manifest["sources"][source]["pipeline_stage"] = "failed"
+            result_state = state["source_results"].get(source, {}).get("state")
+            if result_state == "verified":
+                continue
+            manifest["sources"][source]["pipeline_stage"] = "failed"
+            if result_state != "failed":
                 state["source_results"][source] = {
                     "state": "failed",
                     "reason": "global pipeline stop",

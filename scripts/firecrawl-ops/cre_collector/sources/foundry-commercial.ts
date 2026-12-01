@@ -24,7 +24,12 @@ import {
   FOUNDRY_SITEMAP_URL,
   samePage,
 } from "./pure/foundry-identity.js";
-import { classifyFoundryStatus, explicitFoundryTenures, type FoundryStatusDecision } from "./pure/foundry-status.js";
+import {
+  classifyFoundryStatus,
+  explicitFoundryTenures,
+  foundryTitleTenure,
+  type FoundryStatusDecision,
+} from "./pure/foundry-status.js";
 import { captureFoundryPageContext } from "./pure/foundry-observation.js";
 import { isSourceChallengeShell } from "../lib/source-page-context/index.js";
 
@@ -203,7 +208,8 @@ export function parseFoundryCommercialDetail(
   const strict = context.strict ?? requireFreshDetails();
   const identity = foundryProviderIdentity(html, requestedUrl);
   const $ = cheerio.load(html);
-  const heading = clean($("h1").first().text());
+  const headings = $("h1");
+  const heading = clean(headings.first().text());
   const visibleHeading = [clean($("title").first().text()), heading].filter(Boolean).join(" ");
   const shell =
     /\b(?:404|not found|access denied|forbidden|captcha|just a moment|service unavailable)\b/i.test(
@@ -218,7 +224,8 @@ export function parseFoundryCommercialDetail(
   }
 
   const nodes = jsonLdObjects(html);
-  const listing = nodes.find((node) => ldTypes(node).some((type) => type === "RealEstateListing"));
+  const listingNodes = nodes.filter((node) => ldTypes(node).includes("RealEstateListing"));
+  const listing = listingNodes[0];
   const listingUrl = clean(listing?.url);
   if (strict && (!listingUrl || !samePage(listingUrl, requestedUrl))) {
     return { kind: "rejected", reason: "RealEstateListing identity mismatch",
@@ -253,7 +260,14 @@ export function parseFoundryCommercialDetail(
   if (status.disposition === "held") {
     return heldOutcome(status.reason);
   }
-  const tenures = status.tenures.length ? status.tenures : explicitFoundryTenures(notes);
+  const noteTenures = status.tenures.length ? status.tenures : explicitFoundryTenures(notes);
+  const titleTenure = !noteTenures.length && status.status === "available"
+    && heading && headings.length === 1 && clean(listing?.name) === heading
+    && listingNodes.length === 1 && listingUrl && foundryUrl(listingUrl, "detail")
+    && samePage(listingUrl, requestedUrl)
+    ? foundryTitleTenure(heading, notes)
+    : null;
+  const tenures = titleTenure ? [titleTenure] : noteTenures;
   if (!tenures.length) {
     return heldOutcome(`${status.reason}; no explicit sale or lease tenure found`);
   }
@@ -349,7 +363,10 @@ export function parseFoundryCommercialDetail(
     sizeText: availableText,
     buildingSizeSqft,
     statusBadge: status.status,
-    extraFacts: { providerStatus: status.status },
+    extraFacts: {
+      providerStatus: status.status,
+      providerTenureSource: titleTenure ? "property_title" : undefined,
+    },
     brochures,
     photos,
     url: foundryUrl(requestedUrl, "detail"),

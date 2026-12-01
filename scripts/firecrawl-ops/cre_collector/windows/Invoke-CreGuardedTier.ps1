@@ -2,8 +2,9 @@
 .SYNOPSIS
 Admit one foreground WSL CRE invocation using whole-Windows load evidence.
 .DESCRIPTION
-Creates no scheduled task and starts no Docker services. -CheckOnly samples
-Windows without starting WSL or writing files. Linux owns the durable fence,
+Creates no scheduled task. A series can start Docker Desktop if the local API
+is unreachable and Desktop is stopped. -CheckOnly samples Windows without
+starting WSL or writing files. Linux owns the durable fence,
 deadline and process cleanup. Ending wsl.exe is not proof of Linux settlement.
 Series mode performs additive database writes and requires a separate explicit
 work budget and acknowledgement; it has no dry-run mode.
@@ -180,6 +181,7 @@ function Wait-CreLocalApi {
     $client.Timeout = [Threading.Timeout]::InfiniteTimeSpan
     $attempts = 0
     $lastStatus = $null
+    $receivedHttpResponse = $false
     $ready = $false
     try {
         while ($clock.Elapsed.TotalSeconds -lt $BudgetSeconds) {
@@ -194,6 +196,7 @@ function Wait-CreLocalApi {
                 $response = $client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead,
                     $cancel.Token).GetAwaiter().GetResult()
                 $lastStatus = [int]$response.StatusCode
+                $receivedHttpResponse = $true
                 $ready = $lastStatus -eq 200 -and $clock.Elapsed.TotalSeconds -le $BudgetSeconds
             } catch {
                 # A startup transport failure is retried within the same finite
@@ -213,11 +216,36 @@ function Wait-CreLocalApi {
     return [ordered]@{ ready=$ready; observedAt=[DateTime]::UtcNow.ToString('o');
         attempts=$attempts; elapsedMilliseconds=[Math]::Round($clock.Elapsed.TotalMilliseconds);
         budgetSeconds=$BudgetSeconds; requestTimeoutMilliseconds=$RequestTimeoutMilliseconds;
-        lastHttpStatus=$lastStatus; scope='local_api_root_only' }
+        lastHttpStatus=$lastStatus; receivedHttpResponse=$receivedHttpResponse; scope='local_api_root_only' }
+}
+
+function Request-CreDockerDesktopStart {
+    param([int]$TimeoutMilliseconds)
+    # Leave a running or initializing Desktop alone, across all sessions.
+    if (Get-Process -Name 'Docker Desktop','com.docker.backend' -ErrorAction SilentlyContinue) {
+        return 'desktop_present'
+    }
+    $dockerCli = Join-Path $env:ProgramFiles 'Docker/Docker/resources/bin/docker.exe'
+    if (-not [IO.File]::Exists($dockerCli)) { return 'cli_unavailable' }
+    $cliTimeoutSeconds = [int][Math]::Floor($TimeoutMilliseconds / 1000)
+    try {
+        $process = Start-Process -FilePath $dockerCli -ArgumentList 'desktop','start','--detach','--timeout',"$cliTimeoutSeconds" -WindowStyle Hidden -PassThru
+        try {
+            if (-not $process.WaitForExit($TimeoutMilliseconds)) {
+                # Only the owned CLI process is stopped. Desktop may already be starting.
+                if (-not $process.HasExited) { $process.Kill() }
+                return 'request_timed_out'
+            }
+            if ($process.ExitCode -ne 0) { return 'request_failed' }
+            return 'requested'
+        } finally { $process.Dispose() }
+    } catch {
+        return 'request_failed'
+    }
 }
 
 function Wait-CreStartupAdmission {
-    param([System.Collections.IDictionary]$Record, [string]$AuditPath)
+    param([System.Collections.IDictionary]$Record, [string]$AuditPath, [switch]$RecoverDocker)
     # One startup budget, not a retry of the launcher or dispatched Linux work.
     $budgetSeconds = 90
     $startedAt = [DateTime]::UtcNow
@@ -227,35 +255,44 @@ function Wait-CreStartupAdmission {
         elapsedMilliseconds=0; reason='readiness_pending'; initialAdmission=$null }
     $Record['startupAdmission'] = $startup
     try {
-        while ($clock.Elapsed.TotalSeconds -lt $budgetSeconds) {
-            $Record.status = 'startup_admission_pending'
-            $startup.elapsedMilliseconds = [Math]::Round($clock.Elapsed.TotalMilliseconds)
-            Write-CreAudit $AuditPath $Record
+        $Record.status = 'startup_admission_pending'
+        Write-CreAudit $AuditPath $Record
+        $remaining = $budgetSeconds - $clock.Elapsed.TotalSeconds
+        if ($RecoverDocker -and $remaining -ge 0.1) {
+            $Record['localApiReadiness'] = Wait-CreLocalApi -BudgetSeconds ([Math]::Min(2.0, $remaining))
             $remaining = $budgetSeconds - $clock.Elapsed.TotalSeconds
-            if ($remaining -lt 0.1) { break }
+            if (-not $Record.localApiReadiness.ready -and -not $Record.localApiReadiness.receivedHttpResponse -and
+                $remaining -ge 1) {
+                $startTimeoutMs = [int][Math]::Floor([Math]::Min(10000.0, $remaining * 1000))
+                $startup['dockerStart'] = Request-CreDockerDesktopStart -TimeoutMilliseconds $startTimeoutMs
+                Write-CreAudit $AuditPath $Record
+            }
+        }
+        $remaining = $budgetSeconds - $clock.Elapsed.TotalSeconds
+        if ($remaining -ge 0.1 -and (-not $Record.Contains('localApiReadiness') -or -not $Record.localApiReadiness.ready)) {
             $Record['localApiReadiness'] = Wait-CreLocalApi -BudgetSeconds $remaining
-            if (-not $Record.localApiReadiness.ready) {
-                $Record.status = 'local_api_not_ready_no_dispatch'
-                $startup.reason = 'api_not_ready'
-                return $false
-            }
-            $startup.attempts++
-            try { $admission = Get-CreAdmission }
-            catch { $startup.reason = 'telemetry_invalid'; throw }
-            if ($startup.attempts -eq 1) { $startup.initialAdmission = $admission }
-            foreach ($key in $admission.Keys) { $Record[$key] = $admission[$key] }
-            $startup.elapsedMilliseconds = [Math]::Round($clock.Elapsed.TotalMilliseconds)
-            if ($clock.Elapsed.TotalSeconds -ge $budgetSeconds) { break }
-            if ($admission.admitted) {
-                $startup.reason = 'admitted'
-                return $true
-            }
-            $Record.status = 'admission_refused'
-            $startup.reason = $admission.admissionReason
+        }
+        if (-not $Record.Contains('localApiReadiness') -or -not $Record.localApiReadiness.ready) {
+            $Record.status = 'local_api_not_ready_no_dispatch'
+            $startup.reason = 'api_not_ready'
             return $false
         }
-        $Record.status = 'startup_admission_deadline_no_dispatch'
-        $startup.reason = 'startup_deadline'
+        $startup.attempts++
+        try { $admission = Get-CreAdmission }
+        catch { $startup.reason = 'telemetry_invalid'; throw }
+        $startup.initialAdmission = $admission
+        foreach ($key in $admission.Keys) { $Record[$key] = $admission[$key] }
+        if ($clock.Elapsed.TotalSeconds -ge $budgetSeconds) {
+            $Record.status = 'startup_admission_deadline_no_dispatch'
+            $startup.reason = 'startup_deadline'
+            return $false
+        }
+        if ($admission.admitted) {
+            $startup.reason = 'admitted'
+            return $true
+        }
+        $Record.status = 'admission_refused'
+        $startup.reason = $admission.admissionReason
         return $false
     } finally {
         $clock.Stop()
@@ -327,6 +364,17 @@ function Test-CreJllSubsetSummary {
     } catch { return $false }
 }
 
+function Test-CreBuildoutIdentitySource {
+    param([string]$SourceKey)
+    return @(
+        '33-realty','berger-commercial','bradford-allen','bull-realty','cawley-chicago',
+        'faris-lee','fortis-net-lease','gibson-commercial','greysteel','hudson-peters',
+        'kiser-group','leibsohn','metro-commercial','nai-bergman','nai-dominion',
+        'nai-hallmark','nai-hiffman','nai-isaac','nai-martens','nai-plotkin',
+        'nai-talcor','pinnacle-rea','tri-commercial','trinity-partners','unique-properties'
+    ) -ccontains $SourceKey
+}
+
 function Test-CreSourceSubsetSummary {
     param($Summary, [string]$SourceKey)
     try {
@@ -342,6 +390,38 @@ function Test-CreSourceSubsetSummary {
             $limit = if ($field -ceq 'held_count') { [long]::MaxValue } else { 500000 }
             if (-not ($Summary.$field -is [int] -or $Summary.$field -is [long]) -or
                 $Summary.$field -lt 0 -or $Summary.$field -gt $limit) { return $false }
+        }
+        if ($SourceKey -ceq 'colliers-main') {
+            foreach ($field in @('unavailable_count','identity_conflict_count')) {
+                if (-not ($Summary.$field -is [int] -or $Summary.$field -is [long]) -or
+                    $Summary.$field -lt 0 -or $Summary.$field -gt 500000) { return $false }
+            }
+            if ($Summary.held_count -le 0 -or $Summary.emitted_count -le 0 -or
+                $Summary.held_count -ne ($Summary.unavailable_count + $Summary.identity_conflict_count)) { return $false }
+        }
+        if ($SourceKey -ceq 'interra-realty') {
+            if (-not ($Summary.inventory_count -is [int] -or $Summary.inventory_count -is [long]) -or
+                $Summary.inventory_count -gt 500000 -or $Summary.emitted_count -le 0 -or $Summary.held_count -le 0 -or
+                $Summary.inventory_count -ne ($Summary.emitted_count + $Summary.held_count) -or
+                $Summary.whole_lease_coverage -isnot [string] -or $Summary.whole_lease_coverage -cne 'proved' -or
+                $null -ne $Summary.PSObject.Properties['retained_unknown_tenure_count']) { return $false }
+            $breakdown = $Summary.transaction_breakdown
+            if ($breakdown.measurement -isnot [string] -or $breakdown.measurement -cne 'current_staged_inventory_transaction_types') { return $false }
+            foreach ($field in @('sale','lease','both')) {
+                if (-not ($breakdown.$field -is [int] -or $breakdown.$field -is [long])) { return $false }
+            }
+            if ($breakdown.sale -ne $Summary.emitted_count -or $breakdown.lease -ne 0 -or $breakdown.both -ne 0) { return $false }
+        }
+        if (Test-CreBuildoutIdentitySource $SourceKey) {
+            if ($Summary.measurement -isnot [string] -or $Summary.qualification -isnot [string] -or
+                -not ($Summary.inventory_count -is [int] -or $Summary.inventory_count -is [long]) -or
+                $Summary.inventory_count -gt 500000 -or $Summary.emitted_count -le 0 -or $Summary.held_count -le 0 -or
+                $Summary.held_count -ge $Summary.inventory_count -or
+                $Summary.inventory_count -ne ($Summary.emitted_count + $Summary.held_count)) { return $false }
+            foreach ($field in @('whole_lease_coverage','retained_unknown_tenure_count','excluded_source_identities',
+                                 'verified_inventory_only','buildout_pending','held_observations','identity_uncertainty')) {
+                if ($null -ne $Summary.PSObject.Properties[$field]) { return $false }
+            }
         }
         if ($SourceKey -ceq 'franklin-street') {
             foreach ($field in @('buildout_pending','held_observations')) {
@@ -444,20 +524,27 @@ function Get-CreVerifiedSummary {
                 if ($selectedSourceKeys -cnotcontains $entry.source_key -or
                     -not ($entry.verified_listings -is [int] -or $entry.verified_listings -is [long]) -or
                     $entry.verified_listings -lt 0 -or $entry.verified_listings -gt 500000) { return $null }
-                $subsetMarked = $null -ne $entry.PSObject.Properties['partial'] -or
+                if ($entry.source_key -cne 'colliers-main' -and
+                    ($null -ne $entry.PSObject.Properties['unavailable_count'] -or
+                     $null -ne $entry.PSObject.Properties['identity_conflict_count'])) { return $null }
+                $subsetMarked = $null -ne $entry.PSObject.Properties['unavailable_count'] -or
+                    $null -ne $entry.PSObject.Properties['identity_conflict_count'] -or
+                    $null -ne $entry.PSObject.Properties['partial'] -or
                     $null -ne $entry.PSObject.Properties['held_count'] -or $null -ne $entry.PSObject.Properties['emitted_count'] -or
                     $null -ne $entry.PSObject.Properties['qualification'] -or
                     ($null -ne $entry.PSObject.Properties['measurement'] -and $entry.measurement -ceq 'generation_exact_verified_subset')
+                $buildoutSubset = $subsetMarked -and (Test-CreBuildoutIdentitySource $entry.source_key)
+                $sourceBoundSubset = $buildoutSubset -or @('colliers','colliers-main','lyon-stahl','franklin-street','nai-global') -ccontains $entry.source_key
                 $expectsSubset = ($subsetRequested -and $entry.source_key -ceq 'daum-commercial') -or
                     ($subsetMarked -and $entry.source_key -ceq 'pyramid-brokerage' -and $pyramidAdmitted) -or
                     ($subsetMarked -and $entry.source_key -ceq 'jll-investor') -or
-                    ($subsetMarked -and @('colliers','lyon-stahl','franklin-street','nai-global') -ccontains $entry.source_key)
+                    ($subsetMarked -and $sourceBoundSubset)
                 if ($subsetMarked -ne $expectsSubset) { return $null }
                 if ($null -ne $entry.PSObject.Properties['terminal_stop'] -and -not $expectsSubset) { return $null }
                 if ($expectsSubset) {
                     if ($entry.source_key -ceq 'jll-investor') {
                         if (-not (Test-CreJllSubsetSummary $entry)) { return $null }
-                    } elseif (@('colliers','lyon-stahl','franklin-street','nai-global') -ccontains $entry.source_key) {
+                    } elseif ($sourceBoundSubset) {
                         if (-not (Test-CreSourceSubsetSummary $entry $entry.source_key)) { return $null }
                     } elseif (-not (Test-CreDaumSubsetSummary $entry $entry.source_key)) { return $null }
                     $subsetKeys += $entry.source_key
@@ -467,6 +554,7 @@ function Get-CreVerifiedSummary {
                     (-not ($inventoryProperty.Value -is [int] -or $inventoryProperty.Value -is [long]) -or
                      $inventoryProperty.Value -le 0)) { return $null }
                 $breakdownProperty = $entry.PSObject.Properties['transaction_breakdown']
+                if ($buildoutSubset -and $null -eq $breakdownProperty) { return $null }
                 if ($null -ne $breakdownProperty) {
                     $breakdown = $breakdownProperty.Value
                     try {
@@ -480,7 +568,10 @@ function Get-CreVerifiedSummary {
                             $breakdown.both -le $breakdown.sale -and $breakdown.both -le $breakdown.lease -and
                             ($breakdown.sale + $breakdown.lease - $breakdown.both + $(if ($expectsSubset -and $null -ne $entry.PSObject.Properties['retained_unknown_tenure_count']) { $entry.retained_unknown_tenure_count } else { 0 })) -eq $entry.verified_listings
                     } catch { $validBreakdown = $false }
-                    if (-not $validBreakdown) { $entry.transaction_breakdown = $null }
+                    if (-not $validBreakdown) {
+                        if ($buildoutSubset) { return $null }
+                        $entry.transaction_breakdown = $null
+                    }
                 }
                 $verifiedKeys += $entry.source_key
             }
@@ -497,7 +588,8 @@ function Get-CreVerifiedSummary {
                 $unverifiableKeys = @($summary.unverifiable_source_keys)
                 if (@($unverifiableKeys | Sort-Object -Unique).Count -ne $unverifiableKeys.Count) { return $null }
                 foreach ($key in $unverifiableKeys) {
-                    if (@('jll-investor','colliers','lyon-stahl','franklin-street','nai-global') -cnotcontains $key -or
+                    if ((@('jll-investor','colliers','colliers-main','lyon-stahl','franklin-street','nai-global') -cnotcontains $key -and
+                         -not (Test-CreBuildoutIdentitySource $key)) -or
                         @($summary.failed_source_keys) -cnotcontains $key) { return $null }
                 }
             }
@@ -517,10 +609,13 @@ function Get-CreVerifiedSummary {
         $null -ne $summary.PSObject.Properties['qualification'] -or $summary.measurement -ceq 'generation_exact_verified_subset'
     $pyramidSubset = $subsetMarked -and $notificationSource -ceq 'pyramid-brokerage' -and $pyramidAdmitted
     $jllSubset = $subsetMarked -and $notificationSource -ceq 'jll-investor'
-    $expectsSubset = $subsetRequested -or $pyramidSubset -or $jllSubset
+    $interraAdmission = Get-Variable -Name AdmitCurrentInventorySource -ValueOnly -ErrorAction SilentlyContinue
+    $interraSubset = $subsetMarked -and $notificationSource -ceq 'interra-realty' -and $interraAdmission -ceq 'interra-realty'
+    $expectsSubset = $subsetRequested -or $pyramidSubset -or $jllSubset -or $interraSubset
     if ($subsetMarked -ne $expectsSubset) { return $null }
     if ($expectsSubset -and (($jllSubset -and -not (Test-CreJllSubsetSummary $summary)) -or
-        (-not $jllSubset -and -not (Test-CreDaumSubsetSummary $summary $notificationSource)) -or
+        ($interraSubset -and -not (Test-CreSourceSubsetSummary $summary $notificationSource)) -or
+        (-not $jllSubset -and -not $interraSubset -and -not (Test-CreDaumSubsetSummary $summary $notificationSource)) -or
         ($subsetRequested -and $notificationSource -cne 'daum-commercial'))) { return $null }
     $expectedMeasurement = if ($expectsSubset) { 'generation_exact_verified_subset' } else { 'generation_exact_current_inventory' }
     if (-not ($summary.schema_version -is [int] -or $summary.schema_version -is [long]) -or
@@ -589,9 +684,35 @@ function Get-CreNotificationText {
             else { [char]::ConvertFromUtf32(0x26A0) + [char]0xFE0F }
         $lines = @('', "$statusMark *CRE pipeline | $title*", '', "$bullet *Duration:* $duration", '')
         $members = @($Summary.per_source_summaries)
+        if ($qualifiedSubsets.Count -gt 0) {
+            $lines += "$bullet *Complete brokerages:* $($members.Count - $qualifiedSubsets.Count) | *Qualified subsets:* $($qualifiedSubsets.Count)"
+        }
+        $unverifiableKeys = @()
+        if ($null -ne $Summary.PSObject.Properties['unverifiable_source_keys']) { $unverifiableKeys = @($Summary.unverifiable_source_keys) }
+        $failedCount = @($Summary.failed_source_keys).Count - $unverifiableKeys.Count
+        $unverifiableCount = if ($unverifiableKeys.Count -gt 0) { " | *Unverifiable:* $($unverifiableKeys.Count)" } else { '' }
+        $lines += "$bullet *Failed:* $failedCount$unverifiableCount | *Pending:* $(@($Summary.pending_source_keys).Count)"
+        if ((-not $Summary.complete -or $ExitCode -ne 0) -and -not $subsetOnlyAttention) {
+            $lines += "$bullet Partial result; the selected refresh did not finish successfully. Check the local CRE audit."
+        }
+        if (@($members | Where-Object {
+            $property = $_.PSObject.Properties['transaction_breakdown']
+            $null -ne $property -and $null -ne $property.Value
+        }).Count -gt 0) {
+            $lines += "$bullet Both counts overlap and are included in the For sale and For lease figures."
+        }
+        $lines += ''
+        $displayed = @($members | Select-Object -First 20)
+        if ($members.Count -gt 20) {
+            $buildoutSubsets = @($qualifiedSubsets | Where-Object { Test-CreBuildoutIdentitySource $_.source_key })
+            if ($buildoutSubsets.Count -gt 0) {
+                $buildoutKeys = @($buildoutSubsets | ForEach-Object { $_.source_key })
+                $otherMembers = @($members | Where-Object { $buildoutKeys -cnotcontains $_.source_key })
+                $displayed = @(($buildoutSubsets + $otherMembers) | Select-Object -First 20)
+            }
+        }
         $firstMember = $true
-        $hasTransactionFigures = $false
-        foreach ($entry in @($members | Select-Object -First 20)) {
+        foreach ($entry in $displayed) {
             if (-not $firstMember) { $lines += '' }
             $firstMember = $false
             $broker = (Get-CreBrokerageName $entry.source_key).Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;')
@@ -602,8 +723,18 @@ function Get-CreNotificationText {
                     $lines += "$bullet *${broker}:* Verified subset refreshed; $count emitted; $held database identity conflicts held; source exclusions unknown. Whole brokerage incomplete."
                     continue
                 }
-                if (@('colliers','lyon-stahl','franklin-street','nai-global') -ccontains $entry.source_key) {
-                    $lines += "$bullet *${broker}:* Verified subset refreshed; $count emitted; $held held; whole brokerage incomplete."
+                $buildoutSubset = Test-CreBuildoutIdentitySource $entry.source_key
+                if ($buildoutSubset -or @('colliers','colliers-main','lyon-stahl','franklin-street','nai-global') -ccontains $entry.source_key) {
+                    if ($buildoutSubset) {
+                        $lines += "$bullet *$broker* $count listings verified. $held held for identity conflicts. Brokerage coverage is incomplete."
+                    } elseif ($entry.source_key -ceq 'colliers-main') {
+                        $reasons = @()
+                        if ($entry.unavailable_count -gt 0) { $reasons += "$($entry.unavailable_count) confirmed unavailable (HTTP 404)" }
+                        if ($entry.identity_conflict_count -gt 0) { $reasons += "$($entry.identity_conflict_count) held for conflicting property paths" }
+                        $lines += "$bullet *${broker}:* $count listings verified. $($reasons -join ', '). Brokerage coverage is incomplete."
+                    } else {
+                        $lines += "$bullet *${broker}:* Verified subset refreshed; $count emitted; $held held; whole brokerage incomplete."
+                    }
                     if ($entry.source_key -ceq 'colliers' -and $null -ne $entry.PSObject.Properties['terminal_stop']) {
                         if ($entry.terminal_stop -ceq 'worker_failed') { $lines += "    A later partial worker failed; earlier verified windows were retained." }
                         elseif ($entry.terminal_stop -ceq 'source_stopped') { $lines += "    Source detail collection stopped; earlier verified windows were retained." }
@@ -622,7 +753,6 @@ function Get-CreNotificationText {
                         $lease = ([long]$property.Value.lease).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
                         $both = ([long]$property.Value.both).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
                         $lines += "    *For sale:* $sale | *For lease:* $lease | *Both:* $both"
-                        $hasTransactionFigures = $true
                     } else {
                         $lines += '    *For sale / lease / both:* unavailable'
                     }
@@ -633,14 +763,12 @@ function Get-CreNotificationText {
                 $both = ([long]$entry.transaction_breakdown.both).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
                 $leaseScope = "whole lease coverage $($entry.whole_lease_coverage)"
                 $unknownLine = if ($null -ne $entry.PSObject.Properties['retained_unknown_tenure_count']) { " | *Unknown tenure:* $($entry.retained_unknown_tenure_count)" } else { '' }
-                $hasTransactionFigures = $true
                 $lines += "$bullet *${broker}:* Verified subset refreshed; $count emitted; $held held`n    *For sale:* $sale | *For lease:* $lease | *Both:* $both$unknownLine`n    $lease verified subset leases; $leaseScope; whole brokerage incomplete."
                 continue
             }
             $scopeLabel = if ($null -ne $entry.PSObject.Properties['verified_inventory_only']) { 'property listings' } else { 'listings' }
             $breakdownProperty = $entry.PSObject.Properties['transaction_breakdown']
             if ($null -ne $breakdownProperty -and $null -ne $breakdownProperty.Value) {
-                $hasTransactionFigures = $true
                 $sale = ([long]$breakdownProperty.Value.sale).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
                 $lease = ([long]$breakdownProperty.Value.lease).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
                 $both = ([long]$breakdownProperty.Value.both).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
@@ -658,18 +786,6 @@ function Get-CreNotificationText {
             $lines += "$bullet $($members.Count - 20) additional verified brokerages are listed in the local CRE audit."
         }
         $lines += ''
-        if ($hasTransactionFigures) {
-            $lines += "$bullet Both counts overlap and are included in the For sale and For lease figures."
-            $lines += ''
-        }
-        if ($qualifiedSubsets.Count -gt 0) {
-            $lines += "$bullet *Complete brokerages:* $($members.Count - $qualifiedSubsets.Count) | *Qualified subsets:* $($qualifiedSubsets.Count)"
-        }
-        $unverifiableKeys = @()
-        if ($null -ne $Summary.PSObject.Properties['unverifiable_source_keys']) { $unverifiableKeys = @($Summary.unverifiable_source_keys) }
-        $failedCount = @($Summary.failed_source_keys).Count - $unverifiableKeys.Count
-        $unverifiableCount = if ($unverifiableKeys.Count -gt 0) { " | *Unverifiable:* $($unverifiableKeys.Count)" } else { '' }
-        $lines += "$bullet *Failed:* $failedCount$unverifiableCount | *Pending:* $(@($Summary.pending_source_keys).Count)"
         foreach ($key in @($Summary.failed_source_keys | Select-Object -First 20)) {
             $broker = (Get-CreBrokerageName $key).Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;')
             if ($null -ne $Summary.PSObject.Properties['unverifiable_source_keys'] -and @($Summary.unverifiable_source_keys) -ccontains $key) {
@@ -682,11 +798,17 @@ function Get-CreNotificationText {
             $broker = (Get-CreBrokerageName $key).Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;')
             $lines += "$bullet *${broker}:* Pending; verified counts unavailable."
         }
-        if ((-not $Summary.complete -or $ExitCode -ne 0) -and -not $subsetOnlyAttention) {
-            $lines += ''
-            $lines += "$bullet Partial result; the selected refresh did not finish successfully. Check the local CRE audit."
+        $text = $lines -join "`n"
+        $payload = [ordered]@{ text = $text } | ConvertTo-Json -Compress
+        if ([Text.Encoding]::UTF8.GetByteCount($payload) -le 4096) { return $text }
+        $details = $text -split "`n"
+        $more = "$bullet Additional source details are listed in the local CRE audit."
+        for ($end = $details.Count - 2; $end -ge 0; $end--) {
+            $text = ($details[0..$end] -join "`n") + "`n$more"
+            $payload = [ordered]@{ text = $text } | ConvertTo-Json -Compress
+            if ([Text.Encoding]::UTF8.GetByteCount($payload) -le 4096) { return $text }
         }
-        return (($lines -join "`n").Substring(0, [Math]::Min(4000, ($lines -join "`n").Length)))
+        return $more
     }
     if ($ExitCode -ne 0) {
         if ($Record.status -eq 'windows_terminal_audit_failed_linux_settlement_unverified') {
@@ -723,6 +845,11 @@ function Get-CreNotificationText {
         }
         if ($null -ne $Summary.PSObject.Properties['partial'] -and $Summary.partial -eq $true) {
             $held = ([long]$Summary.held_count).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
+            if ($Summary.source -ceq 'interra-realty') {
+                $inventory = ([long]$Summary.inventory_count).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
+                $success = [char]::ConvertFromUtf32(0x2705)
+                return "`n$success *$name | Verified subset refreshed*`n`n$bullet *Duration:* $duration`n$bullet *Inventory:* $inventory observed; $count verified; $held held for legacy URL identity conflicts.`n$transactionLine`n$bullet *Database readback:* passed; no quality regression.`n$bullet *Coverage:* whole brokerage incomplete."
+            }
             if ($Summary.source -ceq 'jll-investor') {
                 $success = [char]::ConvertFromUtf32(0x2705)
                 return "`n$success *$name | Verified subset refreshed*`n`n$bullet *Duration:* $duration`n$bullet $count emitted; $held database identity conflicts held; source exclusions unknown.`n$transactionLine`n$bullet *Database readback:* passed; no quality regression.`n$bullet *Coverage:* whole brokerage incomplete."
@@ -869,7 +996,7 @@ try {
         }
     }
     Set-CreNotification $record $basename 0 -Phase Start
-    if (-not (Wait-CreStartupAdmission $record $auditPath)) {
+    if (-not (Wait-CreStartupAdmission $record $auditPath -RecoverDocker:($Tier -eq 'series'))) {
         # Preserve ordinary launch refusal exit 1; CheckOnly still uses 75.
     } else {
         $record.status = 'admitted'

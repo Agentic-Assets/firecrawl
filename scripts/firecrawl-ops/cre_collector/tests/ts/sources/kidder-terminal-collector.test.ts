@@ -36,7 +36,7 @@ function run(status: number, mixed = false, unknown = false) {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
-for (const [status, expected] of [[401,72],[403,74],[429,75]]) {
+for (const [status, expected] of [[401, 92], [403, 93], [429, 94]]) {
   test(`settled ${status} stops the second transaction`, () => {
     const { result, requested } = run(status);
     assert.equal(result.status, expected, result.stderr);
@@ -55,7 +55,7 @@ test("settled denial retains an independently successful peer", () => {
 
 test("unsettled response cleanup gets a distinct exit and stops dispatch", () => {
   const { result, requested } = run(403, false, true);
-  assert.equal(result.status, 73, result.stderr);
+  assert.equal(result.status, 95, result.stderr);
   assert.equal(requested.length, 1);
   assert.doesNotMatch(result.stderr, /collecting kidder-mathews\/lease/);
 });

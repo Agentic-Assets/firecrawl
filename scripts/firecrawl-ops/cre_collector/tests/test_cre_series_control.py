@@ -60,6 +60,38 @@ def test_receipt_binds_existing_series_flock(tmp_path):
             assert oct((tmp_path / ".series-control").stat().st_mode & 0o777) == "0o700"
 
 
+@pytest.mark.parametrize("damage", [None, "running", "unsettled", "inode", "same_boot", "mismatched_devices"])
+def test_only_confirmed_terminal_receipt_accepts_a_remapped_device(tmp_path, damage):
+    with SeriesOwnershipLock(tmp_path / ".series.lock") as lock:
+        owner = control.SeriesControl(tmp_path, lock, 600)
+        with owner.handlers():
+            owner.publish_running()
+            receipt = control.read_receipt(tmp_path, owner.invocation_id)
+    binding = receipt["stop_owner"]
+    binding["series_directory_identity"][0] += 1
+    binding["control_directory_identity"][0] += 1
+    if damage != "same_boot":
+        binding["boot_id"] = "01234567-89ab-4cde-8fab-0123456789ab"
+    if damage == "inode":
+        binding["series_directory_identity"][1] += 1
+    if damage == "mismatched_devices":
+        binding["control_directory_identity"][0] += 1
+    receipt.update(
+        status="running" if damage == "running" else "failed",
+        local_settlement="unknown" if damage == "unsettled" else "confirmed",
+        finished_unix_ms=1,
+    )
+    path = tmp_path / ".series-control" / f"{owner.invocation_id}.json"
+    path.write_text(json.dumps(receipt))
+    with pytest.raises(control.SeriesControlError, match="matching series stop capability"):
+        control.read_receipt(tmp_path, owner.invocation_id)
+    if damage:
+        with pytest.raises(control.SeriesControlError, match="matching series stop capability"):
+            control.read_receipt(tmp_path, owner.invocation_id, allow_settled_remount=True)
+    else:
+        assert control.read_receipt(tmp_path, owner.invocation_id, allow_settled_remount=True) == receipt
+
+
 def test_receipt_publication_requires_directory_fsync(tmp_path, monkeypatch):
     with SeriesOwnershipLock(tmp_path / ".series.lock") as lock:
         owner = control.SeriesControl(tmp_path, lock, 600)

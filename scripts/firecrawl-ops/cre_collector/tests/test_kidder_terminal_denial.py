@@ -53,6 +53,8 @@ class KidderTerminalTests(unittest.TestCase):
                 self.assertEqual(refresh.run_cohort_collection_worker("kidder-mathews", self.root / "out", **args),
                                  refresh.COHORT_SETTLED_KIDDER_EXITS[status])
                 self.assertEqual(refresh.run_cohort_collection_worker("cbre", self.root / "out", **args), raw)
+                with patch.object(refresh, "run_command", return_value=refresh.COHORT_SETTLED_KIDDER_EXITS[status]):
+                    self.assertEqual(refresh.run_cohort_collection_worker("kidder-mathews", self.root / "out", **args), 1)
         with patch.object(refresh, "run_command", return_value=refresh.KIDDER_CLEANUP_UNKNOWN_EXIT):
             self.assertEqual(refresh.run_cohort_collection_worker("kidder-mathews", self.root / "out",
                 run_dir=self.root, attempt_log=self.root / "attempt.log", attempt_number=1,

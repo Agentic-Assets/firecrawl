@@ -308,6 +308,11 @@ provenance. Native IDs and output keys must each be unique within an emitted
 source pass; changed paths never authorize aliases or rekeys. These recipes do
 not establish current availability, change strict detail/lifecycle checks or
 admit absent-baseline writes. Foundry's missing explicit status remains held.
+For a Foundry detail explicitly marked `Available`, a single `For Sale`,
+`For Lease`, or `For Sublease` phrase at the end of the property title can
+supply tenure when the only H1 and unique same-URL `RealEstateListing` name
+agree and no property note contradicts the title. Record the title as the
+tenure source. Resolve the exact property identity before applying this rule.
 
 Foundry emits one JSON stderr `foundry_held_observation` event (schema
 `foundry-held-observation-v1`) per completed held parse, before later source
@@ -655,8 +660,12 @@ Colliers-main treats only the non-OK browser sidecar's typed numeric
 singleton collector exits 79 with no artifact, and the cohort wrapper carries
 settled marker 83; source-bound terminal evidence prevents another automatic
 whole-source attempt in the same generation. Monitor/mixed-CLI behavior stays
-scoped to its existing paths. Untyped 502, bootstrap 503 and 429 retain their
-bounded retries; no denial is source success or inventory removal (AGENTIC-4522).
+scoped to its existing paths (AGENTIC-4522). A numeric bootstrap 429 in the
+same envelope, direct HTTP 429, or a numeric 429 in an accounted browser batch
+ends acquisition immediately. An isolated collector exits 88 before another
+transaction or artifact. Untyped 502, bootstrap 503, and transient transport
+failures retain bounded retries. A denial or rate limit proves no source
+coverage or absence.
 
 Savills baseline/coverage comparisons use the registered U.S. commercial
 sale+lease scope. See [AGENTIC-4364](https://linear.app/agenticassets/issue/AGENTIC-4364)
@@ -1095,6 +1104,14 @@ and missing IDs/URLs remain private unqualified context. This is parsed JSON,
 not original response bytes or exact numeric lexemes. It excludes closed and
 other unmapped rows; native page evidence has its own scope and controls.
 
+Optional `broker_contacts` may have an invalid container or malformed entries.
+Map usable contact fields and keep eligible peer listings; the sparse
+`buildoutContactMapping` diagnostic records an invalid-container flag and entry count
+without copying contact details into logs. Inventory enumeration proof does not
+prove contact completeness. Existing children use the established additive
+preservation path. A raw-retention omission receipt is not the omitted source
+record, and large inputs can still meet separate staging inspection limits.
+
 Full or monitor collection selecting Buildout, SRS, Kidder or Newmark requires `--out` before
 acquisition. Artifacts carrying new raw receipts are written exclusively as
 mode 0600 files; existing paths (including symlinks) are refused. Existing
@@ -1225,6 +1242,28 @@ provide no new source, freshness, lifecycle or display authorization. Non-US
 and otherwise unmapped input rows remain outside normal listing output; the
 separate native page evidence has its own controls. Legacy Algolia and targeted
 RCM enrichment retain their existing paths.
+
+The guarded Newmark page-witness fallback accepts either the split street and
+locality layout or a full street/city/state/ZIP address that exactly matches
+the witnessed components after case/whitespace normalization. A marketing H1
+may accompany the full address; an H1 recognized as a different complete street
+address is a conflict, and an unrecognized numeric heading is withheld rather
+than assumed to be a marketing title. This is a narrow fallback check, not general page-identity
+proof; substantive JSON-LD follows its separate existing path before this fallback.
+Retain URL, canonical, source identity, unit and in-transaction witness guards;
+do not promote data from an access denial or ambiguous page. Queue retry or
+defer behavior follows the existing worker outcome and is a separate concern.
+
+An unsupported, malformed or negative optional NIM measurement is reported
+in `newmarkNimMeasurement` by reason, field, value type and, for finite numeric
+values, the source number. Use an independently usable square-foot sibling
+when the normal source mapping supports it; otherwise leave the affected
+dimension unknown and retain the listing. An invalid size does not establish
+an inventory gap or invalidate an independently stated total price, though it
+can prevent the size-based price outlier check. In this invalid-measurement
+path, only an explicit dollar total may populate the numeric total; retain
+other price text without treating a rate or range as a total. When the bounded raw snapshot is omitted,
+the diagnostic does not retain arbitrary nonnumeric source values.
 
 `srcNewmark` serves full and monitor collection from the direct public NIM
 search POST. It enumerates ascending 100-row pages for each transaction,
