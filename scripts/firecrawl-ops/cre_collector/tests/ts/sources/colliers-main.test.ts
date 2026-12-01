@@ -590,8 +590,8 @@ test("Colliers Coveo browser batching retries outer and inner transient failures
   const oldFetch = globalThis.fetch;
   const waits: number[] = [];
   const responses = [
-    new Response(JSON.stringify({ error: "Bootstrap returned HTTP 429", bootstrapStatus: 429 }), { status: 502 }),
-    new Response(JSON.stringify({ responses: [{ status: 429, body: "" }] }), { status: 200 }),
+    new Response(JSON.stringify({ error: "Bootstrap returned HTTP 503", bootstrapStatus: 503 }), { status: 502 }),
+    new Response(JSON.stringify({ responses: [{ status: 503, body: "" }] }), { status: 200 }),
     new Response(JSON.stringify({ responses: [{ status: 200, body: JSON.stringify({ results: [] }) }] }), { status: 200 }),
   ];
   globalThis.fetch = async () => responses.shift()!;
@@ -1281,7 +1281,8 @@ for (const scenario of [
   { name: "bootstrap503 remains transient", status: 502, body: { error: "Bootstrap returned HTTP 503", bootstrapStatus: 503 } },
   { name: "untyped502 remains transient", status: 502, body: { error: "upstream unavailable" } },
   { name: "genuine503 remains transient", status: 503, body: { error: "unavailable" } },
-  { name: "429 remains transient", status: 429, body: { error: "busy" } },
+  { name: "string bootstrap429 is untyped", status: 502, body: { error: "Bootstrap returned HTTP 429", bootstrapStatus: "429" } },
+  { name: "bootstrap429 with responses is untyped", status: 502, body: { error: "Bootstrap returned HTTP 429", bootstrapStatus: 429, responses: [] } },
 ]) {
   test(`Colliers typed bootstrap denial: ${scenario.name}`, async (t) => {
     let calls = 0;
@@ -1308,6 +1309,35 @@ for (const scenario of [
       assert.equal(calls, 2);
       assert.deepEqual(waits, [15_000]);
     }
+  });
+}
+
+for (const scenario of [
+  { stage: "bootstrap", status: 502, bodies: ["private=query"], body: {error: "PRIVATE", bootstrapStatus: 429} },
+  { stage: "transport", status: 429, bodies: ["private=query"], body: {error: "PRIVATE"} },
+  { stage: "inner", status: 200, bodies: ["private=first", "private=second"],
+    body: {responses: [{status: 503, body: "PRIVATE"}, {status: 429, body: "PRIVATE"}]} },
+]) {
+  test(`Colliers Coveo stops immediately on a rate limit at the ${scenario.stage} stage`, async (t) => {
+    let calls = 0;
+    const waits: number[] = [];
+    t.mock.method(globalThis, "fetch", async () => {
+      calls++;
+      return new Response(JSON.stringify(scenario.body), {status: scenario.status});
+    });
+    await assert.rejects(
+      postColliersMainBrowserBatch(scenario.bodies, async (delay) => { waits.push(delay); }),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.equal(error.name, "ColliersMainRateLimitedError");
+        assert.equal((error as Error & {code?: string}).code, "COLLIERS_MAIN_HTTP_429");
+        assert.equal((error as Error & {stage?: string}).stage, scenario.stage);
+        assert.doesNotMatch(error.message, /PRIVATE|private=|https:/);
+        return true;
+      },
+    );
+    assert.equal(calls, 1);
+    assert.deepEqual(waits, []);
   });
 }
 

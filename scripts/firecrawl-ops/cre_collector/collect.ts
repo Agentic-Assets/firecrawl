@@ -24,7 +24,8 @@ import { srcCbreDealflow } from "./sources/cbre-dealflow.js";
 import { srcColliers } from "./sources/colliers.js";
 import {
   COLLIERS_MAIN_BOOTSTRAP_DENIED_EXIT_CODE,
-  ColliersMainBootstrapDeniedError, srcColliersMain,
+  COLLIERS_MAIN_RATE_LIMIT_EXIT_CODE,
+  ColliersMainBootstrapDeniedError, ColliersMainRateLimitedError, srcColliersMain,
 } from "./sources/colliers-main.js";
 import { API_URL, OUT_PATH, PAGE_CAP, flags } from "./lib/config.js";
 import { srcCushman } from "./sources/cushman-wakefield.js";
@@ -341,6 +342,17 @@ async function main() {
           }));
           process.exitCode = COLLIERS_MAIN_BOOTSTRAP_DENIED_EXIT_CODE;
           return;
+        }
+        if (key === "colliers-main" && err instanceof ColliersMainRateLimitedError) {
+          console.error(JSON.stringify({
+            event: "colliers_main_terminal_rate_limit", code: err.code, http_status: 429, stage: err.stage,
+          }));
+          if (!MONITOR && requestedSources.length === 1) {
+            process.exitCode = COLLIERS_MAIN_RATE_LIMIT_EXIT_CODE;
+            return;
+          }
+          sources.push({ sourceKey: key, transaction: tx, supported: true, error: err.message });
+          break;
         }
         if (key === "avison-young") {
           if (isAvisonYoungTerminalSourceError(err)) {
