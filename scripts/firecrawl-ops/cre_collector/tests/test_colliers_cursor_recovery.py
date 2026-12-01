@@ -106,6 +106,52 @@ def test_bound_local_evidence_qualifies_without_writing(incident):
     assert (result["cursor"], result["next_cursor"], result["unit_id"]) == (1565, 1670, "unit-0054")
 
 
+@pytest.mark.parametrize("case", ["settled", "unconfirmed", "same_boot", "wrong_inode", "changed"])
+def test_pending_window_rechecks_remounted_terminal_control(incident, monkeypatch, case):
+    from pathlib import Path
+
+    from cre_series_control import SeriesControlError, read_receipt
+
+    series_dir, _, owner, receipt, _, _ = incident
+    control = series_dir / ".series-control"
+    control.mkdir(mode=0o700)
+    series_stat, control_stat = series_dir.stat(), control.stat()
+    current_boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    old_boot = "00000000-0000-4000-8000-000000000001"
+    old_device = series_stat.st_dev + 1
+    receipt["stop_owner"] = {
+        "schema_version": 1, "owner_role": "checkpoint_series_one_shot_cli",
+        "invocation_id": "2" * 32,
+        "series_directory_identity": [old_device, series_stat.st_ino],
+        "control_directory_identity": [old_device, control_stat.st_ino + (case == "wrong_inode")],
+        "boot_id": current_boot if case == "same_boot" else old_boot,
+    }
+    receipt["finished_unix_ms"] = 1793934054000
+    if case == "unconfirmed":
+        receipt["local_settlement"] = "unconfirmed"
+    path = control / ("2" * 32 + ".json")
+    _write(path, receipt)
+    monkeypatch.setattr(recovery, "read_receipt", read_receipt)
+    with pytest.raises(SeriesControlError, match="no matching series stop capability"):
+        read_receipt(series_dir, "2" * 32)
+
+    if case == "changed":
+        def change_receipt(*args, **kwargs):
+            _write(path, {**receipt, "finished_unix_ms": receipt["finished_unix_ms"] + 1})
+            return True
+        monkeypatch.setattr(recovery.series, "pipeline_source_qualified", change_receipt)
+    if case == "settled":
+        result = recovery.qualify(series_dir, owner)
+        assert (result["cursor"], result["next_cursor"], result["unit_id"]) == (1565, 1670, "unit-0054")
+    else:
+        with pytest.raises(recovery.SourceEvidenceRefusal) as refused:
+            recovery.qualify(series_dir, owner)
+        if case == "changed":
+            assert str(refused.value.__cause__) == "Colliers recovery evidence changed"
+        else:
+            assert isinstance(refused.value.__cause__, SeriesControlError)
+
+
 @pytest.mark.parametrize("prefix", ["/external/run/", "../"])
 def test_window_journal_refuses_artifacts_outside_its_run(incident, monkeypatch, prefix):
     _, run, _, _, _, child = incident
