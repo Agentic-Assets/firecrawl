@@ -65,7 +65,8 @@ def _qualify(series_dir: Path, owner: refresh.SharedLock) -> dict:
     parent_raw, parent_hash = _digest(series_dir / "manifest.json", _PARENT_MANIFEST_LIMIT)
     parent = json.loads(parent_raw)
     control = parent["latest_invocation_control"]["invocation_id"]
-    receipt = read_receipt(series_dir, control)
+    # This predecessor is historical. Live-owner authority stays on the current lock.
+    receipt = read_receipt(series_dir, control, allow_settled_remount=True)
     if (receipt.get("local_settlement") != "confirmed"
             or receipt.get("status") not in {"failed", "resource_guard_interrupted", "deadline_interrupted"}):
         raise ValueError("Colliers series process settlement is unconfirmed")
@@ -240,7 +241,7 @@ def _qualify(series_dir: Path, owner: refresh.SharedLock) -> dict:
     if (_digest(series_dir / "manifest.json", _PARENT_MANIFEST_LIMIT)[0] != parent_raw
             or _digest(run_dir / "manifest.json", _CHILD_MANIFEST_LIMIT)[0] != child_raw
             or _digest(run_dir / before, 32 * 1024 * 1024)[0] != before_raw
-            or read_receipt(series_dir, control) != receipt
+            or read_receipt(series_dir, control, allow_settled_remount=True) != receipt
             or read_cursor(owner.path, "colliers", target) != (position, cursor)):
         raise ValueError("Colliers recovery evidence changed")
     return {"series_dir": str(series_dir), "run_dir": str(run_dir), "parent_sha256": parent_hash,
