@@ -8,7 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import cre_checkpoint_refresh as refresh
@@ -5219,6 +5219,99 @@ def test_recover_interrupted_ingest_accepts_only_exact_readback(tmp_path, monkey
     assert checkpoint["state"] == "ingested"
     assert checkpoint["ingest"]["recovered_from_exact_readback"] is True
     assert checkpoint["ingest_recovery"]["readback_ok"] is True
+
+
+@pytest.mark.parametrize("outcome", ["committed", "duplicate", "stale_binding", "rollback"])
+def test_recover_colliers_main_reproof_preserves_original_generation(tmp_path, monkeypatch, outcome):
+    source = "colliers-main"
+    run_dir = tmp_path / "colliers-main-interrupted"
+    manifest = refresh.new_manifest(run_dir, git_sha="abc", git_dirty=False,
+                                    sources=(source, "svn"), page_cap=400, concurrency=3)
+    generation = run_dir.name
+    started = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=2)
+    observed = (started + timedelta(seconds=16)).isoformat()
+    finished = (started + timedelta(seconds=30)).isoformat()
+    started = started.isoformat()
+    manifest["started_at"] = started
+    payload = strict_artifact(source=source, detail_scope="first_party_detail_api",
+                              generation=generation, generation_started_at=started)
+    payload["runMeta"].update(startedAt=started, finishedAt=finished)
+    for row, native_id in zip(payload["listings"], ["usa11111", "usa22222"], strict=True):
+        row.update(id=native_id, url=f"https://www.colliers.com/en/properties/active/{native_id}",
+                   inventoryObservedAt=observed, detailObservedAt=observed)
+    unavailable = {
+        "schema": "colliers-main-unavailable-v1", "id": "usa33333",
+        "url": "https://www.colliers.com/en/properties/old/usa33333",
+        "finalUrl": "https://www.colliers.com/en/properties/old/usa33333",
+        "sourceRevision": None, "inventoryObservedAt": observed, "detailObservedAt": observed,
+        "httpStatus": 404, "coveoExactQueryCount": 0, "responseBodySha256": "a" * 64,
+    }
+    for entry in payload["sources"]:
+        entry.update(totalAvailableOnSource=3, retainedObservations=[dict(unavailable)])
+    path = run_dir / "sources" / f"{source}.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(payload))
+    artifact = refresh.validate_source_artifact(
+        path, source, started, require_strict_freshness=True,
+        expected_generation_id=generation, expected_generation_started_at=started,
+    )
+    artifact.update(path=f"sources/{source}.json", attempt_started_at=started)
+    checkpoint = manifest["sources"][source]
+    checkpoint.update(state="ingesting", artifact=artifact, ingest={"rc": None},
+                      gate={"mark_missing_safe": False, "baseline_update_safe": False})
+    if outcome == "duplicate":
+        for entry in payload["sources"]:
+            entry["retainedObservations"].append(dict(unavailable))
+        path.write_text(json.dumps(payload))
+        artifact["sha256"] = refresh.sha256_file(path)
+        artifact["colliers_main_held"]["artifact_sha256"] = artifact["sha256"]
+    elif outcome == "stale_binding":
+        artifact["colliers_main_held"]["generation_id"] = "old-generation"
+
+    exact_commit = outcome != "rollback"
+    generation_row = freshness_generation_row(
+        source, generation_id=generation, detail_scopes=["first_party_detail_api"],
+        **{f"{boundary}_{kind}_observed_at": observed
+           for boundary in ("earliest", "latest") for kind in ("inventory", "detail")},
+    )
+    validation = {"queries": {
+        "freshness_generations": [generation_row] if exact_commit else [],
+        "inventory_only_index": [],
+        "artifact_run_jobs": [{"matching_jobs": "1" if exact_commit else "0"}],
+        "inventory_generation_fingerprints": [
+            {
+                "source_key": key, "row_count": "2" if key == source else "0",
+                "active_row_count": "2", "classified_row_count": "2", "unclassified_row_count": "0",
+                "max_row_updated_at": observed, "max_observation_at": observed,
+            }
+            for key in refresh.SOURCE_KEYS
+        ],
+    }}
+
+    def fake_run(argv, _log, **_kwargs):
+        output = Path(argv[argv.index("--out") + 1])
+        refresh.atomic_write_json(output, validation)
+        return 0
+
+    monkeypatch.setattr(refresh, "run_command", fake_run)
+    if outcome == "committed":
+        refresh.recover_interrupted_ingest(run_dir, manifest, source, None)
+        assert checkpoint["state"] == "ingested"
+        assert checkpoint["ingest_recovery"]["readback_ok"] is True
+        assert checkpoint["readback"]["colliers_main_held"] == artifact["colliers_main_held"]
+        assert checkpoint["readback"]["inventory_fingerprint"]["publicationStatus"] == "partial"
+        assert checkpoint["readback"]["whole_source_coverage"] is False
+    elif outcome == "rollback":
+        with pytest.raises(refresh.GlobalStageError, match="rolled back"):
+            refresh.recover_interrupted_ingest(run_dir, manifest, source, None)
+        assert checkpoint["state"] == "dry_run_passed"
+        assert checkpoint["ingest_recovery"]["outcome"] == "exact_rollback"
+    else:
+        with pytest.raises(refresh.GlobalStageError, match="manual recovery"):
+            refresh.recover_interrupted_ingest(run_dir, manifest, source, None)
+        assert checkpoint["state"] == "ingest_recovery_required"
+        assert "held artifact proof changed" in checkpoint["ingest_recovery"]["readback_error"]
+    assert manifest["sources"]["svn"]["state"] == "pending"
 
 
 def test_recover_interrupted_ingest_never_replays_on_mismatch(tmp_path, monkeypatch):

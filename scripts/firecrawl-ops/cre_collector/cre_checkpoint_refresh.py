@@ -7123,6 +7123,24 @@ def recover_interrupted_ingest(
                 }
             },
         }
+        if source == "colliers-main":
+            from reporting.partial_qualification import (
+                colliers_main_held_artifact,
+                colliers_main_held_candidate,
+            )
+
+            if colliers_main_held_candidate(checkpoint):
+                held = colliers_main_held_artifact(artifact_info, manifest["run_id"])
+                reproof = _manifest_checkpoint_artifact_valid(run_dir, manifest, source)
+                gate = checkpoint.get("gate") or {}
+                if (
+                    held is None or reproof is None or reproof[1].get("colliers_main_held") != held
+                    or gate.get("baseline_update_safe") is not False
+                    or gate.get("mark_missing_safe") is not False
+                ):
+                    raise ValueError("Colliers Main held artifact proof changed")
+                probe_manifest["run_id"] = manifest["run_id"]
+                probe_manifest["sources"][source]["gate"] = gate
         if source == "daum-commercial" and current_inventory.is_verified_subset(manifest["config"], source):
             from cre_daum_current_inventory import ingest_subset_context
 
