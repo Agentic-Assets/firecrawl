@@ -11,7 +11,7 @@ const root=fileURLToPath(new URL("../../../",import.meta.url));
 const preload=String.raw`
 import fs from 'node:fs';
 const mode=process.env.MAIN_OFFLINE_MODE;
-const ids=['usa10001','usa10002','usa10003'];
+const ids=Array.from({length:mode.startsWith('many-')?20:3},(_,index)=>'usa'+(10001+index));
 const urls=ids.map((id,index)=>'https://www.colliers.com/en/properties/'+(index===1?'retail’s-listing/':'synthetic/')+id);
 const calls={scrape:0,batch:0,detail:0,waits:[]};
 const real=globalThis.setTimeout;
@@ -50,6 +50,12 @@ globalThis.fetch=async(input,options)=>{
    }
    results.splice(1,1);
   }
+  if(mode==="many-path-conflicts"){
+   for(const [index, result] of results.entries()){
+    if(index>=3)result.clickUri="https://cmimport.colliers.com/en/properties/moved/"+ids[index];
+   }
+  }
+  if(mode==="many-missing-properties")results.splice(3);
   const totalCount=mode==="shortfall-count-disagreement"?3:results.length;
   return new Response(JSON.stringify({bootstrapStatus:200,responses:[{status:200,body:JSON.stringify({totalCount,results})}]}));
  }
@@ -156,6 +162,30 @@ test("actual Main collector holds an exact native ID whose official Coveo path d
   assert.ok(held.inventoryObservedAt<=held.detailObservedAt);
  }
  assert.deepEqual(x.artifact.sources[0].retainedObservations,x.artifact.sources[1].retainedObservations);
+});
+
+test("actual Main collector keeps verified peers with seventeen path conflicts and no extra requests",()=>{
+ const x=run("many-path-conflicts");
+ assert.equal(x.status,0,x.stderr);
+ assert.equal(x.calls.detail,0);
+ assert.equal(x.calls.batch,1);
+ assert.deepEqual(x.artifact.listings.map((r:any)=>[r.id,r.transactionMode]),[["usa10001","sale"],["usa10003","sale"],["usa10002","lease"],["usa10003","lease"]]);
+ const heldIds=Array.from({length:17},(_,index)=>"usa"+(10004+index));
+ for(const source of x.artifact.sources){
+  assert.equal(source.totalAvailableOnSource,20);
+  assert.equal(source.truncated,false);
+  assert.deepEqual(source.retainedObservations.map((r:any)=>r.id),heldIds);
+  assert.ok(source.retainedObservations.every((r:any)=>r.schema==="colliers-main-path-conflict-v1"));
+ }
+});
+
+test("actual Main collector refuses seventeen missing IDs before any confirmation requests",()=>{
+ const x=run("many-missing-properties");
+ assert.equal(x.status,1,x.stderr);
+ assert.equal(x.calls.detail,0);
+ assert.equal(x.calls.batch,1);
+ assert.equal(x.artifact,null);
+ assert.match(x.stderr,/17 missing sitemap IDs above the confirmation limit of 16 \(0 path conflicts observed\)/);
 });
 
 for(const [mode,reason] of [
