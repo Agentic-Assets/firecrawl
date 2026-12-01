@@ -377,7 +377,10 @@ def test_controlled_deadline_publishes_qualified_units_and_interrupted_peer(tmp_
     assert receipt["local_settlement"] == "confirmed"
 
 
-def test_multiple_window_units_requalify_each_receipt_and_fence_unknown_write(tmp_path, monkeypatch):
+@pytest.mark.parametrize("interrupted_after_ingest", [False, True])
+def test_multiple_window_units_requalify_each_receipt_and_fence_unknown_write(
+    tmp_path, monkeypatch, interrupted_after_ingest
+):
     from types import SimpleNamespace
 
     import cre_colliers_partial_checkpoint as partial
@@ -441,6 +444,13 @@ def test_multiple_window_units_requalify_each_receipt_and_fence_unknown_write(tm
     manifest.update(started_at=PARENT_START, status="interrupted")
     child.update(status="interrupted", config=series._expected_child_config("colliers,savills", settings))
     child["pipeline"].update(status="reconciliation_required", commit_outcome_unknown=False)
+    if interrupted_after_ingest:
+        child["sources"]["colliers"].update(
+            state="ingested", pipeline_stage="validating", readback=None,
+            partial_cursor_settlement=None, colliers_partial_worker={"window_index": 3},
+        )
+        child["pipeline"]["source_results"]["colliers"] = copy.deepcopy(windows[-1]["result"])
+        assert not series.colliers_partial_child(child)
     child["sources"]["savills"] = {"state": "collecting"}
     child["pipeline"]["source_results"]["savills"] = {"state": "failed"}
     for source in settings["sources"]:
@@ -454,6 +464,10 @@ def test_multiple_window_units_requalify_each_receipt_and_fence_unknown_write(tm
     assert manifest["sources"]["colliers"]["state"] == "qualified_partial_subset"
     assert manifest["sources"]["savills"]["state"] == "interrupted"
     assert manifest["status"] == "interrupted"
+    assert (
+        manifest["sources"]["colliers"]["pipeline_result"]
+        == child["pipeline"]["source_results"]["colliers"]
+    )
     child["pipeline"]["commit_outcome_unknown"] = True
     assert not series.pipeline_source_qualified(child, "colliers", **qualification_context(run))
     child["pipeline"]["commit_outcome_unknown"] = False
