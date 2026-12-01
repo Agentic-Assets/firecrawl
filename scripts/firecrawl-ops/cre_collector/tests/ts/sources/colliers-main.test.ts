@@ -1313,7 +1313,7 @@ for (const scenario of [
 }
 
 for (const scenario of [
-  { stage: "bootstrap", status: 502, bodies: ["private=query"], body: {error: "PRIVATE", bootstrapStatus: 429} },
+  { stage: "bootstrap", status: 502, bodies: ["private=query"], body: {error: "Bootstrap returned HTTP 429", bootstrapStatus: 429} },
   { stage: "transport", status: 429, bodies: ["private=query"], body: {error: "PRIVATE"} },
   { stage: "inner", status: 200, bodies: ["private=first", "private=second"],
     body: {responses: [{status: 503, body: "PRIVATE"}, {status: 429, body: "PRIVATE"}]} },
@@ -1338,6 +1338,22 @@ for (const scenario of [
     );
     assert.equal(calls, 1);
     assert.deepEqual(waits, []);
+  });
+}
+
+for (const scenario of [
+  { status: 502, body: {error: "Bootstrap redirected outside its requested origin", bootstrapStatus: 429}, calls: 3 },
+  { status: 400, body: {error: "Bootstrap returned HTTP 429", bootstrapStatus: 429}, calls: 1 },
+  { status: 200, body: {responses: [{status: 429}]}, calls: 1 },
+]) {
+  test(`Colliers Coveo does not classify a malformed or unrelated HTTP ${scenario.status} payload as a rate limit`, async (t) => {
+    let calls = 0;
+    t.mock.method(globalThis, "fetch", async () => {
+      calls++;
+      return new Response(JSON.stringify(scenario.body), {status: scenario.status});
+    });
+    await assert.rejects(postColliersMainBrowserBatch(["query"], async () => {}), { name: "Error" });
+    assert.equal(calls, scenario.calls);
   });
 }
 

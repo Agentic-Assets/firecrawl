@@ -716,15 +716,20 @@ export async function postColliersMainBrowserBatch(
       const responseText = await response.text();
       if (!response.ok) {
         let bootstrapStatus: unknown;
+        let bootstrapError: string | undefined;
         try {
           const failure = JSON.parse(responseText);
           if (failure !== null && typeof failure === "object" && !Array.isArray(failure)
               && typeof failure.error === "string" && !("responses" in failure)) {
             bootstrapStatus = failure.bootstrapStatus;
+            bootstrapError = failure.error;
           }
         } catch { /* An untyped response keeps the existing status retry policy. */ }
         if (bootstrapStatus === 403) throw new ColliersMainBootstrapDeniedError();
-        if (bootstrapStatus === 429) throw new ColliersMainRateLimitedError("bootstrap");
+        // The browser route also reports bootstrapStatus for an off-origin redirect.
+        if (response.status === 502 && bootstrapStatus === 429 && bootstrapError === "Bootstrap returned HTTP 429") {
+          throw new ColliersMainRateLimitedError("bootstrap");
+        }
         retryable = response.status >= 500;
         throw new Error(
           `Colliers browser batch transport returned HTTP ${response.status}: ${responseText.slice(0, 300)}`
@@ -737,7 +742,7 @@ export async function postColliersMainBrowserBatch(
       if (!Array.isArray(payload?.responses) || payload.responses.length !== requestBodies.length) {
         throw new Error("Colliers browser batch transport returned malformed response accounting");
       }
-      if (payload.responses.some((item: any) => item?.status === 429)) {
+      if (payload.responses.some((item: any) => item?.status === 429 && typeof item.body === "string")) {
         throw new ColliersMainRateLimitedError("inner");
       }
       const innerFailure = payload.responses.find((item: any) => item?.status !== 200 || typeof item?.body !== "string");
