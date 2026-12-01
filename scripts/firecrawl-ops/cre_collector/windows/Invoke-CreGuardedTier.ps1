@@ -396,8 +396,13 @@ function Test-CreSourceSubsetSummary {
                 if (-not ($Summary.$field -is [int] -or $Summary.$field -is [long]) -or
                     $Summary.$field -lt 0 -or $Summary.$field -gt 500000) { return $false }
             }
+            $unconfirmed = $Summary.PSObject.Properties['unconfirmed_count']
+            if ($null -ne $unconfirmed -and
+                (-not ($unconfirmed.Value -is [int] -or $unconfirmed.Value -is [long]) -or
+                 $unconfirmed.Value -le 16 -or $unconfirmed.Value -gt 500000 -or $Summary.unavailable_count -ne 0)) { return $false }
+            $unconfirmedCount = if ($null -eq $unconfirmed) { 0 } else { $unconfirmed.Value }
             if ($Summary.held_count -le 0 -or $Summary.emitted_count -le 0 -or
-                $Summary.held_count -ne ($Summary.unavailable_count + $Summary.identity_conflict_count)) { return $false }
+                $Summary.held_count -ne ($Summary.unavailable_count + $Summary.identity_conflict_count + $unconfirmedCount)) { return $false }
         }
         if ($SourceKey -ceq 'interra-realty') {
             if (-not ($Summary.inventory_count -is [int] -or $Summary.inventory_count -is [long]) -or
@@ -526,9 +531,11 @@ function Get-CreVerifiedSummary {
                     $entry.verified_listings -lt 0 -or $entry.verified_listings -gt 500000) { return $null }
                 if ($entry.source_key -cne 'colliers-main' -and
                     ($null -ne $entry.PSObject.Properties['unavailable_count'] -or
-                     $null -ne $entry.PSObject.Properties['identity_conflict_count'])) { return $null }
+                     $null -ne $entry.PSObject.Properties['identity_conflict_count'] -or
+                     $null -ne $entry.PSObject.Properties['unconfirmed_count'])) { return $null }
                 $subsetMarked = $null -ne $entry.PSObject.Properties['unavailable_count'] -or
                     $null -ne $entry.PSObject.Properties['identity_conflict_count'] -or
+                    $null -ne $entry.PSObject.Properties['unconfirmed_count'] -or
                     $null -ne $entry.PSObject.Properties['partial'] -or
                     $null -ne $entry.PSObject.Properties['held_count'] -or $null -ne $entry.PSObject.Properties['emitted_count'] -or
                     $null -ne $entry.PSObject.Properties['qualification'] -or
@@ -731,6 +738,8 @@ function Get-CreNotificationText {
                         $reasons = @()
                         if ($entry.unavailable_count -gt 0) { $reasons += "$($entry.unavailable_count) confirmed unavailable (HTTP 404)" }
                         if ($entry.identity_conflict_count -gt 0) { $reasons += "$($entry.identity_conflict_count) held for conflicting property paths" }
+                        $unconfirmed = $entry.PSObject.Properties['unconfirmed_count']
+                        if ($null -ne $unconfirmed) { $reasons += "$($unconfirmed.Value) held pending confirmation of index omissions" }
                         $lines += "$bullet *${broker}:* $count listings verified. $($reasons -join ', '). Brokerage coverage is incomplete."
                     } else {
                         $lines += "$bullet *${broker}:* Verified subset refreshed; $count emitted; $held held; whole brokerage incomplete."

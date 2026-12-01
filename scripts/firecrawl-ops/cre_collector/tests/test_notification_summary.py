@@ -2058,7 +2058,10 @@ def test_colliers_multiwindow_notification_counts_verified_units_and_keeps_peer(
     assert "cbre" in rows
 
 
-@pytest.mark.parametrize("tamper", ["none", "complete", "missing_reproof", "stale_reproof", "missing_report", "complete_claim", "missing_gate"])
+@pytest.mark.parametrize("tamper", [
+    "none", "complete", "missing_reproof", "stale_reproof", "missing_report", "complete_claim", "missing_gate",
+    "unconfirmed", "unconfirmed_mismatch", "unconfirmed_overclaim", "unconfirmed_injection",
+])
 def test_colliers_main_summary_requires_exact_unavailable_reproof(evidence, tamper):
     source = "colliers-main"
     setup = pipeline_evidence(evidence, primary_source=source)
@@ -2067,13 +2070,19 @@ def test_colliers_main_summary_requires_exact_unavailable_reproof(evidence, tamp
     artifact, readback = checkpoint["artifact"], checkpoint["readback"]
     result = child["pipeline"]["source_results"][source]
     held = {"artifact_sha256": artifact["sha256"], "generation_id": RUN, "unavailable_count": 2, "identity_conflict_count": 1}
+    is_unconfirmed = tamper in {"unconfirmed", "unconfirmed_mismatch", "unconfirmed_overclaim"}
+    if is_unconfirmed:
+        held.update(unavailable_count=0, unconfirmed_count=17)
     if tamper != "complete":
         artifact["colliers_main_held"] = held
         checkpoint["gate"] = {"verdict": "ok", "mark_missing_safe": False, "baseline_update_safe": False}
         readback["colliers_main_held"] = dict(held)
         readback["whole_source_coverage"] = False
         result.update(qualification="qualified_partial_subset", partial=True, whole_source_coverage=False,
-                      emitted_count=3, unavailable_count=2, identity_conflict_count=1, held_count=3)
+                      emitted_count=3, unavailable_count=held["unavailable_count"], identity_conflict_count=1,
+                      held_count=18 if is_unconfirmed else 3)
+        if is_unconfirmed:
+            result["unconfirmed_count"] = 17
         parent["sources"][source]["state"] = "qualified_partial_subset"
         clock = child["started_at"]
         clocks = {key: clock for key in ("earliest_inventory_observed_at", "latest_inventory_observed_at",
@@ -2105,17 +2114,26 @@ def test_colliers_main_summary_requires_exact_unavailable_reproof(evidence, tamp
         parent["sources"][source]["state"] = "complete"
     elif tamper == "missing_gate":
         del checkpoint["gate"]["baseline_update_safe"]
+    elif tamper == "unconfirmed_mismatch":
+        readback["colliers_main_held"]["unconfirmed_count"] = 18
+    elif tamper == "unconfirmed_overclaim":
+        result["unconfirmed_count"] = 18
+    elif tamper == "unconfirmed_injection":
+        result["unconfirmed_count"] = None
     evidence["save"]()
     observed = read_pipeline(evidence, source_keys=[source, setup["source2"]])
     by_source = {row["source_key"]: row for row in observed["per_source_summaries"]}
-    if tamper in {"none", "complete"}:
+    if tamper in {"none", "complete", "unconfirmed"}:
         assert by_source[source]["verified_listings"] == 3
-        if tamper == "none":
+        if tamper in {"none", "unconfirmed"}:
             assert observed["qualified_subset_source_keys"] == [source]
             assert by_source[source]["partial"] is True
             assert by_source[source]["whole_source_coverage"] is False
-            assert by_source[source]["unavailable_count"] == 2
+            assert by_source[source]["unavailable_count"] == (0 if is_unconfirmed else 2)
             assert by_source[source]["identity_conflict_count"] == 1
+            if is_unconfirmed:
+                assert by_source[source]["unconfirmed_count"] == 17
+                assert by_source[source]["held_count"] == 18
         else:
             assert observed["qualified_subset_source_keys"] == []
             assert not by_source[source].get("partial")

@@ -656,6 +656,28 @@ Assert-Cre ($colliersMainText.Contains('*Colliers Main:* 9 listings verified. 2 
 $colliersMain['per_source_summaries'][0]['unavailable_count'] = 0
 Save-Summary $colliersMain
 Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'colliers-main-held-tampered')) 'Colliers Main rejects counts that do not account for all held members.'
+$mainRow = $colliersMain['per_source_summaries'][0]
+$mainRow['unconfirmed_count'] = 17
+$mainRow['held_count'] = 18
+Save-Summary $colliersMain
+$indexOmissionRead = Get-CreVerifiedSummary (New-Record) 'colliers-main-unconfirmed-index'
+Assert-Cre ($null -ne $indexOmissionRead) 'Colliers Main accepts separately verified unconfirmed omissions.'
+$indexOmissionText = Get-CreNotificationText (New-Record) 'Terminal' 1 $indexOmissionRead
+Assert-Cre ($indexOmissionText.Contains('17 held pending confirmation of index omissions') -and
+    -not $indexOmissionText.Contains('confirmed unavailable (HTTP 404)')) 'Unconfirmed index omissions have their own count and reason.'
+foreach ($case in @(
+    @{name='null'; value=$null}, @{name='boolean'; value=$false}, @{name='text'; value='17'},
+    @{name='under-budget'; value=16}, @{name='wrong-total'; value=18}
+)) {
+    $mainRow['unconfirmed_count'] = $case.value
+    Save-Summary $colliersMain
+    Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) ('colliers-main-unconfirmed-' + $case.name))) 'Colliers Main refuses an invalid unconfirmed count.'
+}
+$mainRow['unconfirmed_count'] = 17
+$mainRow['unavailable_count'] = 1
+$mainRow['held_count'] = 19
+Save-Summary $colliersMain
+Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'colliers-main-unconfirmed-with-unavailable')) 'A deferred confirmation cohort cannot contain confirmed unavailable members.'
 $selectedSourceKeys = $savedSelectedSourceKeys
 $selectedSourceArgument = $savedSelectedSourceArgument
 
