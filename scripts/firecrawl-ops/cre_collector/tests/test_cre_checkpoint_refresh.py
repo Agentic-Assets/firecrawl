@@ -395,7 +395,7 @@ def absolute_quality_report(source="svn", **quality_overrides):
 
 def test_registry_is_exactly_the_ingest_registry():
     assert refresh.SOURCE_KEYS == tuple(refresh.SOURCE_TO_BROKERAGE)
-    assert len(refresh.SOURCE_KEYS) == 51
+    assert len(refresh.SOURCE_KEYS) == 52
 
 
 def test_authoritative_feed_admission_does_not_expand_inventory_only_storage():

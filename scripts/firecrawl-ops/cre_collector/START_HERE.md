@@ -1177,7 +1177,7 @@ evidence, or reconciliation mismatch retains the normal floor and cannot seed
 a baseline. This exception changes neither the no-schedule rule nor the
 separate whole-source freshness certificate requirements.
 
-Forty-eight of the 51 registered source keys satisfy the runner-owned strict
+Forty-nine of the 52 registered source keys satisfy the runner-owned strict
 contract. The three remaining supported sources have deliberately narrower
 claims:
 

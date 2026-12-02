@@ -60,6 +60,7 @@ export const SOURCE_KEYS = [
   "greysteel",
   "nai-talcor",
   "nai-dominion",
+  "mcgraw-commercial",
 ] as const;
 export type SourceKey = (typeof SOURCE_KEYS)[number];
 

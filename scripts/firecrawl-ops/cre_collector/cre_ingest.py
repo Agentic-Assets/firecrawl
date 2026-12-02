@@ -183,6 +183,7 @@ SOURCE_TO_BROKERAGE = {
     "greysteel": ("greysteel", ""),
     "nai-talcor": ("nai-talcor", ""),
     "nai-dominion": ("nai-dominion", ""),
+    "mcgraw-commercial": ("mcgraw-commercial", ""),
 }
 
 # Provider cards that cannot yet prove a canonical listing identity are kept in
@@ -237,6 +238,7 @@ BUILDOUT_SOURCE_KEYS = {
     "greysteel",
     "nai-talcor",
     "nai-dominion",
+    "mcgraw-commercial",
 }
 CUSHMAN_SOURCE_KEY = "cushman-wakefield"
 CUSHMAN_CANONICAL_HOST = "www.cushmanwakefield.com"
@@ -306,6 +308,7 @@ STRICT_FRESHNESS_SOURCE_KEYS = {
     "greysteel",
     "nai-talcor",
     "nai-dominion",
+    "mcgraw-commercial",
 }
 
 
@@ -1428,6 +1431,7 @@ STATUS_SOURCE_PATHS = {
     "greysteel": ["closed", "underContract"],
     "nai-talcor": ["closed", "underContract"],
     "nai-dominion": ["closed", "underContract"],
+    "mcgraw-commercial": ["closed", "underContract"],
     "colliers": ["status"],
     "cbre-dealflow": ["status", "cbreDealflowCard.status", "cbreDealflowDetail.status"],
     "cushman-wakefield": ["listingStatus", "rawCushmanApi.listing_status"],

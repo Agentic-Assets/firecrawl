@@ -15,6 +15,7 @@ PILOT_SOURCES = frozenset({
     "hudson-peters",
     "kiser-group",
     "leibsohn",
+    "mcgraw-commercial",
     "metro-commercial",
     "nai-bergman",
     "nai-dominion",

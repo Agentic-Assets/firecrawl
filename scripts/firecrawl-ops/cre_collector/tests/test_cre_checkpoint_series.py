@@ -26,9 +26,10 @@ def test_parse_all_uses_current_complete_registry():
     parsed = series.parse_sources("all")
 
     assert parsed == series.SOURCE_KEYS
-    assert len(parsed) == 51
+    assert len(parsed) == 52
     assert parsed[0] == "cbre"
-    assert parsed[-1] == "nai-dominion"
+    assert "mcgraw-commercial" in parsed
+    assert tuple(key for key in parsed if key != "mcgraw-commercial")[-1] == "nai-dominion"
 
 
 def test_build_checkpoint_argv_is_serial_nice_and_cpu_guarded(tmp_path):

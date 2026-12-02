@@ -39,9 +39,10 @@ const EXPECTED_FIRMS = [
   ["greysteel", "Greysteel", "a6dbbaba3cc0ba7d1fbc587e9f06c953cebed964", "https://www.greysteel.com/"],
   ["nai-talcor", "NAI TALCOR", "b9b19d2a3f66dfc3bb532e8c5db7399f4db33349", "https://www.naitalcor.com/"],
   ["nai-dominion", "NAI Dominion", "6a78703278580ac43114429ef6f4a0d484167434", "https://www.naidominion.com/"],
+  ["mcgraw-commercial", "McGraw Commercial Properties", "fb6d5eb760cb093c1ca0cb3172e37f523eb6a05f", "https://www.mcgrawcp.com/commercial-listings"],
 ] as const;
 
-test("registered Buildout firms preserve all 25 public-feed definitions with reviewed host corrections", () => {
+test("registered Buildout firms preserve the historical feed definitions and include McGraw", () => {
   assert.deepEqual(
     REGISTERED_BUILDOUT_FIRMS.map(
       ({ sourceKey, company, pluginKey, listingsPage }) =>
@@ -182,7 +183,7 @@ test("Faris detail retains native transaction suffix while canonical identity re
 });
 
 test("all registered detail routes retain the publisher's opaque propertyId", () => {
-  assert.equal(REGISTERED_BUILDOUT_FIRMS.length, 25);
+  assert.equal(REGISTERED_BUILDOUT_FIRMS.length, 26);
   for (const firm of REGISTERED_BUILDOUT_FIRMS) {
     const config = firm.detailConfig!;
     assert(config);
@@ -216,5 +217,5 @@ test("registeredBuildoutFirmFor resolves every exact key and rejects other sourc
 test("registry definitions remain assignable to the shared Buildout contract", () => {
   const definitions: readonly RegisteredBuildoutFirm[] =
     REGISTERED_BUILDOUT_FIRMS;
-  assert.equal(definitions.length, 25);
+  assert.equal(definitions.length, 26);
 });

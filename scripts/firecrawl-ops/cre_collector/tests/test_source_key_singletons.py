@@ -16,7 +16,14 @@ def singleton_clause(sql):
     return next(line for line in sql.splitlines() if line.endswith("THEN b.slug"))
 
 
-def test_old_oracle_is_frozen_and_slow_path_stays_exact():
+@pytest.fixture
+def historic_source_mapping(monkeypatch):
+    mapping = dict(ingest.SOURCE_TO_BROKERAGE)
+    del mapping["mcgraw-commercial"]
+    monkeypatch.setattr(ingest, "SOURCE_TO_BROKERAGE", mapping)
+
+
+def test_old_oracle_is_frozen_and_slow_path_stays_exact(historic_source_mapping):
     assert hashlib.sha256(ORACLE.read_bytes()).hexdigest() == ORACLE_SHA256
     sql = ingest.source_key_sql()
     fast_line = singleton_clause(sql)
@@ -27,8 +34,9 @@ def test_all_current_singletons_have_exact_legacy_slug_fallback():
     singleton_slugs = {
         slug for slug, keys in ingest.SOURCE_KEYS_BY_SLUG.items() if len(keys) == 1
     }
-    assert len(ingest.SOURCE_TO_BROKERAGE) == 51
-    assert len(singleton_slugs) == 45
+    assert len(ingest.SOURCE_TO_BROKERAGE) == 52
+    assert len(singleton_slugs) == 46
+    assert "mcgraw-commercial" in singleton_slugs
     clause = singleton_clause(ingest.source_key_sql())
     for slug in singleton_slugs:
         assert ingest.SOURCE_KEYS_BY_SLUG[slug] == {slug}
@@ -67,7 +75,7 @@ def test_only_query_attribution_changes_and_profiles_still_share_sql():
         assert ingest.source_key_sql() in preflight[name]
 
 
-def test_empty_singleton_set_keeps_valid_original_sql(monkeypatch):
+def test_empty_singleton_set_keeps_valid_original_sql(monkeypatch, historic_source_mapping):
     monkeypatch.setattr(ingest, "SOURCE_KEYS_BY_SLUG", {})
     assert ingest.source_key_sql().strip() == ORACLE.read_text().strip()
 
@@ -112,7 +120,9 @@ def test_source_counts_json_root_control_is_frozen_and_compares_distinct_arms(
     arms = runner["queries"](control_path)["source_counts"]
     control_sql = "".join(json.loads(control_path.read_text()))
     assert arms["old"] == control_sql.strip().removesuffix(";")
-    assert arms["new"] == validate.QUERIES["source_counts"].strip().removesuffix(";")
+    current_sql = validate.QUERIES["source_counts"].strip().removesuffix(";")
+    assert arms["new"] == runner["historical_source_counts_scope"](current_sql)
+    assert "'mcgraw-commercial'" not in arms["new"]
     assert arms["old"] != arms["new"]
 
     invalid_control = tmp_path / "mutable-control.json"
