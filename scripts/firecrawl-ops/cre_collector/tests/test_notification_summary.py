@@ -1390,6 +1390,7 @@ def test_actual_failed_pipeline_producer_preserves_settled_sibling_summary(
         pre_acquisition_refusal = False
         invocation_id = INVOCATION
         child_invocation_id = CHILD
+        work_deadline_monotonic_ns = None
 
         def prepare_checkpoint(self, *a):
             pass

@@ -524,7 +524,8 @@ def test_discovery_only_restarts_a_proven_deadline_rollback(incident, monkeypatc
 @pytest.mark.parametrize(
     "damage", [None, "pending_window", "unknown", "changed_cursor", "unsettled", "readback", "changed_attempt",
                "cursor_uncertain", "reconciliation_required", "unsettled_peer", "new_ingest", "invalid_terminal",
-               "missing_finished", "implicit_first", "deadline_implicit_first"]
+               "missing_finished", "implicit_first", "deadline_implicit_first", "peer_deadline",
+               "peer_deadline_without_closure", "peer_operator_stop", "peer_deadline_unknown"]
 )
 def test_older_manifest_reuses_only_a_published_final_window(incident, monkeypatch, tmp_path, damage):
     series_dir, run, owner, receipt, cursor, child = incident
@@ -551,6 +552,15 @@ def test_older_manifest_reuses_only_a_published_final_window(incident, monkeypat
     if damage == "deadline_implicit_first":
         source["deadline_admission_closed"] = True
         child["pipeline"].update(status="partial", commit_outcome_unknown=False)
+    if damage in {"peer_deadline", "peer_deadline_without_closure", "peer_operator_stop", "peer_deadline_unknown"}:
+        source["deadline_admission_closed"] = damage != "peer_deadline_without_closure"
+        child["pipeline"].update(status="reconciliation_required", commit_outcome_unknown=damage == "peer_deadline_unknown")
+        child["status"] = parent["status"] = "interrupted"
+        child["sources"]["savills"] = {"state": "collecting"}
+        receipt["status"] = "interrupted" if damage == "peer_operator_stop" else "deadline_interrupted"
+        if damage == "peer_deadline_without_closure":
+            child["pipeline"].pop("commit_outcome_unknown")
+        _write(series_dir / "manifest.json", parent)
     if damage == "pending_window":
         source["colliers_partial_worker"]["window_index"] += 1
     elif damage == "unknown":
@@ -583,7 +593,7 @@ def test_older_manifest_reuses_only_a_published_final_window(incident, monkeypat
         "before_publish": lambda: pytest.fail("must not publish"),
         "after_publish": lambda: pytest.fail("must not publish"),
     }
-    if damage not in {None, "implicit_first", "deadline_implicit_first"}:
+    if damage not in {None, "implicit_first", "deadline_implicit_first", "peer_deadline"}:
         with pytest.raises(refresh.GlobalStageError, match="unknown|changed"):
             recovery.recover_prior_generation(owner, **kwargs)
     else:
@@ -597,6 +607,8 @@ def test_older_manifest_reuses_only_a_published_final_window(incident, monkeypat
 @pytest.mark.parametrize("prior_write,damage", [
     (False, None), (True, None), (True, "receipt"), (True, "journal"), (True, "foreign_path"),
     (True, "control"), (True, "staged_rows"), (True, "changed_cursor"), (True, "unsettled_peer"),
+    (False, "peer_deadline"), (True, "peer_deadline"),
+    (True, "interrupted_peer_writes"), (True, "peer_deadline_unsettled"), (True, "peer_deadline_evidence"),
 ])
 def test_deadline_handoff_reproves_exact_cursor_only_tail(incident, monkeypatch, tmp_path, prior_write, damage):
     import hashlib
@@ -652,6 +664,17 @@ def test_deadline_handoff_reproves_exact_cursor_only_tail(incident, monkeypatch,
         receipt["local_settlement"] = "unconfirmed"
     elif damage == "unsettled_peer":
         child["sources"]["cbre"] = {"state": "ingest_recovery_required"}
+    elif damage in {"peer_deadline", "interrupted_peer_writes", "peer_deadline_unsettled", "peer_deadline_evidence"}:
+        parent["status"] = child["status"] = "interrupted"
+        child["pipeline"]["status"] = "reconciliation_required"
+        child["sources"]["savills"] = {"state": "ingesting" if damage == "interrupted_peer_writes" else "collecting"}
+        receipt["status"] = "deadline_interrupted"
+        if damage == "peer_deadline_unsettled":
+            receipt["local_settlement"] = "unknown"
+        if damage == "peer_deadline_evidence":
+            parent["config"]["automatic_source_evidence"] = {}
+            child["automatic_source_evidence_status"] = "incomplete"
+        _write(series_dir / "manifest.json", parent)
 
     def verify(path, checked, **kwargs):
         assert path == run / worker["artifact_path"]
@@ -679,7 +702,7 @@ def test_deadline_handoff_reproves_exact_cursor_only_tail(incident, monkeypatch,
     )]
     kwargs = {"expected_target": cursor["targetSha256"], "env_file": None,
               "before_readback": refuse_work, "before_publish": refuse_work, "after_publish": refuse_work}
-    if damage is None:
+    if damage in {None, "peer_deadline"}:
         assert recovery.recover_prior_generation(owner, **kwargs) is None
     else:
         with pytest.raises(refresh.GlobalStageError, match="unknown|changed"):

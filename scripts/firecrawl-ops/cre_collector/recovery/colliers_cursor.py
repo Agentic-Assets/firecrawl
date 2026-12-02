@@ -408,9 +408,18 @@ def _published_cursor_control(series_dir, parent, child, cursor):
     child_link = receipt["last_checkpoint"]
     target = {"algorithm": "sha256", "value": cursor["targetSha256"]}
     pipeline = child["pipeline"]
+    # A peer may reach the hard deadline after Colliers closed its own work.
+    after_deadline_closure = (
+        child["sources"]["colliers"].get("deadline_admission_closed") is True
+        and pipeline.get("commit_outcome_unknown") is False
+        and pipeline.get("status") == "reconciliation_required"
+        and parent.get("status") == child.get("status") == "interrupted"
+        and receipt.get("status") == "deadline_interrupted"
+        and not series._pipeline_has_unresolved(child, parent["config"])
+    )
     if (
         pipeline["active_unit"] is not None
-        or pipeline.get("status") == "reconciliation_required"
+        or (pipeline.get("status") == "reconciliation_required" and not after_deadline_closure)
         or pipeline.get("cursor_recovery_outcome_unknown", False) is not False
         or any(peer.get("state") in {"ingesting", "ingest_recovery_required"}
                for peer in child["sources"].values())
@@ -420,7 +429,8 @@ def _published_cursor_control(series_dir, parent, child, cursor):
         or parent["database_target"] != target
         or not parent.get("finished_at") or not child.get("finished_at")
         or receipt["local_settlement"] != "confirmed"
-        or receipt["status"] != parent["status"] or receipt["status"] not in TERMINAL_STATUSES
+        or (receipt["status"] != parent["status"] and not after_deadline_closure)
+        or receipt["status"] not in TERMINAL_STATUSES
         or type(receipt.get("finished_unix_ms")) is not int or receipt["finished_unix_ms"] <= 0
         or child_link["run_id"] != cursor["generation"]
         or child_link["child_invocation_id"] != attempts[-1]["series_control_child_id"]
@@ -479,7 +489,7 @@ def _deadline_no_write_cursor_is_already_published(series_dir, run_dir, parent, 
     base = _window_base(worker["attempt"], index)
     if (
         receipt is None or source.get("state") not in {"pending", "ingested"}
-        or child["pipeline"].get("status") != "partial"
+        or child["pipeline"].get("status") not in {"partial", "reconciliation_required"}
         or last["state"] != "settled_no_write" or last["outcome"] != cursor["outcome"]
         or last["next_cursor"] != cursor["position"] or last["cursor"] == last["next_cursor"]
         or last["artifact_sha256"] != cursor["artifactSha256"] or last["attempt_id"] != cursor["attemptId"]
