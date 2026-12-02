@@ -73,6 +73,14 @@ CURL_CONNECT_TIMEOUT="${FIRECRAWL_HEALTHCHECK_CONNECT_TIMEOUT:-10}"
 CURL_MAX_TIME="${FIRECRAWL_HEALTHCHECK_MAX_TIME:-90}"
 CURL_RETRIES="${FIRECRAWL_HEALTHCHECK_RETRIES:-12}"
 CURL_RETRY_DELAY="${FIRECRAWL_HEALTHCHECK_RETRY_DELAY:-2}"
+# require (default): the Docker diagnostics must succeed. skip: for hosts that
+# keep the calling user out of the docker group (the Linux series launcher);
+# the API root and scrape smoke checks still gate the result.
+DOCKER_MODE="${FIRECRAWL_HEALTHCHECK_DOCKER:-require}"
+case "$DOCKER_MODE" in
+  require|skip) ;;
+  *) echo "FIRECRAWL_HEALTHCHECK_DOCKER must be require or skip" >&2; exit 2 ;;
+esac
 
 cd "$FC_DIR"
 
@@ -85,7 +93,10 @@ mark_failure() {
 }
 
 echo "[1/4] docker compose ps"
-if ! DOCKER_PS="$(docker compose ps --no-trunc 2>&1)"; then
+if [[ "$DOCKER_MODE" == "skip" ]]; then
+  DOCKER_PS="skipped: FIRECRAWL_HEALTHCHECK_DOCKER=skip (caller has no Docker access by design)"
+  echo "$DOCKER_PS"
+elif ! DOCKER_PS="$(docker compose ps --no-trunc 2>&1)"; then
   echo "$DOCKER_PS"
   mark_failure "docker compose ps failed"
 else
@@ -96,9 +107,13 @@ INGRESS_DIAGNOSTIC="$(python3 "$SCRIPT_DIR/firecrawl_ingress_check.py" --api-url
   INGRESS_DIAGNOSTIC="WARNING: API ingress diagnostic failed; exposure is unknown."
 printf '%s\n' "$INGRESS_DIAGNOSTIC"
 
-IMAGE_ID="$(docker image inspect firecrawl-api:latest --format '{{.Id}}' 2>/dev/null || true)"
-if [[ -z "$IMAGE_ID" ]]; then
-  IMAGE_ID="$(docker compose images api 2>/dev/null || true)"
+if [[ "$DOCKER_MODE" == "skip" ]]; then
+  IMAGE_ID="skipped"
+else
+  IMAGE_ID="$(docker image inspect firecrawl-api:latest --format '{{.Id}}' 2>/dev/null || true)"
+  if [[ -z "$IMAGE_ID" ]]; then
+    IMAGE_ID="$(docker compose images api 2>/dev/null || true)"
+  fi
 fi
 
 echo "[2/4] API root check"
