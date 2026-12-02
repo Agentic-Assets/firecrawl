@@ -32,7 +32,7 @@ MAX_TRANSACTION_ARTIFACT_BYTES = 16 * 1024 * 1024
 TRANSACTION_BREAKDOWN_BUDGET_SECONDS = 8.0
 PIPELINE_SOURCE_KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,79}")
 MAX_VALIDATION_REPORT_BYTES = 4 * 1024 * 1024
-# A full scheduled scope can have 49 distinct audits of about 420 KiB each.
+# A full scheduled scope can have 50 distinct audits of about 420 KiB each.
 MAX_TOTAL_VALIDATION_REPORT_BYTES = 32 * 1024 * 1024
 MAX_ARTIFACT_BINDING_BYTES = (1 << 63) - 1
 
@@ -784,7 +784,7 @@ def verified_pipeline_summary(
     selected_sources = list(source_keys)
     require(
         selected_sources
-        and len(selected_sources) <= 51
+        and len(selected_sources) <= 52
         and len(set(selected_sources)) == len(selected_sources)
         and all(PIPELINE_SOURCE_KEY.fullmatch(source) for source in selected_sources)
     )

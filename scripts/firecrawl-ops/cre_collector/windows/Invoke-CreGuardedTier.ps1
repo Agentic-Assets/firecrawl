@@ -28,7 +28,7 @@ param(
     [ValidateRange(30, 14400)][int]$DeadlineSeconds = 1800,
     [ValidateRange(30, 86400)][int]$WorkDeadlineSeconds,
     [switch]$AcknowledgeDatabaseWrites,
-    [ValidateSet('daum-commercial','essex-realty','pyramid-brokerage','interra-realty','faris-lee','fortis-net-lease','unique-properties','kiser-group','pinnacle-rea','cawley-chicago','bradford-allen','hudson-peters','gibson-commercial','leibsohn','nai-hiffman','nai-martens','bull-realty','tri-commercial','berger-commercial','nai-bergman','nai-isaac','trinity-partners','metro-commercial','33-realty','nai-hallmark','nai-plotkin','greysteel','nai-talcor','nai-dominion')][string]$AdmitCurrentInventorySource,
+    [ValidateSet('daum-commercial','essex-realty','pyramid-brokerage','interra-realty','faris-lee','fortis-net-lease','unique-properties','kiser-group','pinnacle-rea','cawley-chicago','bradford-allen','hudson-peters','gibson-commercial','leibsohn','nai-hiffman','nai-martens','bull-realty','tri-commercial','berger-commercial','nai-bergman','nai-isaac','trinity-partners','metro-commercial','33-realty','nai-hallmark','nai-plotkin','greysteel','nai-talcor','nai-dominion','mcgraw-commercial')][string]$AdmitCurrentInventorySource,
     [ValidatePattern('^[A-Za-z0-9_.-]+$')][string]$Distro = 'Ubuntu-24.04',
     [ValidatePattern('^[a-z_][a-z0-9_-]*$')][string]$LinuxUser = 'cayman',
     [ValidatePattern('^/[^\r\n]+$')][string]$LinuxRepo = '/home/cayman/code/firecrawl',
@@ -338,6 +338,7 @@ function Get-CreBrokerageName {
         'cushman-wakefield'='Cushman & Wakefield'; 'nai-global'='NAI Global'; 'srs'='SRS'
         'svn'='SVN'; 'lee-associates'='Lee & Associates'; 'pinnacle-rea'='Pinnacle Real Estate Advisors'
         'colliers'='Colliers'; 'lyon-stahl'='Lyon-Stahl'; 'franklin-street'='Franklin Street'
+        'mcgraw-commercial'='McGraw Commercial Properties'
     }
     if ($Key -and $names.ContainsKey($Key)) { return $names[$Key] }
     if ($Key -match '^[a-z0-9][a-z0-9-]{0,79}$') {
@@ -369,7 +370,7 @@ function Test-CreBuildoutIdentitySource {
     return @(
         '33-realty','berger-commercial','bradford-allen','bull-realty','cawley-chicago',
         'faris-lee','fortis-net-lease','gibson-commercial','greysteel','hudson-peters',
-        'kiser-group','leibsohn','metro-commercial','nai-bergman','nai-dominion',
+        'kiser-group','leibsohn','mcgraw-commercial','metro-commercial','nai-bergman','nai-dominion',
         'nai-hallmark','nai-hiffman','nai-isaac','nai-martens','nai-plotkin',
         'nai-talcor','pinnacle-rea','tri-commercial','trinity-partners','unique-properties'
     ) -ccontains $SourceKey

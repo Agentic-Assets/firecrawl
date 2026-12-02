@@ -90,14 +90,14 @@ def _expected_policy(source_key: str) -> dict[str, object]:
     }
 
 
-def test_cre_source_policy_has_exact_51_key_registry_parity():
+def test_cre_source_policy_has_exact_52_key_registry_parity():
     policy = _policy()
     ts_keys = _typescript_source_keys()
     ingest_keys = list(cre_ingest.SOURCE_TO_BROKERAGE)
 
     assert ts_keys == ingest_keys
     assert list(policy) == ts_keys
-    assert len(policy) == 51
+    assert len(policy) == 52
 
 
 def test_cre_source_policy_has_no_implicit_defaults_and_matches_source_contracts():

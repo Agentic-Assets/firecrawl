@@ -139,6 +139,14 @@ ANALYZE;
     return sql
 
 
+def historical_source_counts_scope(sql):
+    """Keep both arms of the frozen alias benchmark on the same source registry."""
+    added_slug = ", 'mcgraw-commercial'"
+    if sql.count(added_slug) != 3:
+        raise RuntimeError("Current SQL is not bound to the McGraw source registry")
+    return sql.replace(added_slug, "")
+
+
 def queries(source_counts_json_root_control=None):
     if source_counts_json_root_control is not None:
         control_bytes = "".join(
@@ -147,11 +155,13 @@ def queries(source_counts_json_root_control=None):
         if hashlib.sha256(control_bytes).hexdigest() != SOURCE_COUNTS_CONTROL_SHA256:
             raise RuntimeError("Frozen source_counts control hash mismatch")
         control = control_bytes.decode("utf-8").strip().removesuffix(";")
-        old_expression = ingest.source_key_sql()
-        new_expression = ingest.source_key_sql("decoded")
+        old_expression = historical_source_counts_scope(ingest.source_key_sql())
+        new_expression = historical_source_counts_scope(ingest.source_key_sql("decoded"))
         if control.count(old_expression) != 1:
             raise RuntimeError("Frozen source_counts control is not the expected SQL")
-        candidate = validate.QUERIES["source_counts"].strip().removesuffix(";")
+        candidate = historical_source_counts_scope(
+            validate.QUERIES["source_counts"].strip().removesuffix(";")
+        )
         if candidate != control.replace(old_expression, new_expression, 1):
             raise RuntimeError("Candidate source_counts SQL differs beyond alias")
         if control == candidate:

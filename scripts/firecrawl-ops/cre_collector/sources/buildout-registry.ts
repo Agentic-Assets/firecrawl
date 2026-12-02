@@ -7,7 +7,7 @@ import {
 import type { SourceKey } from "../types.js";
 
 /**
- * Historical public Buildout feeds recovered from commit 6245a7144.
+ * Brokerage-owned public Buildout feeds using the shared inventory adapter.
  *
  * Keep this tuple as the source of truth for the key type. Registry parity
  * tests require every key to appear exactly once in REGISTERED_BUILDOUT_FIRMS.
@@ -38,6 +38,7 @@ export const REGISTERED_BUILDOUT_SOURCE_KEYS = [
   "greysteel",
   "nai-talcor",
   "nai-dominion",
+  "mcgraw-commercial",
 ] as const satisfies readonly SourceKey[];
 
 export type RegisteredBuildoutSourceKey =

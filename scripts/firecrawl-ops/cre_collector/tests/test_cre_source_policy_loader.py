@@ -15,14 +15,14 @@ def _write_policy(tmp_path, policy, name="policy.json"):
     return path
 
 
-def test_default_policy_path_is_module_relative_and_loads_all_51_sources(monkeypatch, tmp_path):
+def test_default_policy_path_is_module_relative_and_loads_all_52_sources(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
 
     assert source_policy.resolve_policy_path() == source_policy.POLICY_PATH
     policy = source_policy.load_source_policy()
 
     assert list(policy) == list(source_policy.SOURCE_TO_BROKERAGE)
-    assert len(policy) == 51
+    assert len(policy) == 52
 
 
 def test_loader_rejects_invalid_json(tmp_path):

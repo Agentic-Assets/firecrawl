@@ -11,7 +11,7 @@ from buildout_observation_artifact import invalid_number, unique_object
 def _registered_sources():
     path = Path(__file__).resolve().parents[1] / "data" / "cre-buildout-sources.json"
     rows = json.loads(path.read_bytes(), object_pairs_hook=unique_object, parse_constant=invalid_number)
-    if not isinstance(rows, list) or len(rows) != 25:
+    if not isinstance(rows, list) or len(rows) != 26:
         raise ValueError("Buildout source registry mismatch")
     result = {}
     for row in rows:
@@ -56,10 +56,10 @@ def supported_feed_keys():
             raise ValueError("Buildout core feed identity mismatch")
         seen.add(identity)
         result.setdefault(key, {})[feed_key] = plugin
-    if seen != required or len(result) != 28:
+    if seen != required or len(result) != 29:
         raise ValueError("Buildout core feed set mismatch")
     plugins = [plugin for feeds in result.values() for plugin in feeds.values()]
-    if len(plugins) != 29 or len(set(plugins)) != len(plugins):
+    if len(plugins) != 30 or len(set(plugins)) != len(plugins):
         raise ValueError("Buildout feed plugin identities overlap")
     return result
 
