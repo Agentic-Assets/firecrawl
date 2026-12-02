@@ -292,6 +292,21 @@ Preserve exact evidence and inspect filesystem truth before a separately
 reviewed recovery decision. A successful recovery receipt is not a source
 refresh, natural-clock or database-quality certificate.
 
+For a SalesTracker partial window interrupted during ingest by the controlled
+series deadline, retain the earlier committed cursor and the original manifests.
+The next controlled pipeline can qualify an operator-archived exact rollback
+when the three bound JSON evidence files also identify the exact generation,
+ingest UUID, owner fingerprint and post-settlement observation time. The
+`cre-colliers-exact-outcome/v1` evidence binds the database target and original
+parent, child, artifact and claims hashes to the zero-job and exact preimage
+result. The `cre-colliers-remote-settlement/v1` evidence binds that result to
+zero surviving, matching, obscured or prepared database work and no separate
+provider work at interruption. The `cre-owned-descendant-settlement/v1`
+evidence binds the original terminal control receipts to confirmed local
+settlement and absent process groups. Recovery rechecks the archive and
+reads back the original staged preimage on the same database target before
+allowing a fresh window. The original write and cursor are preserved.
+
 For bootstrap when the reviewed new tool is merged but an older runtime is
 fenced, the operator may stage that exact merged tool as a private file and bind
 its imports using `PYTHONPATH=<reviewed-ext4-runtime>/scripts/firecrawl-ops/cre_collector`.

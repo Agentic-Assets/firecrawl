@@ -1,5 +1,6 @@
 """Deterministic scheduling probes for actual bounded pipeline control flow."""
 
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 import hashlib
 import json
@@ -65,6 +66,8 @@ def run_schedule(
     owner_check=None,
     daum_all_held=False,
     buildout_partition=None,
+    colliers_work_deadline_seconds=None,
+    colliers_deadline_in_unit=False,
 ):
     run_dir = tmp_path / "2026-10-15T120000Z"
     run_dir.mkdir()
@@ -86,6 +89,8 @@ def run_schedule(
         with path.open("wb") as handle:
             handle.truncate(513 * 1024**2)
     clock = {"now": 0.0}
+    if colliers_work_deadline_seconds is not None:
+        monkeypatch.setattr(pipeline.time, "monotonic_ns", lambda: int(clock["now"] * 1_000_000_000))
     events = []
     alive = {}
     if clock_deferrals:
@@ -215,6 +220,10 @@ def run_schedule(
         return True
 
     def database(root, owner, unit, env_file, previous):
+        if colliers_deadline_in_unit and unit["sources"] == ["colliers"]:
+            clock["now"] = colliers_work_deadline_seconds - 1
+            owner["sources"]["colliers"]["state"] = "dry_run_passed"
+            pipeline.require_colliers_work_budget()
         events.append(("db_start", tuple(unit["sources"]), clock["now"]))
         if pyramid_guard_refusal and "pyramid-brokerage" in unit["sources"]:
             owner["sources"]["pyramid-brokerage"]["state"] = "pyramid_historical_guard_refused"
@@ -318,7 +327,20 @@ def run_schedule(
         monkeypatch.setattr(partial, "run_window_worker", worker)
         # This scheduler fixture has no real receipt or cursor; end the single
         # synthetic window here. Receipt-bound continuation is tested separately.
-        monkeypatch.setattr(partial, "archive_verified_pipeline_window", lambda *_args: False)
+        if colliers_partial == "deadline_repeat":
+            def archive_first_window(_path, owner, _unit, result, _lock):
+                checkpoint = owner["sources"]["colliers"]
+                checkpoint["state"] = "ingested"
+                checkpoint["partial_windows"] = [{
+                    "state": "verified", "first_position": 1,
+                    "checkpoint": deepcopy(checkpoint), "result": deepcopy(result),
+                }]
+                clock["now"] = colliers_work_deadline_seconds - 1
+                return True
+
+            monkeypatch.setattr(partial, "archive_verified_pipeline_window", archive_first_window)
+        else:
+            monkeypatch.setattr(partial, "archive_verified_pipeline_window", lambda *_args: False)
         monkeypatch.setattr(partial, "archive_no_write_pipeline_window", lambda *_args: False)
     if lyon_partial:
         import cre_lyon_partial_checkpoint as partial
@@ -390,6 +412,8 @@ def run_schedule(
         env_file=None,
         source_workers=workers,
         owner_check=owner_check,
+        work_deadline_ns=(None if colliers_work_deadline_seconds is None
+                          else colliers_work_deadline_seconds * 1_000_000_000),
     )
     return manifest, events, failures
 
@@ -1097,6 +1121,134 @@ def test_normal_pipeline_calls_cursor_recovery_and_continues_valid_peer(tmp_path
         assert any(event[:2] == ("start", "colliers") for event in events)
         assert next(i for i, event in enumerate(events) if event[:2] == ("published", "savills")) < next(
             i for i, event in enumerate(events) if event[0] == "partial_worker")
+
+
+def test_deadline_defers_first_colliers_window_without_skipping_historical_discovery(tmp_path, monkeypatch):
+    import recovery.colliers_cursor as recovery
+
+    class Owner(refresh.SharedLock):
+        def _require_authority(self):
+            pass
+
+    owner = object.__new__(Owner)
+    discoveries = []
+
+    def discover(actual_owner, *, before_readback, **_kwargs):
+        discoveries.append(actual_owner)
+        before_readback()
+        pytest.fail("late historical database work must not start")
+
+    monkeypatch.setattr(recovery, "recover_prior_generation", discover)
+    manifest, events, failures = run_schedule(
+        tmp_path, monkeypatch, 2, sources=("colliers", "savills"), owner_check=owner._require_authority,
+        colliers_partial="accepted", colliers_failure_nonzero=True, colliers_work_deadline_seconds=100,
+    )
+    checkpoint = manifest["sources"]["colliers"]
+    assert discoveries == [owner]
+    assert checkpoint["state"] == "pending"
+    assert checkpoint["deadline_admission_closed"] is True
+    assert not any(event[0] == "partial_worker" for event in events)
+    assert failures == ["colliers"]
+    assert manifest["pipeline"]["commit_outcome_unknown"] is False
+    assert manifest["pipeline"]["source_results"]["savills"]["state"] == "verified"
+
+
+def test_deadline_closes_new_colliers_window_and_keeps_last_verified(tmp_path, monkeypatch):
+    manifest, events, failures = run_schedule(
+        tmp_path, monkeypatch, 1, sources=("colliers",), colliers_partial="deadline_repeat",
+        colliers_failure_nonzero=True, colliers_work_deadline_seconds=180,
+    )
+    checkpoint = manifest["sources"]["colliers"]
+    assert failures == []
+    assert [event[1] for event in events if event[0] == "partial_worker"] == [1]
+    assert checkpoint["deadline_admission_closed"] is True
+    assert checkpoint["state"] == "ingested"
+    assert manifest["pipeline"]["source_results"]["colliers"] == checkpoint["partial_windows"][0]["result"]
+    assert manifest["pipeline"]["commit_outcome_unknown"] is False
+
+
+def test_deadline_during_unit_prep_keeps_deferred_unit_out_of_the_writer(tmp_path, monkeypatch):
+    manifest, events, failures = run_schedule(
+        tmp_path, monkeypatch, 1, sources=("colliers",), colliers_partial="accepted",
+        colliers_failure_nonzero=True, colliers_work_deadline_seconds=180,
+        colliers_deadline_in_unit=True,
+    )
+    unit, = manifest["pipeline"]["units"]
+    assert failures == ["colliers"]
+    assert unit["state"] == "deferred" and unit["deadline_admission_closed"] is True
+    assert manifest["pipeline"]["active_unit"] is None
+    assert manifest["pipeline"]["commit_sequence"] == 0
+    assert manifest["pipeline"]["commit_outcome_unknown"] is False
+    assert not any(event[0] == "db_start" for event in events)
+    assert manifest["sources"]["colliers"].get("ingest") is None
+
+
+def test_deadline_rechecked_at_real_colliers_ingest_marker(tmp_path, monkeypatch):
+    manifest = refresh.new_manifest(tmp_path, git_sha="a" * 40, git_dirty=False,
+                                    sources=("colliers",), page_cap=0, concurrency=1)
+    checkpoint = manifest["sources"]["colliers"]
+    checkpoint.update(state="dry_run_passed", artifact={"colliers_partial": True},
+                      subset_ingest_attempt_id="a" * 32)
+    monkeypatch.setattr(refresh, "subset_ingest_arguments", lambda *_: [])
+    monkeypatch.setattr(refresh, "run_command", lambda *_a, **_kw: pytest.fail("late ingest started"))
+    monkeypatch.setattr(pipeline.time, "monotonic_ns", lambda: 177_000_000_000)
+    token = pipeline._WORK_DEADLINE_NS.set(180_000_000_000)
+    try:
+        with pytest.raises(pipeline.ColliersWorkAdmissionClosed):
+            refresh.ingest_source(tmp_path, manifest, "colliers", tmp_path / "colliers.json", None)
+    finally:
+        pipeline._WORK_DEADLINE_NS.reset(token)
+    assert checkpoint["state"] == "dry_run_passed"
+    assert checkpoint.get("ingest") is None
+
+
+def test_admitted_colliers_write_always_runs_exact_validation_and_cursor(tmp_path, monkeypatch):
+    manifest = refresh.new_manifest(tmp_path, git_sha="a" * 40, git_dirty=False,
+                                    sources=("colliers",), page_cap=0, concurrency=1)
+    manifest["pipeline"] = {"commit_sequence": 0, "source_timings": {"colliers": {}}}
+    checkpoint = manifest["sources"]["colliers"]
+    checkpoint["artifact"] = {"colliers_partial": True, "path": "colliers.json"}
+    unit = {"unit_id": "unit-0001", "sources": ["colliers"]}
+    before = tmp_path / "before.json"
+    before.write_text("{}")
+    unit["before_sha256"] = refresh.sha256_file(before)
+    now = [0]
+    events = []
+
+    def aggregate(*_a, evidence_dir, **_kw):
+        (evidence_dir / "aggregate-gate.json").write_text("{}")
+        return {}
+
+    def ingest(*_a):
+        pipeline.require_colliers_work_budget()
+        events.append("ingest")
+        checkpoint["state"] = "ingested"
+        now[0] = 177_000_000_000
+
+    def validate(*_a, evidence_dir, **_kw):
+        assert not pipeline._colliers_work_budget_available()
+        events.append("readback")
+        proof = evidence_dir / "validation.json"
+        proof.write_text("{}")
+        return {"path": str(proof.relative_to(tmp_path))}
+
+    monkeypatch.setattr(pipeline.time, "monotonic_ns", lambda: now[0])
+    monkeypatch.setattr(pipeline, "unit_before_report", lambda *_a, **_kw: before)
+    monkeypatch.setattr(pipeline, "require_pipeline_owner", lambda *_: None)
+    monkeypatch.setattr(pipeline, "settle_colliers_partial_cursor", lambda *_: events.append("cursor"))
+    monkeypatch.setattr(refresh, "dry_run_source", lambda *_: True)
+    monkeypatch.setattr(refresh, "run_aggregate_gate", aggregate)
+    monkeypatch.setattr(refresh, "_manifest_checkpoint_artifact_valid", lambda *_: (tmp_path / "colliers.json", {}))
+    monkeypatch.setattr(refresh, "_admit_current_inventory", lambda *_a, **_kw: None)
+    monkeypatch.setattr(refresh, "ingest_source", ingest)
+    monkeypatch.setattr(refresh, "run_final_validation", validate)
+    token = pipeline._WORK_DEADLINE_NS.set(180_000_000_000)
+    try:
+        pipeline.run_database_unit(tmp_path, manifest, unit, None, None)
+    finally:
+        pipeline._WORK_DEADLINE_NS.reset(token)
+    assert events == ["ingest", "readback", "cursor"]
+    assert manifest["pipeline"]["commit_sequence"] == 1
 
 
 def test_quality_refusal_records_safe_reason_and_keeps_peer(tmp_path, monkeypatch):

@@ -6347,6 +6347,10 @@ def ingest_source(
                      "--checkpoint-collector-git-sha", manifest["collector_git_sha"]])
         from cre_transwestern_rollback_result import expected_binding
         transwestern_binding = expected_binding(run_dir, manifest, attempt_id)
+    if source == "colliers" and colliers_partial_candidate(manifest, source):
+        from cre_refresh_pipeline import require_colliers_work_budget
+
+        require_colliers_work_budget()
     from source_fields.buildout import observation_sources
     checkpoint["ingest"] = {
         **({"buildout_observation": observation} if observation is not None else
@@ -9045,6 +9049,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--series-control-child-id", default=None, help=argparse.SUPPRESS
     )
+    parser.add_argument(
+        "--series-control-work-deadline-ns", type=int, default=None, help=argparse.SUPPRESS
+    )
     parser.add_argument("--out-root", default=str(DEFAULT_OUT_ROOT))
     parser.add_argument("--env-file", default=None)
     parser.add_argument("--source-evidence-policy", default=None)
@@ -9182,6 +9189,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.series_control_child_id is None
     ):
         parser.error("series control requires both exact invocation identities")
+    if args.series_control_work_deadline_ns is not None and (
+        args.series_control_invocation_id is None
+        or not args.pipeline
+        or args.series_control_work_deadline_ns <= 0
+    ):
+        parser.error("a monotonic work deadline requires a controlled pipeline invocation")
     if args.series_control_invocation_id is not None:
         from cre_series_control import SeriesControlError, validate_child_invocation
 
@@ -9682,6 +9695,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     attempts_this_run=args.attempts_per_source, env_file=args.env_file,
                     source_workers=args.source_workers,
                     owner_check=lock._require_authority,
+                    **({"work_deadline_ns": args.series_control_work_deadline_ns}
+                       if args.series_control_work_deadline_ns is not None else {}),
                     initial_before=initial_preflight_binding(
                         run_dir, manifest, fresh=not bool(recorded_pre_hash),
                         resumed=bool(args.resume), owner_check=lock._require_authority,

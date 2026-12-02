@@ -183,6 +183,7 @@ class SeriesControl:
         self.child_unverified = False
         self.child_invocation_id = None
         self.pre_acquisition_refusal = False
+        self.work_deadline_monotonic_ns = None
 
     def _signal(self, signum, _frame):
         signal.setitimer(signal.ITIMER_REAL, 0)
