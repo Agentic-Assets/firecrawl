@@ -438,12 +438,93 @@ def test_ambiguous_history_does_not_hide_unknown_write(incident, monkeypatch, tm
             env_file=None, before_publish=lambda: None, after_publish=lambda: None)
 
 
+@pytest.mark.parametrize("damage", [None, "missing_archive", "commit_exists", "changed_receipt", "early_deadline", "wrong_stop"])
+def test_discovery_only_restarts_a_proven_deadline_rollback(incident, monkeypatch, tmp_path, damage):
+    from recovery import colliers_rollback
+
+    series_dir, run, owner, receipt, cursor, child = incident
+    monkeypatch.setattr(refresh, "__file__", str(tmp_path / "collector.py"))
+    parent = json.loads((series_dir / "manifest.json").read_text())
+    parent["status"] = child["status"] = "interrupted"
+    _write(series_dir / "manifest.json", parent)
+    receipt["status"] = "failed" if damage == "wrong_stop" else "deadline_interrupted"
+    receipt["finished_unix_ms"] = 1793934054000
+    receipt["last_checkpoint"]["pid"] = 12345
+    _write(series_dir / ".series-control" / ("2" * 32 + ".json"), receipt)
+    _write(run / ".series-control" / ("1" * 32 + ".json"), {
+        "invocation_id": "2" * 32, "child_invocation_id": "1" * 32, "pid": 12345,
+        "run_id": child["run_id"], "collector_git_sha": child["collector_git_sha"],
+        "guards_stopped": True, "nested_cleanup_confirmed": True, "terminal_evidence_saved": True,
+    })
+    child["pipeline"].update(status="reconciliation_required", active_unit=None,
+                             commit_outcome_unknown=True, cursor_recovery_outcome_unknown=False)
+    source = child["sources"]["colliers"]
+    source["state"] = "ingesting"
+    source["ingest"].update(rc=None, finished_at=None, started_at="2026-11-06T05:00:52Z")
+    _write(run / "manifest.json", child)
+    target = child["preflight"]["database_target"]["value"]
+    sha = child["collector_git_sha"]
+    monkeypatch.setattr(refresh, "git_identity", lambda: (sha, False))
+    monkeypatch.setattr(recovery.series, "local_git_output", lambda *args: sha)
+    seen = []
+    receipt_fields = {"owner_recovery_fingerprint": "1" * 64, "owner_recovery_sha256": "2" * 64}
+
+    def settled(path, binding):
+        assert path == owner.path and binding["owner_pid"] == 12345
+        if damage == "missing_archive":
+            raise FileNotFoundError("no reviewed archive")
+        seen.append("archive")
+        return ({**receipt_fields, "owner_recovery_sha256": "3" * 64}
+                if damage == "changed_receipt" and seen.count("archive") == 2 else receipt_fields)
+
+    def reprove(binding, archive, *, env_file, verifier_sha):
+        assert archive == receipt_fields and binding["prior_cursor"] == cursor
+        assert env_file is None and verifier_sha == sha
+        seen.append("snapshot")
+        if damage == "commit_exists":
+            raise ValueError("job count differs")
+        return 100
+
+    class Deadline(Exception):
+        pass
+
+    def admit():
+        seen.append("deadline")
+        if damage == "early_deadline":
+            raise Deadline()
+
+    monkeypatch.setattr(colliers_rollback, "archived_settlement", settled)
+    monkeypatch.setattr(colliers_rollback, "reprove_rollback", reprove)
+    def unexpected():
+        pytest.fail("rollback must never publish a cursor")
+
+    def run_recovery():
+        return recovery.recover_prior_generation(owner, expected_target=target, env_file=None,
+            before_publish=unexpected, after_publish=unexpected, before_readback=admit)
+
+    before = (run / "manifest.json").read_bytes()
+    if damage is None:
+        observed = run_recovery()
+        assert observed == {**receipt_fields, "rollback_verified": True, "generation": child["run_id"],
+            "position": cursor["position"], "attempt_id": source["ingest"]["attempt_id"],
+            "artifact_sha256": source["artifact"]["sha256"], "checked_staged_count": 100}
+        assert seen == ["archive", "deadline", "snapshot", "archive"]
+    elif damage == "early_deadline":
+        with pytest.raises(Deadline):
+            run_recovery()
+        assert seen == ["archive", "deadline"]
+    else:
+        with pytest.raises(refresh.GlobalStageError, match="settlement remains unknown"):
+            run_recovery()
+        assert ("snapshot" in seen) is (damage in {"commit_exists", "changed_receipt"})
+    assert (run / "manifest.json").read_bytes() == before
+
 
 
 @pytest.mark.parametrize(
     "damage", [None, "pending_window", "unknown", "changed_cursor", "unsettled", "readback", "changed_attempt",
                "cursor_uncertain", "reconciliation_required", "unsettled_peer", "new_ingest", "invalid_terminal",
-               "missing_finished"]
+               "missing_finished", "implicit_first", "deadline_implicit_first"]
 )
 def test_older_manifest_reuses_only_a_published_final_window(incident, monkeypatch, tmp_path, damage):
     series_dir, run, owner, receipt, cursor, child = incident
@@ -465,6 +546,11 @@ def test_older_manifest_reuses_only_a_published_final_window(incident, monkeypat
         "state": "settled", "next_cursor": cursor["position"],
         "artifact_sha256": cursor["artifactSha256"], "attempt_id": cursor["attemptId"],
     }
+    if damage in {"implicit_first", "deadline_implicit_first"}:
+        source["colliers_partial_worker"].pop("window_index")
+    if damage == "deadline_implicit_first":
+        source["deadline_admission_closed"] = True
+        child["pipeline"].update(status="partial", commit_outcome_unknown=False)
     if damage == "pending_window":
         source["colliers_partial_worker"]["window_index"] += 1
     elif damage == "unknown":
@@ -497,7 +583,7 @@ def test_older_manifest_reuses_only_a_published_final_window(incident, monkeypat
         "before_publish": lambda: pytest.fail("must not publish"),
         "after_publish": lambda: pytest.fail("must not publish"),
     }
-    if damage:
+    if damage not in {None, "implicit_first", "deadline_implicit_first"}:
         with pytest.raises(refresh.GlobalStageError, match="unknown|changed"):
             recovery.recover_prior_generation(owner, **kwargs)
     else:
@@ -506,6 +592,99 @@ def test_older_manifest_reuses_only_a_published_final_window(incident, monkeypat
             child, "colliers", run_dir=run, parent_started_at=parent["started_at"],
             parent_finished_at=parent["finished_at"], parent_attempts=parent["sources"]["colliers"]["attempts"],
         )
+
+
+@pytest.mark.parametrize("prior_write,damage", [
+    (False, None), (True, None), (True, "receipt"), (True, "journal"), (True, "foreign_path"),
+    (True, "control"), (True, "staged_rows"), (True, "changed_cursor"), (True, "unsettled_peer"),
+])
+def test_deadline_handoff_reproves_exact_cursor_only_tail(incident, monkeypatch, tmp_path, prior_write, damage):
+    import hashlib
+
+    import cre_partial_cursor
+
+    series_dir, run, owner, receipt, cursor, child = incident
+    monkeypatch.setattr(refresh, "__file__", str(tmp_path / "collector.py"))
+    parent = json.loads((series_dir / "manifest.json").read_text())
+    parent["status"] = "qualified_partial_subset" if prior_write else "failed"
+    _write(series_dir / "manifest.json", parent)
+    receipt.update(status=parent["status"], finished_unix_ms=1)
+    child["pipeline"].update(status="partial", active_unit=None)
+    child["finished_at"] = "2026-11-06T05:00:53Z"
+    source = child["sources"]["colliers"]
+    windows = source["partial_windows"] if prior_write else []
+    first = windows[0]["first_position"] if prior_write else 1565
+    index = len(windows) + 1
+    base = partial._window_base(1, index)
+    receipt_path = f"{base}-receipt.json"
+    artifact = {"sha256": "9" * 64, "bytes": 123}
+    receipt_doc = {"firstPosition": first, "artifact": artifact, "admitted": 0,
+                   "proposedCursor": 1670, "sourceStopped": False, "rotationComplete": False}
+    _write(run / receipt_path, receipt_doc)
+    receipt_sha = hashlib.sha256((run / receipt_path).read_bytes()).hexdigest()
+    cursor.update(outcome="settled_no_write", artifactSha256=artifact["sha256"],
+                  position=1670, attemptId="6" * 32)
+    worker = {"state": "settled_no_write", "attempt": 1, "rc": 0, "cursor": 1565,
+              "receipt_path": receipt_path, "receipt_sha256": receipt_sha,
+              "artifact_path": f"{base}-artifact.json", "evidence_path": f"{base}-evidence.jsonl",
+              "cursor_attempt_id": cursor["attemptId"]}
+    if index != 1:
+        worker["window_index"] = index
+    tail = {"index": index, "state": "settled_no_write", "first_position": first,
+            "cursor": 1565, "next_cursor": 1670, "artifact_sha256": artifact["sha256"],
+            "attempt_id": cursor["attemptId"], "outcome": "settled_no_write",
+            "receipt_path": receipt_path, "receipt_sha256": receipt_sha,
+            "checkpoint": {"state": "partial_held_no_write", "colliers_partial_worker": worker}}
+    windows.append(tail)
+    if prior_write:
+        source["colliers_partial_worker"]["window_index"] = 1
+    else:
+        source.clear()
+        source["state"] = "pending"
+    source.update(deadline_admission_closed=True, partial_windows=windows)
+    if damage == "receipt":
+        _write(run / receipt_path, {**receipt_doc, "admitted": 1})
+    elif damage == "journal":
+        tail["receipt_sha256"] = "0" * 64
+    elif damage == "foreign_path":
+        worker["receipt_path"] = "../outside.json"
+    elif damage == "control":
+        receipt["local_settlement"] = "unconfirmed"
+    elif damage == "unsettled_peer":
+        child["sources"]["cbre"] = {"state": "ingest_recovery_required"}
+
+    def verify(path, checked, **kwargs):
+        assert path == run / worker["artifact_path"]
+        assert kwargs["allow_empty"] is True
+        assert checked["sources"]["colliers"]["colliers_partial_worker"]["state"] == "settled"
+        return {"source_receipt": {"database_target_sha256": cursor["targetSha256"]},
+                "staged": int(damage == "staged_rows")}
+
+    def refuse_work(*_args, **_kwargs):
+        pytest.fail("a published no-write tail must not start recovery work")
+
+    monkeypatch.setattr(partial, "verify_worker_artifact", verify)
+    if damage == "foreign_path":
+        monkeypatch.setattr(partial, "_read_private_file", refuse_work)
+    if damage == "changed_cursor":
+        reads = iter(((1670, cursor), (1671, cursor)))
+        monkeypatch.setattr(recovery, "read_cursor", lambda *_: next(reads))
+    else:
+        monkeypatch.setattr(recovery, "read_cursor", lambda *_: (1670, cursor))
+    monkeypatch.setattr(cre_partial_cursor, "read_cursor", lambda *_: (1670, cursor))
+    monkeypatch.setattr(recovery, "recover", refuse_work)
+    _write(run / "manifest.json", child)
+    original = [(path, path.read_bytes()) for path in (
+        series_dir / "manifest.json", run / "manifest.json", run / receipt_path,
+    )]
+    kwargs = {"expected_target": cursor["targetSha256"], "env_file": None,
+              "before_readback": refuse_work, "before_publish": refuse_work, "after_publish": refuse_work}
+    if damage is None:
+        assert recovery.recover_prior_generation(owner, **kwargs) is None
+    else:
+        with pytest.raises(refresh.GlobalStageError, match="unknown|changed"):
+            recovery.recover_prior_generation(owner, **kwargs)
+    assert [(path, path.read_bytes()) for path, _ in original] == original
 
 
 def test_unrelated_series_symlink_does_not_hold_bound_parent(incident, monkeypatch, tmp_path):

@@ -47,7 +47,7 @@ def _check_owner(owner):
     os.close(descriptor)
 
 
-def _qualify(series_dir: Path, owner: refresh.SharedLock) -> dict:
+def _qualify(series_dir: Path, owner: refresh.SharedLock, *, interrupted_write=False) -> dict:
     """Bind a stopped series and its unverified last Colliers window.
 
     This is only a local evidence check: callers must still perform fresh,
@@ -89,14 +89,41 @@ def _qualify(series_dir: Path, owner: refresh.SharedLock) -> dict:
                 ",".join(parent["config"]["sources"]), parent["config"]))
             or child.get("preflight", {}).get("database_target") != parent.get("database_target")
             or child.get("preflight", {}).get("shared_lock") != str(owner.path)
-            or child.get("pipeline", {}).get("commit_outcome_unknown") is not False):
+            or child.get("pipeline", {}).get("commit_outcome_unknown") is not interrupted_write):
         raise ValueError("Colliers child binding differs")
     checkpoint = child["sources"]["colliers"]
     ingest = checkpoint["ingest"]
-    if (checkpoint.get("state") != "ingested"
-            or checkpoint.get("partial_cursor_settlement") is not None
-            or type(ingest.get("rc")) is not int or ingest["rc"] != 0
-            or not ingest.get("finished_at") or ingest.get("additive") is not True
+    terminal_hashes = {}
+    if interrupted_write:
+        pipeline = child["pipeline"]
+        if (receipt.get("status") != "deadline_interrupted" or parent.get("status") != "interrupted"
+                or child.get("status") != "interrupted" or pipeline.get("status") != "reconciliation_required"
+                or pipeline.get("active_unit") is not None
+                or pipeline.get("cursor_recovery_outcome_unknown") is not False
+                or checkpoint.get("state") != "ingesting" or ingest.get("rc") is not None
+                or ingest.get("finished_at") is not None or not ingest.get("started_at")
+                or any(s.get("state") in {"ingesting", "ingest_recovery_required"}
+                       for key, s in child["sources"].items() if key != "colliers")):
+            raise ValueError("Colliers write interruption is not the settled deadline case")
+        child_id = last["child_invocation_id"]
+        if not re.fullmatch(r"[a-f0-9]{32}", child_id):
+            raise ValueError("Colliers interrupted child control identity differs")
+        control_raw, control_hash = _digest(series_dir / ".series-control" / (control + ".json"), 16384)
+        child_control_raw, child_control_hash = _digest(run_dir / ".series-control" / (child_id + ".json"), 16384)
+        child_control = json.loads(child_control_raw)
+        if (json.loads(control_raw) != receipt or child_control.get("invocation_id") != control
+                or child_control.get("child_invocation_id") != child_id or child_control.get("run_id") != run_id
+                or child_control.get("pid") != last["pid"] or child_control.get("collector_git_sha") != child["collector_git_sha"]
+                or not all(child_control.get(key) is True for key in (
+                    "guards_stopped", "nested_cleanup_confirmed", "terminal_evidence_saved"))):
+            raise ValueError("Colliers interrupted child settlement differs")
+        terminal_hashes = {"series_control_receipt_sha256": control_hash,
+                           "child_control_receipt_sha256": child_control_hash,
+                           "series_finished_unix_ms": receipt["finished_unix_ms"]}
+    elif (checkpoint.get("state") != "ingested" or type(ingest.get("rc")) is not int
+            or ingest["rc"] != 0 or not ingest.get("finished_at")):
+        raise ValueError("Colliers ingest is not a settled unverified write")
+    if (checkpoint.get("partial_cursor_settlement") is not None or ingest.get("additive") is not True
             or ingest.get("mark_missing") is not False or ingest.get("status_activation") is not False
             or checkpoint.get("subset_ingest_attempt_id") != ingest.get("attempt_id")):
         raise ValueError("Colliers ingest is not a settled unverified write")
@@ -249,7 +276,8 @@ def _qualify(series_dir: Path, owner: refresh.SharedLock) -> dict:
         "target": target, "generation": run_id, "producer_sha": child["collector_git_sha"],
         "attempt_id": ingest["attempt_id"], "artifact_sha256": binding["artifact_sha256"],
         "cursor": binding["cursor"], "next_cursor": binding["next_cursor"],
-        "before_path": str(before), "prior_cursor": cursor}
+        "before_path": str(before), "prior_cursor": cursor, **terminal_hashes,
+        **({"owner_pid": last["pid"]} if interrupted_write else {})}
 
 
 def qualify(series_dir: Path, owner: refresh.SharedLock) -> dict:
@@ -264,7 +292,7 @@ def qualify(series_dir: Path, owner: refresh.SharedLock) -> dict:
 
 
 def recover(series_dir: Path, owner: refresh.SharedLock, *, expected_target: str, env_file: str | None,
-            before_publish, after_publish):
+            before_publish, after_publish, before_readback=None):
     """Revalidate and publish one cursor without replaying its database write.
 
     The caller owns the canonical foreground lock and decides source-local
@@ -285,6 +313,8 @@ def recover(series_dir: Path, owner: refresh.SharedLock, *, expected_target: str
     if digest != initial["child_sha256"]:
         raise ValueError("Colliers recovery child changed")
     child = json.loads(child_raw)
+    if before_readback is not None:
+        before_readback()
     pipeline_dir = run_dir / "pipeline"
     directory = os.open(pipeline_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -370,6 +400,35 @@ def recover(series_dir: Path, owner: refresh.SharedLock, *, expected_target: str
     return report
 
 
+def _published_cursor_control(series_dir, parent, child, cursor):
+    attempts = parent["sources"]["colliers"]["attempts"]
+    receipt = read_receipt(
+        series_dir, parent["latest_invocation_control"]["invocation_id"], allow_settled_remount=True,
+    )
+    child_link = receipt["last_checkpoint"]
+    target = {"algorithm": "sha256", "value": cursor["targetSha256"]}
+    pipeline = child["pipeline"]
+    if (
+        pipeline["active_unit"] is not None
+        or pipeline.get("status") == "reconciliation_required"
+        or pipeline.get("cursor_recovery_outcome_unknown", False) is not False
+        or any(peer.get("state") in {"ingesting", "ingest_recovery_required"}
+               for peer in child["sources"].values())
+        or child["collector_git_sha"] != parent["collector_git_sha"]
+        or child["collector_git_dirty"] is not False
+        or child["preflight"]["database_target"] != target
+        or parent["database_target"] != target
+        or not parent.get("finished_at") or not child.get("finished_at")
+        or receipt["local_settlement"] != "confirmed"
+        or receipt["status"] != parent["status"] or receipt["status"] not in TERMINAL_STATUSES
+        or type(receipt.get("finished_unix_ms")) is not int or receipt["finished_unix_ms"] <= 0
+        or child_link["run_id"] != cursor["generation"]
+        or child_link["child_invocation_id"] != attempts[-1]["series_control_child_id"]
+    ):
+        return None
+    return receipt
+
+
 def _legacy_cursor_is_already_published(series_dir, run_dir, parent, child, cursor):
     """Qualify a final, already-published legacy window without recovering it."""
     try:
@@ -377,31 +436,12 @@ def _legacy_cursor_is_already_published(series_dir, run_dir, parent, child, curs
         windows = source["partial_windows"]
         last = windows[-1]
         attempts = parent["sources"]["colliers"]["attempts"]
-        receipt = read_receipt(
-            series_dir, parent["latest_invocation_control"]["invocation_id"], allow_settled_remount=True,
-        )
-        child_link = receipt["last_checkpoint"]
-        target = {"algorithm": "sha256", "value": cursor["targetSha256"]}
         settlement = source["partial_cursor_settlement"]
-        pipeline = child["pipeline"]
+        index = source["colliers_partial_worker"].get("window_index", 1)
         if (
-            pipeline["active_unit"] is not None
-            or pipeline.get("status") == "reconciliation_required"
-            or pipeline.get("cursor_recovery_outcome_unknown", False) is not False
-            or any(peer.get("state") in {"ingesting", "ingest_recovery_required"}
-                   for peer in child["sources"].values())
-            or child["collector_git_sha"] != parent["collector_git_sha"]
-            or child["collector_git_dirty"] is not False
-            or child["preflight"]["database_target"] != target
-            or parent["database_target"] != target
-            or not parent.get("finished_at") or not child.get("finished_at")
-            or receipt["local_settlement"] != "confirmed"
-            or receipt["status"] != parent["status"] or receipt["status"] not in TERMINAL_STATUSES
-            or type(receipt.get("finished_unix_ms")) is not int or receipt["finished_unix_ms"] <= 0
-            or child_link["run_id"] != cursor["generation"]
-            or child_link["child_invocation_id"] != attempts[-1]["series_control_child_id"]
+            _published_cursor_control(series_dir, parent, child, cursor) is None
             or source["state"] != "ingested"
-            or source["colliers_partial_worker"]["window_index"] != len(windows)
+            or type(index) is not int or index != len(windows)
             or source["artifact"]["sha256"] != cursor["artifactSha256"]
             or source["subset_ingest_attempt_id"] != cursor["attemptId"]
             or source["ingest"]["attempt_id"] != cursor["attemptId"]
@@ -425,8 +465,88 @@ def _legacy_cursor_is_already_published(series_dir, run_dir, parent, child, curs
         return False
 
 
+def _deadline_no_write_cursor_is_already_published(series_dir, run_dir, parent, child, cursor, owner):
+    """Reprove the last cursor-only window behind a settled deadline closure."""
+    from cre_colliers_partial_checkpoint import _window_base, archive_no_write_pipeline_window
+
+    receipt = _published_cursor_control(series_dir, parent, child, cursor)
+    source = child["sources"]["colliers"]
+    windows = source["partial_windows"]
+    last = windows[-1]
+    snapshot = last["checkpoint"]
+    worker = snapshot["colliers_partial_worker"]
+    index = len(windows)
+    base = _window_base(worker["attempt"], index)
+    if (
+        receipt is None or source.get("state") not in {"pending", "ingested"}
+        or child["pipeline"].get("status") != "partial"
+        or last["state"] != "settled_no_write" or last["outcome"] != cursor["outcome"]
+        or last["next_cursor"] != cursor["position"] or last["cursor"] == last["next_cursor"]
+        or last["artifact_sha256"] != cursor["artifactSha256"] or last["attempt_id"] != cursor["attemptId"]
+        or (index > 1 and windows[-2]["next_cursor"] != last["cursor"])
+        or snapshot.get("state") != "partial_held_no_write" or "partial_windows" in snapshot
+        or snapshot.get("ingest") is not None
+        or worker["receipt_path"] != f"{base}-receipt.json"
+        or worker["artifact_path"] != f"{base}-artifact.json"
+        or worker["evidence_path"] != f"{base}-evidence.jsonl"
+    ):
+        return False
+
+    # The archiver reads private evidence and the live cursor, then appends only to this copy.
+    detached = copy.deepcopy(child)
+    detached_source = detached["sources"]["colliers"] = copy.deepcopy(snapshot)
+    detached_source["partial_windows"] = copy.deepcopy(windows[:-1])
+    return (
+        archive_no_write_pipeline_window(run_dir, detached, owner)
+        and detached_source["partial_windows"][-1] == last
+        and _published_cursor_control(series_dir, parent, child, cursor) == receipt
+    )
+
+
+def _recover_rollback(series_dir, owner, *, expected_target, env_file, position, cursor, before_readback):
+    """Permit fresh work only after the archived interruption is proved rolled back."""
+    from recovery.colliers_rollback import archived_settlement, reprove_rollback
+
+    try:
+        binding = _qualify(series_dir, owner, interrupted_write=True)
+        verifier, dirty = refresh.git_identity()
+        if (binding["target"] != expected_target or binding["prior_cursor"] != cursor
+                or binding["cursor"] != position or dirty is not False
+                or re.fullmatch(r"[a-f0-9]{40}", verifier or "") is None
+                or series.local_git_output(["merge-base", binding["producer_sha"], verifier]).strip()
+                   != binding["producer_sha"]):
+            raise ValueError("Colliers rollback owner, target, cursor or code differs")
+        settled = archived_settlement(owner.path, binding)
+    except refresh.LockHeldError:
+        raise
+    except (OSError, KeyError, AttributeError, TypeError, ValueError, RuntimeError,
+            StopRefused, SeriesControlError, series.SeriesError) as exc:
+        _check_owner(owner)
+        raise refresh.GlobalStageError("Colliers prior write settlement remains unknown") from exc
+    if before_readback is not None:
+        before_readback()
+    try:
+        count = reprove_rollback(binding, settled, env_file=env_file, verifier_sha=verifier)
+        if (_qualify(series_dir, owner, interrupted_write=True) != binding
+                or archived_settlement(owner.path, binding) != settled
+                or refresh.git_identity() != (verifier, False)
+                or read_cursor(owner.path, "colliers", expected_target) != (position, cursor)):
+            raise ValueError("Colliers exact rollback evidence changed")
+    except refresh.LockHeldError:
+        raise
+    except (OSError, KeyError, AttributeError, TypeError, ValueError, RuntimeError,
+            StopRefused, SeriesControlError, series.SeriesError) as exc:
+        _check_owner(owner)
+        raise refresh.GlobalStageError("Colliers prior write settlement remains unknown") from exc
+    return {"rollback_verified": True, "generation": binding["generation"], "position": position,
+            "attempt_id": binding["attempt_id"], "artifact_sha256": binding["artifact_sha256"],
+            "owner_recovery_fingerprint": settled["owner_recovery_fingerprint"],
+            "owner_recovery_sha256": settled["owner_recovery_sha256"],
+            "checked_staged_count": count}
+
+
 def recover_prior_generation(owner: refresh.SharedLock, *, expected_target: str, env_file: str | None,
-                             before_publish, after_publish):
+                             before_publish, after_publish, before_readback=None):
     """Discover only a pending window in the cursor's exact source generation.
 
     An absent legacy series is reported for fresh collection; it does not
@@ -481,7 +601,7 @@ def recover_prior_generation(owner: refresh.SharedLock, *, expected_target: str,
         # An ambiguous location must not hide an independently readable
         # unsettled write in any candidate history.
         unique_bound_history = len(matches) == 1 and matches[0][2]
-        for candidate, _, _ in matches:
+        for candidate, _, _ in (() if unique_bound_history else matches):
             candidate_run = candidate / "runs" / run_id
             if candidate_run.is_symlink() or (candidate / "runs").is_symlink():
                 unsafe_child = True
@@ -490,9 +610,8 @@ def recover_prior_generation(owner: refresh.SharedLock, *, expected_target: str,
                 candidate_child = json.loads(_digest(candidate_run / "manifest.json", _CHILD_MANIFEST_LIMIT)[0])
                 candidate_source = candidate_child["sources"]["colliers"]
                 candidate_pipeline = candidate_child["pipeline"]
-                check_legacy = unique_bound_history and "commit_outcome_unknown" not in candidate_pipeline
                 if (candidate_source.get("state") in {"ingesting", "ingest_recovery_required"}
-                        or (candidate_pipeline.get("commit_outcome_unknown") is not False and not check_legacy)):
+                        or candidate_pipeline.get("commit_outcome_unknown") is not False):
                     raise refresh.GlobalStageError("Colliers prior write settlement remains unknown")
             except (FileNotFoundError, NotADirectoryError, PermissionError, ValueError, TypeError,
                     KeyError, AttributeError, StopRefused):
@@ -525,23 +644,35 @@ def recover_prior_generation(owner: refresh.SharedLock, *, expected_target: str,
     if not isinstance(windows, list) or not isinstance(child.get("pipeline"), dict):
         raise SourceEvidenceRefusal("Colliers cursor history is malformed")
     pipeline = child["pipeline"]
-    if "commit_outcome_unknown" not in pipeline:
+    deadline_closed = (source.get("deadline_admission_closed") is True
+                       and pipeline.get("commit_outcome_unknown") is False
+                       and source.get("state") not in {"ingesting", "ingest_recovery_required"})
+    if "commit_outcome_unknown" not in pipeline or deadline_closed:
+        failure = ("Colliers deadline cursor settlement remains unknown" if deadline_closed
+                   else "Colliers legacy write settlement remains unknown")
         try:
+            if child["preflight"]["shared_lock"] != str(owner.path):
+                raise refresh.GlobalStageError(failure)
+            if deadline_closed and cursor.get("outcome") == "settled_no_write":
+                published = _deadline_no_write_cursor_is_already_published(
+                    series_dir, run_dir, parent, child, cursor, owner)
+            else:
+                published = _legacy_cursor_is_already_published(series_dir, run_dir, parent, child, cursor)
             if (
-                child["preflight"]["shared_lock"] != str(owner.path)
-                or not _legacy_cursor_is_already_published(series_dir, run_dir, parent, child, cursor)
+                not published
                 or _digest(run_dir / "manifest.json", _CHILD_MANIFEST_LIMIT)[1] != child_hash
                 or json.loads(_digest(series_dir / "manifest.json", _PARENT_MANIFEST_LIMIT)[0]) != parent
             ):
-                raise refresh.GlobalStageError("Colliers legacy write settlement remains unknown")
-        except (KeyError, OSError, ValueError, StopRefused) as exc:
-            raise refresh.GlobalStageError("Colliers legacy write settlement remains unknown") from exc
+                raise refresh.GlobalStageError(failure)
+        except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError, StopRefused, SeriesControlError) as exc:
+            raise refresh.GlobalStageError(failure) from exc
         _check_owner(owner)
         if read_cursor(owner.path, "colliers", expected_target) != (position, cursor):
             raise refresh.GlobalStageError("Colliers cursor changed during legacy history verification")
         return None
     if source.get("state") in {"ingesting", "ingest_recovery_required"} or pipeline["commit_outcome_unknown"] is not False:
-        raise refresh.GlobalStageError("Colliers prior write settlement remains unknown")
+        return _recover_rollback(series_dir, owner, expected_target=expected_target,
+                                 env_file=env_file, position=position, cursor=cursor, before_readback=before_readback)
     if not windows:
         return None  # First-window recovery is not supported by this discovery.
     index = worker.get("window_index")
@@ -562,4 +693,5 @@ def recover_prior_generation(owner: refresh.SharedLock, *, expected_target: str,
     if parent.get("database_target") != {"algorithm": "sha256", "value": expected_target}:
         raise refresh.GlobalStageError("Colliers prior series target differs")
     return recover(series_dir, owner, expected_target=expected_target, env_file=env_file,
-                   before_publish=before_publish, after_publish=after_publish)
+                   before_publish=before_publish, after_publish=after_publish,
+                   **({"before_readback": before_readback} if before_readback is not None else {}))

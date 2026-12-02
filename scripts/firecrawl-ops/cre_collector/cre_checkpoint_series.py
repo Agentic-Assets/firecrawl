@@ -2917,6 +2917,10 @@ def run_pipeline_series(
                 control.child_invocation_id,
             ]
         )
+        if "colliers" in sources and control.work_deadline_monotonic_ns is not None:
+            argv.extend(
+                ["--series-control-work-deadline-ns", str(control.work_deadline_monotonic_ns)]
+            )
         for key in sources:
             manifest["sources"][key]["attempts"][-1]["series_control_child_id"] = (
                 control.child_invocation_id
@@ -3540,6 +3544,7 @@ def run_controlled_series(
             save_manifest(series_dir, manifest)
             # Locator only: the bounded native observer does not parse the JSON handshake.
             print(series_dir, flush=True)
+            control.work_deadline_monotonic_ns = time.monotonic_ns() + control.seconds * 1_000_000_000
             signal.setitimer(signal.ITIMER_REAL, control.seconds)
             rc = run_series(
                 series_dir,

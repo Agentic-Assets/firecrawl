@@ -804,6 +804,13 @@ child signal masks remain unchanged. No new source or recovery retry is dispatch
 after a delivered control interruption. A resumed invocation has a fresh explicit
 budget; this never extends a child generation's freshness or resume-age limits.
 
+In a controlled pipeline, a new SalesTracker partial window needs at least
+150 seconds before the Linux work deadline for ingest and exact readback.
+Verified units in the November 30 and December 1 runs took up to 111.343
+seconds. The reserve is checked before window preparation and again before
+ingest starts. Earlier verified windows remain available when admission closes.
+The hard deadline and owner settlement checks still apply to admitted work.
+
 The controlled CLI prints JSON containing the exact series directory and fresh
 32-character invocation ID before native work. Its private receipt lives at
 `.series-control/INVOCATION_ID.json` inside that series. Use those exact values;

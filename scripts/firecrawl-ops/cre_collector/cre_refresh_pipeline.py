@@ -82,6 +82,25 @@ _OWNER_CHECK: ContextVar[Callable[[], None] | None] = ContextVar(
 _OWNER_LEASE: ContextVar[str | None] = ContextVar(
     "cre_pipeline_owner_lease", default=None
 )
+_WORK_DEADLINE_NS: ContextVar[int | None] = ContextVar(
+    "cre_pipeline_work_deadline_ns", default=None
+)
+# Settled units on the affected schedule took up to 111.343 seconds.
+_COLLIERS_PARTIAL_WRITE_RESERVE_NS = 150_000_000_000
+
+
+class ColliersWorkAdmissionClosed(RuntimeError):
+    """A new partial window has insufficient time before the owner deadline."""
+
+
+def _colliers_work_budget_available() -> bool:
+    deadline = _WORK_DEADLINE_NS.get()
+    return deadline is None or deadline - time.monotonic_ns() >= _COLLIERS_PARTIAL_WRITE_RESERVE_NS
+
+
+def require_colliers_work_budget() -> None:
+    if not _colliers_work_budget_available():
+        raise ColliersWorkAdmissionClosed("work deadline reserve closed Colliers partial admission")
 
 _COMPUTE_ROOT: ContextVar[Path | None] = ContextVar(
     "cre_pipeline_compute_root", default=None
@@ -865,6 +884,8 @@ def run_database_unit(
     import cre_checkpoint_refresh as refresh
 
     sources = tuple(unit["sources"])
+    if sources == ("colliers",) and refresh.colliers_partial_candidate(manifest, "colliers"):
+        require_colliers_work_budget()
     evidence = run_dir / "pipeline" / unit["unit_id"]
     evidence.mkdir(parents=True, exist_ok=True)
     before = unit_before_report(
@@ -1032,6 +1053,7 @@ def run_bounded_pipeline(
     source_workers,
     owner_check: Callable[[], None] | None = None,
     initial_before: InitialBeforeReport | None = None,
+    work_deadline_ns: int | None = None,
 ):
     """Run a finite rolling acquisition pool inside the existing flat owner."""
     import cre_checkpoint_refresh as refresh
@@ -1075,6 +1097,7 @@ def run_bounded_pipeline(
     root_token = _COMPUTE_ROOT.set(run_dir)
     owner_token = _OWNER_CHECK.set(owner_check)
     lease_token = _OWNER_LEASE.set(lease)
+    deadline_token = _WORK_DEADLINE_NS.set(work_deadline_ns)
 
     def counts():
         source_results = state["source_results"]
@@ -1116,6 +1139,27 @@ def run_bounded_pipeline(
         else:
             checkpoint["pipeline_stage"] = "failed"
             state["source_results"][source] = {"state": "failed", "reason": reason}
+
+    def close_colliers_admission():
+        from cre_colliers_partial_checkpoint import restore_last_verified_pipeline_window
+
+        require_pipeline_owner(manifest, lease)
+        checkpoint = manifest["sources"]["colliers"]
+        worker_state = (checkpoint.get("colliers_partial_worker") or {}).get("state")
+        if (
+            checkpoint.get("state") in {"ingesting", "ingest_recovery_required"}
+            or checkpoint.get("ingest") is not None
+            or worker_state in {"cursor_publishing", "cursor_recovery_required", "settlement_unknown"}
+        ):
+            raise refresh.GlobalStageError("deadline admission cannot settle existing Colliers work")
+        prior = restore_last_verified_pipeline_window(checkpoint)
+        if prior is not None:
+            state["source_results"]["colliers"] = prior
+        else:
+            checkpoint.update(state="pending", pipeline_stage="pending")
+        checkpoint["deadline_admission_closed"] = True
+        terminal_source_holds.add("colliers")
+        refresh.save_manifest(run_dir, manifest)
 
     def tick():
         nonlocal dispatch_pending
@@ -1253,7 +1297,8 @@ def run_bounded_pipeline(
         try:
             recovered = recover_prior_generation(owner,
                 expected_target=refresh.manifest_database_target_sha256(manifest), env_file=env_file,
-                before_publish=lambda: publication_state(True), after_publish=lambda: publication_state(False))
+                before_publish=lambda: publication_state(True), after_publish=lambda: publication_state(False),
+                **({"before_readback": require_colliers_work_budget} if work_deadline_ns is not None else {}))
         except SourceEvidenceRefusal as refusal:
             if state.get("cursor_recovery_outcome_unknown") is True:
                 raise
@@ -1281,6 +1326,12 @@ def run_bounded_pipeline(
                 "prior_window_qualified": False, "whole_source_coverage": False,
             }
             refresh.save_manifest(run_dir, manifest)
+        elif recovered is not None and recovered.get("rollback_verified") is True:
+            require_pipeline_owner(manifest, lease)
+            manifest["sources"]["colliers"]["cursor_recovery"] = {
+                **recovered, "state": "prior_window_exact_rollback", "whole_source_coverage": False,
+            }
+            refresh.save_manifest(run_dir, manifest)
         elif recovered is not None:
             manifest["sources"]["colliers"]["cursor_recovery"] = {
                 "generation": recovered["generation"], "attempt_id": recovered["attempt_id"],
@@ -1305,10 +1356,20 @@ def run_bounded_pipeline(
                     owner = getattr(_OWNER_CHECK.get(), "__self__", None)
                     if source == "colliers" and not cursor_recovery_checked:
                         cursor_recovery_checked = True
-                        if not recover_colliers_before_window(owner):
+                        try:
+                            recovered = recover_colliers_before_window(owner)
+                        except ColliersWorkAdmissionClosed:
+                            close_colliers_admission()
+                            recovered = False
+                        if not recovered:
                             preparing = ()
                             counts()
                             continue
+                    if source == "colliers" and not _colliers_work_budget_available():
+                        preparing = ()
+                        close_colliers_admission()
+                        counts()
+                        continue
                     if source == "lyon-stahl":
                         from cre_lyon_partial_checkpoint import run_replay_worker
                         candidate_path = run_replay_worker(run_dir, manifest, owner, refresh.save_manifest)
@@ -1355,6 +1416,16 @@ def run_bounded_pipeline(
 
                     counts()
                 if ready:
+                    colliers_checkpoint = manifest["sources"].get("colliers", {})
+                    if (
+                        "colliers" in ready
+                        and (colliers_checkpoint.get("colliers_partial_worker") or {}).get("state") == "settled"
+                        and not _colliers_work_budget_available()
+                    ):
+                        ready.remove("colliers")
+                        close_colliers_admission()
+                        counts()
+                        continue
                     oversized_index = next(
                         (
                             index
@@ -1457,6 +1528,7 @@ def run_bounded_pipeline(
                         state["active_unit"] = None
                         counts()
                         continue
+                    commits_before_unit = state["commit_sequence"]
                     try:
                         if initial_before is None:
                             previous = run_database_unit(
@@ -1467,6 +1539,17 @@ def run_bounded_pipeline(
                                 run_dir, manifest, unit, env_file, previous,
                                 initial_before=initial_before,
                             )
+                    except ColliersWorkAdmissionClosed:
+                        if sealed != ("colliers",) or state["commit_sequence"] != commits_before_unit:
+                            raise
+                        close_colliers_admission()
+                        unit.update(state="deferred", finished_at=refresh.utc_now(),
+                                    deadline_admission_closed=True)
+                        sealed = ()
+                        state["active_unit"] = None
+                        counts()
+                        refresh.save_manifest(run_dir, manifest)
+                        continue
                     except refresh.SourceGuardRefusal as exc:
                         from cre_pyramid_rollback_result import verified_rollback
                         require_pipeline_owner(manifest, _OWNER_LEASE.get())
@@ -1593,6 +1676,13 @@ def run_bounded_pipeline(
         state["status"] = "partial" if failures or any(
             item.get("partial") is True for item in state["source_results"].values()
         ) else "complete"
+        if manifest["sources"].get("colliers", {}).get("deadline_admission_closed") is True:
+            if (state.get("cursor_recovery_outcome_unknown") is True or any(
+                checkpoint.get("state") in {"ingesting", "ingest_recovery_required"}
+                for checkpoint in manifest["sources"].values()
+            )):
+                raise refresh.GlobalStageError("deadline admission closed with unsettled work")
+            state["commit_outcome_unknown"] = False
         refresh.save_manifest(run_dir, manifest)
         return failures
     except BaseException as exc:
@@ -1652,3 +1742,4 @@ def run_bounded_pipeline(
         _COMPUTE_ROOT.reset(root_token)
         _OWNER_CHECK.reset(owner_token)
         _OWNER_LEASE.reset(lease_token)
+        _WORK_DEADLINE_NS.reset(deadline_token)
