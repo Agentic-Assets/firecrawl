@@ -2721,7 +2721,7 @@ def pipeline_source_qualified(
                          or binding.get("scope") == "pyramid_incomplete_v2")
                     and not pyramid_partial):
                 return False
-            if ((current_subset(child.get("config") or {}) and key == "daum-commercial")
+            if ((key == "daum-commercial" and current_subset(child.get("config") or {}))
                     or any((pyramid_partial, jll_partial, franklin_partial, colliers_partial,
                             lyon_partial, nai_partial, buildout_partial, colliers_main_partial))):
                 if (proof.get("qualification") != "qualified_partial_subset"
