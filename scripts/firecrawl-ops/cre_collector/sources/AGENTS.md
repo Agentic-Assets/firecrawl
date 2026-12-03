@@ -56,21 +56,23 @@ rendered as Markdown with links resolved against the accepted detail URL; it
 does not establish computed visibility or completeness.
 
 Photo order is part of fidelity: canonical ingest uses `photos[0]` as the
-primary image. For Transwestern, prefer the canonical feed `PropertyImage`
-only when it survives the shared image filter; otherwise consider only the
-first `.photos-list a.chocolat-image[href]` from that property's detail DOM,
-again requiring a retained URL. Move the witnessed image first while preserving
-every other retained image's relative order. Record the selected URL and
-`provider_feed` or `property_gallery` basis in
-`transwesternPrimaryPhotoEvidence`. With no retained witness, leave order alone
+primary image. When the accepted Transwestern property banner or scoped gallery
+publishes the full-size rendition of the feed `PropertyImage` thumbnail, put
+that exact URL first and emit one copy of the matching provider asset. The raw
+feed retains the thumbnail URL, and existing persisted-image protection applies.
+Otherwise prefer the retained feed URL, then the first scoped gallery anchor
+when its URL was retained. Preserve the order of remaining images. Record the
+selected URL and `property_detail_rendition`, `provider_feed` or `property_gallery`
+basis in `transwesternPrimaryPhotoEvidence`. With no witness, leave order alone
 and omit that evidence. A generic scraped image, avatar, filename or unrelated
 gallery cannot establish a property-primary role. This source contract does
 not grant another adapter the same selector or authorize persisted-image loss.
 
 Transwestern's final photo-role filter lives in `pure/transwestern-images.ts`.
-It excludes only the four observed owned template resources (`tw_gl.png`,
-`connect-image.png`, `transwestern-mapmarker.png`, `mail-3.png`) at their exact
-asset paths, and exact avatars from contacts with a parsed identity signal.
+It excludes observed owned template resources at their exact paths (`tw_gl.png`,
+`connect-image.png`, `transwestern-mapmarker.png`, `mail-3.png`,
+`comment-icon-1.png`, `comment-icon-green.png`) and exact avatars from contacts
+with a parsed identity signal.
 A retained feed or scoped property-gallery reference wins over either role.
 Unknown URLs remain in their existing order; filenames or CDN folders alone do
 not identify a portrait. Apply the filter after all harvest inputs, including
