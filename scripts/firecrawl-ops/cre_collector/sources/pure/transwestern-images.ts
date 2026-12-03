@@ -7,11 +7,11 @@ type ExcludedImage = {
 };
 
 // The direct S3 URL and the broker's CDN wrapper address the same image asset.
-export function transwesternPropertyImage(url: string | null): { asset: string; size: "s" | "t" } | null {
+export function transwesternPropertyImage(url: string | null): { asset: string; size: string } | null {
   if (!url) return null;
-  const match = /^https:\/\/(?:images\.transwestern\.com\/f[0-9]+\/)?s3\.amazonaws\.com\/transwestern-property\/Images\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})_([st])\.jpg$/.exec(url);
+  const match = /^https:\/\/(?:images\.transwestern\.com\/f[0-9]+\/)?s3\.amazonaws\.com\/transwestern-property\/Images\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})_([smt])\.jpg$/.exec(url);
   if (!match) return null;
-  return { asset: match[1]!, size: match[2] === "s" ? "s" : "t" };
+  return { asset: match[1]!, size: match[2]! };
 }
 
 export function isTranswesternTemplateImage(url: string): boolean {

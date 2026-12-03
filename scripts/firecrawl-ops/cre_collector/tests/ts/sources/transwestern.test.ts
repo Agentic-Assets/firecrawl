@@ -660,16 +660,20 @@ test("Transwestern promotes the published detail rendition of the same feed cove
   const source = "https://s3.amazonaws.com/transwestern-property/Images/";
   const cdn = "https://images.transwestern.com/f00000000081388/s3.amazonaws.com/transwestern-property/Images/";
   const feed = `${source}${asset}_s.jpg`;
+  const medium = `${source}${asset}_m.jpg`;
   const full = `${cdn}${asset}_t.jpg`;
   const alternateFull = `${source}${asset}_t.jpg`;
   const other = `${cdn}1245771b-0d0d-f111-8406-00224805f490_t.jpg`;
+  const otherMedium = `${source}1145771b-0d0d-f111-8406-00224805f490_m.jpg`;
   const icon = "https://images.transwestern.com/f00000000081388/transwestern.com/assets/images/comment-icon-green.png";
-  const row = { PageUrl: "sample-property", BuildingName: "Sample Property", PropertyImage: feed };
   const banner = (url: string) => `<section class="cmn-banner bnr-inner property-dtl-bnr" style="background-image: url(${url})"></section>`;
   const gallery = (url: string) => `<div class="photos-list"><a class="chocolat-image" href="${url}">Gallery</a></div>`;
   const basis = "property_detail_rendition";
   const cases = [
-    { name: "accepts the actual banner and removes its smaller and mirrored copies", detail: banner(full) + gallery(other), images: [feed, alternateFull, icon], photos: [full, other], primary: { url: full, basis } },
+    { name: "accepts the actual banner and removes its smaller and mirrored copies", detail: banner(full) + gallery(other),
+      images: [feed, medium, alternateFull, otherMedium, icon], photos: [full, otherMedium, other], primary: { url: full, basis } },
+    { name: "retains an observed medium cover when it is the sole rendition", detail: "", feed: medium, images: [medium, icon],
+      photos: [medium], primary: { url: medium, basis: "provider_feed" } },
     { name: "accepts the same asset from the scoped gallery when the banner is absent", detail: gallery(other) + gallery(full), images: [feed, icon], photos: [full, other], primary: { url: full, basis } },
     { name: "retains the feed when the render only exposes a different gallery photo", detail: banner(other) + gallery(other), images: [feed, icon], photos: [feed, other], primary: { url: feed, basis: "provider_feed" } },
     { name: "ignores ambiguous banners", detail: banner(full) + banner(other), images: [feed, icon], photos: [feed], primary: { url: feed, basis: "provider_feed" } },
@@ -678,6 +682,7 @@ test("Transwestern promotes the published detail rendition of the same feed cove
   ];
   for (const scenario of cases) {
     await t.test(scenario.name, async () => {
+      const row = { PageUrl: "sample-property", BuildingName: "Sample Property", PropertyImage: scenario.feed ?? feed };
       const original = firecrawl.scrape;
       (firecrawl as any).scrape = async (url: string) => {
         if (url.includes("/properties?")) return { rawHtml: JSON.stringify([row]) };
