@@ -32,6 +32,30 @@ def test_parse_all_uses_current_complete_registry():
     assert tuple(key for key in parsed if key != "mcgraw-commercial")[-1] == "nai-dominion"
 
 
+def test_historical_non_daum_readback_survives_admission_registry_drift(tmp_path):
+    from cre_current_inventory_admission import configuration_map
+    from tests.test_colliers_partial_series import mixed_child
+    from tests.test_pipeline_configuration import RUN_ID, qualification_context
+
+    run = tmp_path / RUN_ID
+    child = mixed_child(run)
+    sources = ["cbre", "colliers", "faris-lee", "daum-commercial"]
+    admissions = configuration_map(["faris-lee"], sources, daum_verified_subset=True)
+    child["config"].update(
+        sources=sources,
+        transactions=["sale", "lease"],
+        current_inventory_admissions=admissions,
+    )
+    assert series.current_subset(child["config"]) is True
+
+    admissions["faris-lee"]["buildout_registry_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="Current-inventory admission evidence"):
+        series.current_subset(child["config"])
+
+    for source in ("colliers", "cbre"):
+        assert series.pipeline_source_qualified(child, source, **qualification_context(run))
+
+
 def test_build_checkpoint_argv_is_serial_nice_and_cpu_guarded(tmp_path):
     argv = series.build_checkpoint_argv(
         "cbre",
