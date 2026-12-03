@@ -13,6 +13,11 @@ SECOND = "https://images.transwestern.com/property/second.jpg"
 AVATAR = "https://images.transwestern.com/f00000000081388/s3.amazonaws.com/transwestern-userphoto/person.jpg"
 MARKER = "https://transwestern.com/assets/images/transwestern-mapmarker.png"
 STAMP = "2026-10-19T20:00:00Z"
+FEED_THUMB = "https://s3.amazonaws.com/transwestern-property/Images/1345771b-0d0d-f111-8406-00224805f490_s.jpg"
+DETAIL_COVER = (
+    "https://images.transwestern.com/f00000000081388/s3.amazonaws.com/transwestern-property"
+    "/Images/1345771b-0d0d-f111-8406-00224805f490_t.jpg"
+)
 
 
 def listing(*, photos=None, primary=None, exclusions=None, transaction="sale"):
@@ -62,6 +67,32 @@ def test_flat_primary_and_exclusions_are_json_compatible_without_mutation():
         "excluded": [portrait(), template()], "primary": {"url": PHOTO, "basis": "provider_feed"},
     }
     assert row == original
+
+
+def test_detail_primary_matches_feed_asset_and_availability_icons_are_source_template_evidence():
+    primary = {"url": DETAIL_COVER, "basis": "property_detail_rendition"}
+    icons = [
+        template("https://transwestern.com/assets/images/comment-icon-1.png"),
+        template("https://images.transwestern.com/f00000000081388/transwestern.com/assets/images/comment-icon-green.png"),
+    ]
+    value = listing(photos=[DETAIL_COVER, SECOND], primary=primary, exclusions=icons)
+    value["rawTranswesternFeed"]["PropertyImage"] = FEED_THUMB
+    assert role_proof(staged(value)) == {"excluded": icons, "primary": primary}
+
+
+@pytest.mark.parametrize("detail_url", [
+    DETAIL_COVER.replace("1345771b", "1245771b"),
+    DETAIL_COVER.replace("_t.jpg", "_s.jpg"),
+    DETAIL_COVER.replace("images.transwestern.com", "images.transwestern.com.example.test"),
+    DETAIL_COVER + "?unverified=1",
+])
+def test_detail_primary_refuses_unproved_asset_or_rendition(detail_url):
+    value = listing(
+        photos=[detail_url], primary={"url": detail_url, "basis": "property_detail_rendition"},
+    )
+    value["rawTranswesternFeed"]["PropertyImage"] = FEED_THUMB
+    with pytest.raises(ValueError, match="primary rendition does not match"):
+        role_proof(staged(value))
 
 
 @pytest.mark.parametrize("photos", [[], [PHOTO]])
