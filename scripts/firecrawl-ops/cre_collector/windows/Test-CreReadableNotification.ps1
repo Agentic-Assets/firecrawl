@@ -13,7 +13,7 @@ $sourceText = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Invoke-CreGuarded
 $tokens=$null; $errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseInput($sourceText,[ref]$tokens,[ref]$errors)
 Assert-Cre ($errors.Count -eq 0) 'Shipped launcher must parse.'
-foreach ($name in @('Get-CreBrokerageName','Test-CreDaumSubsetSummary','Test-CreJllSubsetSummary','Test-CreBuildoutIdentitySource','Test-CreSourceSubsetSummary','Get-CreVerifiedSummary','Get-CreNotificationText','Set-CreNotification')) {
+foreach ($name in @('Get-CreBrokerageName','Get-CrePyramidEvidenceFields','Test-CreDaumSubsetSummary','Test-CreJllSubsetSummary','Test-CreBuildoutIdentitySource','Test-CreSourceSubsetSummary','Get-CreVerifiedSummary','Get-CreNotificationText','Set-CreNotification')) {
     $definition=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true))
     Assert-Cre ($definition.Count -eq 1) "Exactly one shipped $name function is required."
     if ($name -eq 'Set-CreNotification') {
@@ -406,7 +406,7 @@ $unknownMixedRead = Get-CreVerifiedSummary (New-Record) 'subset-unknown-mixed'
 $unknownMixedText = Get-CreNotificationText (New-Record) 'Terminal' 0 $unknownMixedRead
 Assert-Cre ($null -ne $unknownMixedRead -and $unknownMixedText.Contains('*Unknown tenure:* 5') -and $unknownMixedText.Contains('whole lease coverage unknown')) 'Mixed pipeline retains the unknown partition and truthful lease scope.'
 $mixedSubset.per_source_summaries = @($subsetRow, [ordered]@{source_key='newmark';verified_listings=100;transaction_breakdown=[ordered]@{sale=100;lease=0;both=0;measurement='current_staged_inventory_transaction_types'}})
-foreach ($bad in @('complete','partition','duplicate','string-partition','low-floor','no-opt-in')) {
+foreach ($bad in @('complete','partition','duplicate','string-partition','low-floor','no-opt-in','pyramid-fields')) {
     $value = $mixedSubset | ConvertTo-Json -Depth 10 | ConvertFrom-Json
     switch ($bad) {
         'complete' { $value.complete = $true }
@@ -419,6 +419,12 @@ foreach ($bad in @('complete','partition','duplicate','string-partition','low-fl
             $value.per_source_summaries[0].transaction_breakdown.sale = 99; $value.per_source_summaries[0].transaction_breakdown.lease = 99; $value.per_source_summaries[0].transaction_breakdown.both = 99
         }
         'no-opt-in' { $AdmitDaumVerifiedSubset = $false }
+        'pyramid-fields' {
+            $value.per_source_summaries[0] | Add-Member -NotePropertyMembers @{
+                incomplete_count=0; transition_count=2
+                missing_field_counts=[ordered]@{state=0;city=0;assetType=0}
+            }
+        }
     }
     Save-Summary $value
     Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) ('subset-invalid-pipeline-'+$bad))) 'Malformed or subfloor pipeline subset never counts as full source acceptance.'
@@ -452,6 +458,65 @@ $mixedPyramid['failed_source_keys'] = @(); $mixedPyramid['pending_source_keys'] 
 Save-Summary $mixedPyramid
 $mixedPyramidRead = Get-CreVerifiedSummary (New-Record) 'pyramid-mixed'
 Assert-Cre ($null -ne $mixedPyramidRead -and (Get-CreNotificationText (New-Record) 'Terminal' 0 $mixedPyramidRead).Contains('*Complete brokerages:* 1 | *Qualified subsets:* 1')) 'Mixed Pyramid partial keeps healthy sibling complete and reports partial separately.'
+
+function New-PyramidV2PipelineSummary([int]$IncompleteCount, [int]$TransitionCount, $MissingFieldCounts) {
+    $value = $mixedPyramid | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+    $row = $value.per_source_summaries[0]
+    $row.inventory_count = 2066; $row.emitted_count = 2066; $row.held_count = 0; $row.verified_listings = 2066
+    $row.transaction_breakdown.sale = 811; $row.transaction_breakdown.lease = 1255
+    $row | Add-Member -NotePropertyMembers @{
+        incomplete_count=$IncompleteCount; transition_count=$TransitionCount; missing_field_counts=$MissingFieldCounts
+    }
+    return $value
+}
+$transitionOnly = New-PyramidV2PipelineSummary 0 3 ([pscustomobject]@{state=0;city=0;assetType=0})
+$incompleteOnly = New-PyramidV2PipelineSummary 2 0 ([pscustomobject]@{state=1;city=2;assetType=0})
+foreach ($case in @(@{name='transition';summary=$transitionOnly}, @{name='incomplete';summary=$incompleteOnly})) {
+    Save-Summary $case.summary
+    $record = New-Record
+    $record.nativeExitCode = 1
+    $read = Get-CreVerifiedSummary $record ('pyramid-zero-holds-'+$case.name)
+    $text = Get-CreNotificationText $record 'Terminal' 1 $read
+    Assert-Cre ($null -ne $read -and $read.per_source_summaries[0].verified_listings -eq 2066 -and
+        $read.per_source_summaries[1].verified_listings -eq 100 -and
+        $text.Contains('*Complete brokerages:* 1 | *Qualified subsets:* 1') -and
+        $text.Contains('whole lease coverage unknown') -and $text.Contains('Newmark')) "Pyramid $($case.name) evidence with zero holds preserves the qualified subset and its healthy peer."
+}
+foreach ($case in @('partial-trio','transition-string','transition-range','incomplete-range','missing-shape',
+        'missing-extra','missing-type','missing-range','missing-total','false-lease-proof','no-partial-reason')) {
+    $value = $incompleteOnly | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+    $row = $value.per_source_summaries[0]
+    switch ($case) {
+        'partial-trio' { $row.PSObject.Properties.Remove('transition_count') }
+        'transition-string' { $row.transition_count = '0' }
+        'transition-range' { $row.transition_count = 2067 }
+        'incomplete-range' { $row.incomplete_count = 2067 }
+        'missing-shape' { $row.missing_field_counts.PSObject.Properties.Remove('city') }
+        'missing-extra' { $row.missing_field_counts | Add-Member -NotePropertyName zip -NotePropertyValue 0 }
+        'missing-type' { $row.missing_field_counts.city = $true }
+        'missing-range' { $row.missing_field_counts.city = 3 }
+        'missing-total' { $row.missing_field_counts.state = 0; $row.missing_field_counts.city = 1 }
+        'false-lease-proof' { $row.whole_lease_coverage = 'proved' }
+        'no-partial-reason' {
+            $row.incomplete_count = 0
+            $row.missing_field_counts = [pscustomobject]@{state=0;city=0;assetType=0}
+            $row.whole_lease_coverage = 'proved'
+        }
+    }
+    Save-Summary $value
+    Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) ('pyramid-invalid-'+$case))) "Pyramid rejects $case."
+}
+$foreignEvidence = $transitionOnly | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+$foreignEvidence.per_source_summaries[1] | Add-Member -NotePropertyName transition_count -NotePropertyValue 1
+Save-Summary $foreignEvidence
+Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'pyramid-evidence-on-complete-peer')) 'Pyramid evidence on a complete peer is refused.'
+$falseComplete = $transitionOnly | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+foreach ($field in @('measurement','qualification','partial','emitted_count','held_count')) { $falseComplete.per_source_summaries[0].PSObject.Properties.Remove($field) }
+$falseComplete.qualified_subset_source_keys = @()
+$falseComplete.complete = $true
+Save-Summary $falseComplete
+Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'pyramid-evidence-false-complete')) 'Pyramid transition evidence cannot be relabeled complete.'
+Save-Summary $mixedPyramid
 $selectedAdmissionKeys = @()
 Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'pyramid-mixed-no-admission')) 'Mixed Pyramid partial requires existing admission.'
 $Source = 'jll-investor'; $selectedSourceArgument = $Source; $Pipeline = $false

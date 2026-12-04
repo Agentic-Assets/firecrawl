@@ -440,6 +440,11 @@ function Test-CreSourceSubsetSummary {
     } catch { return $false }
 }
 
+function Get-CrePyramidEvidenceFields {
+    param($Summary)
+    @('incomplete_count','transition_count','missing_field_counts') | Where-Object { $null -ne $Summary.PSObject.Properties[$_] }
+}
+
 function Test-CreDaumSubsetSummary {
     param($Summary, [string]$SourceKey)
     try {
@@ -463,7 +468,29 @@ function Test-CreDaumSubsetSummary {
                 -not ($unknown -is [int] -or $unknown -is [long]) -or
                 $unknown -lt 0 -or $unknown -gt $Summary.emitted_count) { return $false }
         }
-        $leaseCoverage = if ($Summary.held_count -gt 0 -or $unknown -gt 0) { 'unknown' } else { 'proved' }
+        $presentPyramidFields = @(Get-CrePyramidEvidenceFields $Summary)
+        $pyramidCoverageIncomplete = $false
+        if ($presentPyramidFields.Count -gt 0) {
+            if ($SourceKey -cne 'pyramid-brokerage' -or $presentPyramidFields.Count -ne 3) { return $false }
+            foreach ($field in @('incomplete_count','transition_count')) {
+                if (-not ($Summary.$field -is [int] -or $Summary.$field -is [long]) -or
+                    $Summary.$field -lt 0 -or $Summary.$field -gt $Summary.emitted_count) { return $false }
+            }
+            if ($Summary.incomplete_count + $Summary.transition_count + $Summary.held_count -le 0) { return $false }
+            $missing = $Summary.missing_field_counts
+            $fieldNames = @('state','city','assetType')
+            if ($missing -isnot [pscustomobject] -or @($missing.PSObject.Properties).Count -ne $fieldNames.Count) { return $false }
+            $missingTotal = 0
+            foreach ($field in $fieldNames) {
+                if (@($missing.PSObject.Properties.Name) -cnotcontains $field -or
+                    -not ($missing.$field -is [int] -or ($missing.$field -is [long])) -or
+                    $missing.$field -lt 0 -or $missing.$field -gt $Summary.incomplete_count) { return $false }
+                $missingTotal += $missing.$field
+            }
+            if ($missingTotal -lt $Summary.incomplete_count) { return $false }
+            $pyramidCoverageIncomplete = $Summary.incomplete_count -gt 0 -or $Summary.transition_count -gt 0
+        }
+        $leaseCoverage = if ($Summary.held_count -gt 0 -or $unknown -gt 0 -or $pyramidCoverageIncomplete) { 'unknown' } else { 'proved' }
         if ($Summary.whole_lease_coverage -cne $leaseCoverage) { return $false }
         $breakdown = $Summary.transaction_breakdown
         if ($breakdown.measurement -isnot [string] -or $breakdown.measurement -cne 'current_staged_inventory_transaction_types') { return $false }
@@ -526,6 +553,8 @@ function Get-CreVerifiedSummary {
             $verifiedKeys = @()
             $subsetKeys = @()
             foreach ($entry in @($summary.per_source_summaries)) {
+                $pyramidMarked = @(Get-CrePyramidEvidenceFields $entry).Count -gt 0
+                if ($pyramidMarked -and $entry.source_key -cne 'pyramid-brokerage') { return $null }
                 if ($null -ne $entry.PSObject.Properties['terminal_stop'] -and $entry.source_key -cne 'colliers') { return $null }
                 if ($selectedSourceKeys -cnotcontains $entry.source_key -or
                     -not ($entry.verified_listings -is [int] -or $entry.verified_listings -is [long]) -or
@@ -534,7 +563,7 @@ function Get-CreVerifiedSummary {
                     ($null -ne $entry.PSObject.Properties['unavailable_count'] -or
                      $null -ne $entry.PSObject.Properties['identity_conflict_count'] -or
                      $null -ne $entry.PSObject.Properties['unconfirmed_count'])) { return $null }
-                $subsetMarked = $null -ne $entry.PSObject.Properties['unavailable_count'] -or
+                $subsetMarked = $pyramidMarked -or $null -ne $entry.PSObject.Properties['unavailable_count'] -or
                     $null -ne $entry.PSObject.Properties['identity_conflict_count'] -or
                     $null -ne $entry.PSObject.Properties['unconfirmed_count'] -or
                     $null -ne $entry.PSObject.Properties['partial'] -or
@@ -612,7 +641,9 @@ function Get-CreVerifiedSummary {
     foreach ($field in @('source','measurement','collector_git_sha','series_id','invocation_id','run_id','local_settlement')) {
         if ($summary.$field -isnot [string]) { return $null }
     }
-    $subsetMarked = $null -ne $summary.PSObject.Properties['partial'] -or
+    $pyramidMarked = @(Get-CrePyramidEvidenceFields $summary).Count -gt 0
+    if ($pyramidMarked -and $notificationSource -cne 'pyramid-brokerage') { return $null }
+    $subsetMarked = $pyramidMarked -or $null -ne $summary.PSObject.Properties['partial'] -or
         $null -ne $summary.PSObject.Properties['held_count'] -or $null -ne $summary.PSObject.Properties['emitted_count'] -or
         $null -ne $summary.PSObject.Properties['qualification'] -or $summary.measurement -ceq 'generation_exact_verified_subset'
     $pyramidSubset = $subsetMarked -and $notificationSource -ceq 'pyramid-brokerage' -and $pyramidAdmitted
