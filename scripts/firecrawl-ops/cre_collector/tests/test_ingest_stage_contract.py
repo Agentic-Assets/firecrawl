@@ -6,7 +6,7 @@ staged value that the database rejects (a field shifted by an unescaped tab, a
 non-integer in an integer column, a value outside a CHECK constraint, or a
 duplicate upsert key) aborts the whole transaction and loses every source's
 rows for that run. These tests run the real ``cre_ingest.py --dry-run`` CLI on
-synthetic collector artifacts that cover all 43 cloud-eligible sources, then
+synthetic collector artifacts that cover the cloud-eligible source partition, then
 parse the generated SQL and check every staged row against the checked-in
 DDL under ``scripts/firecrawl-ops/sql``. No database, network, or env file is
 used: ``--dry-run`` returns before any credential lookup.
@@ -366,9 +366,10 @@ def assert_rows_satisfy_checks(columns: list[str], rows: list[list]) -> None:
 # --------------------------------------------------------------------------
 
 
-def test_cloud_eligible_partition_is_the_documented_43_sources():
+def test_cloud_eligible_partition_includes_mcgraw():
     assert CLOUD_BLOCKED_SOURCE_KEYS <= set(cre_ingest.SOURCE_TO_BROKERAGE)
-    assert len(CLOUD_ELIGIBLE_SOURCE_KEYS) == 43
+    assert len(CLOUD_ELIGIBLE_SOURCE_KEYS) == 44
+    assert "mcgraw-commercial" in CLOUD_ELIGIBLE_SOURCE_KEYS
 
 
 def test_check_registry_matches_checked_in_ddl():
