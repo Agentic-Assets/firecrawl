@@ -39,6 +39,7 @@ from cre_validate import (
     run_queries_with_timings,
     run_query,
 )
+from run_source_key_postgres_contract import historical_source_counts_scope
 
 
 def test_artifact_run_jobs_query_is_exact_and_rejects_malformed_keys():
@@ -330,7 +331,7 @@ def test_source_counts_reuses_one_decoded_json_root_without_changing_attribution
     assert sql.count("OFFSET 0") == 1
 
 
-def test_source_counts_decoded_alias_is_the_only_frozen_query_change():
+def test_source_counts_frozen_query_changes_only_decoded_alias_and_mcgraw():
     control = (
         Path(__file__).parent
         / "fixtures"
@@ -342,9 +343,15 @@ def test_source_counts_decoded_alias_is_the_only_frozen_query_change():
         == "4f7fd081b55e93f8b87199499b6867bd3892a78870f59160d16d606b159d3a93"
     )
     original_sql = original.decode("utf-8").strip().removesuffix(";")
-    old_expression = source_key_sql()
-    new_expression = source_key_sql("decoded")
+    old_expression = historical_source_counts_scope(source_key_sql())
     assert original_sql.count(old_expression) == 1
+    slug_neighbors = "'matthews', 'metro-commercial'"
+    assert old_expression.count(slug_neighbors) == 3
+    new_expression = (
+        old_expression.replace("l.external_id", "decoded.external_id")
+        .replace("l.raw_data", "decoded.raw_data")
+        .replace(slug_neighbors, "'matthews', 'mcgraw-commercial', 'metro-commercial'")
+    )
     assert QUERIES["source_counts"].strip().removesuffix(";") == original_sql.replace(
         old_expression, new_expression, 1
     )
