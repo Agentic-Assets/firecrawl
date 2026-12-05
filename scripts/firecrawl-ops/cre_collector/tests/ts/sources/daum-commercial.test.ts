@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   DAUM_PAGE_SIZE,
   DAUM_MAX_RESPONSE_BYTES,
@@ -21,6 +22,8 @@ import {
   srcDaumCommercial,
 } from "../../../sources/daum-commercial.js";
 import { resetBrokerStateForTests } from "../../../lib/broker.js";
+import { RetainedSourceError } from "../../../lib/source-observations.js";
+import type { DaumInventoryPass } from "../../../types.js";
 
 function searchHtml(options: {
   total?: number;
@@ -598,6 +601,92 @@ test("DAUM failed inventory pages emit no completed or detail progress", async (
   assert.deepEqual(progress, []);
 });
 
+function searchPageHtml(items: Array<{ url: string; tenure: string }>, total = items.length): string {
+  const data = items.map(({ url }) => ({
+    title: "100 Main Street", address: "100 Main Street, Phoenix, AZ, 85001",
+    single_post_link: url, "link-to": url, lat: "33.4484", lng: "-112.0740",
+    image: "https://daumcommercial.com/wp-content/uploads/main.jpg",
+    totalsqft: "12,500", "property-type": "Industrial",
+  }));
+  return `<html><body><div class="results-list-controls"><div class="results">${total} Results Showing</div></div>`
+    + '<div class="results-list wrap-row">'
+    + items.map(({ url, tenure }) =>
+      '<div class="item"><a class="photo" href="' + url + '"></a>'
+      + '<div class="content"><p class="listing-type">' + tenure + '</p>'
+      + '<a class="red-text" href="' + url + '">100 Main Street</a>'
+      + '<p class="info-location">Phoenix | AZ | 85001</p></div></div>').join("")
+    + '</div><script>var propertySearchData = ' + JSON.stringify(data) + ';</script></body></html>';
+}
+
+test("DAUM strict rejected output binds duplicate positions to both pages only after exhausting convergence", async (t) => {
+  const generationId = "daum-cross-page-duplicate";
+  const generationStartedAt = "2000-01-01T00:00:00.000Z";
+  for (const [key, value] of Object.entries({
+    CRE_REQUIRE_FRESH_DETAILS: "1",
+    CRE_REFRESH_GENERATION: generationId,
+    CRE_REFRESH_STARTED_AT: generationStartedAt,
+  })) {
+    const original = process.env[key];
+    t.after(() => {
+      if (original === undefined) delete process.env[key];
+      else process.env[key] = original;
+    });
+    process.env[key] = value;
+  }
+  const rows = Array.from({ length: DAUM_PAGE_SIZE }, (_, index) => ({
+    url: `https://daumcommercial.com/property/fixture-${index + 1}/`, tenure: "Sale- Investment",
+  }));
+  const repeated = rows[rows.length - 1];
+  const total = rows.length + 1;
+  const witnessRows = [rows, [repeated]];
+  const pages = witnessRows.map(items => searchPageHtml(items, total));
+  const posts: string[] = [];
+  t.mock.method(DaumPoliteTransport.prototype, "post", async (url: string) => {
+    posts.push(url);
+    assert.equal(url, daumPageUrl((posts.length - 1) % 2 + 1));
+    return pages[(posts.length - 1) % 2];
+  });
+  t.mock.method(DaumPoliteTransport.prototype, "get", async () => {
+    assert.fail("an inconsistent inventory must stop before detail acquisition");
+  });
+
+  const [sale, lease] = await Promise.allSettled(
+    [srcDaumCommercial("sale", Infinity, false, true), srcDaumCommercial("lease", Infinity, false, true)]
+  );
+  assert.ok(sale.status === "rejected" && lease.status === "rejected");
+  const failure: unknown = sale.reason;
+  assert.ok(failure instanceof RetainedSourceError);
+  assert.equal(lease.reason, failure);
+  assert.equal(posts.length, 6);
+  assert.match(failure.message, /did not converge across 3/);
+  assert.match(failure.message, /snapshot contains duplicate URL/);
+  assert.equal(Object.keys(failure).includes("retainedObservations"), false);
+
+  type WitnessPage = DaumInventoryPass["pages"][number] & { page: number };
+  const withoutClock = failure.retainedObservations.map((item) => {
+    const observation = item as { pages: WitnessPage[] };
+    return { ...observation, pages: observation.pages.map(({ observedAt, ...receipt }) => {
+      assert.ok(Date.parse(observedAt) >= Date.parse(generationStartedAt));
+      return receipt;
+    }) };
+  });
+  assert.deepEqual(withoutClock, [1, 2, 3].map(pass => ({
+    schema: "daum-rejected-duplicate-inventory-pass-v1", sourceKey: "daum-commercial",
+    generationId, generationStartedAt, pass, wholeSourceCoverage: false,
+    duplicate: { url: repeated.url, first: { page: 1, row: DAUM_PAGE_SIZE }, repeat: { page: 2, row: 1 } },
+    pages: pages.map((html, index) => ({
+      page: index + 1, endpoint: daumPageUrl(index + 1), method: "POST",
+      responseTextSha256: createHash("sha256").update(html).digest("hex"),
+      reportedTotal: total, reportedPages: 2,
+      members: witnessRows[index].map(({ url, tenure }) => [url, "sale", tenure]),
+    })),
+  })));
+  await assert.rejects(srcDaumCommercial("sale", Infinity, false), (error: unknown) =>
+    error instanceof Error && !(error instanceof RetainedSourceError) && error.message === failure.message
+  );
+  assert.equal(posts.length, 12);
+});
+
 test("DAUM full sale and lease collection converges when complete members reorder", async (t) => {
   resetBrokerStateForTests();
   t.after(resetBrokerStateForTests);
@@ -605,27 +694,11 @@ test("DAUM full sale and lease collection converges when complete members reorde
     { url: "https://daumcommercial.com/property/main-street/", tenure: "Sale- Investment" },
     { url: "https://daumcommercial.com/property/second/", tenure: "Lease" },
   ];
-  const page = (items: typeof rows): string => {
-    const data = items.map(({ url }) => ({
-      title: "100 Main Street", address: "100 Main Street, Phoenix, AZ, 85001",
-      single_post_link: url, "link-to": url, lat: "33.4484", lng: "-112.0740",
-      image: "https://daumcommercial.com/wp-content/uploads/main.jpg",
-      totalsqft: "12,500", "property-type": "Industrial",
-    }));
-    return '<html><body><div class="results-list-controls"><div class="results">2 Results Showing</div></div>'
-      + '<div class="results-list wrap-row">'
-      + items.map(({ url, tenure }) =>
-        '<div class="item"><a class="photo" href="' + url + '"></a>'
-        + '<div class="content"><p class="listing-type">' + tenure + '</p>'
-        + '<a class="red-text" href="' + url + '">100 Main Street</a>'
-        + '<p class="info-location">Phoenix | AZ | 85001</p></div></div>').join("")
-      + '</div><script>var propertySearchData = ' + JSON.stringify(data) + ';</script></body></html>';
-  };
   let posts = 0;
   const details: string[] = [];
   t.mock.method(DaumPoliteTransport.prototype, "post", async (url: string) => {
     assert.equal(url, daumPageUrl(1));
-    return page(posts++ % 2 === 0 ? rows : [...rows].reverse());
+    return searchPageHtml(posts++ % 2 === 0 ? rows : [...rows].reverse());
   });
   t.mock.method(DaumPoliteTransport.prototype, "get", async (url: string) => {
     details.push(url);
