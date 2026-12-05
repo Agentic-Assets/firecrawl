@@ -222,7 +222,7 @@ async function runSource(key: SourceKey, tx: Tx, max: number, monitor: boolean,
     case "pyramid-brokerage":
       return srcPyramidBrokerage(tx, max, monitor);
     case "daum-commercial":
-      return srcDaumCommercial(tx, max, monitor, Boolean(OUT_PATH));
+      return srcDaumCommercial(tx, max, monitor, Boolean(OUT_PATH) && requestedSources.length === 1);
     case "foundry-commercial":
       return srcFoundryCommercial(tx, max, monitor);
     case "lyon-stahl":
