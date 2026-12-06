@@ -114,6 +114,21 @@ def test_historical_folded_admission_stays_slow_even_if_mapping_becomes_singleto
     assert f"'{slug}'" not in singleton_clause(ingest.source_key_sql())
 
 
+def test_native_oracle_queries_bind_all_current_query_families():
+    import runpy
+
+    runner = runpy.run_path(
+        str(Path(__file__).parent / "run_source_key_postgres_contract.py")
+    )
+    arms = runner["queries"]()
+    assert set(arms) == {
+        "source_counts", "duplicates", "child_counts", "quality_by_source"
+    }
+    for name, pair in arms.items():
+        assert pair["new"] == validate.QUERIES[name].rstrip().removesuffix(";")
+        assert pair["old"] != pair["new"]
+
+
 def test_native_oracle_queries_cannot_silently_compare_current_sql_with_itself(
     monkeypatch,
 ):

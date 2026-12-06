@@ -174,8 +174,9 @@ def queries(source_counts_json_root_control=None):
     old = ORACLE.read_text().strip()
     result = {}
     for name in FAMILIES:
+        predecoded = name == "source_counts"
         current = ingest.source_key_sql(
-            "decoded" if name == "source_counts" else "l"
+            "decoded" if predecoded else "l", raw_data_decoded=predecoded
         )
         if validate.QUERIES[name].count(current) != 1:
             raise RuntimeError("Attribution expression is not bound to fixture query")
