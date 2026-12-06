@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import cre_ingest as ingest
@@ -10,6 +11,22 @@ import pytest
 
 ORACLE = Path(__file__).parent / "fixtures/source_key_sql_before_singletons.sql"
 ORACLE_SHA256 = "1fb36cd434c81b66b13a77be22970ca76b9d9554533c8bf78477a1dd16bb9b52"
+
+
+def single_decode(oracle_sql, alias="l"):
+    """The oracle with raw_data decoded once per row (AGENTIC-6390).
+
+    The only textual change allowed in the slow path: candidates read one
+    OFFSET 0 projection instead of detoasting the column six times. The native
+    contract (run_source_key_postgres_contract.py) proves the outputs equal.
+    """
+    decoded = oracle_sql.replace(
+        "       FROM (VALUES\n",
+        f"       FROM (SELECT {alias}.raw_data #> '{{}}'::text[] AS raw_data OFFSET 0) AS sk_decoded\n"
+        "       CROSS JOIN LATERAL (VALUES\n",
+        1,
+    )
+    return re.sub(rf"\((\d), {alias}\.raw_data", r"(\1, sk_decoded.raw_data", decoded)
 
 
 def singleton_clause(sql):
@@ -27,7 +44,7 @@ def test_old_oracle_is_frozen_and_slow_path_stays_exact(historic_source_mapping)
     assert hashlib.sha256(ORACLE.read_bytes()).hexdigest() == ORACLE_SHA256
     sql = ingest.source_key_sql()
     fast_line = singleton_clause(sql)
-    assert sql.replace(fast_line + "\n", "").strip() == ORACLE.read_text().strip()
+    assert sql.replace(fast_line + "\n", "").strip() == single_decode(ORACLE.read_text()).strip()
 
 
 def test_all_current_singletons_have_exact_legacy_slug_fallback():
@@ -70,14 +87,21 @@ def test_only_query_attribution_changes_and_profiles_still_share_sql():
     full = validate.queries_for_profile("full")
     assert len(preflight) == 8
     assert all(sql == full[name] for name, sql in preflight.items())
-    assert ingest.source_key_sql("decoded") in preflight["source_counts"]
+    assert ingest.source_key_sql("decoded", raw_data_decoded=True) in preflight["source_counts"]
     for name in ("duplicates", "child_counts", "quality_by_source"):
         assert ingest.source_key_sql() in preflight[name]
 
 
 def test_empty_singleton_set_keeps_valid_original_sql(monkeypatch, historic_source_mapping):
     monkeypatch.setattr(ingest, "SOURCE_KEYS_BY_SLUG", {})
-    assert ingest.source_key_sql().strip() == ORACLE.read_text().strip()
+    assert ingest.source_key_sql().strip() == single_decode(ORACLE.read_text()).strip()
+
+
+def test_slow_path_detoasts_raw_data_once_per_row():
+    sql = ingest.source_key_sql("staged", "brokerage")
+    assert sql.count("staged.raw_data") == 1
+    assert sql.count("sk_decoded.raw_data") == len(ingest.SOURCE_KEY_JSON_PATHS)
+    assert "AS raw_data OFFSET 0) AS sk_decoded" in sql
 
 
 @pytest.mark.parametrize("slug", ["cbre", "jll", "colliers"])

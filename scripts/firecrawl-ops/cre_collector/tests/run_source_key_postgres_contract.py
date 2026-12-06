@@ -155,8 +155,11 @@ def queries(source_counts_json_root_control=None):
         if hashlib.sha256(control_bytes).hexdigest() != SOURCE_COUNTS_CONTROL_SHA256:
             raise RuntimeError("Frozen source_counts control hash mismatch")
         control = control_bytes.decode("utf-8").strip().removesuffix(";")
-        old_expression = historical_source_counts_scope(ingest.source_key_sql())
-        new_expression = historical_source_counts_scope(ingest.source_key_sql("decoded"))
+        # The frozen control predates the single-decode projection (AGENTIC-6390).
+        old_expression = historical_source_counts_scope(
+            ingest.source_key_sql(raw_data_decoded=True)
+        )
+        new_expression = historical_source_counts_scope(ingest.source_key_sql("decoded", raw_data_decoded=True))
         if control.count(old_expression) != 1:
             raise RuntimeError("Frozen source_counts control is not the expected SQL")
         candidate = historical_source_counts_scope(
@@ -675,8 +678,8 @@ BEGIN EXECUTE q; RETURN '00000'; EXCEPTION WHEN OTHERS THEN RETURN SQLSTATE; END
                 raise RuntimeError("JSON root value/type parity rejected")
             summary["rootValueAndTypeDifferences"] = 0
         if args.source_counts_json_root_control:
-            old = ingest.source_key_sql("l")
-            new = ingest.source_key_sql("decoded")
+            old = ingest.source_key_sql("l", raw_data_decoded=True)
+            new = ingest.source_key_sql("decoded", raw_data_decoded=True)
             scalar_from = """FROM credeals.cre_listings l
 JOIN credeals.cre_brokerages b ON b.id=l.brokerage_id
 CROSS JOIN LATERAL (
