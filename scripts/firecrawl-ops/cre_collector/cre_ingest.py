@@ -435,13 +435,17 @@ def source_key_sql(listing_alias="l", brokerage_alias="b"):
         f"AND btrim(candidate.source_key) = '{source_key}')"
         for slug, _prefix, source_key in FOLDED_SOURCE_PREFIXES
     )
+    # Decode raw_data once per row. Each candidate path read from the column
+    # itself detoasts the whole value again (six times for every folded-slug
+    # row); one OFFSET 0 projection keeps a single in-memory copy (AGENTIC-6390).
     raw_candidates = ",\n".join(
-        f"         ({priority}, {_json_text_sql(listing_alias, path)})"
+        f"         ({priority}, {_json_text_sql('sk_decoded', path)})"
         for priority, path in enumerate(SOURCE_KEY_JSON_PATHS, start=1)
     )
     raw_source = (
         "(SELECT btrim(candidate.source_key)\n"
-        "       FROM (VALUES\n"
+        f"       FROM (SELECT {listing_alias}.raw_data #> '{{}}'::text[] AS raw_data OFFSET 0) AS sk_decoded\n"
+        "       CROSS JOIN LATERAL (VALUES\n"
         f"{raw_candidates}\n"
         "       ) AS candidate(priority, source_key)\n"
         "       WHERE NULLIF(btrim(candidate.source_key), '') IS NOT NULL\n"
