@@ -147,22 +147,6 @@ def historical_source_counts_scope(sql):
     return sql.replace(added_slug, "")
 
 
-def legacy_multi_decode(sql, alias="l"):
-    """Undo the single-decode projection (AGENTIC-6390) for frozen controls.
-
-    The control predates it; this inverse is the only allowed difference.
-    """
-    projection = (
-        f"       FROM (SELECT {alias}.raw_data #> '{{}}'::text[] AS raw_data OFFSET 0) AS sk_decoded\n"
-        "       CROSS JOIN LATERAL (VALUES\n"
-    )
-    if sql.count(projection) != 1:
-        raise RuntimeError("Source-key SQL lacks the single-decode projection")
-    return sql.replace(projection, "       FROM (VALUES\n").replace(
-        "sk_decoded.raw_data", f"{alias}.raw_data"
-    )
-
-
 def queries(source_counts_json_root_control=None):
     if source_counts_json_root_control is not None:
         control_bytes = "".join(
@@ -171,8 +155,9 @@ def queries(source_counts_json_root_control=None):
         if hashlib.sha256(control_bytes).hexdigest() != SOURCE_COUNTS_CONTROL_SHA256:
             raise RuntimeError("Frozen source_counts control hash mismatch")
         control = control_bytes.decode("utf-8").strip().removesuffix(";")
+        # The frozen control predates the single-decode projection (AGENTIC-6390).
         old_expression = historical_source_counts_scope(
-            legacy_multi_decode(ingest.source_key_sql())
+            ingest.source_key_sql(raw_data_decoded=True)
         )
         new_expression = historical_source_counts_scope(ingest.source_key_sql("decoded", raw_data_decoded=True))
         if control.count(old_expression) != 1:
@@ -693,7 +678,7 @@ BEGIN EXECUTE q; RETURN '00000'; EXCEPTION WHEN OTHERS THEN RETURN SQLSTATE; END
                 raise RuntimeError("JSON root value/type parity rejected")
             summary["rootValueAndTypeDifferences"] = 0
         if args.source_counts_json_root_control:
-            old = ingest.source_key_sql("l")
+            old = ingest.source_key_sql("l", raw_data_decoded=True)
             new = ingest.source_key_sql("decoded", raw_data_decoded=True)
             scalar_from = """FROM credeals.cre_listings l
 JOIN credeals.cre_brokerages b ON b.id=l.brokerage_id

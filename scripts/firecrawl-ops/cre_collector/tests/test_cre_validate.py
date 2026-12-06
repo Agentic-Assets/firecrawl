@@ -343,7 +343,9 @@ def test_source_counts_frozen_query_changes_only_decoded_alias_and_mcgraw():
         == "4f7fd081b55e93f8b87199499b6867bd3892a78870f59160d16d606b159d3a93"
     )
     original_sql = original.decode("utf-8").strip().removesuffix(";")
-    old_expression = historical_source_counts_scope(source_key_sql())
+    # The control predates the single-decode projection (AGENTIC-6390); the
+    # l-alias form without it is the expression the control was frozen with.
+    old_expression = historical_source_counts_scope(source_key_sql(raw_data_decoded=True))
     assert original_sql.count(old_expression) == 1
     slug_neighbors = "'matthews', 'metro-commercial'"
     assert old_expression.count(slug_neighbors) == 3
@@ -431,7 +433,7 @@ def test_source_key_inference_covers_preserved_and_merged_payloads():
     )
     assert SOURCE_KEY_SQL.index(
         "latestInventoryObservation,sourceKey"
-    ) < SOURCE_KEY_SQL.index("l.raw_data->>'sourceKey'")
+    ) < SOURCE_KEY_SQL.index("sk_decoded.raw_data->>'sourceKey'")
 
 
 def test_persisted_freshness_provenance_reads_every_supported_raw_shape():
