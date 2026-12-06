@@ -87,7 +87,7 @@ def test_only_query_attribution_changes_and_profiles_still_share_sql():
     full = validate.queries_for_profile("full")
     assert len(preflight) == 8
     assert all(sql == full[name] for name, sql in preflight.items())
-    assert ingest.source_key_sql("decoded") in preflight["source_counts"]
+    assert ingest.source_key_sql("decoded", raw_data_decoded=True) in preflight["source_counts"]
     for name in ("duplicates", "child_counts", "quality_by_source"):
         assert ingest.source_key_sql() in preflight[name]
 

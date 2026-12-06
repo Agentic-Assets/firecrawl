@@ -174,7 +174,7 @@ def queries(source_counts_json_root_control=None):
         old_expression = historical_source_counts_scope(
             legacy_multi_decode(ingest.source_key_sql())
         )
-        new_expression = historical_source_counts_scope(ingest.source_key_sql("decoded"))
+        new_expression = historical_source_counts_scope(ingest.source_key_sql("decoded", raw_data_decoded=True))
         if control.count(old_expression) != 1:
             raise RuntimeError("Frozen source_counts control is not the expected SQL")
         candidate = historical_source_counts_scope(
@@ -694,7 +694,7 @@ BEGIN EXECUTE q; RETURN '00000'; EXCEPTION WHEN OTHERS THEN RETURN SQLSTATE; END
             summary["rootValueAndTypeDifferences"] = 0
         if args.source_counts_json_root_control:
             old = ingest.source_key_sql("l")
-            new = ingest.source_key_sql("decoded")
+            new = ingest.source_key_sql("decoded", raw_data_decoded=True)
             scalar_from = """FROM credeals.cre_listings l
 JOIN credeals.cre_brokerages b ON b.id=l.brokerage_id
 CROSS JOIN LATERAL (

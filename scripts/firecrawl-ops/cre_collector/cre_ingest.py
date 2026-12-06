@@ -406,8 +406,12 @@ def _json_text_sql(listing_alias, path):
     return f"{listing_alias}.raw_data #>> '{{{','.join(path)}}}'"
 
 
-def source_key_sql(listing_alias="l", brokerage_alias="b"):
-    """Return the canonical source-key expression shared by ingest validation."""
+def source_key_sql(listing_alias="l", brokerage_alias="b", *, raw_data_decoded=False):
+    """Return the canonical source-key expression shared by ingest validation.
+
+    Pass raw_data_decoded=True when listing_alias already exposes a decoded
+    (OFFSET 0) copy of raw_data, so no second projection is added.
+    """
     folded = "\n".join(
         f"  WHEN {brokerage_alias}.slug = '{slug}'\n"
         f"    AND {listing_alias}.external_id LIKE '{prefix}%' THEN '{source_key}'"
@@ -438,14 +442,20 @@ def source_key_sql(listing_alias="l", brokerage_alias="b"):
     # Decode raw_data once per row. Each candidate path read from the column
     # itself detoasts the whole value again (six times for every folded-slug
     # row); one OFFSET 0 projection keeps a single in-memory copy (AGENTIC-6390).
+    json_alias = listing_alias if raw_data_decoded else "sk_decoded"
     raw_candidates = ",\n".join(
-        f"         ({priority}, {_json_text_sql('sk_decoded', path)})"
+        f"         ({priority}, {_json_text_sql(json_alias, path)})"
         for priority, path in enumerate(SOURCE_KEY_JSON_PATHS, start=1)
+    )
+    candidate_from = (
+        "       FROM (VALUES\n"
+        if raw_data_decoded
+        else f"       FROM (SELECT {listing_alias}.raw_data #> '{{}}'::text[] AS raw_data OFFSET 0) AS sk_decoded\n"
+        "       CROSS JOIN LATERAL (VALUES\n"
     )
     raw_source = (
         "(SELECT btrim(candidate.source_key)\n"
-        f"       FROM (SELECT {listing_alias}.raw_data #> '{{}}'::text[] AS raw_data OFFSET 0) AS sk_decoded\n"
-        "       CROSS JOIN LATERAL (VALUES\n"
+        f"{candidate_from}"
         f"{raw_candidates}\n"
         "       ) AS candidate(priority, source_key)\n"
         "       WHERE NULLIF(btrim(candidate.source_key), '') IS NOT NULL\n"

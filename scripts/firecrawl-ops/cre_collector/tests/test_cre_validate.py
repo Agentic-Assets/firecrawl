@@ -323,7 +323,7 @@ def test_source_counts_separates_inventory_and_detail_observation():
 
 def test_source_counts_reuses_one_decoded_json_root_without_changing_attribution():
     sql = QUERIES["source_counts"]
-    assert source_key_sql("decoded") in sql
+    assert source_key_sql("decoded", raw_data_decoded=True) in sql
     assert SOURCE_KEY_SQL not in sql
     assert "NULLIF(decoded.raw_data->>'inventoryObservedAt', '')::timestamptz" in sql
     assert "jsonb_path_exists(decoded.raw_data, '$.**.detailUnavailable')" in sql
