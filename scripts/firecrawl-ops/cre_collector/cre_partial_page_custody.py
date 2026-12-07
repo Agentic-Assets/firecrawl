@@ -3,10 +3,32 @@ import hashlib
 import json
 import os
 import stat
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 
 PARTIAL_PAGE_SOURCES = ("cbre", "colliers", "avison-young", "lyon-stahl")
+
+
+def capture_finished_at(meta, attempt, *, generation, generation_started_at):
+    """Read the capture clock from an already authenticated settled artifact."""
+    from cre_colliers_partial import _time
+
+    if not isinstance(meta, dict) or meta.get("finishedAt") is None:
+        return attempt["finished_at"]
+    freshness = meta.get("freshness")
+    try:
+        child_start, child_finish = _time(meta.get("startedAt")), _time(meta["finishedAt"])
+        invalid = (not isinstance(freshness, dict) or freshness.get("generationId") != generation
+                   or _time(freshness.get("generationStartedAt")) != _time(generation_started_at)
+                   or child_start < _time(attempt["started_at"]) or child_finish < child_start
+                   or child_finish - _time(attempt["finished_at"]) > timedelta(minutes=5)
+                   or child_finish > datetime.now(UTC) + timedelta(minutes=5))
+    except OverflowError as exc:
+        raise ValueError("partial source clock invalid") from exc
+    if invalid:
+        raise ValueError("partial source clock discrepancy exceeds bound")
+    return meta["finishedAt"]
 
 
 def partial_env_name(source: str, field: str) -> str:
