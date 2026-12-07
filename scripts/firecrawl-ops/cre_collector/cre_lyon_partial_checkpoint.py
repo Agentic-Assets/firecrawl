@@ -15,7 +15,7 @@ from pathlib import Path
 from cre_colliers_partial_checkpoint import _read_private_file
 from cre_lyon_partial import _validate_staged, stage_record
 from cre_lyon_search_replay import replay_search_lines, validate_source_artifact
-from cre_partial_page_custody import expected_path, settle
+from cre_partial_page_custody import capture_finished_at, expected_path, settle
 
 
 class LyonSourceProbeRefusal(ValueError):
@@ -82,7 +82,15 @@ def replay_settled_source(run_dir, manifest, attempt_number, current_code_sha, c
         raise ValueError("Lyon source main artifact size changed")
     if hashlib.sha256(main_raw).hexdigest() != state["main_sha256"]:
         raise ValueError("Lyon source main artifact changed")
-    summary = validate_source_artifact(json.loads(main_raw))
+    main_data = json.loads(main_raw)
+    summary = validate_source_artifact(main_data)
+    meta = main_data["runMeta"]
+    # Pages and the sealed producer envelope share the Node capture clock.
+    # Keep the coordinator's wall completion as the database job timestamp.
+    capture_finish = capture_finished_at(meta, attempt, generation=run_dir.name,
+                                         generation_started_at=manifest["started_at"])
+    capture_start = _time(meta["startedAt"] if meta.get("finishedAt") is not None else attempt["started_at"])
+    capture_end = _time(capture_finish)
 
     # A response is acquired with the existing 32 MiB bound. Stream the three
     # JSONL snapshots so JSON escaping cannot create an arbitrary whole-spool
@@ -108,8 +116,8 @@ def replay_settled_source(run_dir, manifest, attempt_number, current_code_sha, c
                             page = json.loads(raw_line)
                             observed = _time(page.get("observedAt"))
                             del page
-                            if not (_time(attempt["started_at"]) <= observed <= _time(attempt["finished_at"])):
-                                raise ValueError("Lyon observation is outside its source attempt")
+                            if not capture_start <= observed <= capture_end:
+                                raise ValueError("Lyon observation is outside its source capture")
                         count += 1
                         yield raw_line
 
@@ -129,10 +137,13 @@ def replay_settled_source(run_dir, manifest, attempt_number, current_code_sha, c
         _validate_staged(staged)
     if directories() != before:
         raise ValueError("Lyon source directory changed")
-    return {"generation": run_dir.name, "attempt": attempt_number, "started_at": attempt["started_at"],
-            "finished_at": attempt["finished_at"], "producer_sha": current_code_sha,
-            "database_target_sha256": target["value"], "source_sha256": state["sha256"],
-            "main_sha256": state["main_sha256"], "records": records, "staged": staged, "held": held}
+    source = {"generation": run_dir.name, "attempt": attempt_number, "started_at": attempt["started_at"],
+              "finished_at": attempt["finished_at"], "producer_sha": current_code_sha,
+              "database_target_sha256": target["value"], "source_sha256": state["sha256"],
+              "main_sha256": state["main_sha256"], "records": records, "staged": staged, "held": held}
+    if capture_end > _time(attempt["finished_at"]):
+        source["capture_finished_at"] = capture_finish
+    return source
 
 
 def candidate_data(source, generation_started_at):
@@ -143,11 +154,13 @@ def candidate_data(source, generation_started_at):
         raise ValueError("Lyon candidate partition differs")
     listings = [{"sourceKey": "lyon-stahl", "id": row["external_id"], "url": row["source_url"],
                  "lyonSearchRecord": record} for record, row in zip(records, staged, strict=True)]
-    return {"schema": "lyon-search-partial/v1", "sourceKey": "lyon-stahl",
-            "binding": {"generation": generation, "attempt": source["attempt"], "startedAt": started,
-                        "finishedAt": finished, "sourceSha256": source["source_sha256"],
-                        "sourceMainSha256": source["main_sha256"], "producerSha": source["producer_sha"],
-                        "targetSha256": source["database_target_sha256"]},
+    binding = {"generation": generation, "attempt": source["attempt"], "startedAt": started,
+               "finishedAt": finished, "sourceSha256": source["source_sha256"],
+               "sourceMainSha256": source["main_sha256"], "producerSha": source["producer_sha"],
+               "targetSha256": source["database_target_sha256"]}
+    if "capture_finished_at" in source:
+        binding["captureFinishedAt"] = source["capture_finished_at"]
+    return {"schema": "lyon-search-partial/v1", "sourceKey": "lyon-stahl", "binding": binding,
             "coverage": "partial_unknown", "held": source["held"],
             "runMeta": {"mode": "partial", "transactions": ["sale", "lease"], "startedAt": started,
                         "finishedAt": finished, "freshness": {"generationId": generation,
@@ -263,7 +276,8 @@ def candidate_structure(data):
     if not isinstance(data, dict) or not isinstance(data.get("binding"), dict):
         raise ValueError("Lyon candidate structure invalid")
     binding = data["binding"]
-    if set(binding) != {"generation", "attempt", "startedAt", "finishedAt", "sourceSha256", "sourceMainSha256", "producerSha", "targetSha256"}:
+    required = {"generation", "attempt", "startedAt", "finishedAt", "sourceSha256", "sourceMainSha256", "producerSha", "targetSha256"}
+    if set(binding) - {"captureFinishedAt"} != required:
         raise ValueError("Lyon candidate binding invalid")
     if (not isinstance(binding["generation"], str) or not binding["generation"]
             or type(binding["attempt"]) is not int or binding["attempt"] < 1
@@ -286,6 +300,8 @@ def candidate_structure(data):
               "main_sha256": binding["sourceMainSha256"], "producer_sha": binding["producerSha"],
               "database_target_sha256": binding["targetSha256"], "records": records,
               "staged": staged, "held": data.get("held")}
+    if "captureFinishedAt" in binding:
+        source["capture_finished_at"] = binding["captureFinishedAt"]
     try:
         generation_started_at = data["runMeta"]["freshness"]["generationStartedAt"]
     except (KeyError, TypeError) as exc:

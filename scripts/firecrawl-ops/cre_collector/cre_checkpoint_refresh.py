@@ -3231,6 +3231,8 @@ def _validate_source_artifact_local(
             source = candidate_structure(data)
             started = parse_iso8601(source["started_at"], field="lyon.startedAt")
             finished = parse_iso8601(source["finished_at"], field="lyon.finishedAt")
+            capture_finish = parse_iso8601(source.get("capture_finished_at", source["finished_at"]),
+                                          field="lyon.captureFinishedAt")
             generation_start = parse_iso8601(data["runMeta"]["freshness"]["generationStartedAt"],
                                              field="lyon.generationStartedAt")
             expected_attempt = (attempt_started_at if isinstance(attempt_started_at, datetime)
@@ -3241,13 +3243,15 @@ def _validate_source_artifact_local(
             cutoff = current - timedelta(hours=max_observation_age_hours)
             if (source["generation"] != expected_generation_id or started != expected_attempt
                     or generation_start != expected_generation or started < generation_start or finished < started
-                    or finished > current + timedelta(minutes=5)):
+                    or finished > current + timedelta(minutes=5) or capture_finish < started
+                    or capture_finish - finished > timedelta(minutes=5)
+                    or capture_finish > current + timedelta(minutes=5)):
                 raise ValueError("Lyon partial time binding differs")
             for record in source["records"]:
                 for occurrence in record["occurrences"]:
                     observed = parse_iso8601(occurrence["observedAt"], field="lyon.observedAt")
-                    if observed < cutoff or not started <= observed <= finished:
-                        raise ValueError("Lyon source observation is stale or outside its attempt")
+                    if observed < cutoff or not started <= observed <= capture_finish:
+                        raise ValueError("Lyon source observation is stale or outside its capture")
             stats = compute_staged_stats(data)
             if stats["rejected_by_ingest"] or stats["detail_errors"] or stats["staged_unique"] != len(source["staged"]):
                 raise ValueError("Lyon partial staging count differs")
