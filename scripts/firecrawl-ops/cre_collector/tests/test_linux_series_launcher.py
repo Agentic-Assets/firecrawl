@@ -1,0 +1,483 @@
+"""Offline contract tests for linux/cre_series_launcher.py.
+
+Linux counterpart of windows/Test-CreCheckpointSeriesLauncher.ps1 and
+windows/Test-CreLocalApiReadiness.ps1: a synthetic series worker, owned
+loopback HTTP fixtures and a fake /proc. No provider, database or Docker call.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+COLLECTOR_DIR = Path(__file__).resolve().parents[1]
+LINUX_DIR = COLLECTOR_DIR / "linux"
+sys.path.insert(0, str(LINUX_DIR))
+
+import cre_series_launcher as launcher
+from cre_ingest import SOURCE_TO_BROKERAGE
+
+SHA = "0123456789abcdef0123456789abcdef01234567"
+NON_ROOT = pytest.mark.skipif(
+    os.geteuid() == 0, reason="collector runtime tests run as a non-root user (tests/AGENTS.md)"
+)
+
+
+def _series_argv(env_file: str = "/home/cre/.config/cre/equire.env", *extra: str) -> list[str]:
+    return [
+        "--expected-sha", SHA,
+        "--work-deadline-seconds", "3600",
+        "--acknowledge-database-writes",
+        "--env-file", env_file,
+        *extra,
+    ]
+
+
+# --- cloud source eligibility ------------------------------------------------
+
+
+def test_blocked_keys_are_registry_keys_and_default_selection_excludes_them():
+    registry = launcher.registry_source_keys()
+    assert registry == tuple(SOURCE_TO_BROKERAGE)
+    # Reviewed policy pin: changing the cloud-blocked set must change this test.
+    assert launcher.CLOUD_BLOCKED_SOURCE_KEYS == {
+        "cbre", "colliers", "colliers-main", "daum-commercial",
+        "jll", "jll-investor", "kidder-mathews", "newmark",
+    }
+    assert launcher.CLOUD_BLOCKED_SOURCE_KEYS <= set(registry)
+    invocation = launcher.parse_invocation(_series_argv())
+    assert invocation.sources_defaulted
+    assert invocation.sources == tuple(k for k in registry if k not in launcher.CLOUD_BLOCKED_SOURCE_KEYS)
+    assert not set(invocation.sources) & launcher.CLOUD_BLOCKED_SOURCE_KEYS
+
+
+REASON = "supervised residential-IP comparison approved for this one run"
+
+
+@pytest.mark.parametrize(
+    "extra, message",
+    [
+        (("--sources", "svn,jll"), "without an override"),
+        (("--sources", "all"), "cloud-eligible"),
+        (("--sources", "jll", "--allow-cloud-blocked-source", "jll"), "single-line reason"),
+        (("--sources", "jll", "--allow-cloud-blocked-source", "jll",
+          "--cloud-blocked-override-reason", "too short"), "single-line reason"),
+        (("--sources", "jll", "--allow-cloud-blocked-source", "jll",
+          "--cloud-blocked-override-reason", REASON + "\nsecond line"), "single-line reason"),
+        (("--sources", "svn", "--allow-cloud-blocked-source", "jll",
+          "--cloud-blocked-override-reason", REASON), "selected cloud-blocked key"),
+        (("--sources", "svn", "--allow-cloud-blocked-source", "svn",
+          "--cloud-blocked-override-reason", REASON), "selected cloud-blocked key"),
+        (("--sources", "svn", "--cloud-blocked-override-reason", REASON), "requires an override key"),
+    ],
+)
+def test_blocked_source_needs_an_explicit_reasoned_override(extra, message):
+    with pytest.raises(launcher.LauncherUsageError, match=message):
+        launcher.parse_invocation(_series_argv("/x/equire.env", *extra))
+
+
+def test_reasoned_override_admits_only_the_named_blocked_key():
+    invocation = launcher.parse_invocation(
+        _series_argv("/x/equire.env", "--sources", "svn,jll", "--pipeline",
+                     "--allow-cloud-blocked-source", "jll", "--cloud-blocked-override-reason", REASON)
+    )
+    assert invocation.sources == ("svn", "jll")
+    assert invocation.audit_fields()["cloudBlockedOverride"] == {"sources": ["jll"], "reason": REASON}
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--expected-sha", SHA, "--work-deadline-seconds", "60", "--env-file", "/x"],
+        _series_argv()[:2] + ["--work-deadline-seconds", "29", "--acknowledge-database-writes", "--env-file", "/x"],
+        _series_argv()[:2] + ["--work-deadline-seconds", "86401", "--acknowledge-database-writes", "--env-file", "/x"],
+        ["--expected-sha", SHA.upper(), *_series_argv()[2:]],
+        ["--expected-sha", SHA[:12], *_series_argv()[2:]],
+        _series_argv("relative/equire.env"),
+        _series_argv("/x", "--concurrency", "0"),
+        _series_argv("/x", "--concurrency", "7"),
+        _series_argv("/x", "--page-cap", "-1"),
+        _series_argv("/x", "--attempts-per-source", "0"),
+        _series_argv("/x", "--source-workers", "2"),
+        _series_argv("/x", "--pipeline", "--source-workers", "5"),
+        _series_argv("/x", "--sources", "svn,svn"),
+        _series_argv("/x", "--sources", "not-a-source"),
+        _series_argv("/x", "--sources", "svn", "--admit-current-inventory-source", "srs"),
+        _series_argv("/x", "--sources", "svn,srs", "--admit-current-inventory-source", "svn",
+                     "--admit-current-inventory-source", "srs"),
+        _series_argv("/x", "--sources", "svn", "--admit-baseline-hold-additively"),
+        _series_argv("/x", "--sources", "savills", "--pipeline", "--admit-baseline-hold-additively"),
+        ["--check-only", "--sources", "svn"],
+        ["--check-only", "--min-available-memory-gib", "0.5"],
+    ],
+)
+def test_invalid_invocations_refuse_before_any_side_effect(argv):
+    with pytest.raises(launcher.LauncherUsageError):
+        launcher.parse_invocation(argv)
+
+
+def test_dispatch_pins_match_the_windows_series_launcher():
+    """The Linux pins must stay byte-identical to the Windows dispatch."""
+    windows = (COLLECTOR_DIR / "windows" / "Invoke-CreGuardedTier.ps1").read_text(encoding="utf-8")
+    for name, value in launcher.pinned_series_environment(1).items():
+        if name == "FIRECRAWL_API_URL":
+            continue
+        if name.startswith("JLL"):
+            assert f'"{name}=$([Math]::Min($Concurrency, 2))"' in windows
+        else:
+            assert f"'{name}={value}'" in windows
+    guards = launcher.SERIES_GUARD_ARGUMENTS
+    for flag, value in zip(guards[::2], guards[1::2], strict=True):
+        assert f"'{flag}', '{value}'" in windows
+    assert launcher.pinned_series_environment(6)["JLL_DETAIL_CONCURRENCY"] == "2"
+    assert launcher.pinned_series_environment(1)["JLL_INVESTOR_DETAIL_CONCURRENCY"] == "1"
+
+
+# --- loopback readiness fixture ---------------------------------------------
+
+
+class _Fixture:
+    def __init__(self, mode: str, location: str = ""):
+        self.mode = mode
+        self.requests: list[dict] = []
+        fixture = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                fixture.requests.append({"path": self.path, "headers": dict(self.headers)})
+                seen = len(fixture.requests)
+                if fixture.mode == "hang":
+                    time.sleep(0.6)
+                    return
+                if fixture.mode == "drop":
+                    self.close_connection = True
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    return
+                status = {
+                    "redirect": 302, "unauthorized": 401, "error": 500,
+                }.get(fixture.mode, 503 if fixture.mode == "delayed" and seen <= 2 else 200)
+                self.send_response(status)
+                if fixture.mode == "redirect":
+                    self.send_header("Location", location)
+                if fixture.mode == "unauthorized":
+                    self.send_header("WWW-Authenticate", 'Basic realm="fixture"')
+                if fixture.mode == "delayed":
+                    self.send_header("Set-Cookie", "synthetic=must-not-be-reused")
+                self.send_header("Content-Length", "10000" if fixture.mode == "body" else "0")
+                self.end_headers()
+                if fixture.mode == "body":
+                    self.wfile.write(b"x" * 16)
+                    self.wfile.flush()
+                    time.sleep(0.6)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_address[1]}/"
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+        assert not self.thread.is_alive()
+
+
+@pytest.fixture
+def api():
+    fixtures = []
+
+    def start(mode: str, location: str = "") -> _Fixture:
+        fixtures.append(_Fixture(mode, location))
+        return fixtures[-1]
+
+    yield start
+    for fixture in fixtures:
+        fixture.close()
+
+
+@pytest.mark.parametrize(
+    "mode, ready, status, minimum",
+    [
+        ("healthy", True, 200, 1),
+        ("delayed", True, 200, 3),
+        ("error", False, 500, 2),
+        ("unauthorized", False, 401, 2),
+        ("drop", False, None, 2),
+        ("hang", False, None, 1),
+        ("body", True, 200, 1),
+    ],
+)
+def test_readiness_is_an_anonymous_bounded_root_probe(api, mode, ready, status, minimum):
+    fixture = api(mode)
+    started = time.monotonic()
+    result = launcher.wait_local_api(
+        0.6, request_timeout_seconds=0.12, retry_delay_seconds=0.025, endpoint=fixture.url
+    )
+    assert time.monotonic() - started < 1.6
+    assert (result["ready"], result["lastHttpStatus"]) == (ready, status)
+    assert len(fixture.requests) >= minimum
+    for request in fixture.requests:
+        assert request["path"] == "/"
+        assert not {"Authorization", "Proxy-Authorization", "Cookie"} & set(request["headers"])
+
+
+def test_readiness_never_follows_a_redirect(api):
+    destination = api("healthy")
+    redirect = api("redirect", destination.url)
+    result = launcher.wait_local_api(
+        0.3, request_timeout_seconds=0.12, retry_delay_seconds=0.025, endpoint=redirect.url
+    )
+    assert not result["ready"] and result["lastHttpStatus"] == 302
+    assert redirect.requests and not destination.requests
+
+
+@pytest.mark.parametrize(
+    "endpoint, budget, timeout",
+    [
+        ("https://127.0.0.1:3002/", 1, 1),
+        ("http://localhost:3002/", 1, 1),
+        ("http://[::1]:3002/", 1, 1),
+        ("http://127.0.0.1:3002/v1/health", 1, 1),
+        ("http://127.0.0.1:3002/?probe=1", 1, 1),
+        ("http://127.0.0.1:3002/#fragment", 1, 1),
+        ("http://user:pass@127.0.0.1:3002/", 1, 1),
+        ("http://127.0.0.1:99999/", 1, 1),
+        ("http://127.0.0.1/", 1, 1),
+        ("http://127.0.0.1:3002/", 0, 1),
+        ("http://127.0.0.1:3002/", 91, 1),
+        ("http://127.0.0.1:3002/", 1, 2.5),
+    ],
+)
+def test_invalid_probe_refuses_before_network(monkeypatch, endpoint, budget, timeout):
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("network attempted")
+
+    monkeypatch.setattr(launcher.http.client, "HTTPConnection", forbidden)
+    with pytest.raises(launcher.LauncherUsageError):
+        launcher.wait_local_api(budget, request_timeout_seconds=timeout, endpoint=endpoint)
+
+
+# --- end-to-end launcher runs with a synthetic series worker -----------------
+
+WORKER = textwrap.dedent(
+    """
+    import json, os, signal, sys, time
+    record = {"argv": sys.argv[1:], "env": {k: v for k, v in os.environ.items()
+              if k.endswith(("_CONCURRENCY", "_MS", "_ENABLE")) or k in
+              ("FIRECRAWL_API_URL", "FIRECRAWL_HEALTHCHECK_DOCKER", "POSTGRES_URL", "POSTGRES_URL_NON_POOLING",
+               "CRE_ENV_FILE")}}
+    path = os.environ["SYNTHETIC_RECORD"]
+    with open(path, "w") as handle:
+        json.dump(record, handle)
+    if os.environ.get("SYNTHETIC_WAIT"):
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(130))
+        open(path + ".started", "w").close()
+        time.sleep(30)
+    sys.exit(int(os.environ.get("SYNTHETIC_EXIT", "0")))
+    """
+)
+GIB_KB = 1024 * 1024
+
+
+@pytest.fixture
+def collector(tmp_path, monkeypatch):
+    root = tmp_path / "collector"
+    (root / "data").mkdir(parents=True)
+    (root / "data" / "cre-source-policy.json").write_bytes(
+        (COLLECTOR_DIR / "data" / "cre-source-policy.json").read_bytes()
+    )
+    (root / "cre_checkpoint_series.py").write_text(WORKER, encoding="utf-8")
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    env_file = tmp_path / "equire.env"
+    env_file.write_text("POSTGRES_URL_NON_POOLING=synthetic-secret-value\n", encoding="utf-8")
+    env_file.chmod(0o600)
+    record = tmp_path / "worker.json"
+    monkeypatch.setattr(launcher, "COLLECTOR_DIR", root)
+    monkeypatch.setattr(launcher, "PROC_ROOT", proc)
+    monkeypatch.setattr(launcher, "CPU_DIAGNOSTIC_SAMPLE_SECONDS", 0.0)
+    monkeypatch.setenv("SYNTHETIC_RECORD", str(record))
+    monkeypatch.setenv("POSTGRES_URL", "inherited-secret-must-not-reach-runner")
+    monkeypatch.setenv("CRE_ENV_FILE", "/inherited/env")
+
+    def set_memory(available_gib: float, total_gib: float = 32):
+        (proc / "meminfo").write_text(
+            f"MemTotal: {int(total_gib * GIB_KB)} kB\nMemAvailable: {int(available_gib * GIB_KB)} kB\n",
+            encoding="ascii",
+        )
+
+    set_memory(16)
+
+    class Collector:
+        pass
+
+    state = Collector()
+    state.root, state.env_file, state.record, state.set_memory = root, env_file, record, set_memory
+    state.audit_dir = root / launcher.AUDIT_RELATIVE
+
+    def audits():
+        return [json.loads(path.read_text()) for path in sorted(state.audit_dir.glob("*.json"))]
+
+    state.audits = audits
+    return state
+
+
+def _point_at(monkeypatch, fixture: _Fixture | None, budget: float = 0.4):
+    url = fixture.url if fixture else "http://127.0.0.1:9/"
+    monkeypatch.setattr(launcher, "LOCAL_API_URL", url)
+    # A short startup budget also caps each request and retry delay.
+    monkeypatch.setattr(launcher, "STARTUP_BUDGET_SECONDS", budget)
+
+
+@NON_ROOT
+@pytest.mark.parametrize("code", [0, 1, 124])
+def test_admitted_series_dispatches_pinned_runner_and_propagates_exit(api, collector, monkeypatch, code):
+    _point_at(monkeypatch, api("healthy"))
+    monkeypatch.setenv("SYNTHETIC_EXIT", str(code))
+    argv = _series_argv(str(collector.env_file), "--sources", "svn,srs", "--pipeline", "--concurrency", "4")
+    assert launcher.main(argv) == code
+    worker = json.loads(collector.record.read_text())
+    invocation = launcher.parse_invocation(argv)
+    assert worker["argv"] == invocation.series_command(sys.executable, collector.root)[2:]
+    assert "--windows-admission-unix-ms" not in worker["argv"]
+    assert {k: worker["env"][k] for k in launcher.pinned_series_environment(4)} == {
+        **launcher.pinned_series_environment(4), "FIRECRAWL_API_URL": launcher.LOCAL_API_URL.rstrip("/"),
+    }
+    assert not {"POSTGRES_URL", "POSTGRES_URL_NON_POOLING", "CRE_ENV_FILE"} & set(worker["env"])
+    # The service user has no Docker access, so the per-child healthcheck runs
+    # with its Docker diagnostics skipped (API root and scrape smoke still gate).
+    assert worker["env"]["FIRECRAWL_HEALTHCHECK_DOCKER"] == "skip"
+    assert "FIRECRAWL_HEALTHCHECK_DOCKER" not in launcher.pinned_series_environment(4)
+    [audit] = collector.audits()
+    assert (audit["status"], audit["nativeExitCode"], audit["wrapperExitCode"]) == ("returned", code, code)
+    serialized = json.dumps(audit)
+    assert "synthetic-secret-value" not in serialized and "inherited-secret" not in serialized
+    assert collector.audit_dir.stat().st_mode & 0o077 == 0
+
+
+@NON_ROOT
+def test_unready_api_refuses_without_dispatch(collector, monkeypatch):
+    _point_at(monkeypatch, None, budget=0.3)
+    assert launcher.main(_series_argv(str(collector.env_file), "--sources", "svn")) == 1
+    assert not collector.record.exists()
+    [audit] = collector.audits()
+    assert (audit["status"], audit["dispatch"]) == ("local_api_not_ready_no_dispatch", "not_attempted")
+    assert audit["startupAdmission"]["reason"] == "api_not_ready"
+
+
+@NON_ROOT
+def test_memory_floor_refuses_without_dispatch(api, collector, monkeypatch):
+    _point_at(monkeypatch, api("healthy"))
+    collector.set_memory(2)
+    assert launcher.main(_series_argv(str(collector.env_file), "--sources", "svn")) == 1
+    assert not collector.record.exists()
+    [audit] = collector.audits()
+    assert audit["status"] == "admission_refused"
+    assert audit["hostAdmission"]["admissionReason"] == "memory_pressure"
+
+
+@NON_ROOT
+@pytest.mark.parametrize("problem", ["mode", "symlink", "missing"])
+def test_credential_file_metadata_refuses_without_reading_it(api, collector, monkeypatch, problem):
+    _point_at(monkeypatch, api("healthy"))
+    path = collector.env_file
+    if problem == "mode":
+        path.chmod(0o640)
+    elif problem == "symlink":
+        link = path.with_name("linked.env")
+        link.symlink_to(path)
+        path = link
+    else:
+        path = path.with_name("absent.env")
+    assert launcher.main(_series_argv(str(path), "--sources", "svn")) == 1
+    assert not collector.record.exists()
+    assert collector.audits()[0]["status"] == "env_file_refused_no_dispatch"
+
+
+@NON_ROOT
+def test_overlap_is_refused_like_ignore_new(api, collector, monkeypatch):
+    fixture = api("healthy")
+    _point_at(monkeypatch, fixture)
+    collector.audit_dir.mkdir(parents=True, mode=0o700)
+    holder = os.open(collector.audit_dir / launcher.OVERLAP_LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        assert launcher.main(_series_argv(str(collector.env_file), "--sources", "svn")) == 73
+    finally:
+        os.close(holder)
+    assert not collector.record.exists() and not fixture.requests
+    assert collector.audits()[0]["status"] == "overlap_refused_no_dispatch"
+
+
+def test_root_is_refused_before_any_write(collector, monkeypatch):
+    monkeypatch.setattr(launcher.os, "geteuid", lambda: 0)
+    assert launcher.main(_series_argv(str(collector.env_file), "--sources", "svn")) == 1
+    assert not collector.audit_dir.exists() and not collector.record.exists()
+
+
+@pytest.mark.parametrize("available, code", [(16, 0), (2, 75)])
+def test_check_only_samples_host_without_api_or_audit(collector, monkeypatch, capsys, available, code):
+    ticks = iter([(100, 0, 100, 800, 0), (130, 0, 130, 840, 0)])
+    monkeypatch.setattr(launcher, "read_cpu_ticks", lambda _path: next(ticks))
+    monkeypatch.setattr(launcher.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(launcher.http.client, "HTTPConnection", None)
+    collector.set_memory(available)
+    assert launcher.main(["--check-only"]) == code
+    report = json.loads(capsys.readouterr().out)
+    assert report["cpuPercentDiagnostic"] == 60.0 and report["admitted"] is (code == 0)
+    assert not collector.audit_dir.exists()
+
+
+@NON_ROOT
+def test_sigterm_is_forwarded_once_and_runner_code_returned(api, collector, tmp_path):
+    fixture = api("healthy")
+    driver = tmp_path / "driver.py"
+    driver.write_text(
+        textwrap.dedent(
+            f"""
+            import sys
+            sys.path.insert(0, {str(LINUX_DIR)!r})
+            from pathlib import Path
+            import cre_series_launcher as launcher
+            launcher.COLLECTOR_DIR = Path({str(collector.root)!r})
+            launcher.PROC_ROOT = Path({str(tmp_path / "proc")!r})
+            launcher.LOCAL_API_URL = {fixture.url!r}
+            launcher.CPU_DIAGNOSTIC_SAMPLE_SECONDS = 0.0
+            sys.exit(launcher.main(sys.argv[1:]))
+            """
+        ),
+        encoding="utf-8",
+    )
+    environment = {**os.environ, "SYNTHETIC_WAIT": "1"}
+    process = subprocess.Popen(
+        [sys.executable, str(driver), *_series_argv(str(collector.env_file), "--sources", "svn")],
+        env=environment,
+    )
+    started = Path(str(collector.record) + ".started")
+    deadline = time.monotonic() + 20
+    while not started.exists() and time.monotonic() < deadline and process.poll() is None:
+        time.sleep(0.05)
+    assert started.exists()
+    process.send_signal(signal.SIGTERM)
+    assert process.wait(timeout=20) == 130
+    [audit] = collector.audits()
+    assert audit["signalForwarded"] is True and audit["nativeExitCode"] == 130

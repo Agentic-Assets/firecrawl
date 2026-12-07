@@ -752,3 +752,44 @@ The full [pipeline contract](../../../scripts/firecrawl-ops/cre_collector/START_
 owns provider lanes, byte/disk backpressure, immediate sealed units, cohort audit
 semantics, exact evidence paths and hard-stop reconciliation. Terminal Slack
 summaries list qualified brokerages and counts, with honest partial outcomes.
+
+## Linux VPS (systemd)
+
+A cloud Ubuntu 24.04 host can run the same checkpoint series through
+`scripts/firecrawl-ops/cre_collector/linux/`. The kit is reviewable code with
+offline tests; nothing is deployed, enabled or scheduled by it. **Activation
+needs Cayman's recorded approval of the host, the service owner, the
+credentials, the observation window and the rollback.**
+
+**Sole writer.** The collector lock is local to one machine. The cloud host and
+the Windows desktop must never both be active writers: before any production
+run on the cloud host, disable and verify the Windows scheduled tasks and record
+the sole writer on the live refresh issue. Reverse those steps before Windows
+resumes.
+
+`linux/cre_series_launcher.py` keeps the Windows series contract: one 90-second
+startup budget for anonymous HTTP 200 readiness at `http://127.0.0.1:3002/` and
+a start-time memory floor, no Docker start or restart, a required reviewed
+`--expected-sha` verified by the runner, an explicit owner-only `--env-file`
+that the launcher never reads, `--work-deadline-seconds` 30 to 86400, an
+overlap refusal (exit 73) equivalent to `IgnoreNew`, the same per-source
+environment and guard pins, and the runner's exit code returned unchanged.
+Eight sources that block cloud IP ranges (`cbre`, `colliers`, `colliers-main`,
+`daum-commercial`, `jll`, `jll-investor`, `kidder-mathews`, `newmark`) are
+excluded by default; a blocked source stays excluded rather than being routed
+around its bot check.
+
+`linux/install_systemd.py` renders a oneshot service and timer (plus a data-age
+pair), previewing by default. `--install` copies them create-only and reloads
+systemd; only `--install --enable` enables and starts the timers. The service
+has no `Restart=` loop and `TimeoutStartSec` is the work deadline plus a settle
+margin. `Persistent=true` gives one catch-up start after downtime; a trigger
+during an active run is skipped, not queued.
+
+`linux/cre_data_age_check.py` reports the newest successful series result per
+source from existing manifests, by hand or from its timer; pair it with
+`cre_status.sh --scheduler external` for the database view. Bootstrap (Docker
+Engine and compose plugin, Node 24, a non-root service user outside the docker
+group, `~/.config/cre/equire.env` at mode 0600, ufw with port 3002 bound to
+loopback through `docker-compose.loopback.yaml`), usage and rollback:
+[linux/README.md](../../../scripts/firecrawl-ops/cre_collector/linux/README.md).
