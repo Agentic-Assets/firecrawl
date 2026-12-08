@@ -20,7 +20,7 @@ def run(*args, input_text=None):
     return result.stdout.strip()
 
 
-def main(path, started, finished, mode="pipeline"):
+def main(path, started, finished, mode="pipeline", http_status="307"):
     raw=Path(path).read_bytes()
     candidate=derive(raw,generation_id="fixture-generation",generation_started_at=started,
                      attempt_started_at=started,attempt_finished_at=finished)
@@ -98,7 +98,8 @@ SELECT id, x, 'https://www.matthews.com/properties/'||x,'https://www.matthews.co
                         assert checkpoint["gate"]["verdict"]=="ok_additive_verified_subset"
                         warnings=checkpoint["gate"]["current_inventory_proof"]["receipt_warnings"]
                         if mode=="serial":
-                            assert len(warnings)==1 and warnings[0]["reported"]==[0,0,0] and warnings[0]["verified"]==[1,0,0]
+                            expected = [1, 0, 0] if http_status == "307" else [0, 0, 1]
+                            assert len(warnings)==1 and warnings[0]["reported"]==[0,0,0] and warnings[0]["verified"]==expected
                         else:
                             assert warnings==[]
                         assert refresh.dry_run_source(root,manifest,"matthews",gate_path)

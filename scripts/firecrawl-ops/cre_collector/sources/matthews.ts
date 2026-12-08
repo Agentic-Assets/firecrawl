@@ -830,9 +830,15 @@ export async function srcMatthews(tx: Tx, max: number, monitor: boolean, spool?:
           `  matthews/${tx}: ${url} permanently redirects to a target absent from the fresh sitemap`
         );
         if (requireFreshDetails()) {
-          throw new Error(
-            `Matthews strict ${tx} detail redirect target is absent from the fresh sitemap: ${url}`
-          );
+          observations[index] = {
+            schema: "matthews-detail-redirect-observation/v1",
+            sourceKey: "matthews", requestedUrl: url, requestedTransaction: tx,
+            inventoryObservedAt, detailObservedAt: observationNow(), httpStatus: response.status,
+            identity: "unverified", coverage: "unverified", outcome: "held_unlisted_permanent_redirect",
+            targetUrl: permanentRedirectTarget,
+          };
+          record(observations[index]);
+          heldHttpFailures++;
         }
         return { listing: null, providerNotFound: false, permanentRedirectAlias: false };
       }

@@ -40,7 +40,89 @@ def project(value):
         attempt_started_at="2026-11-06T23:59:00Z", attempt_finished_at="2026-11-07T00:02:00Z")
 
 
+def permanent_redirect_artifact(status=308):
+    item = artifact()
+    partial = item["sources"][0]
+    partial["matthewsPartialOutcome"] = {
+        "schema": "matthews-partial-outcome/v1", "transaction": "sale",
+        "temporaryRedirects": 0, "detailFailures": 0, "httpFailures": 1,
+    }
+    partial["retainedObservations"][0].update(
+        outcome="held_unlisted_permanent_redirect", httpStatus=status,
+        targetUrl="https://www.matthews.com/properties/leasing-destination",
+        identity="unverified", coverage="unverified",
+        inventoryObservedAt="2026-11-07T00:00:00Z",
+        detailObservedAt="2026-11-07T00:01:00Z",
+    )
+    partial["error"] = "Matthews settled source observations"
+    return item
+
+
 class MatthewsCandidateTest(unittest.TestCase):
+    def test_unlisted_permanent_redirect_holds_cross_pass_alias_and_keeps_peers(self):
+        for status in (301, 308):
+            data = permanent_redirect_artifact(status)
+            target = data["sources"][0]["retainedObservations"][0]["targetUrl"]
+            lease = valid()["observation"]
+            lease.update(id="leasing-destination", url=target, canonicalUrl=target,
+                         sourceKey="matthews", transactionMode="lease", transactionType="Lease")
+            data["sources"][1]["listingsCollected"] = 1
+            data["totalListings"] = 1
+            data["listings"].append(lease)
+            with self.subTest(status=status):
+                _, result = project(data)
+                self.assertEqual([row["external_id"] for row in result["rows"]], ["example"])
+                self.assertEqual(result["held"], [
+                    {"transaction": "sale", "ordinal": 0, "reason": "source_observation_held"},
+                    {"transaction": "lease", "ordinal": 0, "reason": "held_identity_conflict"},
+                ])
+                self.assertEqual(result["receipt_warnings"], [])
+                self.assertFalse(result["mark_missing_safe"])
+
+    def test_unlisted_permanent_redirect_requires_typed_owned_distinct_clocked_witness(self):
+        for delta in (
+            {"httpStatus": 302}, {"identity": "verified"}, {"coverage": "verified"},
+            {"targetUrl": "https://example.org/properties/target"},
+            {"targetUrl": "https://www.matthews.com/properties/redirect"},
+            {"detailObservedAt": "2026-11-06T23:59:40Z"},
+            {"detailObservedAt": "2026-11-07T00:01:31Z"},
+        ):
+            data = permanent_redirect_artifact()
+            data["sources"][0]["retainedObservations"][0].update(delta)
+            with self.subTest(delta=delta), self.assertRaisesRegex(ValueError, "no verified held outcome"):
+                project(data)
+        data = permanent_redirect_artifact()
+        partial = data["sources"][0]
+        partial.pop("matthewsPartialOutcome")
+        partial["retainedObservations"].pop(0)
+        partial["error"] = "Error: Matthews strict sale detail redirect target is absent from the fresh sitemap"
+        with self.assertRaisesRegex(ValueError, "not a settled supported case"):
+            project(data)
+
+    def test_permanent_clock_lead_requires_matching_settled_capture_and_stays_bounded(self):
+        data = permanent_redirect_artifact()
+        data["runMeta"]["finishedAt"] = "2026-11-07T00:02:04.199Z"
+        kwargs = {
+            "generation_id": "fixture", "generation_started_at": "2026-11-06T23:58:00Z",
+            "attempt_started_at": "2026-11-06T23:59:00Z", "attempt_finished_at": "2026-11-07T00:02:00Z",
+        }
+        raw = json.dumps(data, separators=(",", ":")).encode()
+        receipt = {"state": "sealed_local", "outcome": "source_error", "coverage": "unverified",
+                   "main_sha256": hashlib.sha256(raw).hexdigest()}
+        qualified = derive(raw, **kwargs, settled_capture=receipt)
+        self.assertEqual([row["external_id"] for row in qualified["rows"]], ["example"])
+        self.assertEqual(qualified["finished_at"], data["runMeta"]["finishedAt"])
+        self.assertEqual(qualified["attempt_finished_at"], kwargs["attempt_finished_at"])
+        for changes in ({"main_sha256": "1" * 64}, {"state": "sealed_local_partial"},
+                        {"outcome": "source_returned"}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "attempt clocks differ"):
+                derive(raw, **kwargs, settled_capture={**receipt, **changes})
+        data["runMeta"]["finishedAt"] = "2026-11-07T00:07:00.001Z"
+        raw = json.dumps(data, separators=(",", ":")).encode()
+        receipt["main_sha256"] = hashlib.sha256(raw).hexdigest()
+        with self.assertRaisesRegex(ValueError, "clock discrepancy exceeds bound"):
+            derive(raw, **kwargs, settled_capture=receipt)
+
     def test_bound_partial_evidence_keeps_valid_peers_and_holds_invalid(self):
         item=artifact()
         bad=copy.deepcopy(valid()); bad["observation"]["id"]="bad"; bad["observation"]["transactionType"]="Sale"
