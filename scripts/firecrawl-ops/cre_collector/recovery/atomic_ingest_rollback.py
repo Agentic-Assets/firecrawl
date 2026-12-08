@@ -44,6 +44,7 @@ def eligible(manifest, source):
     )):
         return False
     return (source == "daum-commercial" or refresh.cushman_partial_candidate(manifest, source)
+            or refresh.essex_positive_candidate(manifest, source)
             or not refresh.verified_subset_candidate(manifest, source))
 
 

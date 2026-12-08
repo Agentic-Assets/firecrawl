@@ -407,7 +407,7 @@ function Test-CreSourceSubsetSummary {
             if ($Summary.held_count -le 0 -or $Summary.emitted_count -le 0 -or
                 $Summary.held_count -ne ($Summary.unavailable_count + $Summary.identity_conflict_count + $unconfirmedCount)) { return $false }
         }
-        if ($SourceKey -ceq 'interra-realty') {
+        if (@('interra-realty','essex-realty') -ccontains $SourceKey) {
             if (-not ($Summary.inventory_count -is [int] -or $Summary.inventory_count -is [long]) -or
                 $Summary.inventory_count -gt 500000 -or $Summary.emitted_count -le 0 -or $Summary.held_count -le 0 -or
                 $Summary.inventory_count -ne ($Summary.emitted_count + $Summary.held_count) -or
@@ -599,7 +599,7 @@ function Get-CreVerifiedSummary {
                     $null -ne $entry.PSObject.Properties['qualification'] -or
                     ($null -ne $entry.PSObject.Properties['measurement'] -and $entry.measurement -ceq 'generation_exact_verified_subset')
                 $buildoutSubset = $subsetMarked -and (Test-CreBuildoutIdentitySource $entry.source_key)
-                $sourceBoundSubset = $buildoutSubset -or @('colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield','cbre-dealflow','avison-young','foundry-commercial') -ccontains $entry.source_key
+                $sourceBoundSubset = $buildoutSubset -or @('colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield','cbre-dealflow','avison-young','foundry-commercial','essex-realty') -ccontains $entry.source_key
                 $expectsSubset = ($subsetRequested -and $entry.source_key -ceq 'daum-commercial') -or
                     ($subsetMarked -and $entry.source_key -ceq 'pyramid-brokerage' -and $pyramidAdmitted) -or
                     ($subsetMarked -and $entry.source_key -ceq 'jll-investor') -or
@@ -656,7 +656,7 @@ function Get-CreVerifiedSummary {
                 $unverifiableKeys = @($summary.unverifiable_source_keys)
                 if (@($unverifiableKeys | Sort-Object -Unique).Count -ne $unverifiableKeys.Count) { return $null }
                 foreach ($key in $unverifiableKeys) {
-                    if ((@('jll-investor','colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield','cbre-dealflow','avison-young','foundry-commercial') -cnotcontains $key -and
+                    if ((@('jll-investor','colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield','cbre-dealflow','avison-young','foundry-commercial','essex-realty') -cnotcontains $key -and
                          -not (Test-CreBuildoutIdentitySource $key)) -or
                         @($summary.failed_source_keys) -cnotcontains $key) { return $null }
                 }
@@ -797,8 +797,8 @@ function Get-CreNotificationText {
                     continue
                 }
                 $buildoutSubset = Test-CreBuildoutIdentitySource $entry.source_key
-                if ($buildoutSubset -or @('colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield','cbre-dealflow','avison-young','foundry-commercial') -ccontains $entry.source_key) {
-                    if ($buildoutSubset) {
+                if ($buildoutSubset -or @('colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield','cbre-dealflow','avison-young','foundry-commercial','essex-realty') -ccontains $entry.source_key) {
+                    if ($buildoutSubset -or $entry.source_key -ceq 'essex-realty') {
                         $lines += "$bullet *$broker* $count listings verified. $held held for identity conflicts. Brokerage coverage is incomplete."
                     } elseif ($entry.source_key -ceq 'foundry-commercial') {
                         $lines += "$bullet *$broker* $count active listings verified by database readback. $held observations held. Brokerage coverage is incomplete."

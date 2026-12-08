@@ -39,10 +39,99 @@ def page(url, *ids, invalid=False):
                                 'id': native, 'canonicalUrl': url}} for native in ids]}
 
 
+def verify_positive_writer(container, lines):
+    """Run the maintained real-schema writer and its scoped readback."""
+    from tests.test_cre_essex_preseal import _two_member_artifact
+
+    def sql(program, *, database='essex_positive', check=True):
+        return call(['docker', 'exec', '-i', container, 'psql', '-X', '-qAt', '-v', 'ON_ERROR_STOP=1',
+                     '-U', 'postgres', '-d', database], data=program, check=check)
+
+    sql('CREATE DATABASE essex_positive;', database='postgres')
+    source = Path(__file__).resolve().parents[2] / 'sql'
+    schema = (source / '000_run_all.sql').read_text()
+    schema = re.sub(r'^\\i (\S+)\s*$', lambda m: (source / m[1]).read_text(), schema, flags=re.MULTILINE)
+    lifecycle = r"""
+\set CRE_APPROVE_LISTING_LIFECYCLE 1
+\set CRE_LISTING_LIFECYCLE_OPERATOR cayman
+\set CRE_LISTING_LIFECYCLE_APPROVAL_REF AGENTIC-5272
+\set CRE_LISTING_LIFECYCLE_CONFIRM 'APPLY 016_cre_listing_lifecycle'
+"""
+    sql(schema + lifecycle + (source / '016_cre_listing_lifecycle.sql').read_text())
+    now = '2026-11-03T08:15:20Z'
+    artifact = _two_member_artifact()
+    held, peer = artifact['listings']
+    held.update(name='Current contradicting claim', description='Different current description',
+                transactionMode='sale', transactionType='Sale')
+    peer.update(name='Verified new partial observation', description='Fresh evidence', photos=['https://example.test/new.jpg'],
+                transactionMode='sale', transactionType='Sale')
+    old_held = dict(held, name='Older claim', description='Historic description',
+                    photos=['https://example.test/held.jpg'],
+                    essexWordpressPage=dict(held['essexWordpressPage'], id='999'))
+    old_peer = dict(peer, name='Previous peer title', description='Previous evidence',
+                    photos=['https://example.test/prior.jpg'])
+    old_rows = [cre_ingest.to_row(value, {}, now) for value in (old_held, old_peer)]
+    job = [{'slug': 'essex-realty', 'discovered': 2, 'saved': 2, 'errors': 0, 'notes': 'synthetic'}]
+    sql(cre_ingest.build_sql(old_rows, job, now, set()))
+    sql("UPDATE credeals.cre_listings SET status='inactive', deleted_at='2026-11-01' "
+        "WHERE external_id='properties/peer';")
+    held_where = " WHERE external_id='properties/example';"
+    held_before = sql('SELECT row_to_json(l)::text FROM credeals.cre_listings l' + held_where).stdout
+    index_before = sql('SELECT row_to_json(i)::text FROM credeals.cre_source_index i ORDER BY external_id;').stdout
+    fresh_url = BASE + 'properties/fresh-peer/'
+    unrelated = dict(peer, id='properties/fresh-peer', url=fresh_url, name='Fresh peer', photos=[],
+                     essexWordpressPage=dict(peer['essexWordpressPage'], id='222', canonicalUrl=fresh_url))
+    artifact['listings'].append(unrelated)
+    job[0]['discovered'] = job[0]['saved'] = 3
+    rows = identity.stage_essex_identity(artifact)
+    result = sql('BEGIN READ ONLY;\n' + identity.probe_sql(rows, include_partner_rows=True) + ';\nROLLBACK;').stdout.strip()
+    values = result.split('|')
+    fields = ('brokerages', 'staged', 'joined', 'claims', 'invalid', 'conflicts', 'held_external_ids', 'partner_witnesses')
+    conflicts, held_ids, witnesses = identity.classify_probe_result(
+        [dict(zip(fields, values, strict=True))], {row['external_id'] for row in rows}, include_partner_rows=True
+    )
+    assert conflicts == 1 and held_ids == ['properties/example'] and len(witnesses) == 1
+    binding = {'artifact_sha256': 'a'*64, 'generation_id': 'generation', 'producer_sha': 'b'*40,
+               'database_target_sha256': 'c'*64}
+    report = {'schema': identity.PRESEAL_PARTNER_SCHEMA, 'source': 'essex-realty', **binding,
+              'staged_count': len(rows), 'staged_sha256': identity.projection_digest(rows),
+              'conflicts': conflicts, 'verdict': 'hold', 'held_external_ids': held_ids, 'partner_witnesses': witnesses}
+    raw = json.dumps(report).encode()
+    _, _, partition = identity.bind_preseal_report(rows, raw, binding, 'd'*64)
+    claims = identity.positive_writer_claims(rows, raw, binding, 'd'*64, partition)
+    ready_rows = [cre_ingest.to_row(item, {}, now) for item in artifact['listings']]
+    normal = sql(cre_ingest.build_sql(ready_rows, job, now, set()), check=False)
+    assert normal.returncode and 'Essex identity contradiction in historical rows' in normal.stderr
+    guarded = cre_ingest.build_sql(ready_rows, job, now, set(), essex_positive_claims=claims)
+    sql("UPDATE credeals.cre_listing_images SET alt_text='changed after proof' WHERE url='https://example.test/held.jpg';")
+    stale = sql(guarded, check=False)
+    assert stale.returncode and 'Essex positive partition changed before mutation' in stale.stderr
+    sql("UPDATE credeals.cre_listing_images SET alt_text=NULL WHERE url='https://example.test/held.jpg';")
+    sql(guarded)
+    assert sql('SELECT row_to_json(l)::text FROM credeals.cre_listings l' + held_where).stdout == held_before
+    assert sql('SELECT row_to_json(i)::text FROM credeals.cre_source_index i ORDER BY external_id;').stdout == index_before
+    assert sql("SELECT status || '|' || (deleted_at IS NOT NULL)::text FROM credeals.cre_listings "
+               "WHERE external_id='properties/peer';").stdout.strip() == 'inactive|true'
+    assert sql("SELECT raw_data->>'name' FROM credeals.cre_listings WHERE external_id='properties/peer';").stdout.strip() == 'Previous peer title'
+    assert sql("SELECT (status IS NULL)::text || '|' || transaction_type FROM credeals.cre_listings "
+               "WHERE external_id='properties/fresh-peer';").stdout.strip() == 'true|sale'
+    assert sql('SELECT count(*) FROM credeals.cre_listing_images;').stdout.strip() == '3'
+    assert sql('BEGIN READ ONLY;\n' + identity.positive_readback_sql(claims) + ';\nROLLBACK;').stdout.strip() == '2|[]|t'
+    sql("UPDATE credeals.cre_listing_images SET alt_text='changed after readback' WHERE url='https://example.test/held.jpg';")
+    assert sql('BEGIN READ ONLY;\n' + identity.positive_readback_sql(claims) + ';\nROLLBACK;').stdout.strip() == '2|[]|f'
+    read_history = "SELECT raw_data->>'latestEssexPositiveObservation' FROM credeals.cre_listings WHERE external_id='properties/peer';"
+    history = sql(read_history).stdout
+    sql(cre_ingest.build_sql([ready_rows[1]], job, now, set()))
+    assert sql(read_history).stdout == history
+    lines.append('PASS real-schema positive Essex peer write, preserved old source index, image children and held footprints')
+    lines.append('PASS exact readback and same-held pre-write footprint drift refusal')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--execute-disposable-fixture', action='store_true', required=True)
     parser.add_argument('--proof-dir', required=True)
+    parser.add_argument('--positive-writer-only', action='store_true')
     args = parser.parse_args()
     proof = Path(args.proof_dir).expanduser()
     if not proof.is_absolute() or proof.exists() or any(p.is_symlink() for p in (proof, *proof.parents)):
@@ -109,6 +198,12 @@ def main():
         version = int(sql('SHOW server_version_num;').stdout.strip())
         if not 170000 <= version < 180000:
             raise RuntimeError('fixture server is not PostgreSQL 17')
+        if args.positive_writer_only:
+            lines = [f'PASS PostgreSQL {version}, pinned image, network-none and resource limits']
+            verify_positive_writer(container, lines)
+            (proof / 'results.txt').write_text('\n'.join(lines) + '\n')
+            print('\n'.join(lines))
+            return
         sql('CREATE SCHEMA credeals; CREATE TABLE credeals.cre_listings '
             '(brokerage_id integer, external_id text, source_url text, raw_data jsonb, deleted_at timestamptz, '+
             "status text DEFAULT 'active', title text DEFAULT 'Title', address text DEFAULT 'Address', city text DEFAULT 'City', "+
@@ -197,6 +292,50 @@ def main():
         if result.stdout.strip() != '1|2|2|2|0|2|["properties/foo"]':
             raise AssertionError('the preseal must return one distinct held identity for two historic pairs')
         lines.append('PASS two conflict pairs bind one staged hold and retain one eligible peer')
+
+        cohort = [*projected, peer]
+        external_ids = {row['external_id'] for row in cohort}
+        binding = {'artifact_sha256': 'a' * 64, 'generation_id': 'fixture-generation',
+                   'producer_sha': 'b' * 40, 'database_target_sha256': 'c' * 64}
+        coverage_digest = 'd' * 64
+
+        def locked_preseal_report():
+            result = sql('BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED READ ONLY;\n'
+                         + cre_ingest.lifecycle_transaction_lock_sql() + '\n'
+                         + identity.probe_sql(cohort) + ';\nROLLBACK;')
+            columns = ('brokerages', 'staged', 'joined', 'claims', 'invalid', 'conflicts', 'held_external_ids')
+            row = dict(zip(columns, result.stdout.strip().splitlines()[-1].split('|'), strict=True))
+            conflicts, held = identity.classify_probe_result([row], external_ids)
+            return json.dumps({
+                'schema': identity.PRESEAL_IDENTITY_SCHEMA, 'source': 'essex-realty', **binding,
+                'staged_count': len(cohort), 'staged_sha256': identity.projection_digest(cohort),
+                'conflicts': conflicts, 'held_external_ids': held, 'verdict': 'hold' if conflicts else 'clear',
+            }, sort_keys=True).encode()
+
+        raw = locked_preseal_report()
+        report, held, partition = identity.bind_preseal_report(cohort, raw, binding, coverage_digest)
+        assert held == ['properties/foo'] and partition['peer_count'] == 1
+        assert partition['peer_staged_sha256'] == identity.projection_digest([peer])
+        assert partition['write_authorized'] is False
+        assert identity.bind_preseal_report(
+            cohort, locked_preseal_report(), binding, coverage_digest, expected_partition=partition,
+        )[2] == partition
+        for slug in ('alias-one', 'alias-two'):
+            alias = 'properties/' + slug
+            new_raw = json.dumps(page(BASE + alias + '/', '201'))
+            sql('UPDATE credeals.cre_listings SET raw_data = ' + literal(new_raw)
+                + '::jsonb WHERE external_id = ' + literal(alias) + ';')
+        changed = locked_preseal_report()
+        changed_report, changed_held, _ = identity.bind_preseal_report(cohort, changed, binding, coverage_digest)
+        assert changed_held == ['properties/peer'] and changed_report['conflicts'] == report['conflicts']
+        try:
+            identity.bind_preseal_report(cohort, changed, binding, coverage_digest, expected_partition=partition)
+        except ValueError as error:
+            if 'sealed peer partition' not in str(error):
+                raise
+        else:
+            raise AssertionError('same-count historical turnover qualified the original Essex partition')
+        lines.append('PASS exact historical membership reproof under lifecycle lock detects same-count turnover')
         sql("DELETE FROM credeals.cre_listings WHERE external_id IN ('properties/alias-one', 'properties/alias-two');")
         sql("INSERT INTO credeals.cre_source_index (brokerage_id, external_id, source_key, url, observation_present, soft_deleted) VALUES (1, 'properties/foo', 'essex-realty', "
             + literal(candidate_url) + ", true, false);")
@@ -256,7 +395,8 @@ def main():
                              "\nUPDATE credeals.fixture_child SET value='replaced'; COMMIT;", check=False)
             elapsed = time.monotonic() - start_wait
             if elapsed < 1 or concurrent.returncode == 0 or 'Essex identity contradiction in historical rows' not in concurrent.stderr:
-                raise AssertionError('generated locks did not wait and recheck concurrent committed change')
+                raise AssertionError(f'generated locks did not wait and recheck concurrent committed change: '
+                                     f'{elapsed:.3f}s, rc={concurrent.returncode}, {concurrent.stderr}')
             if sql('SELECT value FROM credeals.fixture_child;').stdout.strip() != 'before':
                 raise AssertionError('concurrent guard failure did not roll back child sentinel')
             lines.append('PASS generated locks wait for concurrent commit; guard refuses and rolls back child DML')
@@ -289,6 +429,7 @@ def main():
         if sql('SELECT count(*) FROM credeals.cre_listings;').stdout.strip() != '2':
             raise AssertionError('guard changed fixture history')
         lines.append('PASS clear precheck then injected history race: final generated guard refused before DML')
+        verify_positive_writer(container, lines)
         (proof / 'results.txt').write_text('\n'.join(lines) + '\n')
         print('\n'.join(lines))
     finally:

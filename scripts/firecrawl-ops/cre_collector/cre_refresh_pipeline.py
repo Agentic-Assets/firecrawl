@@ -479,10 +479,9 @@ def preseal_essex_identity(run_dir: Path, manifest: dict, artifact: Path, env_fi
     import cre_checkpoint_refresh as refresh
     from cre_code_handoff_git import read_file
     from cre_essex_identity import (
-        PRESEAL_IDENTITY_SCHEMA,
-        projection_digest,
+        bind_preseal_report,
+        positive_candidate,
         stage_essex_identity,
-        validate_held_external_ids,
     )
 
     source = "essex-realty"
@@ -516,38 +515,17 @@ def preseal_essex_identity(run_dir: Path, manifest: dict, artifact: Path, env_fi
     argv = [sys.executable, str(refresh.COLLECTOR_DIR / "cre_essex_identity.py"),
             "--artifact", str(artifact), "--artifact-sha256", binding["artifact_sha256"],
             "--generation", binding["generation_id"], "--producer", binding["producer_sha"],
-            "--target-sha256", binding["database_target_sha256"], "--out", str(report)]
+            "--target-sha256", binding["database_target_sha256"], "--out", str(report),
+            "--include-partner-rows"]
     if env_file:
         argv.extend(["--env-file", str(env_file)])
     rc = refresh.run_command(argv, log, env=refresh.safe_process_env())
     if type(rc) is not int or rc != 0:
         raise refresh.GlobalStageError("Essex pre-seal identity probe failed")
     try:
-        def object_pairs(items):
-            result = {}
-            for key, value in items:
-                if key in result:
-                    raise ValueError("duplicate report field")
-                result[key] = value
-            return result
-
         result_raw = read_file(report)
         log_raw = read_file(log)
-        result = json.loads(result_raw, object_pairs_hook=object_pairs)
-        expected = {"schema", "source", "artifact_sha256", "generation_id", "producer_sha",
-                    "database_target_sha256", "staged_count", "staged_sha256", "conflicts", "verdict",
-                    "held_external_ids"}
-        valid = (isinstance(result, dict) and set(result) == expected
-                 and result["schema"] == PRESEAL_IDENTITY_SCHEMA and result["source"] == source
-                 and all(result[key] == value for key, value in binding.items())
-                 and type(result["staged_count"]) is int and result["staged_count"] == len(rows)
-                 and result["staged_sha256"] == projection_digest(rows)
-                 and type(result["conflicts"]) is int and result["conflicts"] >= 0
-                 and result["verdict"] == ("hold" if result["conflicts"] else "clear"))
-        if not valid:
-            raise ValueError("Essex pre-seal report binding differs")
-        held = validate_held_external_ids(result["held_external_ids"], result["conflicts"],
-                                          {row["external_id"] for row in rows})
+        result, held, partition = bind_preseal_report(rows, result_raw, binding, coverage_digest)
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise refresh.GlobalStageError("Essex pre-seal identity report invalid") from exc
     require_pipeline_owner(manifest, _OWNER_LEASE.get())
@@ -569,8 +547,27 @@ def preseal_essex_identity(run_dir: Path, manifest: dict, artifact: Path, env_fi
                                       "log_sha256": hashlib.sha256(log_raw).hexdigest(), "log_bytes": len(log_raw),
                                       "verdict": result["verdict"], "conflicts": result["conflicts"],
                                       "held_count": len(held), "identity_clear_count": len(rows) - len(held),
+                                      **({"peer_partition": partition} if partition is not None else {}),
                                       **binding}
     require_pipeline_owner(manifest, _OWNER_LEASE.get())
+    if partition is not None and partition.get("partner_witness_sha256") and coverage_gate.get("verdict") == refresh.current_inventory.VERDICT:
+        checkpoint["artifact"]["essex_positive_partial"] = True
+        if positive_candidate(manifest, source):
+            checkpoint["identity_preseal"]["coverage_gate"] = coverage_gate
+            scoped_report = refresh._load_json(coverage_path)
+            refresh._admit_current_inventory(run_dir, manifest, scoped_report, artifact, "source", source=source)
+            info = scoped_report["per_source"][source]
+            scoped_path = coverage_path.with_name("essex-realty-positive-peers.json")
+            if scoped_path.exists() or scoped_path.is_symlink():
+                raise refresh.GlobalStageError("Essex positive gate output already exists")
+            refresh.atomic_write_json(scoped_path, scoped_report)
+            checkpoint["gate"] = {**coverage_gate, "path": refresh._relative_to_run(scoped_path, run_dir),
+                                  **{key: info[key] for key in ("verdict", "reason", "admission_scope",
+                                                                "mark_missing_safe", "current_inventory_proof")}}
+            require_pipeline_owner(manifest, _OWNER_LEASE.get())
+            refresh.save_manifest(run_dir, manifest)
+            return True
+        checkpoint["artifact"].pop("essex_positive_partial")
     if result["conflicts"]:
         checkpoint["state"] = "gate_blocked"
         refresh.save_manifest(run_dir, manifest)

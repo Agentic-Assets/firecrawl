@@ -562,6 +562,25 @@ Assert-Cre ($null -ne $unverifiableRead -and $unverifiableText.Contains('Readbac
 $mixedJll['unverifiable_source_keys'] = @('newmark'); Save-Summary $mixedJll
 Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'jll-unverifiable-forged')) 'Unverifiable source must be the failed JLL source.'
 
+$selectedSourceKeys = @('essex-realty','newmark'); $selectedSourceArgument = $selectedSourceKeys -join ','
+$essex = New-Summary
+$essex['selected_source_keys'] = $selectedSourceKeys
+$essex['qualified_subset_source_keys'] = @('essex-realty')
+$essex['failed_source_keys'] = @(); $essex['pending_source_keys'] = @(); $essex['complete'] = $false
+$essex['per_source_summaries'] = @([ordered]@{
+    source_key='essex-realty';verified_listings=41;inventory_count=44;emitted_count=41;held_count=3;
+    measurement='generation_exact_verified_subset';qualification='qualified_partial_subset';partial=$true;
+    whole_source_coverage=$false;whole_lease_coverage='proved';
+    transaction_breakdown=[ordered]@{sale=41;lease=0;both=0;measurement='current_staged_inventory_transaction_types'}
+}, [ordered]@{source_key='newmark';verified_listings=100})
+Save-Summary $essex
+$essexRead = Get-CreVerifiedSummary (New-Record) 'essex-subset'
+Assert-Cre ($null -ne $essexRead -and (Get-CreNotificationText (New-Record) 'Terminal' 0 $essexRead).Contains('41 listings verified. 3 held for identity conflicts. Brokerage coverage is incomplete.')) 'Essex reports protected holds separately alongside verified peers.'
+$essex.per_source_summaries[0].held_count = 2
+Save-Summary $essex
+Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'essex-impossible-holds')) 'Essex must reconcile exact staged, emitted and held counts.'
+
+
 $selectedSourceKeys = @('newmark','gibson-commercial','greysteel')
 $selectedSourceArgument = $selectedSourceKeys -join ','
 $buildout = New-Summary

@@ -4219,6 +4219,7 @@ def build_sql(
     buildout_observation_context=None,
     interra_identity_binding=None,
     buildout_partial_attempt=None,
+    essex_positive_claims=None,
 ):
     def daum_marker(payload):
         if not isinstance(payload, dict):
@@ -4235,6 +4236,8 @@ def build_sql(
         historical_conflicts_sql,
         incoming_claims_sql,
         invalid_incoming_sql,
+        positive_partition_sql,
+        positive_tail_sql,
     )
 
     # Defense in depth for direct callers of this builder. Normal ingestion
@@ -4504,6 +4507,37 @@ WHERE p.image_id IS NULL;
         "s.external_id IN (" + ", ".join(sql_lit(value) for value in sorted(jll_partial_ids)) + ")"
         if jll_partial_ids else "FALSE"
     )
+    essex_positive_guard = ""
+    source_lock_selector = "JOIN _src s ON s.brokerage_id = si.brokerage_id AND s.external_id = si.external_id"
+    listing_lock_selector = "JOIN _src s ON s.brokerage_id = t.brokerage_id AND s.external_id = t.external_id"
+    essex_positive_ids = set()
+    if essex_positive_claims is not None:
+        if (targeted or mark_missing_slugs or inventory_only_rows or inventory_only_scopes
+                or jll_partial_ids or inventory_preserve_enrichment_ids or daum_verified_subset_claims
+                or pyramid_verified_subset_claims or image_transition_binding or transwestern_image_transition_binding
+                or pyramid_guard_binding or jll_guard_binding or newmark_page_attempt or colliers_first_party_transition
+                or interra_identity_binding or buildout_partial_attempt or buildout_observation_context):
+            raise ValueError("Essex positive write scope is not isolated")
+        essex_positive_guard = positive_partition_sql(essex_positive_claims)
+        essex_positive_ids = {row["external_id"] for row in essex_positive_claims["rows"]}
+        inventory_preserve_enrichment_ids.update(("essex-realty", key) for key in essex_positive_ids)
+        historical_ids = ", ".join(sql_lit(w["historical_id"]) + "::uuid"
+                                   for w in essex_positive_claims["witnesses"])
+        source_lock_selector = (
+            "WHERE EXISTS (SELECT 1 FROM _src s WHERE s.brokerage_id=si.brokerage_id AND s.external_id=si.external_id)"
+            " OR EXISTS (SELECT 1 FROM credeals.cre_listings lt WHERE lt.id IN ("
+            + historical_ids + ") AND lt.brokerage_id=si.brokerage_id AND lt.external_id=si.external_id)"
+        )
+        listing_lock_selector = (
+            "WHERE EXISTS (SELECT 1 FROM _src s WHERE s.brokerage_id=t.brokerage_id AND s.external_id=t.external_id)"
+            " OR t.id IN (" + historical_ids + ")"
+        )
+    essex_id_list = ", ".join(sql_lit(key) for key in sorted(essex_positive_ids))
+    essex_positive_source = (f"s.slug='essex-realty' AND s.external_id IN ({essex_id_list})"
+                             if essex_positive_ids else "FALSE")
+    essex_positive_target = (f"EXCLUDED.external_id IN ({essex_id_list}) AND "
+                             "EXISTS (SELECT 1 FROM credeals.cre_brokerages WHERE id=EXCLUDED.brokerage_id "
+                             "AND slug='essex-realty')" if essex_positive_ids else "FALSE")
     # The source detail proof is exact and deliberately checks only a
     # top-level failure marker. A provider's nested field named detailError
     # is not evidence that the collector failed.
@@ -5360,7 +5394,7 @@ END $$;
 """ + targeted_queue + """CREATE TEMP TABLE _present_source_locks ON COMMIT DROP AS
 SELECT si.id
 FROM credeals.cre_source_index si
-JOIN _src s ON s.brokerage_id = si.brokerage_id AND s.external_id = si.external_id
+""" + source_lock_selector + """
 ORDER BY si.id
 FOR UPDATE OF si;
 
@@ -5368,7 +5402,7 @@ FOR UPDATE OF si;
 CREATE TEMP TABLE _present_listing_locks ON COMMIT DROP AS
 SELECT t.id
 FROM credeals.cre_listings t
-JOIN _src s ON s.brokerage_id = t.brokerage_id AND s.external_id = t.external_id
+""" + listing_lock_selector + """
 ORDER BY t.id
 FOR UPDATE OF t;
 
@@ -5394,7 +5428,7 @@ BEGIN
 
     SELECT count(*) INTO conflicting_rows
     FROM (""" + historical_conflicts_sql() + """) AS historical_conflicts;
-    IF conflicting_rows > 0 THEN
+    IF conflicting_rows > 0{essex_positive_historical_exception} THEN
       RAISE EXCEPTION 'Essex identity contradiction in historical rows; refusing mutation';
     END IF;
 
@@ -5411,7 +5445,7 @@ BEGIN
       RAISE EXCEPTION 'Essex identity contradiction within incoming cohort; refusing mutation';
     END IF;
 END $$;
-
+{essex_positive_guard}
 
 CREATE TEMP TABLE _pyramid_native_transitions (
   brokerage_id uuid NOT NULL, external_id text NOT NULL,
@@ -5574,7 +5608,7 @@ WITH ins AS (
            CASE WHEN {detail_source_insert_sql}
                 THEN NULL ELSE COALESCE(status, 'active') END,
            CASE WHEN {detail_source_insert_sql} AND NOT (
-                  {jll_partial_source_sql} AND EXISTS
+                  ({essex_positive_source}) OR {jll_partial_source_sql} AND EXISTS
                     (SELECT 1 FROM credeals.cre_brokerages jb WHERE jb.id=s.brokerage_id AND jb.slug='jll'))
                 THEN NULL ELSE transaction_type END,
            property_type, title, address, city, state, zip, lat, lng, market, submarket,
@@ -5611,6 +5645,8 @@ WITH ins AS (
              WHEN {jll_partial_source_sql} AND EXISTS
                     (SELECT 1 FROM credeals.cre_brokerages jb WHERE jb.id=s.brokerage_id AND jb.slug='jll')
                THEN raw_data || jsonb_build_object('latestJllPartialObservation', raw_data)
+             WHEN {essex_positive_source}
+               THEN raw_data || jsonb_build_object('latestEssexPositiveObservation', raw_data::text)
              WHEN {jll_prior_partial_source_sql} THEN raw_data
              -- A first-seen Newmark detail is not an inventory observation.
              -- Preserve its sparse source facts without manufacturing a feed
@@ -5686,6 +5722,8 @@ WITH ins AS (
         --   existing/incoming differ (sale vs lease)  -> 'sale_or_lease' (serves both)
         --   same single mode, or incoming NULL        -> keep existing
         transaction_type  = CASE
+                              WHEN {essex_positive_target}
+                                THEN COALESCE(t.transaction_type, EXCLUDED.transaction_type)
                               WHEN {jll_partial_target_sql} AND EXISTS
                                    (SELECT 1 FROM credeals.cre_brokerages jb
                                     WHERE jb.id=EXCLUDED.brokerage_id AND jb.slug='jll')
@@ -5869,6 +5907,9 @@ WITH ins AS (
                               ELSE EXCLUDED.scraped_at
                             END,
         raw_data          = CASE
+                              WHEN {essex_positive_target}
+                                THEN COALESCE(t.raw_data, '{}'::jsonb) || jsonb_build_object(
+                                  'latestEssexPositiveObservation', EXCLUDED.raw_data->'latestEssexPositiveObservation')
                               WHEN jsonb_path_exists(EXCLUDED.raw_data, '$.**.daumUnknownTenure ? (@ == true)')
                                 AND EXISTS (SELECT 1 FROM credeals.cre_brokerages db WHERE db.id=EXCLUDED.brokerage_id AND db.slug='daum-commercial')
                                 THEN COALESCE(t.raw_data, '{}'::jsonb) || jsonb_build_object(
@@ -6000,6 +6041,10 @@ WITH ins AS (
                                     THEN jsonb_build_object('newmarkEnrichmentRetained', true)
                                     ELSE '{}'::jsonb END
                                 )
+                              WHEN EXCLUDED.raw_data->>'sourceKey' = 'essex-realty'
+                                AND jsonb_typeof(t.raw_data->'latestEssexPositiveObservation') = 'string'
+                                THEN EXCLUDED.raw_data || jsonb_build_object(
+                                  'latestEssexPositiveObservation', t.raw_data->'latestEssexPositiveObservation')
                               ELSE EXCLUDED.raw_data
                             END
                             || CASE WHEN jsonb_typeof(t.raw_data->'avisonPositiveObservations') = 'array'
@@ -6254,6 +6299,10 @@ END $$;
         .replace("{pyramid_subset_guard}", pyramid_subset_guard)
         .replace("{pyramid_guard_sql}", pyramid_guard_sql)
         .replace("{jll_partial_guard}", jll_partial_guard)
+        .replace("{essex_positive_historical_exception}", " AND false" if essex_positive_guard else "")
+        .replace("{essex_positive_guard}", essex_positive_guard)
+        .replace("{essex_positive_source}", essex_positive_source)
+        .replace("{essex_positive_target}", essex_positive_target)
         .replace("{newmark_page_guard_sql}", __import__("cre_newmark_page_guard").guard_sql(newmark_page_attempt, newmark_page_claim, require_page=newmark_page_requires_witness) if newmark_page_attempt else "")
         .replace("{pyramid_historical_rows}", pyramid_historical_rows)
         .replace('{avison_price_sql["prior_select"]}', avison_price_sql["prior_select"])
@@ -6327,10 +6376,10 @@ JOIN _src s USING (brokerage_id, external_id)
 WHERE NOT jsonb_path_exists(s.raw_data, '$.**.detailError')
   AND NOT ({avison_price_sql.get('transition_predicate', 'false')})
   AND (
-    NOT jsonb_path_exists(
+    (NOT ({essex_positive_source}) AND NOT jsonb_path_exists(
       s.raw_data,
       '$.**.preserveChildCollections ? (@ == true || @ == "true")'
-    )
+    ))
     OR NOT EXISTS (
       SELECT 1
       FROM _prior_vals p
@@ -6351,6 +6400,7 @@ JOIN _prior_vals p
   ON p.brokerage_id = s.brokerage_id
  AND p.external_id = s.external_id
 WHERE ({avison_price_sql.get('transition_predicate', 'false')})
+   OR ({essex_positive_source})
    OR jsonb_path_exists(s.raw_data, '$.**.detailError')
    OR jsonb_path_exists(
         s.raw_data,
@@ -6418,8 +6468,9 @@ SET images = (SELECT COALESCE(jsonb_agg(x - 'isPrimary' ORDER BY ord), '[]'::jso
 FROM _up u
 JOIN credeals.cre_brokerages b ON b.id=u.brokerage_id
 WHERE u.brokerage_id=s.brokerage_id AND u.external_id=s.external_id
-  AND b.slug='jll' AND {jll_partial_source_sql}
-  AND s.raw_data->>'sourceKey'='jll-investor' AND jsonb_typeof(s.images)='array';
+  AND ((b.slug='jll' AND {jll_partial_source_sql} AND s.raw_data->>'sourceKey'='jll-investor')
+       OR ({essex_positive_source}))
+  AND jsonb_typeof(s.images)='array';
 
 -- Partial observations retain prior contact facts when they conflict; the new
 -- observation remains in raw_data, and missing fields/new contacts are added.
@@ -6432,7 +6483,8 @@ WHERE (b.slug = 'daum-commercial'
        AND s.raw_data->>'sourceKey' = 'daum-commercial'
        AND s.raw_data->'daumUnknownTenure' = 'true'::jsonb)
    OR (b.slug = 'jll' AND s.raw_data->>'sourceKey' = 'jll-investor'
-       AND {jll_partial_source_sql});
+       AND {jll_partial_source_sql})
+   OR ({essex_positive_source});
 
 -- Preserve every observed contact in raw_data; choose the first matching
 -- identity for canonical child writes so duplicates in one batch cannot race
@@ -7374,6 +7426,8 @@ END $$;
         w(build_receipt_sql(interra_identity_binding))
     if partition_receipt:
         w(partition_receipt)
+    if essex_positive_guard:
+        w(positive_tail_sql())
     w("COMMIT;")
     if jll_guard_binding is not None:
         from cre_jll_guard_result import result_sql
@@ -7996,6 +8050,7 @@ def main():
     ap.add_argument("--foundry-active-peers-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--avison-positive-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--nai-post-claims", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--essex-positive-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--colliers-partial-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--lyon-partial-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--matthews-targeted-claims", default=None, help=argparse.SUPPRESS)
@@ -8054,6 +8109,12 @@ def main():
         ),
     )
     args = ap.parse_args()
+    essex_positive_claims = None
+    essex_inherited_fds = ()
+    if args.essex_positive_claims:
+        from cre_essex_identity import read_positive_claims
+
+        essex_positive_claims, essex_inherited_fds = read_positive_claims(args)
     if args.foundry_active_peers_claims:
         try:
             from foundry.admission import run_ingest as run_foundry_ingest
@@ -8070,7 +8131,7 @@ def main():
             sys.exit(f"refusing Deal Flow shortfall ingest: {exc}")
         return
     interra_binding = None
-    inherited_fds = ()
+    inherited_fds = essex_inherited_fds
     cushman_partial_claims = None
     if args.cushman_partial_claims:
         from cushman.partial import authorize_ingest as authorize_cushman_ingest
@@ -8879,6 +8940,7 @@ def main():
             pyramid_verified_subset_claims=pyramid_subset_claims,
             jll_partial_ids=tuple(row["external_id"] for row in jll_partial_claims["staged"]) if jll_partial_claims else (),
             jll_partial_claims=jll_partial_claims,
+            essex_positive_claims=essex_positive_claims,
             transwestern_image_transition_binding=transwestern_image_transition_binding,
             pyramid_guard_binding=pyramid_guard_binding,
             jll_guard_binding=jll_guard_binding,
@@ -8922,6 +8984,9 @@ def main():
 
     db_url, env_path = load_db_url(args.env_file)
     assert_expected_database_target(db_url, args.expected_db_target_sha256)
+    if (essex_positive_claims is not None
+            and read_positive_claims(args) != (essex_positive_claims, inherited_fds)):
+        sys.exit("Essex authority or sealed claims changed before database execution")
     if interra_binding is not None and require_active_ingest(args) != (interra_binding, inherited_fds):
         raise ValueError("Interra checkpoint inputs changed before dispatch")
     if args.checkpoint_buildout_partition and require_buildout_ingest(args, scope) != inherited_fds:
