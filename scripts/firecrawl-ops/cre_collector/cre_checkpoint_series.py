@@ -1995,6 +1995,8 @@ def admit_series_invocation(
 
 def _verified_pipeline_source_state(child, source, config):
     """Classify scope only after pipeline_source_qualified verifies the evidence."""
+    from cre_essex_identity import positive_child as essex_positive_child
+
     # A stopped Colliers run may qualify through its archived windows while
     # the current window still awaits readback.
     colliers_subset = source == "colliers" and (
@@ -2009,6 +2011,7 @@ def _verified_pipeline_source_state(child, source, config):
         or (source == "daum-commercial" and current_subset(config))
         or (source == "pyramid-brokerage" and pyramid_partial_child(child))
         or (source == "jll-investor" and jll_partial_child(child))
+        or (source == "essex-realty" and essex_positive_child(child))
         or (source == "franklin-street" and franklin_partial_child(child))
         or colliers_subset
         or (
@@ -2324,6 +2327,15 @@ def _pipeline_member_report_matches(
     partial = partial_member_report_matches(report, checkpoint, source, run_id)
     if partial is not None:
         return partial
+    if source == "essex-realty" and artifact.get("essex_positive_partial") is True:
+        from cre_essex_identity import positive_readback_matches
+
+        observed = report.get("essex_positive_readback")
+        return (positive_readback_matches(checkpoint, run_id, observed)
+                and _exact_json_equal(observed, readback.get("observation"))
+                and readback.get("ok") is True and readback.get("kind") == "essex_positive_peers"
+                and readback.get("generation_id") == run_id and readback.get("whole_source_coverage") is False
+                and readback.get("expected_staged_unique") == observed["expected"])
     if source == "jll-investor" and artifact.get("jll_partial") is True:
         binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
         observed = report.get("jll_partial_readback")
@@ -2750,6 +2762,16 @@ def pipeline_source_qualified(
             if cushman_partial and cushman_summary(checkpoint, run_id, result=proof) is None:
                 return False
             pyramid_partial = key == "pyramid-brokerage" and pyramid_partial_child(child)
+            from cre_essex_identity import (
+                POSITIVE_SCHEMA,
+                POSITIVE_SCOPE,
+                positive_child,
+            )
+
+            essex_partial = key == "essex-realty" and positive_child(child)
+            if ((checkpoint.get("artifact") or {}).get("essex_positive_partial") is True
+                    or binding.get("schema") == POSITIVE_SCHEMA or binding.get("scope") == POSITIVE_SCOPE) and not essex_partial:
+                return False
             jll_partial = key == "jll-investor" and jll_partial_child(child)
             franklin_partial = key == "franklin-street" and franklin_partial_child(child)
             colliers_partial = key == "colliers" and colliers_partial_child(child)
@@ -2802,7 +2824,7 @@ def pipeline_source_qualified(
             if ((key == "daum-commercial" and current_subset(child.get("config") or {}))
                     or any((pyramid_partial, jll_partial, franklin_partial, colliers_partial,
                             lyon_partial, nai_partial, buildout_partial, colliers_main_partial,
-                            cushman_partial, dealflow_partial, avison_partial, foundry_partial))):
+                            cushman_partial, dealflow_partial, avison_partial, foundry_partial, essex_partial))):
                 if (proof.get("qualification") != "qualified_partial_subset"
                     or proof.get("partial") is not True
                     or proof.get("whole_source_coverage") is not False
@@ -2813,7 +2835,7 @@ def pipeline_source_qualified(
                     for name in ("emitted_count", "held_count")
                 ):
                     return False
-                if (jll_partial or franklin_partial or colliers_partial or lyon_partial or nai_partial) and any(not _exact_json_equal(proof.get(name), binding.get(name))
+                if (jll_partial or franklin_partial or colliers_partial or lyon_partial or nai_partial or essex_partial) and any(not _exact_json_equal(proof.get(name), binding.get(name))
                                        for name in ("emitted_count", "held_count")):
                     return False
                 if franklin_partial and any(not _exact_json_equal(proof.get(name), binding.get(name))

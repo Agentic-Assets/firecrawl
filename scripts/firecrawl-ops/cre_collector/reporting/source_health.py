@@ -563,6 +563,21 @@ def _qualified_subset_attempt(checkpoint, child, observation, *, computed_at, so
                     and _within_clock_skew(child.get("finished_at"), computed_at))
         except (KeyError, TypeError, ValueError):
             return False
+    if source_key == "essex-realty" and checkpoint.get("state") == "qualified_partial_subset" and isinstance(child, Mapping):
+        from cre_essex_identity import positive_child, positive_readback_matches
+
+        try:
+            source = _source_checkpoint(child, source_key)
+            readback = _mapping(source.get("readback"))
+            start, finished = (_parse_timestamp(value) for value in (child.get("started_at"), child.get("finished_at")))
+            return (positive_child(child) and child.get("status") in {"qualified_partial_subset", "failed"}
+                    and source.get("state") == "ingested" and readback.get("ok") is True
+                    and readback.get("kind") == "essex_positive_peers"
+                    and positive_readback_matches(source, child["run_id"], readback.get("observation"))
+                    and None not in (start, finished) and start <= finished
+                    and _within_clock_skew(child.get("finished_at"), computed_at))
+        except (KeyError, TypeError, ValueError):
+            return False
     if source_key == "jll-investor" and checkpoint.get("state") == "qualified_partial_subset" and isinstance(child, Mapping):
         from cre_checkpoint_series import jll_partial_child
         try:

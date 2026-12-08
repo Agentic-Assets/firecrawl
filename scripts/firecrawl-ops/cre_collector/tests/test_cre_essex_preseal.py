@@ -77,7 +77,11 @@ def _two_member_artifact():
     "duplicate_key", "all_held", "clear",
 ])
 def test_essex_peer_projection_is_reproved_from_the_same_full_cohort(change):
-    from cre_essex_identity import bind_preseal_report, projection_digest, stage_essex_identity
+    from cre_essex_identity import (
+        bind_preseal_report,
+        projection_digest,
+        stage_essex_identity,
+    )
 
     value = _two_member_artifact()
     rows = stage_essex_identity(value)

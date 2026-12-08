@@ -6,7 +6,6 @@ import os
 import re
 from pathlib import Path
 
-
 PRESEAL_IDENTITY_SCHEMA = "cre-essex-preseal-identity-v2"
 PRESEAL_PARTNER_SCHEMA = "cre-essex-preseal-identity-v3"
 PEER_PARTITION_SCHEMA = "cre-essex-peer-partition-v1"
@@ -295,7 +294,9 @@ def positive_partition_sql(claims):
     validate_partner_witnesses(witnesses, held, len(witnesses))
     if (not 0 < len(held) < len(rows) or len(ids) != len(rows)
             or partners_overlap_peers(rows, held, witnesses)
-            or any(row["slug"] != "essex-realty" for row in rows)):
+            or any(row["slug"] != "essex-realty" or row["transaction_type"] != "sale"
+                   or not isinstance(row["raw_data"], dict) or "latestEssexPositiveObservation" in row["raw_data"]
+                   for row in rows)):
         raise ValueError("Essex positive writer stage intersects protected identities")
     stage = sql_lit(json.dumps(rows, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
     pairs = sql_lit(json.dumps(witnesses, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
@@ -362,6 +363,253 @@ SELECT (SELECT count(*) FROM expected) AS expected,
        COALESCE((SELECT jsonb_agg(external_id ORDER BY external_id COLLATE "C") FROM invalid), '[]'::jsonb) AS invalid,
        ({partner_witnesses_json_sql()}) = {protected}::jsonb AS protected_unchanged
 """
+
+
+POSITIVE_SCOPE = "essex_verified_positive_peers_v1"
+POSITIVE_SCHEMA = "essex-verified-positive-peers-v1"
+
+
+def positive_candidate(manifest, source):
+    from cre_current_inventory_admission import admission_configuration, configuration
+
+    config = manifest["config"]
+    return (source == "essex-realty" and config.get("pipeline") is True
+            and config.get("page_cap") == 0 and config.get("max_items") == 0
+            and config.get("additive") is True and config.get("status_activation") is False
+            and config.get("mark_missing") is False and config.get("transactions") == ["sale", "lease"]
+            and admission_configuration(config, source) == configuration(source)
+            and (manifest["sources"][source].get("artifact") or {}).get("essex_positive_partial") is True)
+
+
+def positive_source_context(run_dir, artifact, manifest):
+    """Read the private source and gate receipts and bind them to this artifact."""
+    from cre_code_handoff_git import read_file
+
+    source = "essex-realty"
+    checkpoint = manifest["sources"][source]
+    info, record = checkpoint["artifact"], checkpoint["identity_preseal"]
+    source_path, proof_path = Path(info["path"]), Path(record["path"])
+    coverage_path = Path(record["coverage_gate"]["path"])
+    if (artifact != run_dir / source_path
+            or any(path.is_absolute() or ".." in path.parts for path in (source_path, proof_path, coverage_path))):
+        raise ValueError("Essex positive evidence paths differ")
+    raw, proof, coverage = (read_file(run_dir / path) for path in (source_path, proof_path, coverage_path))
+    partition = record["peer_partition"]
+    binding = {"artifact_sha256": info["sha256"], "generation_id": manifest["run_id"],
+               "producer_sha": manifest["collector_git_sha"],
+               "database_target_sha256": manifest["preflight"]["database_target"]["value"]}
+    coverage_sha = hashlib.sha256(coverage).hexdigest()
+    if (hashlib.sha256(raw).hexdigest() != info["sha256"] or len(raw) != info["bytes"]
+            or hashlib.sha256(proof).hexdigest() != record["sha256"] or len(proof) != record["bytes"]
+            or coverage_sha != partition["coverage_gate_sha256"]):
+        raise ValueError("Essex positive evidence changed")
+    claims = positive_writer_claims(stage_essex_identity(json.loads(raw)), proof, binding, coverage_sha, partition)
+    return claims, json.loads(coverage)
+
+
+def admit_positive(run_dir, artifact, manifest, report, *, current_code_sha, current_git_dirty, phase):
+    """Keep current source evidence while qualifying only exact protected peers."""
+    import copy
+
+    from cre_current_inventory_admission import (
+        DAUM_SUBSET_VERDICT,
+        SCOPE,
+        VERDICT,
+        validate_report_scope,
+    )
+    from cre_essex_current_inventory import REASON, admit
+
+    source = "essex-realty"
+    if phase not in {"source", "aggregate"} or not positive_candidate(manifest, source):
+        raise ValueError("Essex positive route lacks governed pipeline scope")
+    claims, original = positive_source_context(run_dir, artifact, manifest)
+    checkpoint = manifest["sources"][source]
+    shadow = copy.deepcopy(manifest)
+    shadow["sources"][source]["gate"] = checkpoint["identity_preseal"]["coverage_gate"]
+    kwargs = {"current_code_sha": current_code_sha, "current_git_dirty": current_git_dirty, "phase": "aggregate"}
+    original_binding = admit(artifact, shadow, original, **kwargs)
+    validate_report_scope(report, manifest, source, artifact)
+    partition = claims["partition"]
+    binding = {
+        **{key: partition[key] for key in ("artifact_sha256", "generation_id", "producer_sha",
+                                           "database_target_sha256", "staged_count", "staged_sha256",
+                                           "held_count", "partner_witness_sha256", "peer_staged_sha256",
+                                           "preseal_report_sha256", "coverage_gate_sha256")},
+        "schema": POSITIVE_SCHEMA, "scope": POSITIVE_SCOPE, "source_key": source,
+        "base_inventory_sha256": projection_digest(original_binding),
+        "emitted_count": partition["peer_count"], "whole_source_coverage": False,
+    }
+    gate = report["per_source"][source]
+    checked = copy.deepcopy(report)
+    checked_gate = checked["per_source"][source]
+    if gate.get("verdict") == DAUM_SUBSET_VERDICT:
+        if (gate.get("current_inventory_proof") != binding or gate.get("admission_scope") != POSITIVE_SCOPE
+                or gate.get("mark_missing_safe") is not False):
+            raise ValueError("Essex scoped gate proof changed")
+        checked_gate.update(verdict=VERDICT, reason=REASON, admission_scope=SCOPE,
+                            current_inventory_proof=original_binding)
+    if admit(artifact, shadow, checked, **kwargs) != original_binding:
+        raise ValueError("Essex aggregate coverage differs from original source gate")
+    if phase == "aggregate" and checkpoint["gate"]["current_inventory_proof"] != binding:
+        raise ValueError("Essex source and aggregate partitions differ")
+    gate.update(verdict=DAUM_SUBSET_VERDICT, reason="verified Essex peers admitted additively around historic holds",
+                raw_verdict=checked_gate["raw_verdict"], raw_reason=checked_gate["raw_reason"],
+                admission_scope=POSITIVE_SCOPE, mark_missing_safe=False, current_inventory_proof=binding)
+    summary = report["summary"]
+    for key in ("hold_sources", "mark_missing_safe_sources", "mark_missing_safe_brokerages"):
+        if isinstance(summary.get(key), list):
+            summary[key] = [value for value in summary[key] if value != source]
+    brokerage = (report.get("per_brokerage") or {}).get(source)
+    if isinstance(brokerage, dict):
+        brokerage["mark_missing_safe"] = False
+    if isinstance(summary.get("verdict_counts"), dict):
+        from collections import Counter
+
+        summary["verdict_counts"] = dict(Counter(value.get("verdict") for value in report["per_source"].values()))
+    report["scope"] = {"kind": POSITIVE_SCOPE, "transactions": ["sale", "lease"], "whole_source_coverage": False}
+    manifest["scope"].update(kind="collector_registry_verified_subset", whole_source_coverage=False)
+    return binding
+
+
+def ingest_positive_context(artifact, envelope, *, code_sha, dirty, target_sha256, attempt_id):
+    import copy
+
+    manifest, binding = envelope["manifest"], envelope["binding"]
+    checkpoint = manifest["sources"]["essex-realty"]
+    run_dir = artifact.parent.parent
+    if (artifact.parent.name != "sources" or run_dir.name != manifest["run_id"]
+            or not isinstance(attempt_id, str) or re.fullmatch(r"[a-f0-9]{32}", attempt_id) is None
+            or envelope["attempt_id"] != attempt_id or checkpoint["subset_ingest_attempt_id"] != attempt_id
+            or binding["database_target_sha256"] != target_sha256
+            or checkpoint["gate"]["current_inventory_proof"] != binding):
+        raise ValueError("Essex target, generation or owned attempt changed")
+    for phase in ("source", "aggregate"):
+        report = copy.deepcopy(envelope[f"{phase}_report"])
+        if admit_positive(run_dir, artifact, copy.deepcopy(manifest), report, current_code_sha=code_sha,
+                          current_git_dirty=dirty, phase=phase) != binding:
+            raise ValueError("Essex source/aggregate claims differ")
+    claims, _ = positive_source_context(run_dir, artifact, manifest)
+    return {**claims, "binding": binding, "attempt_id": attempt_id}
+
+
+def read_positive_claims(args):
+    """Require the real pipeline coordinator authority for the canonical writer."""
+    from cre_checkpoint_refresh import git_identity
+    from cre_ingest import _status_activation_enabled
+    from cre_stop_guarded_tier import _read_at, _safe_stat
+    from nai_partial.admission import _require_active_checkpoint
+
+    other_claims = ("franklin_site_claims", "lyon_partial_claims", "colliers_partial_claims", "nai_post_claims",
+                    "jll_partial_claims", "daum_verified_subset_claims", "pyramid_verified_subset_claims",
+                    "matthews_targeted_claims", "newmark_page_attempt", "newmark_page_claims",
+                    "checkpoint_buildout_partition", "checkpoint_interra_identity_holds",
+                    "cushman_partial_claims", "dealflow_shortfall_claims", "avison_positive_claims",
+                    "foundry_active_peers_claims")
+    if (len(args.inputs) != 1 or args.mark_missing or _status_activation_enabled(args.activate_status)
+            or not args.expected_db_target_sha256 or not args.checkpoint_ingest_attempt
+            or not args.require_strict_freshness or any(getattr(args, key, None) for key in other_claims)):
+        raise ValueError("Essex positive claims lack isolated guarded write scope")
+    claims = Path(args.essex_positive_claims)
+    directory = os.open(claims.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        _safe_stat(directory, directory=True, private=True)
+        raw, _ = _read_at(directory, claims.name, limit=64 * 1024 * 1024)
+    finally:
+        os.close(directory)
+    envelope = json.loads(raw)
+    inherited_fds = _require_active_checkpoint(args, raw, envelope, source_key="essex-realty", claims_key="essex_positive_claims")
+    code_sha, dirty = git_identity()
+    claims = ingest_positive_context(Path(args.inputs[0]), envelope, code_sha=code_sha, dirty=dirty,
+                                     target_sha256=args.expected_db_target_sha256, attempt_id=args.checkpoint_ingest_attempt)
+    return claims, inherited_fds
+
+
+def run_positive_readback(artifact, claims, *, target_sha256, env_file):
+    from cre_code_handoff_git import read_file
+    from cre_ingest import database_target_fingerprint_from_url, find_psql, load_db_url
+    from cre_validate import PIN_STRING_LITERALS, _run_psql_script, parse_tsv
+
+    raw = read_file(artifact)
+    binding = claims["binding"]
+    if hashlib.sha256(raw).hexdigest() != binding["artifact_sha256"]:
+        raise ValueError("Essex readback artifact changed")
+    db_url, _ = load_db_url(env_file)
+    if database_target_fingerprint_from_url(db_url).get("value") != target_sha256:
+        raise ValueError("Essex readback target changed")
+    query = ("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;\n" + PIN_STRING_LITERALS
+             + "\n" + positive_readback_sql(claims) + ";\nROLLBACK;\n")
+    result = _run_psql_script(find_psql(), db_url, query, timeout=45)
+    parsed = parse_tsv(result.stdout) if result.returncode == 0 else []
+    checked_url, _ = load_db_url(env_file)
+    if (len(parsed) != 1 or set(parsed[0]) != {"expected", "invalid", "protected_unchanged"}
+            or read_file(artifact) != raw or database_target_fingerprint_from_url(checked_url).get("value") != target_sha256):
+        raise ValueError("Essex readback has invalid evidence")
+    result = parsed[0]
+    invalid = json.loads(result["invalid"])
+    protected = result["protected_unchanged"] == "t"
+    count = binding["emitted_count"]
+    if (result["expected"] != str(count) or not isinstance(invalid, list)
+            or result["protected_unchanged"] not in {"t", "f"}):
+        raise ValueError("Essex readback has invalid membership")
+    return {"binding": binding, "attempt_id": claims["attempt_id"],
+            "expected": count, "invalid": invalid, "protected_unchanged": protected,
+            "ok": not invalid and protected}
+
+
+def positive_binding_matches(checkpoint, run_id):
+    """Validate the strict result shape before assigning subset coverage credit."""
+    try:
+        gate, artifact = checkpoint["gate"], checkpoint["artifact"]
+        binding = gate["current_inventory_proof"]
+        record = checkpoint["identity_preseal"]
+        partition = record["peer_partition"]
+        emitted, held, staged = (binding[key] for key in ("emitted_count", "held_count", "staged_count"))
+        return (
+            artifact.get("essex_positive_partial") is True
+            and gate.get("verdict") == "ok_additive_verified_subset"
+            and gate.get("admission_scope") == POSITIVE_SCOPE and gate.get("mark_missing_safe") is False
+            and binding.get("schema") == POSITIVE_SCHEMA and binding.get("scope") == POSITIVE_SCOPE
+            and binding.get("source_key") == "essex-realty" and binding.get("whole_source_coverage") is False
+            and all(isinstance(binding.get(key), str) and re.fullmatch(r"[a-f0-9]{64}", binding[key]) for key in (
+                "artifact_sha256", "database_target_sha256", "staged_sha256", "partner_witness_sha256",
+                "peer_staged_sha256", "preseal_report_sha256", "coverage_gate_sha256", "base_inventory_sha256"))
+            and binding["preseal_report_sha256"] == record["sha256"]
+            and all(binding[key] == partition[key] for key in (
+                "artifact_sha256", "generation_id", "producer_sha", "database_target_sha256", "staged_count",
+                "staged_sha256", "held_count", "partner_witness_sha256", "peer_staged_sha256",
+                "preseal_report_sha256", "coverage_gate_sha256"))
+            and all(type(value) is int and value > 0 for value in (emitted, held, staged))
+            and emitted == partition["peer_count"] and staged == emitted + held == artifact["staged_unique"]
+            and binding["generation_id"] == run_id and binding["artifact_sha256"] == artifact["sha256"]
+        )
+    except (AttributeError, TypeError, KeyError, ValueError):
+        return False
+
+
+def positive_child(child):
+    try:
+        checkpoint = child["sources"]["essex-realty"]
+        binding = checkpoint["gate"]["current_inventory_proof"]
+        return (positive_candidate(child, "essex-realty") and positive_binding_matches(checkpoint, child["run_id"])
+                and binding["producer_sha"] == child["collector_git_sha"]
+                and binding["database_target_sha256"] == child["preflight"]["database_target"]["value"])
+    except (AttributeError, TypeError, KeyError, ValueError):
+        return False
+
+
+def positive_readback_matches(checkpoint, run_id, observation):
+    from reporting.partial_qualification import _exact_json_equal
+
+    if not positive_binding_matches(checkpoint, run_id) or not isinstance(observation, dict):
+        return False
+    binding = checkpoint["gate"]["current_inventory_proof"]
+    attempt = checkpoint.get("subset_ingest_attempt_id")
+    return (observation.get("ok") is True and observation.get("invalid") == []
+            and observation.get("protected_unchanged") is True
+            and isinstance(attempt, str) and re.fullmatch(r"[a-f0-9]{32}", attempt) is not None
+            and observation.get("attempt_id") == attempt
+            and _exact_json_equal(observation.get("binding"), binding)
+            and type(observation.get("expected")) is int and observation["expected"] == binding["emitted_count"])
 
 
 def probe_sql(rows, *, include_partner_rows=False):

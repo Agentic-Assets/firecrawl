@@ -478,7 +478,11 @@ def preseal_essex_identity(run_dir: Path, manifest: dict, artifact: Path, env_fi
 
     import cre_checkpoint_refresh as refresh
     from cre_code_handoff_git import read_file
-    from cre_essex_identity import bind_preseal_report, stage_essex_identity
+    from cre_essex_identity import (
+        bind_preseal_report,
+        positive_candidate,
+        stage_essex_identity,
+    )
 
     source = "essex-realty"
     checkpoint = manifest["sources"][source]
@@ -511,7 +515,8 @@ def preseal_essex_identity(run_dir: Path, manifest: dict, artifact: Path, env_fi
     argv = [sys.executable, str(refresh.COLLECTOR_DIR / "cre_essex_identity.py"),
             "--artifact", str(artifact), "--artifact-sha256", binding["artifact_sha256"],
             "--generation", binding["generation_id"], "--producer", binding["producer_sha"],
-            "--target-sha256", binding["database_target_sha256"], "--out", str(report)]
+            "--target-sha256", binding["database_target_sha256"], "--out", str(report),
+            "--include-partner-rows"]
     if env_file:
         argv.extend(["--env-file", str(env_file)])
     rc = refresh.run_command(argv, log, env=refresh.safe_process_env())
@@ -545,6 +550,24 @@ def preseal_essex_identity(run_dir: Path, manifest: dict, artifact: Path, env_fi
                                       **({"peer_partition": partition} if partition is not None else {}),
                                       **binding}
     require_pipeline_owner(manifest, _OWNER_LEASE.get())
+    if partition is not None and partition.get("partner_witness_sha256") and coverage_gate.get("verdict") == refresh.current_inventory.VERDICT:
+        checkpoint["artifact"]["essex_positive_partial"] = True
+        if positive_candidate(manifest, source):
+            checkpoint["identity_preseal"]["coverage_gate"] = coverage_gate
+            scoped_report = refresh._load_json(coverage_path)
+            refresh._admit_current_inventory(run_dir, manifest, scoped_report, artifact, "source", source=source)
+            info = scoped_report["per_source"][source]
+            scoped_path = coverage_path.with_name("essex-realty-positive-peers.json")
+            if scoped_path.exists() or scoped_path.is_symlink():
+                raise refresh.GlobalStageError("Essex positive gate output already exists")
+            refresh.atomic_write_json(scoped_path, scoped_report)
+            checkpoint["gate"] = {**coverage_gate, "path": refresh._relative_to_run(scoped_path, run_dir),
+                                  **{key: info[key] for key in ("verdict", "reason", "admission_scope",
+                                                                "mark_missing_safe", "current_inventory_proof")}}
+            require_pipeline_owner(manifest, _OWNER_LEASE.get())
+            refresh.save_manifest(run_dir, manifest)
+            return True
+        checkpoint["artifact"].pop("essex_positive_partial")
     if result["conflicts"]:
         checkpoint["state"] = "gate_blocked"
         refresh.save_manifest(run_dir, manifest)

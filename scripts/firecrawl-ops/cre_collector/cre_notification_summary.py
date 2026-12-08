@@ -1262,6 +1262,22 @@ def verified_pipeline_summary(
                     or (isinstance(source_binding, dict) and (
                         source_binding.get("schema") == "franklin-site-partial-v1"
                         or source_binding.get("scope") == "franklin_site_partial_v1"))))
+            from cre_essex_identity import POSITIVE_SCHEMA, POSITIVE_SCOPE
+
+            essex_marked = ((isinstance(source_artifact, dict) and source_artifact.get("essex_positive_partial") is True)
+                            or (isinstance(source_binding, dict) and (source_binding.get("schema") == POSITIVE_SCHEMA
+                                or source_binding.get("scope") == POSITIVE_SCOPE)))
+            if essex_marked and source != "essex-realty":
+                failed.append(source)
+                unverifiable.append(source)
+                continue
+            essex_partial_candidate = source == "essex-realty" and (
+                essex_marked or parent_entry.get("state") == "qualified_partial_subset"
+            )
+            if essex_partial_candidate and parent_entry.get("state") != "qualified_partial_subset":
+                failed.append(source)
+                unverifiable.append(source)
+                continue
             jll_partial_candidate = (
                 source == "jll-investor"
                 and (parent_entry.get("state") == "qualified_partial_subset"
@@ -1283,7 +1299,7 @@ def verified_pipeline_summary(
                     or jll_partial_candidate or colliers_partial_candidate or lyon_partial_candidate
                     or franklin_partial_candidate or nai_partial_candidate
                     or buildout_partition_candidate or colliers_main_candidate
-                    or cushman_partial_candidate or dealflow_partial or avison_candidate or foundry_candidate) else "complete"))
+                    or cushman_partial_candidate or dealflow_partial or avison_candidate or foundry_candidate or essex_partial_candidate) else "complete"))
                 and parent_entry.get("pipeline_result") == result
                 and parent_entry.get("checkpoint_status") == child.get("status"))
             )
@@ -1574,6 +1590,34 @@ def verified_pipeline_summary(
                 breakdown = {name: partition[f"{name}_count"] for name in ("sale", "lease", "both")}
                 breakdown["measurement"] = "current_staged_inventory_transaction_types"
                 qualified.append((source, partition["emitted_count"], checkpoint, unit, 0, summary, breakdown))
+                continue
+            if essex_partial_candidate:
+                from cre_checkpoint_series import _pipeline_member_report_matches
+                from cre_essex_identity import positive_child
+
+                try:
+                    proof = checkpoint["gate"]["current_inventory_proof"]
+                    count = proof["emitted_count"]
+                    proved = (positive_child(child) and checkpoint.get("state") == "ingested"
+                              and type(checkpoint["ingest"]["rc"]) is int and checkpoint["ingest"]["rc"] == 0
+                              and parent_entry.get("state") == "qualified_partial_subset"
+                              and result.get("qualification") == "qualified_partial_subset"
+                              and result.get("partial") is True and result.get("whole_source_coverage") is False
+                              and all(result.get(key) == proof[key] for key in ("held_count", "emitted_count"))
+                              and type(count) is int and 0 < count <= 500000
+                              and _pipeline_member_report_matches(validated_units[unit_id], checkpoint, source, run_id))
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    proved = False
+                if not proved:
+                    failed.append(source)
+                    unverifiable.append(source)
+                    continue
+                summary = {"measurement": "generation_exact_verified_subset", "qualification": "qualified_partial_subset",
+                           "partial": True, "whole_source_coverage": False, "whole_lease_coverage": "proved",
+                           "inventory_count": proof["staged_count"], "emitted_count": count, "held_count": proof["held_count"]}
+                breakdown = {"sale": count, "lease": 0, "both": 0,
+                             "measurement": "current_staged_inventory_transaction_types"}
+                qualified.append((source, count, checkpoint, unit, 0, summary, breakdown))
                 continue
             source_summary = jll_breakdown = None
             if jll_partial_candidate:

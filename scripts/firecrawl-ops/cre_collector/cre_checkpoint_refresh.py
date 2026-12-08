@@ -3042,13 +3042,20 @@ def avison_positive_candidate(manifest: Mapping[str, Any], source: str) -> bool:
             and (manifest["sources"].get(source, {}).get("artifact") or {}).get("avison_positive") is True)
 
 
+def essex_positive_candidate(manifest: Mapping[str, Any], source: str) -> bool:
+    from cre_essex_identity import positive_candidate
+
+    return positive_candidate(manifest, source)
+
+
 def verified_subset_candidate(manifest: Mapping[str, Any], source: str) -> bool:
     return (current_inventory.is_verified_subset(manifest["config"], source)
             or pyramid_subset_candidate(manifest, source) or jll_partial_candidate(manifest, source)
             or franklin_partial_candidate(manifest, source) or colliers_partial_candidate(manifest, source)
             or lyon_partial_candidate(manifest, source) or nai_post_partial_candidate(manifest, source)
             or cushman_partial_candidate(manifest, source) or dealflow_shortfall_candidate(manifest, source)
-            or avison_positive_candidate(manifest, source) or foundry_active_peers_candidate(manifest, source))
+            or avison_positive_candidate(manifest, source) or foundry_active_peers_candidate(manifest, source)
+            or essex_positive_candidate(manifest, source))
 
 
 def subset_claims_key(manifest: Mapping[str, Any], source: str) -> str:
@@ -3060,6 +3067,8 @@ def subset_claims_key(manifest: Mapping[str, Any], source: str) -> str:
         return "foundry_active_peers_claims"
     if avison_positive_candidate(manifest, source):
         return "avison_positive_claims"
+    if essex_positive_candidate(manifest, source):
+        return "essex_positive_claims"
     if nai_post_partial_candidate(manifest, source):
         return "nai_post_claims"
     if lyon_partial_candidate(manifest, source):
@@ -6036,6 +6045,10 @@ def _admit_current_inventory(
             from avison.admission import admit as admit_avison
 
             return admit_avison(artifact, manifest, report, code_sha=git_sha, dirty=git_dirty, phase=phase)
+        if essex_positive_candidate(manifest, source):
+            from cre_essex_identity import admit_positive
+            return admit_positive(run_dir, artifact, manifest, report, current_code_sha=git_sha,
+                                  current_git_dirty=git_dirty, phase=phase)
         if nai_post_partial_candidate(manifest, source):
             from nai_partial.admission import admit as admit_nai_post
             return admit_nai_post(artifact, manifest, report, code_sha=git_sha, dirty=git_dirty, phase=phase)
@@ -6359,7 +6372,8 @@ def subset_ingest_arguments(run_dir, manifest, source):
     attempt = checkpoint.get("subset_ingest_attempt_id")
     if claims.get("attempt_id") != attempt:
         raise GlobalStageError("verified subset attempt changed")
-    flag = ("--cushman-partial-claims" if cushman_partial_candidate(manifest, source)
+    flag = ("--essex-positive-claims" if essex_positive_candidate(manifest, source)
+            else "--cushman-partial-claims" if cushman_partial_candidate(manifest, source)
             else "--dealflow-shortfall-claims" if dealflow_shortfall_candidate(manifest, source)
             else "--foundry-active-peers-claims" if foundry_active_peers_candidate(manifest, source)
             else "--avison-positive-claims" if avison_positive_candidate(manifest, source)
@@ -6424,6 +6438,7 @@ def dry_run_source(
     rc = (_run_checkpoint_owned_command(argv, log_path, manifest)
           if nai_post_partial_candidate(manifest, source) or cushman_partial_candidate(manifest, source)
           or dealflow_shortfall_candidate(manifest, source)
+          or essex_positive_candidate(manifest, source)
           else run_command(argv, log_path, env=safe_process_env()))
     sql_path = sql_dir / "ingest.sql"
     sql_info = None
@@ -6632,6 +6647,7 @@ def ingest_source(
           or dealflow_shortfall_candidate(manifest, source)
           or foundry_active_peers_candidate(manifest, source)
           or avison_positive_candidate(manifest, source)
+          or essex_positive_candidate(manifest, source)
           else run_command(argv, log_path, env=safe_process_env()))
     checkpoint["ingest"]["finished_at"] = utc_now()
     checkpoint["ingest"]["rc"] = rc
@@ -7571,6 +7587,11 @@ def recover_interrupted_ingest(
                 raise ValueError("DAUM recovery binding changed")
             probe_manifest["config"] = {**manifest["config"], "sources": [source]}
             probe_manifest["sources"][source] = {"artifact": artifact_info, "gate": checkpoint["gate"]}
+        if essex_positive_candidate(manifest, source):
+            validation["essex_positive_readback"] = essex_positive_readback(run_dir, manifest, env_file)
+            atomic_write_json(output, validation)
+            probe_manifest = {**manifest, "config": {**manifest["config"], "sources": [source]},
+                              "sources": {source: dict(checkpoint)}}
         if jll_partial_candidate(manifest, source):
             validation["jll_partial_readback"] = jll_partial_readback(run_dir, manifest, env_file)
             atomic_write_json(output, validation)
@@ -7630,14 +7651,20 @@ def recover_interrupted_ingest(
             recovery["reason"] = "buildout_observation_readback_failed"
             save_manifest(run_dir, manifest)
             raise GlobalStageError("interrupted Buildout observation requires exact readback") from exc
-    if (recovery["reason"] == "settled_ingest_failure" and recovery["readback_ok"]
-            and fenced_counts(validation, source, manifest["run_id"], expected_probe) != (1, 1)):
+    if recovery["reason"] == "settled_ingest_failure" and recovery["readback_ok"]:
+        settled_counts = fenced_counts(validation, source, manifest["run_id"], expected_probe)
+        allowed_counts = {(1, 1), (1, 0)} if essex_positive_candidate(manifest, source) else {(1, 1)}
+    else:
+        settled_counts, allowed_counts = None, {None}
+    if settled_counts not in allowed_counts:
         checkpoint["state"] = "ingest_recovery_required"
         recovery["readback_ok"] = False
         save_manifest(run_dir, manifest)
         raise GlobalStageError("committed ingest and settlement fence disagree")
     if not recovery["readback_ok"] and (jll_partial_candidate(manifest, source)
                                             or franklin_partial_candidate(manifest, source)
+                                            or (essex_positive_candidate(manifest, source)
+                                                and recovery["reason"] != "settled_ingest_failure")
                                             or ((any((checkpoint.get("ingest") or {}).get(key) for key in
                                                      ("interra_identity_binding", "buildout_partial_attempt")))
                                                 and recovery["reason"] != "settled_ingest_failure")):
@@ -7846,6 +7873,24 @@ def franklin_partial_readback(run_dir, manifest, env_file):
                                    env=safe_process_env())
     return run_readback(path, envelope["manifest"], claims, target_sha256=target,
                         env_file=env_file, process_env=safe_process_env())
+
+
+def essex_positive_readback(run_dir, manifest, env_file):
+    """Revalidate both Essex gates and read only the exact written members."""
+    from cre_essex_identity import ingest_positive_context, run_positive_readback
+
+    source = "essex-realty"
+    checkpoint = manifest["sources"][source]
+    arguments = subset_ingest_arguments(run_dir, manifest, source)
+    if len(arguments) < 2:
+        raise GlobalStageError("Essex positive readback claims are missing")
+    artifact = run_dir / checkpoint["artifact"]["path"]
+    envelope = _load_json(Path(arguments[1]))
+    code_sha, dirty = git_identity()
+    target = manifest_database_target_sha256(manifest)
+    claims = ingest_positive_context(artifact, envelope, code_sha=code_sha, dirty=dirty,
+                                     target_sha256=target, attempt_id=checkpoint["subset_ingest_attempt_id"])
+    return run_positive_readback(artifact, claims, target_sha256=target, env_file=env_file)
 
 
 def jll_partial_readback(run_dir, manifest, env_file):
@@ -8146,6 +8191,18 @@ def verify_validation_readback(
                   and type(observed.get("expected")) is int and observed.get("expected") == binding.get("emitted_count"))
             checkpoint["readback"] = {"ok": ok, "kind": "colliers_partial_window",
                                       "whole_source_coverage": False, "observation": observed}
+            if not ok:
+                failures.append(source)
+            continue
+        if essex_positive_candidate(manifest, source):
+            from cre_essex_identity import positive_readback_matches
+
+            observed = validation.get("essex_positive_readback")
+            ok = positive_readback_matches(checkpoint, manifest["run_id"], observed)
+            binding = checkpoint["gate"]["current_inventory_proof"]
+            checkpoint["readback"] = {"ok": ok, "kind": "essex_positive_peers", "observation": observed,
+                                      "generation_id": binding["generation_id"],
+                                      "expected_staged_unique": binding["emitted_count"], "whole_source_coverage": False}
             if not ok:
                 failures.append(source)
             continue
@@ -8742,6 +8799,9 @@ def run_final_validation(
     from cre_colliers_image_transition import verified_checkpoint
     transition = verified_checkpoint(run_dir, manifest)
     absolute_quality = verify_absolute_validation_quality(result)
+    if (sources is None or "essex-realty" in sources) and essex_positive_candidate(manifest, "essex-realty"):
+        result["essex_positive_readback"] = essex_positive_readback(run_dir, manifest, env_file)
+        atomic_write_json(output, result)
     if (sources is None or "jll-investor" in sources) and jll_partial_candidate(manifest, "jll-investor"):
         result["jll_partial_readback"] = jll_partial_readback(run_dir, manifest, env_file)
         atomic_write_json(output, result)

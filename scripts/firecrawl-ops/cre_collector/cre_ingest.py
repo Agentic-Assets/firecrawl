@@ -6041,6 +6041,10 @@ WITH ins AS (
                                     THEN jsonb_build_object('newmarkEnrichmentRetained', true)
                                     ELSE '{}'::jsonb END
                                 )
+                              WHEN EXCLUDED.raw_data->>'sourceKey' = 'essex-realty'
+                                AND jsonb_typeof(t.raw_data->'latestEssexPositiveObservation') = 'string'
+                                THEN EXCLUDED.raw_data || jsonb_build_object(
+                                  'latestEssexPositiveObservation', t.raw_data->'latestEssexPositiveObservation')
                               ELSE EXCLUDED.raw_data
                             END
                             || CASE WHEN jsonb_typeof(t.raw_data->'avisonPositiveObservations') = 'array'
@@ -8046,6 +8050,7 @@ def main():
     ap.add_argument("--foundry-active-peers-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--avison-positive-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--nai-post-claims", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--essex-positive-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--colliers-partial-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--lyon-partial-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--matthews-targeted-claims", default=None, help=argparse.SUPPRESS)
@@ -8104,6 +8109,12 @@ def main():
         ),
     )
     args = ap.parse_args()
+    essex_positive_claims = None
+    essex_inherited_fds = ()
+    if args.essex_positive_claims:
+        from cre_essex_identity import read_positive_claims
+
+        essex_positive_claims, essex_inherited_fds = read_positive_claims(args)
     if args.foundry_active_peers_claims:
         try:
             from foundry.admission import run_ingest as run_foundry_ingest
@@ -8120,7 +8131,7 @@ def main():
             sys.exit(f"refusing Deal Flow shortfall ingest: {exc}")
         return
     interra_binding = None
-    inherited_fds = ()
+    inherited_fds = essex_inherited_fds
     cushman_partial_claims = None
     if args.cushman_partial_claims:
         from cushman.partial import authorize_ingest as authorize_cushman_ingest
@@ -8929,6 +8940,7 @@ def main():
             pyramid_verified_subset_claims=pyramid_subset_claims,
             jll_partial_ids=tuple(row["external_id"] for row in jll_partial_claims["staged"]) if jll_partial_claims else (),
             jll_partial_claims=jll_partial_claims,
+            essex_positive_claims=essex_positive_claims,
             transwestern_image_transition_binding=transwestern_image_transition_binding,
             pyramid_guard_binding=pyramid_guard_binding,
             jll_guard_binding=jll_guard_binding,
@@ -8972,6 +8984,9 @@ def main():
 
     db_url, env_path = load_db_url(args.env_file)
     assert_expected_database_target(db_url, args.expected_db_target_sha256)
+    if (essex_positive_claims is not None
+            and read_positive_claims(args) != (essex_positive_claims, inherited_fds)):
+        sys.exit("Essex authority or sealed claims changed before database execution")
     if interra_binding is not None and require_active_ingest(args) != (interra_binding, inherited_fds):
         raise ValueError("Interra checkpoint inputs changed before dispatch")
     if args.checkpoint_buildout_partition and require_buildout_ingest(args, scope) != inherited_fds:

@@ -61,8 +61,10 @@ def verify_positive_writer(container, lines):
     now = '2026-11-03T08:15:20Z'
     artifact = _two_member_artifact()
     held, peer = artifact['listings']
-    held.update(name='Current contradicting claim', description='Different current description')
-    peer.update(name='Verified new partial observation', description='Fresh evidence', photos=['https://example.test/new.jpg'])
+    held.update(name='Current contradicting claim', description='Different current description',
+                transactionMode='sale', transactionType='Sale')
+    peer.update(name='Verified new partial observation', description='Fresh evidence', photos=['https://example.test/new.jpg'],
+                transactionMode='sale', transactionType='Sale')
     old_held = dict(held, name='Older claim', description='Historic description',
                     photos=['https://example.test/held.jpg'],
                     essexWordpressPage=dict(held['essexWordpressPage'], id='999'))
@@ -76,6 +78,11 @@ def verify_positive_writer(container, lines):
     held_where = " WHERE external_id='properties/example';"
     held_before = sql('SELECT row_to_json(l)::text FROM credeals.cre_listings l' + held_where).stdout
     index_before = sql('SELECT row_to_json(i)::text FROM credeals.cre_source_index i ORDER BY external_id;').stdout
+    fresh_url = BASE + 'properties/fresh-peer/'
+    unrelated = dict(peer, id='properties/fresh-peer', url=fresh_url, name='Fresh peer', photos=[],
+                     essexWordpressPage=dict(peer['essexWordpressPage'], id='222', canonicalUrl=fresh_url))
+    artifact['listings'].append(unrelated)
+    job[0]['discovered'] = job[0]['saved'] = 3
     rows = identity.stage_essex_identity(artifact)
     result = sql('BEGIN READ ONLY;\n' + identity.probe_sql(rows, include_partner_rows=True) + ';\nROLLBACK;').stdout.strip()
     values = result.split('|')
@@ -106,10 +113,16 @@ def verify_positive_writer(container, lines):
     assert sql("SELECT status || '|' || (deleted_at IS NOT NULL)::text FROM credeals.cre_listings "
                "WHERE external_id='properties/peer';").stdout.strip() == 'inactive|true'
     assert sql("SELECT raw_data->>'name' FROM credeals.cre_listings WHERE external_id='properties/peer';").stdout.strip() == 'Previous peer title'
+    assert sql("SELECT (status IS NULL)::text || '|' || transaction_type FROM credeals.cre_listings "
+               "WHERE external_id='properties/fresh-peer';").stdout.strip() == 'true|sale'
     assert sql('SELECT count(*) FROM credeals.cre_listing_images;').stdout.strip() == '3'
-    assert sql('BEGIN READ ONLY;\n' + identity.positive_readback_sql(claims) + ';\nROLLBACK;').stdout.strip() == '1|[]|t'
+    assert sql('BEGIN READ ONLY;\n' + identity.positive_readback_sql(claims) + ';\nROLLBACK;').stdout.strip() == '2|[]|t'
     sql("UPDATE credeals.cre_listing_images SET alt_text='changed after readback' WHERE url='https://example.test/held.jpg';")
-    assert sql('BEGIN READ ONLY;\n' + identity.positive_readback_sql(claims) + ';\nROLLBACK;').stdout.strip() == '1|[]|f'
+    assert sql('BEGIN READ ONLY;\n' + identity.positive_readback_sql(claims) + ';\nROLLBACK;').stdout.strip() == '2|[]|f'
+    read_history = "SELECT raw_data->>'latestEssexPositiveObservation' FROM credeals.cre_listings WHERE external_id='properties/peer';"
+    history = sql(read_history).stdout
+    sql(cre_ingest.build_sql([ready_rows[1]], job, now, set()))
+    assert sql(read_history).stdout == history
     lines.append('PASS real-schema positive Essex peer write, preserved old source index, image children and held footprints')
     lines.append('PASS exact readback and same-held pre-write footprint drift refusal')
 

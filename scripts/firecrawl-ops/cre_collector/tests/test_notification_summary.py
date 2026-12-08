@@ -2308,3 +2308,68 @@ def test_dealflow_shortfall_exposes_only_exact_positives_and_keeps_peer(evidence
             "sale": 3, "lease": 1, "both": 1, "measurement": "current_staged_inventory_transaction_types"}
     else:
         assert source not in rows and source in summary["unverifiable_source_keys"]
+
+
+@pytest.mark.parametrize("tamper", [None, "protected", "false_complete"])
+def test_pipeline_essex_hold_keeps_exact_peer_count(evidence, tamper):
+    from cre_current_inventory_admission import configuration
+    from cre_essex_identity import POSITIVE_SCHEMA, POSITIVE_SCOPE
+
+    source = "essex-realty"
+    setup = pipeline_evidence(evidence, primary_source=source)
+    qualify_pipeline_second_source(evidence, setup)
+    parent, child = setup["parent"], setup["child"]
+    for manifest in (parent, child):
+        manifest["config"].update(page_cap=0, max_items=0, additive=True, mark_missing=False, status_activation=False,
+                                  current_inventory_admissions={source: configuration(source)})
+    child["preflight"]["database_target"] = {"algorithm": "sha256", "value": "d"*64}
+    parent["database_target"] = child["preflight"]["database_target"]
+    checkpoint = child["sources"][source]
+    artifact = checkpoint["artifact"]
+    artifact.update(essex_positive_partial=True, staged_unique=5)
+    partition = {"artifact_sha256": artifact["sha256"], "generation_id": RUN, "producer_sha": SHA,
+                 "database_target_sha256": "d"*64, "staged_count": 5, "staged_sha256": "e"*64,
+                 "held_count": 2, "peer_count": 3, "partner_witness_sha256": "f"*64,
+                 "peer_staged_sha256": "0"*64, "preseal_report_sha256": "1"*64, "coverage_gate_sha256": "2"*64}
+    checkpoint["identity_preseal"] = {"sha256": "1"*64, "peer_partition": partition}
+    binding = {**{k: v for k, v in partition.items() if k != "peer_count"},
+               "schema": POSITIVE_SCHEMA, "scope": POSITIVE_SCOPE, "source_key": source, "base_inventory_sha256": "3"*64,
+               "emitted_count": 3, "whole_source_coverage": False}
+    attempt = checkpoint["subset_ingest_attempt_id"] = "a"*32
+    observation = {"binding": binding, "attempt_id": attempt, "expected": 3,
+                   "invalid": [], "protected_unchanged": tamper != "protected", "ok": True}
+    checkpoint["gate"] = {"verdict": "ok_additive_verified_subset", "mark_missing_safe": False,
+                          "admission_scope": POSITIVE_SCOPE, "current_inventory_proof": binding}
+    checkpoint["readback"].update(kind="essex_positive_peers", observation=observation, whole_source_coverage=False)
+    result = child["pipeline"]["source_results"][source]
+    result.update(qualification="qualified_partial_subset", partial=True, whole_source_coverage=False,
+                  emitted_count=3, held_count=2)
+    parent["sources"][source]["state"] = "complete" if tamper == "false_complete" else "qualified_partial_subset"
+    validation_path = evidence["series"] / "runs" / RUN / "pipeline/unit-0001/validation.json"
+    validation = json.loads(validation_path.read_bytes())
+    validation["essex_positive_readback"] = observation
+    raw = json.dumps(validation, separators=(",", ":")).encode()
+    validation_path.write_bytes(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    child["pipeline"]["units"][0]["validation_sha256"] = digest
+    for key in (source, setup["source2"]):
+        child["pipeline"]["source_results"][key]["validation_sha256"] = digest
+        parent["sources"][key]["pipeline_result"]["validation_sha256"] = digest
+    evidence["save"]()
+    from cre_essex_identity import (
+        positive_binding_matches,
+        positive_child,
+        positive_readback_matches,
+    )
+
+    assert positive_binding_matches(checkpoint, child["run_id"])
+    assert positive_child(child)
+    assert positive_readback_matches(checkpoint, child["run_id"], observation) is (tamper != "protected")
+    notification = read_pipeline(evidence, source_keys=[source, setup["source2"]])
+    peers = {row["source_key"]: row for row in notification["per_source_summaries"]}
+    assert setup["source2"] in peers and notification["complete"] is False
+    if tamper is None:
+        assert peers[source]["verified_listings"] == 3 and peers[source]["held_count"] == 2
+        assert peers[source]["transaction_breakdown"]["sale"] == 3
+    else:
+        assert source not in peers and source in notification["unverifiable_source_keys"]
