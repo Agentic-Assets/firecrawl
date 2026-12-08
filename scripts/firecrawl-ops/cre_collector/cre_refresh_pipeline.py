@@ -338,9 +338,9 @@ def archive_failed_candidate(run_dir: Path, manifest: dict, source: str) -> None
 
     checkpoint = manifest["sources"][source]
     attempt = checkpoint["attempts"][-1]
-    # Franklin may already have archived the original before derivation failed.
-    # Keep both that evidence and any derived candidate in their private paths.
-    if source in {"franklin-street", "nai-global", "foundry-commercial", "matthews"} and attempt.get("rejected_artifact"):
+    # A derived candidate may have a separate sealed producer artifact already.
+    # Keep both pieces of evidence in their private paths.
+    if source in {"avison-young", "franklin-street", "nai-global", "foundry-commercial", "matthews"} and attempt.get("rejected_artifact"):
         return
     attempt["rejected_artifact"], attempt["rejected_artifact_sha256"] = (
         refresh.archive_rejected_with_evidence(

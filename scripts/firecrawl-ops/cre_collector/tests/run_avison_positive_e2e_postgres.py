@@ -20,6 +20,7 @@ from avison.sql import build_sql, readback_sql
 from cre_ingest import database_target_fingerprint_from_url, sql_lit
 from run_franklin_partial_e2e_postgres import disposable_cluster
 from test_avison_property_mode_contract import collect
+from test_avison_settled_rate_limit import bind_capture, spool_from_fixture
 
 
 def psql(socket, sql, *, port="5432"):
@@ -72,14 +73,15 @@ def produce(run, attempt_number=1):
 
 
 
-def guarded_path(root, *, pipeline):
+def guarded_path(root, *, pipeline, rate_limited=False):
     uri = f"postgresql://postgres@{quote(str(root), safe='')}:5432/postgres"
     env_file = root / "synthetic.env"
     if not env_file.exists():
         env_file.write_text("POSTGRES_URL=" + uri + "\n")
         env_file.chmod(0o600)
     target = database_target_fingerprint_from_url(uri)["value"]
-    run = root / ("guarded-pipeline" if pipeline else "guarded-serial")
+    name = "guarded-pipeline" if pipeline else "guarded-serial"
+    run = root / (name + "-after-429" if rate_limited else name)
     run.mkdir(mode=0o700)
     result, original, started, _calls = collect(run, "identity-holds")
     assert result.returncode == 72, result.stderr
@@ -100,6 +102,15 @@ def guarded_path(root, *, pipeline):
         "rejected_artifact": "rejected/avison-young-attempt-1.json",
         "rejected_artifact_sha256": hashlib.sha256(raw).hexdigest(),
     }
+    if rate_limited:
+        attempt["rc"] = 100 if pipeline else 74
+        rejected, records = spool_from_fixture(json.loads(raw), run.name, attempt)
+        raw, spool = bind_capture(rejected, records, attempt)
+        capture = run / attempt["avison-young_partial"]["path"]
+        capture.parent.mkdir(mode=0o700)
+        capture.write_bytes(spool)
+        capture.chmod(0o600)
+        original.write_bytes(raw)
     replaced = run / attempt["rejected_artifact"]
     replaced.parent.mkdir(mode=0o700)
     original.rename(replaced)
@@ -128,6 +139,9 @@ def guarded_path(root, *, pipeline):
         assert observed["active_count"] == observed["sale_count"] == observed["database_held_count"] == 1, observed
         assert observed["lease_count"] == observed["both_count"] == 0 and observed["whole_source_coverage"] is False
         assert replaced.read_bytes() == raw
+        if rate_limited:
+            assert checkpoint["terminal_collection_failure"]["code"] == "AVISON_YOUNG_ACCESS_DENIED"
+            assert capture.read_bytes() == spool
         assert checkpoint["gate"]["mark_missing_safe"] is False
         assert checkpoint["ingest"]["mark_missing"] is False
         assert checkpoint["ingest"]["status_activation"] is False
@@ -192,6 +206,7 @@ SELECT id,'historic-other','avison-young',{lease},true FROM credeals.cre_brokera
         print("Avison live-table proof: two writes, then one positive and one identity hold; append-only evidence, prior canonical/child data and late drift verified.")
         for pipeline in (False, True):
             guarded_path(root, pipeline=pipeline)
+        guarded_path(root, pipeline=True, rate_limited=True)
         print("Avison real source/aggregate gates, direct inherited authority, partial SQL and exact readback verified.")
         full_data = dict(data)
         for key in ("schema", "sourceArtifactSha256", "sourceHeldOccurrences", "heldProviderIds"):
@@ -210,7 +225,7 @@ SELECT id,'historic-other','avison-young',{lease},true FROM credeals.cre_brokera
             cwd=ROOT, capture_output=True, text=True, timeout=45, check=False,
         )
         assert run.returncode == 0, run.stderr
-        assert psql(root, "SELECT jsonb_array_length(raw_data->'avisonPositiveObservations') FROM credeals.cre_listings WHERE external_id='9003'") == ["4"]
+        assert psql(root, "SELECT jsonb_array_length(raw_data->'avisonPositiveObservations') FROM credeals.cre_listings WHERE external_id='9003'") == ["5"]
         print("The ordinary full writer preserves every prior Avison partial observation.")
 
 
