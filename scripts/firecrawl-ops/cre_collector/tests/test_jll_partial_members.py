@@ -366,3 +366,150 @@ def test_jll_recovery_requires_exact_id_readback_and_one_job(tmp_path, monkeypat
         assert source["state"] == "ingest_recovery_required"
         assert source["ingest_recovery"]["readback_ok"] is False
         assert source["ingest_recovery"].get("replay_safe") is not True
+
+
+@pytest.fixture
+def complete_capture_case(tmp_path):
+    import hashlib
+    import json
+    from datetime import datetime, timedelta
+
+    from cre_checkpoint_refresh import new_manifest
+
+    source = "jll-investor"
+    data = {**artifact(), "brokers": []}
+    at = datetime.now(UTC) - timedelta(seconds=5)
+    start = at.isoformat()
+    observed = (at + timedelta(seconds=1)).isoformat()
+    data["runMeta"] = {"mode": "full", "transactions": ["sale", "lease"], "maxItemsPerSource": None,
+                       "startedAt": start, "finishedAt": (at + timedelta(seconds=2)).isoformat(),
+                       "freshness": {"generationId": "run", "generationStartedAt": start,
+                                     "requireFreshDetails": True}}
+    first = data["listings"][0]
+    first.update(inventoryObservedAt=observed, detailObservedAt=observed)
+    second = copy.deepcopy(first)
+    native, alias = "006" + "b" * 15, "land/peer"
+    url = "https://invest.jll.com/us/en/listings/" + alias
+    second.update(id=native, url=url, canonicalUrl=url)
+    second["jllInvestorSearchRow"].update(id=native, alias=alias)
+    second["jllInvestorDetail"].update(id=native, alias=alias)
+    data["listings"].append(second)
+    data["totalListings"] = 2
+    data["sources"][0].update(truncated=False, listingsCollected=2, totalAvailableOnSource=2)
+    data["sources"][1]["totalAvailableOnSource"] = 0
+    for entry, total in zip(data["sources"], [2, 0], strict=True):
+        entry["freshness"] = {"listings": total, "inventoryObserved": total, "detailObserved": total,
+                              "childPreservationRows": total, "authoritativeInventoryFeed": 0,
+                              "detailErrors": 0, "staleInventoryObservations": 0, "staleDetailObservations": 0}
+    path = tmp_path / "run" / "artifact.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps(data))
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    manifest = new_manifest(path.parent, git_sha="a"*40, git_dirty=False, sources=(source,), page_cap=0,
+                            concurrency=1, pipeline=True,
+                            database_target={"algorithm": "sha256", "value": "b"*64})
+    manifest["started_at"] = start
+    manifest["sources"][source]["artifact"] = {"sha256": digest, "bytes": path.stat().st_size,
+                                               "path": path.name, "staged_unique": 2,
+                                               "attempt_started_at": start}
+    report = {"generated_for_artifact": str(path), "per_source": {source: {
+        "current_active": 2, "verdict": "ok", "reason": None, "mark_missing_safe": True}},
+        "summary": {"mode": "live", "torow_errors": 0, "baseline_updated": False,
+                    "baseline_update_sources": [], "mark_missing_safe_sources": [source],
+                    "mark_missing_safe_brokerages": ["jll"]}}
+    return source, path, data, manifest, report
+
+
+@pytest.mark.parametrize("probe_result", ["held", "clear", "timeout", "all"])
+def test_complete_capture_source_gate_and_claims(complete_capture_case, monkeypatch, probe_result):
+    import hashlib
+    import json
+    import subprocess
+    from pathlib import Path
+
+    import cre_checkpoint_refresh as checkpoint
+    import cre_jll_partial as partial
+    from cre_checkpoint_series import jll_partial_child
+    from cre_notification_summary import _subset_summary_fields
+
+    source, path, data, manifest, report = complete_capture_case
+    root = path.parent
+    calls = []
+
+    def fake_gate(argv, _log, **_kwargs):
+        if "--request" in argv:
+            from cre_pipeline_artifact_worker import compute
+
+            request = json.loads(Path(argv[argv.index("--request") + 1]).read_text())
+            response = Path(argv[argv.index("--response") + 1])
+            computed = compute(request["action"], request["arguments"], response)
+            checkpoint.atomic_write_json(
+                response, {"value": computed, "request_id": request["request_id"], "ok": True}
+            )
+        else:
+            checkpoint.atomic_write_json(Path(argv[argv.index("--out") + 1]), report)
+        return 0
+
+    def probe(_artifact, digest, generation, producer, target, _env, *, complete_capture):
+        assert complete_capture is True
+        calls.append(digest)
+        if probe_result == "timeout":
+            raise subprocess.TimeoutExpired("synthetic", 15)
+        staged = partial.stage_members(data, generation, complete_capture=True)
+        staged_digest = hashlib.sha256(json.dumps(staged, sort_keys=True, separators=(",", ":"),
+                                                   ensure_ascii=False).encode()).hexdigest()
+        held_count = {"held": 1, "clear": 0, "all": len(staged)}[probe_result]
+        held = [item["external_id"] for item in staged[:held_count]]
+        return {"artifact_sha256": digest, "generation_id": generation, "producer_sha": producer,
+                "database_target_sha256": target, "staged_sha256": staged_digest,
+                "held": held, "complete_capture": True}
+
+    monkeypatch.setattr(checkpoint, "run_command", fake_gate)
+    monkeypatch.setattr(checkpoint, "git_identity", lambda: ("a"*40, False))
+    monkeypatch.setattr(partial, "run_identity_probe", probe)
+    checkpoint.gate_source(root, manifest, source, path, None)
+    entry = manifest["sources"][source]
+    assert calls == [entry["artifact"]["sha256"]]
+    if probe_result != "held":
+        assert "jll_partial" not in entry["artifact"]
+        assert entry["gate"]["verdict"] == "ok" and entry["gate"]["mark_missing_safe"] is True
+        return
+    assert entry["artifact"]["jll_db_identity_holds"] is True
+    assert entry["gate"]["verdict"] == "ok_additive_verified_subset"
+    assert entry["gate"]["mark_missing_safe"] is False
+    assert jll_partial_child(manifest)
+    binding = entry["gate"]["current_inventory_proof"]
+    assert binding["held_count"] == 1 and binding["emitted_count"] == 1
+    assert binding["whole_source_coverage"] is False
+    summary = _subset_summary_fields(manifest, source, 1)
+    assert summary["qualification"] == "qualified_partial_subset" and summary["held_count"] == 1
+    assert json.loads(path.read_bytes()) == data
+    entry["subset_ingest_attempt_id"] = "c"*32
+    aggregate = copy.deepcopy(report)
+    checkpoint._admit_current_inventory(root, manifest, aggregate, path, "aggregate", source=source)
+    claims_key = checkpoint.subset_claims_key(manifest, source)
+    envelope = json.loads(Path(entry[claims_key]["path"]).read_text())
+    assert envelope["binding"] == binding == aggregate["per_source"][source]["current_inventory_proof"]
+    claims = partial.ingest_subset_context(path, envelope, current_code_sha="a"*40, current_git_dirty=False,
+                                          expected_database_target_sha256="b"*64, attempt_id="c"*32)
+    assert claims["held"] == binding["held"] and len(claims["staged"]) == 2
+    changed = copy.deepcopy(manifest)
+    changed["sources"][source]["artifact"].pop("jll_db_identity_holds")
+    assert not jll_partial_child(changed)
+    with pytest.raises(ValueError):
+        partial.ingest_subset_context(path, dict(envelope, manifest=changed), current_code_sha="a"*40,
+                                      current_git_dirty=False, expected_database_target_sha256="b"*64,
+                                      attempt_id="c"*32)
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda data: data["sources"][0].update(totalAvailableOnSource=3),
+    lambda data: data["sources"][0].update(truncated=True),
+    lambda data: data["sources"][0].update(jllInvestorHeldObservations=[{"id": "held"}]),
+    lambda data: data["sources"][1].update(totalAvailableOnSource=False),
+])
+def test_complete_capture_refuses_different_provider_evidence(complete_capture_case, mutation):
+    _, _, data, _, _ = complete_capture_case
+    mutation(data)
+    with pytest.raises(ValueError):
+        verified_members(data, "run", complete_capture=True)
