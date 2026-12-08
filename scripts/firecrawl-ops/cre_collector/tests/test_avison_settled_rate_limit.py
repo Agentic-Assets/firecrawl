@@ -92,7 +92,22 @@ def test_rate_limit_preserves_verified_peers_without_claiming_coverage(capture, 
     assert all(entry["truncated"] for entry in proof["sources"])
 
 
-@pytest.mark.parametrize("fault", ["403", "unsettled", "bad hash", "omitted peer", "wrong identity", "unsettled position"])
+def test_same_position_tenure_hold_excludes_only_its_identity(capture):
+    rejected, records, manifest, attempt = capture
+    sale_detail = records[1]["documents"][0]
+    records[2]["documents"].append({"id": sale_detail["id"], "sourceOrdinal": 0, "state": "failed",
+                                   "reason": "selection_unclassified", "feedObservation": {
+                                       "sourceKey": SOURCE, "qualification": "unverified",
+                                       "observedAt": sale_detail["inventoryObservedAt"],
+                                       "sourceRowJson": json.dumps(sale_detail["rawSharpLaunch"])}})
+    raw, spool = bind_capture(rejected, records, attempt)
+    proof = project(raw, manifest, attempt, now=NOW, spool=spool)
+    assert {row["external_id"] for row in stage(proof)} == {"9201"}
+    assert proof["sourceHeldOccurrences"] == 3
+
+
+@pytest.mark.parametrize("fault", ["403", "unsettled", "bad hash", "omitted peer", "wrong identity", "unsettled position",
+                                   "future detail", "record after outcomes"])
 def test_rate_limit_refuses_changed_or_unsettled_evidence(capture, fault):
     rejected, records, manifest, attempt = capture
     if fault == "403":
@@ -105,6 +120,10 @@ def test_rate_limit_refuses_changed_or_unsettled_evidence(capture, fault):
         records[2]["documents"][0]["id"] = "9999"
     elif fault == "unsettled position":
         records[2]["documents"][1]["state"] = "started"
+    elif fault == "future detail":
+        records[1]["observedAt"] = "2026-12-08T07:50:04Z"
+    elif fault == "record after outcomes":
+        records[1], records[2] = records[2], records[1]
     raw, spool = bind_capture(rejected, records, attempt)
     if fault == "bad hash":
         spool += b"\n"

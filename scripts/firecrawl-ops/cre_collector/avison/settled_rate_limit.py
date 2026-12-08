@@ -53,14 +53,18 @@ def recover_capture(data, spool, manifest, attempt, *, started, finished):
         record = json.loads(raw)
         tx, page, kind = record.get("transaction"), record.get("page"), record.get("kind")
         documents = record.get("documents")
+        observed_at = _clock(record["observedAt"])
         if (tx not in TENURES or type(page) is not int or page < 1
                 or type(record.get("pass")) is not int or record["pass"] != 1
+                or tx in outcomes or (tx == "lease" and "sale" not in outcomes)
                 or not isinstance(documents, list) or any(not isinstance(item, dict) for item in documents)
-                or not started <= _clock(record["observedAt"]) <= finished):
+                or not started <= observed_at <= finished):
             raise ValueError("Avison rate-limited capture record differs")
         if kind == "validated_detail" and len(documents) == 1 and page - 1 not in pages[tx]:
+            if not started <= _clock(documents[0]["detailObservedAt"]) <= observed_at:
+                raise ValueError("Avison rate-limited detail time differs")
             pages[tx][page - 1] = documents[0]
-        elif kind == "detail_outcomes" and page == 1 and tx not in outcomes and documents:
+        elif kind == "detail_outcomes" and page == 1 and documents:
             outcomes[tx] = documents
         else:
             raise ValueError("Avison rate-limited capture position differs")
@@ -73,14 +77,19 @@ def recover_capture(data, spool, manifest, attempt, *, started, finished):
         observed = outcomes[tx]
         validated = [index for index, entry in enumerate(observed) if entry.get("state") == "validated"]
         ordinals = [entry.get("sourceOrdinal") for entry in observed]
+        held = [entry for entry in observed if entry.get("state") != "validated"]
+        validated_ordinals = {ordinals[index] for index in validated}
+        held_ordinals = {entry.get("sourceOrdinal") for entry in held}
         if (set(validated) != set(indexed) or any(type(ordinal) is not int or ordinal < 0 for ordinal in ordinals)
-                or len(set(ordinals)) != len(observed)):
+                or len(validated_ordinals) != len(validated) or len(held_ordinals) != len(held)
+                or any(entry["sourceOrdinal"] in validated_ordinals
+                       and (entry.get("state") != "failed" or entry.get("reason") not in
+                            ("selection_unclassified", "conflicting_inventory_owner")) for entry in held)):
             raise ValueError("Avison validated rate-limited positions differ")
         rows = [indexed[index] for index in validated]
         identifiers = [_id(row.get("id")) for row in rows]
         if identifiers != [_id(observed[index].get("id")) for index in validated]:
             raise ValueError("Avison validated rate-limited identities differ")
-        held = [entry for entry in observed if entry.get("state") != "validated"]
         clocks = {row["inventoryObservedAt"] for row in rows}
         clocks.update(entry["feedObservation"]["observedAt"] for entry in held)
         if len(clocks) != 1:
