@@ -6006,6 +6006,11 @@ WITH ins AS (
                                  AND EXISTS (SELECT 1 FROM credeals.cre_brokerages b
                                              WHERE b.id=t.brokerage_id AND b.slug='avison-young')
                                  THEN jsonb_build_object('avisonPositiveObservations', t.raw_data->'avisonPositiveObservations')
+                                 ELSE '{}'::jsonb END
+                            || CASE WHEN jsonb_typeof(t.raw_data->'foundryActivePeerObservations') = 'array'
+                                 AND EXISTS (SELECT 1 FROM credeals.cre_brokerages b
+                                             WHERE b.id=t.brokerage_id AND b.slug='foundry-commercial')
+                                 THEN jsonb_build_object('foundryActivePeerObservations', t.raw_data->'foundryActivePeerObservations')
                                  ELSE '{}'::jsonb END,
         source_lastmod    = COALESCE(EXCLUDED.source_lastmod, t.source_lastmod),
         canonical_key     = COALESCE(EXCLUDED.canonical_key, t.canonical_key),
@@ -7988,6 +7993,7 @@ def main():
     ap.add_argument("--cushman-partial-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--franklin-site-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--dealflow-shortfall-claims", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--foundry-active-peers-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--avison-positive-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--nai-post-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--colliers-partial-claims", default=None, help=argparse.SUPPRESS)
@@ -8048,6 +8054,13 @@ def main():
         ),
     )
     args = ap.parse_args()
+    if args.foundry_active_peers_claims:
+        try:
+            from foundry.admission import run_ingest as run_foundry_ingest
+            run_foundry_ingest(args)
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+            sys.exit(f"refusing Foundry positive ingest: {exc}")
+        return
     if args.dealflow_shortfall_claims:
         try:
             from source_fields.cbre_dealflow_checkpoint import run_ingest
@@ -8301,6 +8314,8 @@ def main():
         if (cushman_partial_claims is not None
                 and hashlib.sha256(image_transition_input).hexdigest() != cushman_partial_claims["artifact_sha256"]):
             sys.exit("Cushman partial artifact changed after gate revalidation")
+        if data.get("schema") == "foundry-existing-active-peers/v1":
+            sys.exit("refusing Foundry positive artifact without guarded checkpoint admission")
         if data.get("schema") == "avison-young-verified-peers-v1":
             sys.exit("refusing Avison positive artifact without guarded checkpoint admission")
         if data.get("schema") in {"nai-post-inventory-recovery/v1", "nai-post-coverage-partial/v1"}:

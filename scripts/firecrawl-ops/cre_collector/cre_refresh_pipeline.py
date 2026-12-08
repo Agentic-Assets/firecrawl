@@ -340,7 +340,7 @@ def archive_failed_candidate(run_dir: Path, manifest: dict, source: str) -> None
     attempt = checkpoint["attempts"][-1]
     # Franklin may already have archived the original before derivation failed.
     # Keep both that evidence and any derived candidate in their private paths.
-    if source in {"franklin-street", "nai-global"} and attempt.get("rejected_artifact"):
+    if source in {"franklin-street", "nai-global", "foundry-commercial"} and attempt.get("rejected_artifact"):
         return
     attempt["rejected_artifact"], attempt["rejected_artifact_sha256"] = (
         refresh.archive_rejected_with_evidence(
@@ -386,6 +386,30 @@ def prepare_candidate(run_dir: Path, manifest: dict, source: str) -> bool:
             },
         )
     except refresh.ArtifactValidationError as source_error:
+        if source == "foundry-commercial":
+            from foundry.partition import PRODUCER_ERROR
+
+            attempts = checkpoint.get("attempts") or []
+            attempt = attempts[-1] if attempts else {}
+            if (str(source_error) == PRODUCER_ERROR and attempt.get("number") == candidate.get("attempt_number")
+                    and type(attempt.get("rc")) is int and attempt["rc"] == 0 and not attempt.get("rejected_artifact")):
+                original = path.lstat()
+                identity = [original.st_dev, original.st_ino, original.st_size, original.st_mtime_ns, original.st_ctime_ns]
+                if identity != candidate.get("file_identity"):
+                    raise refresh.GlobalStageError("Foundry source candidate changed after inspection")
+                rejected = run_dir / "rejected" / f"{source}-attempt-{attempt['number']}.json"
+                if os.path.lexists(rejected):
+                    raise refresh.GlobalStageError("Foundry rejected evidence path already occupied")
+                require_pipeline_owner(manifest, _OWNER_LEASE.get())
+                attempt["error"] = str(source_error)
+                relative, digest = refresh.archive_rejected_with_evidence(path, run_dir, manifest, source, attempt)
+                attempt["rejected_artifact"], attempt["rejected_artifact_sha256"] = relative, digest
+                refresh.save_manifest(run_dir, manifest)
+                prepared = refresh.prepare_foundry_active_peers_candidate(run_dir, manifest, attempt, candidate_only=True)
+                require_pipeline_owner(manifest, _OWNER_LEASE.get())
+                if prepared:
+                    return prepare_candidate(run_dir, manifest, source)
+            raise
         if source == "nai-global":
             from datetime import datetime, timezone
             from nai_partial.inventory_recovery import _FRESHNESS_ERROR, prepare_owned
@@ -921,6 +945,7 @@ def run_database_unit(
                 or refresh.nai_post_partial_candidate(manifest, source)
                 or refresh.cushman_partial_candidate(manifest, source)
                 or refresh.dealflow_shortfall_candidate(manifest, source)
+                or refresh.foundry_active_peers_candidate(manifest, source)
                 or refresh.avison_positive_candidate(manifest, source)):
             aggregate = refresh._load_json(evidence / "aggregate-gate.json")
             refresh._admit_current_inventory(
@@ -1631,6 +1656,13 @@ def run_bounded_pipeline(
                             if dealflow_summary is None:
                                 raise refresh.GlobalStageError("Deal Flow shortfall readback lacks exact scope")
                             state["source_results"][source].update(dealflow_summary)
+                        elif refresh.foundry_active_peers_candidate(manifest, source):
+                            from foundry.reporting import foundry_active_peers_summary
+
+                            summary = foundry_active_peers_summary(checkpoint, manifest["run_id"])
+                            if summary is None:
+                                raise refresh.GlobalStageError("Foundry positive partition lacks exact active readback")
+                            state["source_results"][source].update(summary)
                         elif refresh.avison_positive_candidate(manifest, source):
                             from avison.reporting import avison_positive_summary
 

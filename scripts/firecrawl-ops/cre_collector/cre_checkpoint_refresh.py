@@ -3032,6 +3032,11 @@ def dealflow_shortfall_candidate(manifest: Mapping[str, Any], source: str) -> bo
             and (manifest["sources"].get(source, {}).get("artifact") or {}).get("dealflow_shortfall") is True)
 
 
+def foundry_active_peers_candidate(manifest: Mapping[str, Any], source: str) -> bool:
+    return (source == "foundry-commercial"
+            and (manifest["sources"].get(source, {}).get("artifact") or {}).get("foundry_active_peers") is True)
+
+
 def avison_positive_candidate(manifest: Mapping[str, Any], source: str) -> bool:
     return (source == "avison-young"
             and (manifest["sources"].get(source, {}).get("artifact") or {}).get("avison_positive") is True)
@@ -3043,7 +3048,7 @@ def verified_subset_candidate(manifest: Mapping[str, Any], source: str) -> bool:
             or franklin_partial_candidate(manifest, source) or colliers_partial_candidate(manifest, source)
             or lyon_partial_candidate(manifest, source) or nai_post_partial_candidate(manifest, source)
             or cushman_partial_candidate(manifest, source) or dealflow_shortfall_candidate(manifest, source)
-            or avison_positive_candidate(manifest, source))
+            or avison_positive_candidate(manifest, source) or foundry_active_peers_candidate(manifest, source))
 
 
 def subset_claims_key(manifest: Mapping[str, Any], source: str) -> str:
@@ -3051,6 +3056,8 @@ def subset_claims_key(manifest: Mapping[str, Any], source: str) -> str:
         return "cushman_partial_claims"
     if dealflow_shortfall_candidate(manifest, source):
         return "dealflow_shortfall_claims"
+    if foundry_active_peers_candidate(manifest, source):
+        return "foundry_active_peers_claims"
     if avison_positive_candidate(manifest, source):
         return "avison_positive_claims"
     if nai_post_partial_candidate(manifest, source):
@@ -3256,6 +3263,23 @@ def _validate_source_artifact_local(
                 "freshness_generation_id": expected_generation_id,
                 "freshness_generation_started_at": parse_iso8601(generation_start, field="generation_started_at").isoformat(),
                 "sha256": digest, "bytes": size}
+    if isinstance(data, dict) and data.get("schema") == "foundry-existing-active-peers/v1":
+        # The source-specific gate rederives the exact owned producer bytes.
+        from foundry.admission import stats as foundry_stats
+
+        try:
+            info = foundry_stats(data)
+            cutoff = (now or datetime.now(timezone.utc)) - timedelta(hours=max_observation_age_hours)
+            if (expected_source != "foundry-commercial" or tuple(expected_transactions) != TRANSACTIONS
+                    or info["freshness_generation_id"] != expected_generation_id
+                    or parse_iso8601(info["finished_at"], field="Foundry finished") < cutoff):
+                raise ValueError("Foundry derived source scope differs")
+            measured = compute_staged_stats(data)
+            if measured["staged_unique"] != info["staged_unique"] or measured["rejected_by_ingest"]:
+                raise ValueError("Foundry staging counts differ")
+            return {**info, **measured, "sha256": sha256_file(path), "bytes": path.stat().st_size}
+        except (OSError, TypeError, KeyError, ValueError, OverflowError) as exc:
+            raise ArtifactValidationError("Foundry derived artifact invalid") from exc
     if isinstance(data, dict) and data.get("schema") == "avison-young-verified-peers-v1":
         # The source-specific gate rederives the exact owned producer bytes.
         from avison.admission import stats as avison_stats
@@ -4725,6 +4749,9 @@ def _finalize_cohort_collection(
         ) = archive_rejected_with_evidence(
             item.tmp_artifact, run_dir, manifest, item.source, item.attempt
         )
+        if item.source == "foundry-commercial" and prepare_foundry_active_peers_candidate(
+                run_dir, manifest, item.attempt, candidate_only=candidate_only):
+            return True
         if item.source == "franklin-street" and prepare_franklin_partial_candidate(
                 run_dir, manifest, item.attempt, candidate_only=candidate_only):
             return True
@@ -5245,6 +5272,34 @@ def archive_rejected_with_evidence(tmp_artifact: Path, run_dir: Path, manifest: 
     except ArtifactValidationError:
         refuse_unsafe_source_evidence(run_dir, manifest, source, attempt)
         raise
+
+
+def prepare_foundry_active_peers_candidate(run_dir, manifest, attempt, *, candidate_only):
+    from foundry.admission import prepare
+
+    try:
+        path, info = prepare(run_dir, manifest, attempt, producer=git_identity())
+        measured = validate_source_artifact(
+            path, "foundry-commercial", attempt["started_at"], expected_generation_id=manifest["run_id"],
+            expected_generation_started_at=manifest["started_at"],
+            expected_transactions=tuple(manifest["config"]["transactions"]),
+        )
+    except (OSError, TypeError, KeyError, ValueError, RuntimeError, ArtifactValidationError):
+        return None
+    checkpoint = manifest["sources"]["foundry-commercial"]
+    if candidate_only:
+        identity = path.stat()
+        checkpoint["candidate"] = {
+            "path": info["path"], "attempt_started_at": attempt["started_at"], "attempt_number": attempt["number"],
+            "file_identity": [identity.st_dev, identity.st_ino, identity.st_size, identity.st_mtime_ns, identity.st_ctime_ns],
+            "bytes": identity.st_size, "original_sha256": info["original_sha256"],
+        }
+        checkpoint["state"] = "candidate"
+    else:
+        checkpoint["artifact"] = {**measured, **info}
+        checkpoint["state"] = "validated"
+    save_manifest(run_dir, manifest)
+    return path, {**measured, **info}
 
 
 def prepare_avison_positive_candidate(run_dir, manifest, attempt, *, candidate_only):
@@ -5857,6 +5912,10 @@ def collect_source(
             ) = archive_rejected_with_evidence(
                 tmp_artifact, run_dir, manifest, source, attempt
             )
+            if source == "foundry-commercial":
+                partial = prepare_foundry_active_peers_candidate(run_dir, manifest, attempt, candidate_only=False)
+                if partial:
+                    return partial
             if source == "franklin-street":
                 partial = prepare_franklin_partial_candidate(run_dir, manifest, attempt, candidate_only=False)
                 if partial:
@@ -5969,6 +6028,10 @@ def _admit_current_inventory(
         if dealflow_shortfall_candidate(manifest, source):
             from source_fields.cbre_dealflow_shortfall import admit
             return admit(artifact, manifest, report, producer_sha=git_sha, dirty=git_dirty, phase=phase)["binding"]
+        if foundry_active_peers_candidate(manifest, source):
+            from foundry.admission import admit as admit_foundry
+
+            return admit_foundry(artifact, manifest, report, code_sha=git_sha, dirty=git_dirty, phase=phase)
         if avison_positive_candidate(manifest, source):
             from avison.admission import admit as admit_avison
 
@@ -6118,7 +6181,8 @@ def gate_source(
                 or jll_partial_candidate(manifest, source) or franklin_partial_candidate(manifest, source)
                 or colliers_partial_candidate(manifest, source) or lyon_partial_candidate(manifest, source)
                 or nai_post_partial_candidate(manifest, source) or cushman_partial_candidate(manifest, source)
-                or dealflow_shortfall_candidate(manifest, source) or avison_positive_candidate(manifest, source)):
+                or dealflow_shortfall_candidate(manifest, source) or avison_positive_candidate(manifest, source)
+                or foundry_active_peers_candidate(manifest, source)):
             if nai_post_partial_candidate(manifest, source):
                 from nai_partial.admission import NaiSourceProbeRefusal, run_identity_probe
                 try:
@@ -6297,6 +6361,7 @@ def subset_ingest_arguments(run_dir, manifest, source):
         raise GlobalStageError("verified subset attempt changed")
     flag = ("--cushman-partial-claims" if cushman_partial_candidate(manifest, source)
             else "--dealflow-shortfall-claims" if dealflow_shortfall_candidate(manifest, source)
+            else "--foundry-active-peers-claims" if foundry_active_peers_candidate(manifest, source)
             else "--avison-positive-claims" if avison_positive_candidate(manifest, source)
             else "--nai-post-claims" if nai_post_partial_candidate(manifest, source)
             else "--lyon-partial-claims" if lyon_partial_candidate(manifest, source)
@@ -6565,6 +6630,7 @@ def ingest_source(
           if interra_binding is not None or buildout_partial_attempt or nai_post_partial_candidate(manifest, source)
           or cushman_partial_candidate(manifest, source)
           or dealflow_shortfall_candidate(manifest, source)
+          or foundry_active_peers_candidate(manifest, source)
           or avison_positive_candidate(manifest, source)
           else run_command(argv, log_path, env=safe_process_env()))
     checkpoint["ingest"]["finished_at"] = utc_now()
@@ -6645,6 +6711,7 @@ def ingest_source(
                 raise CpuGuardTrip(trip)
             raise SettledIngestFailure(f"{source} ingest failed; exact rollback verified")
         if (source in {"transwestern", "pyramid-brokerage", "jll"}
+                or foundry_active_peers_candidate(manifest, source)
                 or franklin_partial_candidate(manifest, source) or avison_positive_candidate(manifest, source)
                 or poll_hook() is not None):
             checkpoint["state"] = "ingest_recovery_required"
@@ -7048,7 +7115,8 @@ def run_aggregate_gate(
                 or jll_partial_candidate(manifest, source) or franklin_partial_candidate(manifest, source)
                 or colliers_partial_candidate(manifest, source) or lyon_partial_candidate(manifest, source)
                 or nai_post_partial_candidate(manifest, source) or cushman_partial_candidate(manifest, source)
-                or dealflow_shortfall_candidate(manifest, source) or avison_positive_candidate(manifest, source)):
+                or dealflow_shortfall_candidate(manifest, source) or avison_positive_candidate(manifest, source)
+                or foundry_active_peers_candidate(manifest, source)):
             _admit_current_inventory(run_dir, manifest, result, artifact, "aggregate", source=source)
             atomic_write_json(output, result)
     full_transaction_scope = tuple(manifest["config"]["transactions"]) == TRANSACTIONS
@@ -7289,6 +7357,11 @@ def recover_interrupted_ingest(
         checkpoint["ingest_recovery"] = {"reason": "interrupted_dealflow_shortfall_ingest", "readback_ok": False}
         save_manifest(run_dir, manifest)
         raise GlobalStageError("interrupted Deal Flow shortfall ingest requires exact settlement")
+    if foundry_active_peers_candidate(manifest, source):
+        checkpoint["state"] = "ingest_recovery_required"
+        checkpoint["ingest_recovery"] = {"reason": "interrupted_foundry_active_peers_ingest", "readback_ok": False}
+        save_manifest(run_dir, manifest)
+        raise GlobalStageError("interrupted Foundry ingest requires exact readback")
     if avison_positive_candidate(manifest, source):
         checkpoint["state"] = "ingest_recovery_required"
         checkpoint["ingest_recovery"] = {"reason": "interrupted_avison_positive_ingest", "readback_ok": False}
@@ -7710,6 +7783,21 @@ def _generation_evidence_values(row: Mapping[str, Any], field: str) -> set[str] 
     return values if len(values) == len(value) and values else None
 
 
+def foundry_active_peers_readback(run_dir, manifest, env_file):
+    from foundry.admission import run_readback
+
+    source = "foundry-commercial"
+    checkpoint = manifest["sources"][source]
+    arguments = subset_ingest_arguments(run_dir, manifest, source)
+    if len(arguments) < 2:
+        raise GlobalStageError("Foundry positive readback lacks sealed claims")
+    result = run_readback(run_dir / checkpoint["artifact"]["path"], _load_json(Path(arguments[1])),
+                          target=manifest_database_target_sha256(manifest),
+                          attempt_id=checkpoint["subset_ingest_attempt_id"], env_file=env_file)
+    subset_ingest_arguments(run_dir, manifest, source)
+    return result
+
+
 def avison_positive_readback(run_dir, manifest, env_file):
     from avison.admission import run_readback
 
@@ -7932,6 +8020,24 @@ def verify_validation_readback(
             observed = validation.get("dealflow_shortfall_readback")
             ok = matches_observation(checkpoint, manifest["run_id"], observed)
             checkpoint["readback"] = {"ok": ok, "kind": "cbre_dealflow_canonical_shortfall_v1",
+                                      "whole_source_coverage": False, "observation": observed}
+            if not ok:
+                failures.append(source)
+            continue
+        if foundry_active_peers_candidate(manifest, source):
+            observed = validation.get("foundry_active_peers_readback") or {}
+            binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
+            ok = (observed.get("ok") is True and observed.get("whole_source_coverage") is False
+                  and observed.get("artifact_sha256") == artifact.get("sha256") == binding.get("artifact_sha256")
+                  and observed.get("generation_id") == binding.get("generation_id")
+                  and observed.get("attempt_id") == checkpoint.get("subset_ingest_attempt_id")
+                  and observed.get("database_target_sha256") == binding.get("database_target_sha256")
+                  and type(observed.get("active_count")) is int and observed["active_count"] >= 0
+                  and type(observed.get("database_held_count")) is int and observed["database_held_count"] >= 0
+                  and observed["active_count"] + observed["database_held_count"] == binding.get("candidate_count")
+                  and type(observed.get("held_count")) is int
+                  and observed["held_count"] - observed["database_held_count"] == binding.get("held_count"))
+            checkpoint["readback"] = {"ok": ok, "kind": "foundry_existing_active_verified_subset",
                                       "whole_source_coverage": False, "observation": observed}
             if not ok:
                 failures.append(source)
@@ -8642,6 +8748,9 @@ def run_final_validation(
     if (sources is None or "cbre-dealflow" in sources) and dealflow_shortfall_candidate(manifest, "cbre-dealflow"):
         from source_fields.cbre_dealflow_checkpoint import run_readback
         result["dealflow_shortfall_readback"] = run_readback(run_dir, manifest, env_file)
+        atomic_write_json(output, result)
+    if (sources is None or "foundry-commercial" in sources) and foundry_active_peers_candidate(manifest, "foundry-commercial"):
+        result["foundry_active_peers_readback"] = foundry_active_peers_readback(run_dir, manifest, env_file)
         atomic_write_json(output, result)
     if (sources is None or "avison-young" in sources) and avison_positive_candidate(manifest, "avison-young"):
         result["avison_positive_readback"] = avison_positive_readback(run_dir, manifest, env_file)
