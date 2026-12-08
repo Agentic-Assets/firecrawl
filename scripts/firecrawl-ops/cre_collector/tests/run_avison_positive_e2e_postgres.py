@@ -110,6 +110,8 @@ def guarded_path(root, *, pipeline):
     with refresh.SharedLock(refresh.canonical_shared_lock_dir()) as owner, refresh._serial_owner_scope(owner._require_authority):
         refresh.gate_source(run, manifest, "avison-young", artifact, str(env_file))
         refresh.run_aggregate_gate(run, manifest, str(env_file))
+        assert checkpoint["dry_run"]["rc"] == 0
+        assert checkpoint["dry_run"]["sql"]["bytes"] > 0
         unguarded = subprocess.run(
             ["python3", "cre_ingest.py", "--in", str(artifact), "--env-file", str(env_file)],
             cwd=ROOT, capture_output=True, text=True, timeout=10, check=False,
@@ -142,6 +144,8 @@ def guarded_path(root, *, pipeline):
         assert _pipeline_member_report_matches(report, checkpoint, "avison-young", run.name)
         summary = avison_positive_summary(checkpoint, run.name)
         assert summary["emitted_count"] == 1
+        assert summary["held_count"] == observed["held_count"] == checkpoint["gate"]["current_inventory_proof"]["held_count"]
+        assert summary["database_held_count"] == 1
         assert summary["transaction_counts"] == {"sale": 1, "lease": 0, "both": 0}
     return observed
 

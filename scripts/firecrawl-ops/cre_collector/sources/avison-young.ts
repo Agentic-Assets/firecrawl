@@ -3183,9 +3183,11 @@ export async function srcAvisonYoung(tx: Tx, max: number, monitor: boolean,
   if (retainPartial && (hasHolds || (missingDetails.length > 0 && enrichedListings.some(Boolean)))) {
     const listings: any[] = [];
     const validatedIds: string[] = [];
+    const validatedOrdinals: number[] = [];
     for (const [index, listing] of enrichedListings.entries()) {
       if (!listing) continue;
       validatedIds.push(selectedProviderIds[index]!);
+      validatedOrdinals.push(selected[index]!.sourceOrdinal);
       listings.push({ ...listing, sourceKey: "avison-young" });
     }
     assertAvisonYoungOutputIdentity(validatedIds, listings);
@@ -3204,6 +3206,7 @@ export async function srcAvisonYoung(tx: Tx, max: number, monitor: boolean,
         inventoryRows: websiteRows.length,
         selectedRows: selected.length,
         validatedIds,
+        validatedOrdinals,
         held: outcomes.filter(outcome => outcome.state !== "validated"),
       }],
     };

@@ -244,7 +244,7 @@ def check_result(data, binding, receipt):
     both = sale + lease - len(written)
     return {"ok": True, "kind": SCOPE, "whole_source_coverage": False, "generation_id": binding["generation_id"],
             "active_count": len(written), "sale_count": sale, "lease_count": lease, "both_count": both,
-            "held_count": len(held) + binding["held_count"], "database_held_count": len(held),
+            "held_count": binding["held_count"], "database_held_count": len(held),
             "artifact_sha256": binding["artifact_sha256"]}
 
 

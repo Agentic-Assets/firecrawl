@@ -7924,8 +7924,10 @@ def verify_validation_readback(
                   and observed.get("generation_id") == binding.get("generation_id")
                   and observed.get("attempt_id") == checkpoint.get("subset_ingest_attempt_id")
                   and observed.get("database_target_sha256") == binding.get("database_target_sha256")
-                  and type(observed.get("active_count")) is int
-                  and 0 <= observed["active_count"] <= binding.get("candidate_count", -1))
+                  and type(observed.get("active_count")) is int and observed["active_count"] >= 0
+                  and type(observed.get("database_held_count")) is int and observed["database_held_count"] >= 0
+                  and observed["active_count"] + observed["database_held_count"] == binding.get("candidate_count")
+                  and type(observed.get("held_count")) is int and observed["held_count"] == binding.get("held_count"))
             checkpoint["readback"] = {"ok": ok, "kind": "avison_positive_only_v1",
                                       "whole_source_coverage": False, "observation": observed}
             if not ok:

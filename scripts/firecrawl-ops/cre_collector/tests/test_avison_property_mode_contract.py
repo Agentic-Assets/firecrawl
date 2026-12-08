@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import io
 import json
 import os
@@ -459,6 +460,9 @@ def test_identity_holds_publish_private_all_owner_proof_without_optional_spool(t
             assert hidden["id"] == "[REDACTED_API_KEY]"
         assert proof["generationId"] == tmp_path.name
         assert proof["inventoryRows"] == 8 and proof["selectedRows"] == 3
+        assert len(proof["validatedIds"]) == len(proof["validatedOrdinals"]) == 1
+        native, ordinal = proof["validatedIds"][0], proof["validatedOrdinals"][0]
+        assert (native, ordinal) == (("9003", 2) if source["transaction"] == "sale" else ("9006", 5))
     assert "0123456789abcdef0123456789abcdef" not in output.read_text() + result.stderr
     with pytest.raises(refresh.ArtifactValidationError, match="runMeta.mode must be"):
         refresh.validate_source_artifact(output, "avison-young", started)
@@ -467,6 +471,60 @@ def test_identity_holds_publish_private_all_owner_proof_without_optional_spool(t
         text=True, capture_output=True, timeout=10, check=False,
     )
     assert writer.returncode != 0 and "private source observations" in writer.stderr
+
+
+@pytest.mark.parametrize("case", ["cross-pass", "same-position", "mismatched-position"])
+def test_positive_projection_counts_each_held_source_position_once(tmp_path, case):
+    from avison.partition import project
+
+    result, artifact, started, _ = collect(tmp_path, "identity-holds")
+    assert result.returncode == 72, result.stderr
+    data = json.loads(artifact.read_bytes())
+    manifest = {
+        "run_id": tmp_path.name, "started_at": started, "collector_git_sha": "a" * 40,
+        "collector_git_dirty": False, "config": {
+            "sources": ["avison-young"], "transactions": ["sale", "lease"], "max_items": 0,
+            "additive": True, "status_activation": False, "mark_missing": False,
+        },
+    }
+    attempt = {
+        "number": 1, "rc": 102, "started_at": started,
+        "finished_at": datetime.now(timezone.utc).isoformat(),
+        "rejected_artifact": "rejected/avison-young-attempt-1.json",
+    }
+
+    def derived():
+        raw = json.dumps(data).encode()
+        attempt["rejected_artifact_sha256"] = hashlib.sha256(raw).hexdigest()
+        return project(raw, manifest, attempt)
+
+    baseline = derived()
+    sale = next(item for item in data["listings"] if item["transactionMode"] == "sale")
+    sale_proof, = data["sources"][0]["retainedObservations"]
+    lease_proof, = data["sources"][1]["retainedObservations"]
+    if case == "cross-pass":
+        original = lease_proof["held"][0]["feedObservation"]
+        row = json.loads(original["sourceRowJson"])
+        row["external_url"] = sale["url"]
+        original["sourceRowJson"] = json.dumps(row)
+    else:
+        native, ordinal = sale_proof["validatedIds"][0], sale_proof["validatedOrdinals"][0]
+        original = dict(sale["rawSharpLaunch"])
+        if case == "mismatched-position":
+            original["id"] = "8"
+        observation = {
+            **sale_proof["held"][0]["feedObservation"], "sourceRowJson": json.dumps(original),
+        }
+        sale_proof["held"].append({
+            "id": native, "sourceOrdinal": ordinal, "state": "failed", "feedObservation": observation,
+        })
+    if case == "mismatched-position":
+        with pytest.raises(ValueError, match="same source position"):
+            derived()
+        return
+    projected = derived()
+    assert {item["transactionMode"] for item in projected["listings"]} == {"lease"}
+    assert projected["sourceHeldOccurrences"] == baseline["sourceHeldOccurrences"] + 1
 
 
 @pytest.mark.parametrize("raw,worker", [(72, 102), (73, 101), (74, 100)])

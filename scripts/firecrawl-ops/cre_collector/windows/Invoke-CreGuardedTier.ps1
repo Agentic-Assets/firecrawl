@@ -446,7 +446,10 @@ function Test-CreSourceSubsetSummary {
         }
         if ($SourceKey -ceq 'avison-young') {
             $breakdown = $Summary.transaction_breakdown
-            if ($Summary.held_count -le 0 -or $breakdown.measurement -cne 'database_readback_transaction_types') { return $false }
+            if ($Summary.held_count -le 0 -or $breakdown.measurement -cne 'database_readback_transaction_types' -or
+                -not ($Summary.database_held_count -is [int] -or $Summary.database_held_count -is [long]) -or
+                $Summary.database_held_count -lt 0 -or $Summary.database_held_count -gt 500000 -or
+                ($Summary.emitted_count -eq 0 -and $Summary.database_held_count -eq 0)) { return $false }
             foreach ($field in @('sale','lease','both')) {
                 if (-not ($breakdown.$field -is [int] -or $breakdown.$field -is [long]) -or
                     $breakdown.$field -lt 0 -or $breakdown.$field -gt $Summary.emitted_count) { return $false }
@@ -694,7 +697,8 @@ function Get-CreVerifiedSummary {
         $summary.run_id -cnotmatch '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z-[0-9a-f]{12}$' -or
         $summary.local_settlement -cne 'confirmed' -or $summary.quality_no_regression -isnot [bool] -or -not $summary.quality_no_regression -or
         -not ($summary.verified_listings -is [long] -or $summary.verified_listings -is [int]) -or
-        $summary.verified_listings -le 0 -or $summary.verified_listings -gt 500000 -or
+        $summary.verified_listings -lt 0 -or (-not $avisonSubset -and $summary.verified_listings -eq 0) -or
+        $summary.verified_listings -gt 500000 -or
         ($summary.transaction_scope -join ',') -cne 'sale,lease') { return $null }
     if ((Get-Variable -Name AdmitBaselineHoldAdditively -ValueOnly -ErrorAction SilentlyContinue) -and ($summary.PSObject.Properties['whole_source_coverage'] -eq $null -or
         $summary.whole_source_coverage -isnot [bool] -or $summary.whole_source_coverage -or
@@ -797,7 +801,8 @@ function Get-CreNotificationText {
                     if ($buildoutSubset) {
                         $lines += "$bullet *$broker* $count listings verified. $held held for identity conflicts. Brokerage coverage is incomplete."
                     } elseif ($entry.source_key -ceq 'avison-young') {
-                        $lines += "$bullet *$broker* $count active listings verified by database readback. $held observations held. Brokerage coverage is incomplete."
+                        $databaseHeld = ([long]$entry.database_held_count).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
+                        $lines += "$bullet *$broker* $count active listings verified by database readback. $held source observations held. $databaseHeld database identities held. Brokerage coverage is incomplete."
                     } elseif ($entry.source_key -ceq 'colliers-main') {
                         $reasons = @()
                         if ($entry.unavailable_count -gt 0) { $reasons += "$($entry.unavailable_count) confirmed unavailable (HTTP 404)" }
@@ -924,8 +929,13 @@ function Get-CreNotificationText {
                 return "`n$success *$name | Verified subset refreshed*`n`n$bullet *Duration:* $duration`n$bullet *Inventory:* $inventory observed; $count verified; $held held for legacy URL identity conflicts.`n$transactionLine`n$bullet *Database readback:* passed; no quality regression.`n$bullet *Coverage:* whole brokerage incomplete."
             }
             if ($Summary.source -ceq 'avison-young') {
-                $success = [char]::ConvertFromUtf32(0x2705)
-                return "`n$success *$name | Verified subset refreshed*`n`n$bullet *Duration:* $duration`n$bullet $count active listings verified by database readback; $held observations held.`n$transactionLine`n$bullet *Coverage:* whole brokerage incomplete."
+                $databaseHeld = ([long]$Summary.database_held_count).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
+                $headline = if ($Summary.verified_listings -eq 0) {
+                    ([char]::ConvertFromUtf32(0x26A0) + [char]0xFE0F) + " *$name | Needs attention*"
+                } else {
+                    [char]::ConvertFromUtf32(0x2705) + " *$name | Verified subset refreshed*"
+                }
+                return "`n$headline`n`n$bullet *Duration:* $duration`n$bullet $count active listings verified by database readback. $held source observations held. $databaseHeld database identities held.`n$transactionLine`n$bullet *Coverage:* whole brokerage incomplete."
             }
             if ($Summary.source -ceq 'jll-investor') {
                 $success = [char]::ConvertFromUtf32(0x2705)

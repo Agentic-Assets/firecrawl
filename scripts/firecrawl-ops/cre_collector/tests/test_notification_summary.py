@@ -231,6 +231,71 @@ def read(evidence, **changes):
     return summary.verified_summary(**args)
 
 
+@pytest.mark.parametrize("database_held", [0, 2])
+def test_singleton_avison_reports_exact_active_counts_and_separate_holds(evidence, database_held):
+    from avison.partition import SCHEMA, SCOPE, VERDICT
+    from cre_checkpoint_series import _expected_child_config
+
+    source = "avison-young"
+    active = 2 - database_held
+    parent, child, control = (evidence["values"][name] for name in ("parent", "child", "control"))
+    parent["config"].update(
+        sources=[source], page_cap=0, concurrency=1, source_workers=1,
+        host_cpu_guard={"max_host_cpu_percent": 80, "sustain_seconds": 10, "sample_seconds": 1},
+    )
+    parent["status"] = control["status"] = child["status"] = "qualified_partial_subset"
+    entry = parent["sources"].pop(SOURCE)
+    parent["sources"][source] = dict(entry, state="qualified_partial_subset", checkpoint_status=child["status"])
+    child["config"] = _expected_child_config(source, parent["config"])
+    child["scope"] = {"kind": "collector_registry_verified_subset", "whole_source_coverage": False}
+    target = {"algorithm": "sha256", "value": "d" * 64}
+    parent["database_target"] = child["preflight"]["database_target"] = target
+    checkpoint = child["sources"].pop(SOURCE)
+    child["sources"][source] = checkpoint
+    attempt = "f" * 32
+    digest = checkpoint["artifact"]["sha256"]
+    checkpoint["artifact"].update(avison_positive=True, staged_unique=2)
+    checkpoint["subset_ingest_attempt_id"] = attempt
+    checkpoint["ingest"].update(
+        attempt_id=attempt, finished_at=child["finished_at"],
+        additive=True, mark_missing=False, status_activation=False,
+    )
+    checkpoint["gate"] = {
+        "verdict": VERDICT, "mark_missing_safe": False,
+        "current_inventory_proof": {
+            "schema": SCHEMA, "scope": SCOPE, "source_key": source, "whole_source_coverage": False,
+            "artifact_sha256": digest, "database_target_sha256": target["value"], "generation_id": RUN,
+            "candidate_count": 2, "held_count": 3,
+        },
+    }
+    observation = {
+        "ok": True, "kind": SCOPE, "whole_source_coverage": False,
+        "artifact_sha256": digest, "database_target_sha256": target["value"],
+        "generation_id": RUN, "attempt_id": attempt,
+        "active_count": active, "sale_count": active, "lease_count": 0, "both_count": 0,
+        "held_count": 3, "database_held_count": database_held,
+    }
+    checkpoint["readback"] = {"ok": True, "kind": SCOPE, "observation": observation}
+    report_path = evidence["files"]["child"].parent / "validation.json"
+    report_path.write_text(json.dumps({"avison_positive_readback": observation}), encoding="utf-8")
+    report_path.chmod(0o600)
+    child["validation"]["path"] = report_path.name
+    evidence["save"]()
+
+    result = read(evidence, source=source)
+    assert result["verified_listings"] == result["emitted_count"] == active
+    assert result["partial"] is True and result["whole_source_coverage"] is False
+    assert result["held_count"] == 3 and result["database_held_count"] == database_held
+    assert result["transaction_breakdown"] == {
+        "sale": active, "lease": 0, "both": 0, "measurement": "database_readback_transaction_types",
+    }
+
+    observation["database_held_count"] = database_held + 1
+    evidence["save"]()
+    with pytest.raises(REFUSED):
+        read(evidence, source=source)
+
+
 def bind_staged_breakdown(
     evidence,
     source=SOURCE,

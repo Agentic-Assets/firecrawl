@@ -97,6 +97,7 @@ def project(raw, manifest, attempt, *, now=None):
     by_id = defaultdict(list)
     owners = defaultdict(set)
     held_ids, held_urls, held_positions = set(), set(), set()
+    validated_positions = {}
     for row in rows:
         tx = row.get("transactionMode")
         raw_row = row.get("rawSharpLaunch")
@@ -130,12 +131,19 @@ def project(raw, manifest, attempt, *, now=None):
         receipt = observations[0]
         total, selected = receipt.get("inventoryRows"), receipt.get("selectedRows")
         held = receipt.get("held")
+        ordinals = receipt.get("validatedOrdinals")
         if (receipt.get("schema") != "avison-young-held-inventory-v1" or receipt.get("transaction") != tx
                 or receipt.get("generationId") != manifest["run_id"] or receipt.get("validatedIds") != ids
                 or not started <= _clock(receipt.get("inventoryObservedAt")) <= finished
                 or type(total) is not int or type(selected) is not int or not 0 <= len(ids) <= selected <= total
                 or not isinstance(held, list) or not held):
             raise ValueError("Avison held receipt differs")
+        if (not isinstance(ordinals, list) or len(ordinals) != len(ids)
+                or any(type(ordinal) is not int or not 0 <= ordinal < total for ordinal in ordinals)
+                or len(set(ordinals)) != len(ordinals)):
+            raise ValueError("Avison validated source positions differ")
+        rows_by_ordinal = dict(zip(ordinals, by_tx[tx], strict=True))
+        validated_positions.update({(tx, native): ordinal for native, ordinal in zip(ids, ordinals, strict=True)})
         for hold in held:
             ordinal = hold.get("sourceOrdinal")
             state = hold.get("state")
@@ -149,6 +157,8 @@ def project(raw, manifest, attempt, *, now=None):
                 # peer URL. Keep the original privately and refuse admission.
                 raise ValueError("Avison held owner evidence is unavailable")
             original = json.loads(proof["sourceRowJson"])
+            if ordinal in rows_by_ordinal and original != rows_by_ordinal[ordinal]["rawSharpLaunch"]:
+                raise ValueError("Avison held and validated observations differ at the same source position")
             native = _id(hold.get("id"))
             if isinstance(original, dict):
                 original_id = _id(original.get("id"))
@@ -167,6 +177,15 @@ def project(raw, manifest, attempt, *, now=None):
         if len(paired) == 2 and _urls(paired[0]["rawSharpLaunch"]) != _urls(paired[1]["rawSharpLaunch"]):
             held_ids.add(native)
     surviving = [row for row in rows if _id(row["id"]) not in held_ids]
+    # A validated row may already have a same-pass held receipt for ambiguous
+    # tenure. Count that source position once and count the other pass separately.
+    added_holds = 0
+    for row in rows:
+        native = _id(row["id"])
+        if native in held_ids:
+            tx = row["transactionMode"]
+            if (tx, validated_positions.get((tx, native))) not in held_positions:
+                added_holds += 1
     if not surviving:
         raise ValueError("Avison has no independently owned writable peers")
     qualified_sources = [
@@ -180,7 +199,8 @@ def project(raw, manifest, attempt, *, now=None):
     for flag in ("evidenceOnly", "evidencePurpose"):
         derived_meta.pop(flag)
     derived_meta["mode"] = "full"
-    return {"schema": SCHEMA, "sourceArtifactSha256": digest, "sourceHeldOccurrences": len(held_positions),
+    return {"schema": SCHEMA, "sourceArtifactSha256": digest,
+            "sourceHeldOccurrences": len(held_positions) + added_holds,
             "heldProviderIds": sorted(held_ids), "runMeta": derived_meta,
             "sources": qualified_sources, "listings": surviving, "brokers": data["brokers"],
             "totalListings": len(surviving)}

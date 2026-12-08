@@ -626,8 +626,9 @@ def verified_summary(series_directory, source, expected_sha, windows_admission_m
             count = avison_summary["emitted_count"]
         else:
             count = readback["expected_staged_unique"]
-        require(type(count) is int and 0 < count <= 500000)
+        require(type(count) is int and 0 <= count <= 500000)
         if avison_summary is None:
+            require(count > 0)
             require(
                 readback.get("ok") is True
                 and (readback.get("latest_inventory_batch_active") == count

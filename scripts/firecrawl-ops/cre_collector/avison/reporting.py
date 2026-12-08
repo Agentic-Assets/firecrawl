@@ -42,13 +42,15 @@ def avison_positive_summary(checkpoint, generation, *, result=None):
         if any(type(proof.get(name)) is not int or proof[name] < 0 for name in fields):
             return None
         active, sale, lease, both, held, database_held = (proof[name] for name in fields)
-        if (type(binding.get("candidate_count")) is not int or type(binding.get("held_count")) is not int
-                or active + database_held != binding["candidate_count"] or held != database_held + binding["held_count"]
+        if (type(binding.get("candidate_count")) is not int or binding["candidate_count"] <= 0
+                or artifact.get("staged_unique") != binding["candidate_count"]
+                or type(binding.get("held_count")) is not int or held <= 0
+                or active + database_held != binding["candidate_count"] or held != binding["held_count"]
                 or both > min(sale, lease) or active != sale + lease - both):
             return None
         result_fields = {
             "qualification": "qualified_partial_subset", "partial": True, "whole_source_coverage": False,
-            "emitted_count": active, "held_count": held,
+            "emitted_count": active, "held_count": held, "database_held_count": database_held,
             "transaction_counts": {"sale": sale, "lease": lease, "both": both},
         }
         if result is not None and any(not _exact_json_equal(result.get(k), v) for k, v in result_fields.items()):
