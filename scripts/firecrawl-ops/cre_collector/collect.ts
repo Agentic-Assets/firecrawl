@@ -214,7 +214,7 @@ async function runSource(key: SourceKey, tx: Tx, max: number, monitor: boolean,
       );
     }
     case "nai-global":
-      return srcNaiGlobal(tx, max, monitor);
+      return srcNaiGlobal(tx, max, monitor, Boolean(OUT_PATH) && requestedSources.length === 1);
     case "transwestern":
       return srcTranswestern(tx, max, monitor);
     case "matthews":
