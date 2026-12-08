@@ -157,7 +157,7 @@ export const createBrowserBatchFetchHandler =
           throw new Error("Browser batch fetch exceeded its aggregate deadline");
         }
         const evaluateOperation = page.evaluate(
-          ({ request, timeoutMs, maxResponseBytes }) => {
+          ({ request, timeoutMs, maxResponseBytes, stopOnRateLimit }) => {
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), timeoutMs);
             return fetch(request.url, {
@@ -170,6 +170,10 @@ export const createBrowserBatchFetchHandler =
               signal: controller.signal,
             })
               .then((fetched) => {
+                if (stopOnRateLimit && fetched.status === 429) {
+                  void fetched.body?.cancel().catch(() => {});
+                  return { status: 429, contentType: null, body: "" };
+                }
                 const declaredLength = Number(
                   fetched.headers.get("content-length"),
                 );
@@ -227,6 +231,7 @@ export const createBrowserBatchFetchHandler =
             request,
             timeoutMs: Math.min(input.timeoutMs, remainingBatchMs),
             maxResponseBytes: BROWSER_BATCH_FETCH_MAX_RESPONSE_BYTES,
+            stopOnRateLimit: input.stopOnRateLimit,
           },
         );
         const response = await withHardTimeout(
@@ -234,6 +239,13 @@ export const createBrowserBatchFetchHandler =
           Math.max(1, Math.min(remainingBatchMs, input.timeoutMs + 5_000)),
           "Browser batch page evaluation exceeded its hard deadline",
         );
+        if (input.stopOnRateLimit && response.status === 429) {
+          // Return only the terminal status and position, never a partial result.
+          return res.json({
+            bootstrapStatus,
+            terminal: { status: 429, requestIndex: responses.length },
+          });
+        }
         totalResponseBytes += Buffer.byteLength(response.body, "utf8");
         if (totalResponseBytes > BROWSER_BATCH_FETCH_MAX_TOTAL_RESPONSE_BYTES) {
           throw new Error(

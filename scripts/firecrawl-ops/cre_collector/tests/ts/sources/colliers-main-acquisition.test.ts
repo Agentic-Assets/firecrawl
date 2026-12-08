@@ -13,7 +13,7 @@ import fs from 'node:fs';
 const mode=process.env.MAIN_OFFLINE_MODE;
 const ids=Array.from({length:mode.startsWith('many-')?20:3},(_,index)=>'usa'+(10001+index));
 const urls=ids.map((id,index)=>'https://www.colliers.com/en/properties/'+(index===1?'retail’s-listing/':'synthetic/')+id);
-const calls={scrape:0,batch:0,detail:0,waits:[]};
+const calls={scrape:0,batch:0,detail:0,waits:[],stopOnRateLimit:[]};
 const real=globalThis.setTimeout;
 globalThis.setTimeout=(fn,ms,...args)=>{if([2500,5000,15000,30000].includes(ms)){calls.waits.push(ms);return real(fn,0,...args);}return real(fn,ms,...args);};
 globalThis.fetch=async(input,options)=>{
@@ -33,6 +33,10 @@ globalThis.fetch=async(input,options)=>{
  }
  if(url.endsWith('/browser-batch-fetch')){
   calls.batch++;
+  calls.stopOnRateLimit.push(JSON.parse(options.body).stopOnRateLimit ?? null);
+  if(mode==='inner-rate-limit')return new Response(JSON.stringify({bootstrapStatus:200,terminal:{status:429,requestIndex:0}}));
+  if(mode==='legacy-inner-rate-limit')return new Response(JSON.stringify({bootstrapStatus:200,responses:[{status:429,body:'PRIVATE_PROVIDER_DETAIL'}]}));
+  if(mode==='invalid-inner-rate-limit')return new Response(JSON.stringify({bootstrapStatus:200,terminal:{status:429,requestIndex:1}}));
   if(mode==='bootstrap-failure')return new Response(JSON.stringify({error:'Bootstrap returned HTTP503',bootstrapStatus:503}),{status:502});
   if(mode==='bootstrap-rate-limit')return new Response(JSON.stringify({error:'Bootstrap returned HTTP 429',bootstrapStatus:429,diagnostic:'PRIVATE_PROVIDER_DETAIL'}),{status:502});
   const results=ids.map((id,i)=>({clickUri:urls[i],raw:{propertyz32xid:id.toUpperCase(),propertyz32xtitle:'Synthetic '+id,forz32xsale:i===1?'0':'1',forz32xlease:i===0?'0':'1',propertyz32xstatus:'Available'}}));
@@ -103,6 +107,31 @@ test("actual Main collector stops at an outer 502 bootstrap rate limit",()=>{
   event:"colliers_main_terminal_rate_limit",code:"COLLIERS_MAIN_HTTP_429",http_status:429,stage:"bootstrap",
  });
 });
+for (const mode of ["inner-rate-limit", "legacy-inner-rate-limit"]) {
+ test(`actual Main collector dispatches once and reports inner 429 for ${mode}`,()=>{
+  const x=run(mode);
+  assert.equal(x.status,88,x.stderr);
+  assert.equal(x.calls.detail,0);
+  assert.deepEqual(x.calls.stopOnRateLimit,[true]);
+  assert.deepEqual(x.calls.waits,[]);
+  assert.equal(x.artifact,null);
+  assert.doesNotMatch(x.stderr,/collecting colliers-main\/lease|PRIVATE_PROVIDER_DETAIL/);
+  const marker=x.stderr.split("\n").find(line=>line.startsWith('{"event"'));
+  assert.ok(marker);
+  assert.deepEqual(JSON.parse(marker),{
+   event:"colliers_main_terminal_rate_limit",code:"COLLIERS_MAIN_HTTP_429",http_status:429,stage:"inner",
+  });
+ });
+}
+
+test("actual Main collector rejects an inner 429 terminal receipt outside the requested group",()=>{
+ const x=run("invalid-inner-rate-limit");
+ assert.equal(x.status,1,x.stderr);
+ assert.equal(x.calls.batch,1);
+ assert.equal(x.artifact,null);
+ assert.doesNotMatch(x.stderr,/COLLIERS_MAIN_HTTP_429/);
+});
+
 test("actual Main collector shares failed discovery before any batch starts",()=>{
  const x=run("discovery-failure");
  assert.equal(x.status,1,x.stderr);

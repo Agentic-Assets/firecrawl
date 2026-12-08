@@ -706,6 +706,7 @@ export async function postColliersMainBrowserBatch(
         method: "POST", headers: { "content-type": "application/json", accept: "application/json" },
         signal: AbortSignal.timeout(270_000),
         body: JSON.stringify({ bootstrapUrl: COLLIERS_MAIN_SOURCE_URL, waitAfterLoadMs: 2000, timeoutMs: 60000,
+          stopOnRateLimit: true,
           requests: requestBodies.map((body) => ({ url: COLLIERS_MAIN_COVEO_SEARCH_URL, method: "POST",
             headers: { "content-type": "application/x-www-form-urlencoded; charset=UTF-8", accept: "application/json" }, body })) }),
       });
@@ -738,6 +739,17 @@ export async function postColliersMainBrowserBatch(
       let payload: any;
       try { payload = JSON.parse(responseText); } catch {
         throw new Error("Colliers browser batch transport returned malformed JSON");
+      }
+      if (payload?.terminal !== undefined) {
+        const { bootstrapStatus, terminal } = payload;
+        if (Object.keys(payload).length === 2 && Number.isInteger(bootstrapStatus)
+            && bootstrapStatus >= 200 && bootstrapStatus < 400
+            && terminal?.status === 429 && Number.isInteger(terminal.requestIndex)
+            && terminal.requestIndex >= 0 && terminal.requestIndex < requestBodies.length
+            && Object.keys(terminal).length === 2) {
+          throw new ColliersMainRateLimitedError("inner");
+        }
+        throw new Error("Colliers browser batch transport returned malformed terminal response");
       }
       if (!Array.isArray(payload?.responses) || payload.responses.length !== requestBodies.length) {
         throw new Error("Colliers browser batch transport returned malformed response accounting");

@@ -22,6 +22,7 @@ export type BrowserBatchFetchInput = {
   bootstrapUrl: string;
   waitAfterLoadMs: number;
   timeoutMs: number;
+  stopOnRateLimit: boolean;
   requests: BrowserBatchFetchRequest[];
 };
 
@@ -78,6 +79,10 @@ export function parseBrowserBatchFetchInput(
   }
   const body = value as Record<string, unknown>;
   const bootstrap = requireHttpUrl(body.bootstrapUrl, "bootstrapUrl");
+  const stopOnRateLimit = body.stopOnRateLimit;
+  if (stopOnRateLimit !== undefined && typeof stopOnRateLimit !== "boolean") {
+    throw new Error("stopOnRateLimit must be a boolean");
+  }
   if (!Array.isArray(body.requests) || body.requests.length < 1) {
     throw new Error("requests must be a nonempty array");
   }
@@ -180,6 +185,7 @@ export function parseBrowserBatchFetchInput(
       60_000,
       "timeoutMs",
     ),
+    stopOnRateLimit: stopOnRateLimit ?? false,
     requests,
   };
 }
