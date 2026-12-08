@@ -1,0 +1,160 @@
+"""Exercise Deal Flow positive-only SQL against disposable PostgreSQL."""
+import json
+import re
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from cre_ingest import build_sql, sql_lit, to_row  # noqa: E402
+from source_fields.cbre_dealflow_shortfall import SCOPE, SOURCE, _LANDING_URL  # noqa: E402
+from source_fields.cbre_dealflow_shortfall_sql import (  # noqa: E402
+    HISTORY, build_positive_sql, exact_readback_sql, qualify_readback,
+)
+
+
+def run(*args, text=None, check=True):
+    return subprocess.run(args, input=text, text=True, capture_output=True, check=check, timeout=120)
+
+
+def projection():
+    members = []
+    for label in "ABCDEF":
+        pv = label * 64
+        members.append({"external_id": "dealflow:" + pv, "source_url": _LANDING_URL + pv,
+                        "title": "observed " + label, "address": "observed address " + label,
+                        "transaction_type": "sale_or_lease" if label == "B" else "sale",
+                        "city": "Synthetic City", "state": "FL", "zip": "00000", "property_type": "office",
+                        "raw_data": {"listingPv": pv, "name": "observed " + label, "contactsDetailed": [{"name": label}],
+                                     "cbreDealflowCard": {"status": "Available"},
+                                     "cbreDealflowDetail": {"status": "Available" if label != "F" else "Under Contract"}}})
+    return {"binding": {"schema": SCOPE,"source_key": SOURCE,"generation_id": "test-generation",
+                        "canonical_count": len(members), "provisional_count": 2, "whole_source_coverage": False,
+                        "started_at": "2026-12-07T15:00:00Z", "finished_at": "2026-12-07T15:06:00Z"}, "rows": members}
+
+
+def main():
+    name = "dealflow-shortfall-test-" + uuid.uuid4().hex[:12]
+    owned = False
+
+    def sql(query, *, check=True):
+        result = run("docker", "exec", "-i", name, "psql", "-U", "postgres", "-X", "-q", "-tA",
+                     "-v", "ON_ERROR_STOP=1", text=query, check=False)
+        if check and result.returncode:
+            raise RuntimeError(result.stderr)
+        return result.stdout.strip() if check else result
+
+    try:
+        run("docker", "run", "-d", "--rm", "--name", name, "--network=none", "--pull=never",
+            "--cpus=0.5", "--memory=512m", "--pids-limit=128", "--tmpfs", "/var/lib/postgresql/data:rw,size=256m",
+            "-e", "POSTGRES_PASSWORD=synthetic-only", "postgres:17")
+        owned = True
+        for _ in range(100):
+            logs = run("docker", "logs", name, check=False)
+            if (logs.stdout + logs.stderr).count("database system is ready to accept connections") >= 2:
+                break
+            time.sleep(0.2)
+        else:
+            raise RuntimeError("disposable PostgreSQL did not start")
+        directory = HERE.parent.parent / "sql"
+        master = (directory / "000_run_all.sql").read_text()
+        master = re.sub(r"^\\i (\S+)\s*$", lambda m: (directory / m[1]).read_text(), master, flags=re.MULTILINE)
+        sql(master + "\n" + "\n".join([
+            "\\set CRE_APPROVE_LISTING_LIFECYCLE 1", "\\set CRE_LISTING_LIFECYCLE_OPERATOR cayman",
+            "\\set CRE_LISTING_LIFECYCLE_APPROVAL_REF AGENTIC-5303",
+            "\\set CRE_LISTING_LIFECYCLE_CONFIRM 'APPLY 016_cre_listing_lifecycle'",
+            (directory / "016_cre_listing_lifecycle.sql").read_text()]))
+        pr = projection()
+        a, b, c, d, e, f = pr["rows"]
+        for row, title, retired in ((a, "prior title", False), (b, None, False), (c, "retired", True), (d, "alias", False)):
+            title_sql = "NULL" if title is None else sql_lit(title)
+            sql(f"""INSERT INTO credeals.cre_listings(brokerage_id,external_id,source_url,canonical_url,title,raw_data,deleted_at)
+SELECT id,{sql_lit(row['external_id'])},{sql_lit(row['source_url'])},{sql_lit(row['source_url'])},{title_sql},
+ '{{"prior":"retained"}}'::jsonb,{"now()" if retired else "NULL"} FROM credeals.cre_brokerages WHERE slug='cbre';""")
+        sql(f"""INSERT INTO credeals.cre_listings(brokerage_id,external_id,source_url,raw_data,deleted_at)
+SELECT id,'dealflow:historic-alias',{sql_lit(d['source_url'].replace('landing.aspx', 'brochure.aspx'))},'{{}}',now()
+FROM credeals.cre_brokerages WHERE slug='cbre';
+INSERT INTO credeals.cre_source_index(brokerage_id,external_id,url,source_key,soft_deleted,observation_present)
+SELECT id,index_id,url,'{SOURCE}',false,true FROM credeals.cre_brokerages CROSS JOIN
+ (VALUES ({sql_lit(a['external_id'])},{sql_lit(a['source_url'])}),
+ ('dealflow:card:pv:' || repeat('A',64),{sql_lit(a['source_url'])}),
+ ('dealflow:card:absent','https://www.cbredealflow.com/absent'),
+ ('dealflow:scope:inventory-only-watermark','https://www.cbredealflow.com/')) AS i(index_id,url) WHERE slug='cbre';
+INSERT INTO credeals.cre_listing_documents(listing_id,url) SELECT id,'https://example.test/prior.pdf'
+FROM credeals.cre_listings WHERE external_id={sql_lit(a['external_id'])};
+INSERT INTO credeals.cre_listing_contacts(listing_id,name) SELECT id,'Prior contact'
+FROM credeals.cre_listings WHERE external_id={sql_lit(a['external_id'])};
+INSERT INTO credeals.cre_listing_images(listing_id,url) SELECT id,'https://example.test/prior.png'
+FROM credeals.cre_listings WHERE external_id={sql_lit(a['external_id'])};
+""")
+        child_snapshot = """SELECT jsonb_build_array(to_jsonb(d),to_jsonb(c),to_jsonb(i))
+FROM credeals.cre_listing_documents d JOIN credeals.cre_listing_contacts c USING (listing_id)
+JOIN credeals.cre_listing_images i USING (listing_id);"""
+        prior_children = sql(child_snapshot)
+        index_snapshot = "SELECT jsonb_agg(to_jsonb(s) ORDER BY external_id) FROM credeals.cre_source_index s;"
+        untouched = "SELECT jsonb_agg(to_jsonb(l) ORDER BY external_id) FROM credeals.cre_listings l WHERE title IN ('retired','alias') OR external_id='dealflow:historic-alias';"
+        before_idx, before_held = sql(index_snapshot), sql(untouched)
+        attempt = uuid.uuid4().hex
+        write = build_positive_sql(pr, attempt)
+        sql(write)
+        result = sql(exact_readback_sql(pr, attempt))
+        fields = ("jobs", "expected", "accounted", "emitted", "mismatches", "unknown", "sale", "lease", "both",
+                  "inserted", "attempted_job", "generation_rows")
+        outcomes = qualify_readback([dict(zip(fields, result.split("|"), strict=True))], pr)
+        assert outcomes == {"expected": 6, "emitted": 3, "held": 3, "sale": 3, "lease": 1, "both": 1,
+                            "inserted": 1, "whole_source_coverage": False}, outcomes
+        assert sql(index_snapshot) == before_idx
+        assert sql(untouched) == before_held
+        assert prior_children and sql(child_snapshot) == prior_children
+        assert sql("SELECT count(*) FROM credeals.cre_listing_events") == "0"
+        assert sql("SELECT count(*) FROM credeals.cre_listings") == "6"
+        assert sql(f"SELECT status || '|' || transaction_type FROM credeals.cre_listings WHERE external_id={sql_lit(e['external_id'])}") == "active|sale"
+        assert sql(f"SELECT count(*) FROM credeals.cre_listings WHERE external_id={sql_lit(f['external_id'])}") == "0"
+        assert sql(f"SELECT title||'|'||address||'|'||(raw_data->>'prior') FROM credeals.cre_listings WHERE external_id={sql_lit(a['external_id'])}") == "prior title|observed address A|retained"
+        assert sql(f"SELECT title FROM credeals.cre_listings WHERE external_id={sql_lit(b['external_id'])}") == "observed B"
+        replay = sql(write, check=False)
+        assert replay.returncode and "duplicate key" in replay.stderr
+        assert sql(exact_readback_sql(pr, attempt)) == result
+        full = {"sourceKey": SOURCE, "transactionMode": "sale", "id": "A" * 64,
+                "url": a["source_url"], "canonicalUrl": a["source_url"], "name": "normal full update",
+                "transactionType": "Investment Sale", "preserveChildCollections": True}
+        full_job = [{"slug": "cbre", "discovered": 1, "saved": 1, "errors": 0, "notes": "synthetic full"}]
+        stamp = "2026-12-07T16:05:00Z"
+        sql(build_sql([to_row(full, {}, stamp)], full_job, stamp, set()))
+        assert sql(exact_readback_sql(pr, attempt)) == result
+        fake = {**full, HISTORY: {"foreign": True}}
+        reserved = sql(build_sql([to_row(fake, {}, stamp)], full_job, stamp, set()), check=False)
+        assert reserved.returncode and "shortfall evidence key collision" in reserved.stderr
+        assert sql(exact_readback_sql(pr, attempt)) == result
+        sql(f"UPDATE credeals.cre_listings SET raw_data=raw_data-'{HISTORY}' WHERE external_id={sql_lit(a['external_id'])}")
+        damaged = sql(exact_readback_sql(pr, attempt))
+        try:
+            qualify_readback([dict(zip(fields, damaged.split("|"), strict=True))], pr)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("readback accepted missing exact raw evidence")
+        empty = {"binding":{**pr["binding"],"canonical_count":1},"rows":[f]}
+        empty_attempt = uuid.uuid4().hex
+        refusal = sql(build_positive_sql(empty, empty_attempt), check=False)
+        assert refusal.returncode and "no safely qualified canonical" in refusal.stderr
+        assert sql("SELECT count(*) FROM credeals.cre_scrape_jobs WHERE status='partial'") == "1"
+        # Read-only fencing SQL may not create a writable transaction or consume
+        # the advisory result as a second TSV relation.
+        from cre_ingest import lifecycle_transaction_lock_sql
+        zero = sql("BEGIN READ ONLY; DO $$ BEGIN " + lifecycle_transaction_lock_sql().replace("SELECT ", "PERFORM ", 1)
+                   + " END $$; " + exact_readback_sql({**empty, "binding": {**empty["binding"], "generation_id": "other-generation"}}, empty_attempt)
+                   + "; ROLLBACK;")
+        assert zero.split("|")[-2:] == ["0", "0"]
+        print(json.dumps({"positive_saved":3,"new_active":1,"held":3,"provisional_unchanged":True,
+                          "retired_unchanged":True,"replay_refused":True,"damaged_readback_refused":True}))
+    finally:
+        if owned:
+            run("docker", "stop", name, check=False)
+
+
+if __name__ == "__main__":
+    main()

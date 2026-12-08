@@ -26,6 +26,15 @@ foreach ($name in @('Get-CreBrokerageName','Get-CrePyramidEvidenceFields','Test-
         . ([scriptblock]::Create($definition[0].Extent.Text))
     }
 }
+$flowSubset = [pscustomobject]@{measurement='generation_exact_verified_subset';qualification='qualified_partial_subset';
+    partial=$true;whole_source_coverage=$false;inventory_count=1838;emitted_count=1300;held_count=538;verified_listings=1300;
+    transaction_breakdown=[pscustomobject]@{sale=1293;lease=7;both=0;measurement='current_staged_inventory_transaction_types'}}
+Assert-Cre (Test-CreSourceSubsetSummary $flowSubset 'cbre-dealflow') 'Deal Flow canonical subset must reconcile positive rows and held observations.'
+$flowSubset.transaction_breakdown.sale = 1292
+Assert-Cre (-not (Test-CreSourceSubsetSummary $flowSubset 'cbre-dealflow')) 'Deal Flow transaction counts must reconcile to the proved positives.'
+$flowSubset.transaction_breakdown.sale = 1293
+$flowSubset.inventory_count = 1839
+Assert-Cre (-not (Test-CreSourceSubsetSummary $flowSubset 'cbre-dealflow')) 'Deal Flow source partition must reconcile without coverage promotion.'
 Add-Type -TypeDefinition ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'CreNativeCapture.cs')))
 $fixtureSource=@'
 using System;

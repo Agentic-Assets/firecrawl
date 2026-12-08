@@ -1972,9 +1972,11 @@ def _verified_pipeline_source_state(child, source, config):
         or colliers_partial_child(child)
     )
     from cushman.partial import SOURCE as CUSHMAN, qualified_summary as cushman_summary
+    from source_fields.cbre_dealflow_checkpoint import qualified_summary as dealflow_summary
 
     partial = (
-        (source == "daum-commercial" and current_subset(config))
+        (source == "cbre-dealflow" and dealflow_summary(child["sources"][source], child["run_id"]) is not None)
+        or (source == "daum-commercial" and current_subset(config))
         or (source == "pyramid-brokerage" and pyramid_partial_child(child))
         or (source == "jll-investor" and jll_partial_child(child))
         or (source == "franklin-street" and franklin_partial_child(child))
@@ -2252,6 +2254,12 @@ def _pipeline_member_report_matches(
     """Cross-bind saved exact readback fields to the hashed full query output."""
     artifact = checkpoint["artifact"]
     readback = checkpoint["readback"]
+    if source == "cbre-dealflow" and artifact.get("dealflow_shortfall") is True:
+        from source_fields.cbre_dealflow_checkpoint import REPORT_KEY, matches_observation
+
+        observed = report.get(REPORT_KEY)
+        return (readback.get("ok") is True and _exact_json_equal(observed, readback.get("observation"))
+                and matches_observation(checkpoint, run_id, observed))
     if source == "nai-global" and artifact.get("nai_post_partial") is True:
         binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
         observed = report.get("nai_post_partial_readback")
@@ -2734,9 +2742,15 @@ def pipeline_source_qualified(
                          or binding.get("scope") == "pyramid_incomplete_v2")
                     and not pyramid_partial):
                 return False
+            from source_fields.cbre_dealflow_checkpoint import SCOPE as DEALFLOW_SCOPE, qualified_summary as dealflow_summary
+            dealflow_partial = key == "cbre-dealflow" and (
+                (checkpoint.get("artifact") or {}).get("dealflow_shortfall") is True or binding.get("schema") == DEALFLOW_SCOPE)
+            if dealflow_partial and dealflow_summary(checkpoint, run_id, result=proof) is None:
+                return False
             if ((key == "daum-commercial" and current_subset(child.get("config") or {}))
                     or any((pyramid_partial, jll_partial, franklin_partial, colliers_partial,
-                            lyon_partial, nai_partial, buildout_partial, colliers_main_partial, cushman_partial))):
+                            lyon_partial, nai_partial, buildout_partial, colliers_main_partial,
+                            cushman_partial, dealflow_partial))):
                 if (proof.get("qualification") != "qualified_partial_subset"
                     or proof.get("partial") is not True
                     or proof.get("whole_source_coverage") is not False

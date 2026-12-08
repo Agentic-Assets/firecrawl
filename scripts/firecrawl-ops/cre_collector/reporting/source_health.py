@@ -477,13 +477,16 @@ def _qualified_subset_attempt(checkpoint, child, observation, *, computed_at, so
             and None not in (start, observed, finished) and start <= observed <= finished
             and _within_clock_skew(observation, computed_at)
         )
-    if source_key == "cushman-wakefield" and checkpoint.get("state") == "qualified_partial_subset" and isinstance(child, Mapping):
-        from cushman.partial import qualified_summary
+    if (source_key in {"cushman-wakefield", "cbre-dealflow"}
+            and checkpoint.get("state") == "qualified_partial_subset" and isinstance(child, Mapping)):
+        if source_key == "cushman-wakefield":
+            from cushman.partial import qualified_summary
+        else:
+            from source_fields.cbre_dealflow_checkpoint import qualified_summary
 
         source = _source_checkpoint(child, source_key)
         result = _paired_pipeline_result(checkpoint, child, source_key)
-        start, finish = (_parse_timestamp(value) for value in
-                         (child.get("started_at"), child.get("finished_at")))
+        start, finish = (_parse_timestamp(value) for value in (child.get("started_at"), child.get("finished_at")))
         return (child.get("status") in {"qualified_partial_subset", "failed"}
                 and source.get("state") == "ingested" and result is not None
                 and qualified_summary(source, child.get("run_id"), result=result) is not None
@@ -804,7 +807,7 @@ def build_receipt(
                 source,
                 computed_at=current_computed,
             )
-            if child and not (source in {"colliers", "lyon-stahl"} and checkpoint.get("state") == "qualified_partial_subset")
+            if child and not (source in {"colliers", "lyon-stahl", "cbre-dealflow"} and checkpoint.get("state") == "qualified_partial_subset")
             else None
         )
         whole_pipeline_peer = _qualified_whole_pipeline_peer(
