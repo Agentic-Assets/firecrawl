@@ -611,29 +611,52 @@ def verified_summary(series_directory, source, expected_sha, windows_admission_m
             ))
         )
         readback, artifact = checkpoint["readback"], checkpoint["artifact"]
-        count = readback["expected_staged_unique"]
-        require(type(count) is int and 0 < count <= 500000)
-        require(
-            readback.get("ok") is True
-            and (readback.get("latest_inventory_batch_active") == count
-                 or (source == "jll-investor" and readback.get("kind") == "jll_investor_partial"
-                     and readback.get("observation", {}).get("expected") == count))
-        )
-        require(artifact.get("staged_unique") == _artifact_expected_count(child, source, count))
-        require(artifact.get("rejected_by_ingest") == 0)
-        require(
-            isinstance(readback.get("generation_id"), str)
-            and readback["generation_id"] == run_id
-        )
-        inventory_only = _verified_inventory_only(
-            source, artifact, readback, child["started_at"]
-        )
+        from avison.reporting import avison_positive_candidate, avison_positive_summary
+
+        avison_summary = None
+        if source == "avison-young" and avison_positive_candidate(checkpoint):
+            avison_summary = avison_positive_summary(checkpoint, run_id)
+            require(avison_summary is not None)
+            validation_relative = validation["path"]
+            require(isinstance(validation_relative, str) and "/" not in validation_relative)
+            report = read(child_fd, validation_relative)
+            from cre_checkpoint_series import _pipeline_member_report_matches
+
+            require(_pipeline_member_report_matches(report, checkpoint, source, run_id))
+            count = avison_summary["emitted_count"]
+        else:
+            count = readback["expected_staged_unique"]
+        require(type(count) is int and 0 <= count <= 500000)
+        if avison_summary is None:
+            require(count > 0)
+            require(
+                readback.get("ok") is True
+                and (readback.get("latest_inventory_batch_active") == count
+                     or (source == "jll-investor" and readback.get("kind") == "jll_investor_partial"
+                         and readback.get("observation", {}).get("expected") == count))
+            )
+            require(artifact.get("staged_unique") == _artifact_expected_count(child, source, count))
+            require(artifact.get("rejected_by_ingest") == 0)
+            require(
+                isinstance(readback.get("generation_id"), str)
+                and readback["generation_id"] == run_id
+            )
+            inventory_only = _verified_inventory_only(
+                source, artifact, readback, child["started_at"]
+            )
+        else:
+            inventory_only = 0
         transaction_started = time.monotonic()
         transaction_breakdown = None
         breakdown_basis = "none"
         breakdown_reason = "staging_stats_absent"
         staged_stats = artifact.get("transaction_breakdown")
-        if source == "interra-realty" and interra_partial_child(child):
+        if avison_summary is not None:
+            transaction_breakdown = {**avison_summary.pop("transaction_counts"),
+                                     "measurement": "database_readback_transaction_types"}
+            breakdown_basis = "bound_emitted_partition"
+            breakdown_reason = None
+        elif source == "interra-realty" and interra_partial_child(child):
             transaction_breakdown = {
                 "sale": count, "lease": 0, "both": 0,
                 "measurement": "current_staged_inventory_transaction_types",
@@ -756,7 +779,7 @@ def verified_summary(series_directory, source, expected_sha, windows_admission_m
                 transaction_started,
             ),
         }
-        subset_fields = _subset_summary_fields(child, source, count)
+        subset_fields = avison_summary or _subset_summary_fields(child, source, count)
         if subset_fields:
             require(transaction_breakdown is not None)
         result.update(subset_fields)
@@ -1163,6 +1186,13 @@ def verified_pipeline_summary(
                 failed.append(source)
                 unverifiable.append(source)
                 continue
+            from avison.reporting import avison_positive_candidate, avison_positive_summary
+
+            avison_candidate = source == "avison-young" and avison_positive_candidate(checkpoint)
+            if avison_candidate and parent_entry.get("state") != "qualified_partial_subset":
+                failed.append(source)
+                unverifiable.append(source)
+                continue
             if source != "nai-global" and ((isinstance(source_artifact, dict) and source_artifact.get("nai_post_partial") is True)
                     or (isinstance(source_binding, dict) and (source_binding.get("schema") == "nai-public-post-partial-v1"
                         or source_binding.get("scope") == "nai_public_post_partial_v1"))):
@@ -1241,7 +1271,7 @@ def verified_pipeline_summary(
                     or jll_partial_candidate or colliers_partial_candidate or lyon_partial_candidate
                     or franklin_partial_candidate or nai_partial_candidate
                     or buildout_partition_candidate or colliers_main_candidate
-                    or cushman_partial_candidate or dealflow_partial) else "complete"))
+                    or cushman_partial_candidate or dealflow_partial or avison_candidate) else "complete"))
                 and parent_entry.get("pipeline_result") == result
                 and parent_entry.get("checkpoint_status") == child.get("status"))
             )
@@ -1330,6 +1360,18 @@ def verified_pipeline_summary(
                 summary = {**summary, "measurement": "generation_exact_verified_subset",
                            "inventory_count": observed["expected"] + observed["provisional_held"]}
                 qualified.append((source, observed["emitted"], checkpoint, unit, 0, summary, breakdown))
+                continue
+            if avison_candidate:
+                from cre_checkpoint_series import _pipeline_member_report_matches
+
+                summary = avison_positive_summary(checkpoint, run_id, result=result)
+                if (summary is None or parent_entry.get("state") != "qualified_partial_subset"
+                        or not _pipeline_member_report_matches(validated_units[unit_id], checkpoint, source, run_id)):
+                    failed.append(source)
+                    unverifiable.append(source)
+                    continue
+                breakdown = {**summary.pop("transaction_counts"), "measurement": "database_readback_transaction_types"}
+                qualified.append((source, summary["emitted_count"], checkpoint, unit, 0, summary, breakdown))
                 continue
             if nai_partial_candidate:
                 from cre_checkpoint_series import _pipeline_member_report_matches, nai_post_partial_child

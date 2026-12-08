@@ -320,6 +320,13 @@ def jll_partial_child(child: Mapping[str, Any]) -> bool:
         return False
 
 
+def avison_positive_child(child: Mapping[str, Any]) -> bool:
+    from avison.reporting import avison_positive_summary
+
+    checkpoint = (child.get("sources") or {}).get("avison-young") or {}
+    return avison_positive_summary(checkpoint, child.get("run_id")) is not None
+
+
 def nai_post_partial_child(child: Mapping[str, Any]) -> bool:
     """Recognize only a source/target-bound NAI post subset, never coverage."""
     try:
@@ -1240,6 +1247,12 @@ def _child_succeeded(
                 child_manifest.get("config"), _expected_child_config("interra-realty", config)
             )
         )
+    if avison_positive_child(child_manifest):
+        scope = child_manifest.get("scope")
+        return (child_manifest.get("status") == "qualified_partial_subset"
+                and isinstance(scope, Mapping) and scope.get("kind") == "collector_registry_verified_subset"
+                and scope.get("whole_source_coverage") is False
+                and _exact_json_equal(child_manifest.get("config"), _expected_child_config("avison-young", config)))
     if nai_post_partial_child(child_manifest):
         scope = child_manifest.get("scope")
         return (child_manifest.get("status") == "qualified_partial_subset"
@@ -1315,6 +1328,7 @@ def _reconciled_state(
             current_subset(config or {}) or pyramid_partial_child(child_manifest)
             or jll_partial_child(child_manifest) or franklin_partial_child(child_manifest)
             or nai_post_partial_child(child_manifest) or interra_partial_child(child_manifest)
+            or avison_positive_child(child_manifest)
         )
         return "qualified_partial_subset" if partial else "complete"
     if status == RESOURCE_GUARD_STATUS:
@@ -1990,6 +2004,7 @@ def _verified_pipeline_source_state(child, source, config):
         or (source == "lyon-stahl" and lyon_partial_child(child))
         or (source == "nai-global" and nai_post_partial_child(child))
         or (source == CUSHMAN and cushman_summary(child["sources"][source], child["run_id"]) is not None)
+        or (source == "avison-young" and avison_positive_child(child))
         or buildout_partial_child(child, source)
     )
     return "qualified_partial_subset" if partial else "complete"
@@ -2262,6 +2277,11 @@ def _pipeline_member_report_matches(
         observed = report.get(REPORT_KEY)
         return (readback.get("ok") is True and _exact_json_equal(observed, readback.get("observation"))
                 and matches_observation(checkpoint, run_id, observed))
+    if source == "avison-young" and artifact.get("avison_positive") is True:
+        from avison.reporting import avison_positive_summary
+
+        return (avison_positive_summary(checkpoint, run_id) is not None
+                and _exact_json_equal(report.get("avison_positive_readback"), readback.get("observation")))
     if source == "nai-global" and artifact.get("nai_post_partial") is True:
         binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
         observed = report.get("nai_post_partial_readback")
@@ -2715,6 +2735,11 @@ def pipeline_source_qualified(
             colliers_partial = key == "colliers" and colliers_partial_child(child)
             lyon_partial = key == "lyon-stahl" and lyon_partial_child(child)
             nai_partial = key == "nai-global" and nai_post_partial_child(child)
+            from avison.reporting import avison_positive_candidate, avison_positive_summary
+
+            avison_partial = key == "avison-young" and avison_positive_candidate(checkpoint)
+            if avison_partial and avison_positive_summary(checkpoint, run_id, result=proof) is None:
+                return False
             buildout_partial = buildout_partial_child(child, key)
             colliers_main_partial = key == "colliers-main" and colliers_main_held_candidate(checkpoint, proof)
             if colliers_main_partial and colliers_main_held_summary(checkpoint, run_id, result=proof) is None:
@@ -2752,7 +2777,7 @@ def pipeline_source_qualified(
             if ((key == "daum-commercial" and current_subset(child.get("config") or {}))
                     or any((pyramid_partial, jll_partial, franklin_partial, colliers_partial,
                             lyon_partial, nai_partial, buildout_partial, colliers_main_partial,
-                            cushman_partial, dealflow_partial))):
+                            cushman_partial, dealflow_partial, avison_partial))):
                 if (proof.get("qualification") != "qualified_partial_subset"
                     or proof.get("partial") is not True
                     or proof.get("whole_source_coverage") is not False

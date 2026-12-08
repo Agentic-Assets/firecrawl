@@ -327,6 +327,7 @@ def _require_active_checkpoint(args, claims_raw, envelope, *, source_key=SOURCE,
     from cre_tier_dispatch import verify_inherited_lock
     from reporting.partial_qualification import _exact_json_equal
 
+    label = "NAI" if source_key == SOURCE else source_key
     verify_inherited_lock(allow_recovery_required=True, require_direct_parent=True)
     authority_fd = int(os.environ["CRE_TIER_LOCK_AUTHORITY_FD"])
     sync_fd = int(os.environ["CRE_TIER_LOCK_SYNC_FD"])
@@ -336,7 +337,7 @@ def _require_active_checkpoint(args, claims_raw, envelope, *, source_key=SOURCE,
     if (not artifact.is_absolute() or not claims_path.is_absolute()
             or not claims_path.is_relative_to(run_dir)
             or not claims_path.resolve().is_relative_to(run_dir.resolve())):
-        raise ValueError(f"{source_key} checkpoint path differs")
+        raise ValueError(f"{label} checkpoint path differs")
     current = json.loads(read_file(run_dir / "manifest.json"))
     source = current["sources"][source_key]
     claims = source[claims_key]
@@ -351,11 +352,11 @@ def _require_active_checkpoint(args, claims_raw, envelope, *, source_key=SOURCE,
             or (source.get("artifact") or {}).get("path") != str(artifact.relative_to(run_dir))
             or (source.get("artifact") or {}).get("sha256") != envelope["binding"].get("artifact_sha256")
             or not _exact_json_equal((source.get("gate") or {}).get("current_inventory_proof"), envelope["binding"])):
-        raise ValueError(f"{source_key} active checkpoint binding differs")
+        raise ValueError(f"{label} active checkpoint binding differs")
     if not args.dry_run and (source.get("state") != "ingesting"
             or (source.get("ingest") or {}).get("attempt_id") != args.checkpoint_ingest_attempt
             or (source.get("ingest") or {}).get("rc") is not None):
-        raise ValueError(f"{source_key} active checkpoint write attempt differs")
+        raise ValueError(f"{label} active checkpoint write attempt differs")
     return authority_fd, sync_fd
 
 

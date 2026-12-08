@@ -8,10 +8,15 @@ import { captureBuildoutObservationForCaller } from "./sources/pure/buildout-pro
 // collect.ts - extracted verbatim from collect.ts (see tasks/tmp backup)
 import {
   AVISON_YOUNG_TERMINAL_404_EXIT_CODE,
+  AVISON_YOUNG_PRIVATE_PARTIAL_EXIT_CODE,
+  AVISON_YOUNG_ACCESS_DENIED_EXIT_CODE,
+  AVISON_YOUNG_UNSETTLED_EXIT_CODE,
+  AvisonYoungAccessDeniedError,
   isAvisonYoungTerminalSourceError,
   isExclusiveAvisonYoungTerminal404Failure,
   srcAvisonYoung,
 } from "./sources/avison-young.js";
+import { AvisonYoungUnsettledError } from "./sources/avison-young-transport.js";
 import { brokerIndex, brokers } from "./lib/broker.js";
 import {
   BUILDOUT_SOURCE_INVENTORY_OPTS,
@@ -184,7 +189,8 @@ async function runSource(key: SourceKey, tx: Tx, max: number, monitor: boolean,
               kind: "detail_outcomes", pass: 1, observedAt: observationNow(), documents: outcomes }); }
             catch { spools["avison-young"]!.markFailure(); }
           }
-        : undefined);
+        : undefined,
+        Boolean(OUT_PATH) && requestedSources.length === 1 && process.env.AVISON_YOUNG_DETAIL_TRANSPORT === "direct");
     case "savills":
       return srcSavills(tx, max, monitor);
     case "svn":
@@ -233,6 +239,8 @@ async function runSource(key: SourceKey, tx: Tx, max: number, monitor: boolean,
   }
 }
 
+let avisonBlockedExit: number | undefined;
+
 async function main() {
   const startedAt = observationNow();
   const spools: Partial<Record<PartialPageSource, PartialPageSpool>> = {};
@@ -247,6 +255,7 @@ async function main() {
   }
   const sources: any[] = [];
   let listings: any[] = [];
+  const avisonRawByListing = new Map<any, unknown>();
   const avisonTerminalFailures: Array<{
     transaction: Tx;
     failures: Array<{ listingId: string; role: string; status: 404 }>;
@@ -301,6 +310,9 @@ async function main() {
           if (key === "kidder-mathews") preserveKidderRaw(listing, l.rawKidder, l.kidderRawRetention);
           if (key === "srs") preserveSrsRaw(listing, l.rawSrs, l.srsRawRetention);
           if (key === "lyon-stahl") preserveLyonStahlOffers(listing, l.extraFacts?.providerOffers);
+          if (key === "avison-young" && l.rawSharpLaunch !== undefined) {
+            avisonRawByListing.set(listing, l.rawSharpLaunch);
+          }
           listings.push(key === "jll"
             ? preserveJllSubleaseFact(listing, l.jllDetail?.isSubleaseOnly)
             : listing);
@@ -386,11 +398,32 @@ async function main() {
           error: String(err).slice(0, 300),
           ...(err instanceof RetainedSourceError ? { retainedObservations: err.retainedObservations } : {}),
         });
+        if (key === "avison-young" &&
+            (err instanceof AvisonYoungAccessDeniedError || err instanceof AvisonYoungUnsettledError)) {
+          if (requestedSources.length === 1) {
+            avisonBlockedExit = err instanceof AvisonYoungAccessDeniedError
+              ? AVISON_YOUNG_ACCESS_DENIED_EXIT_CODE : AVISON_YOUNG_UNSETTLED_EXIT_CODE;
+          }
+          break;
+        }
       }
     }
   }
 
   listings = isolateCushmanHeldKeys(sources, listings);
+  if ((requestedSources.length > 1 || !OUT_PATH) &&
+      sources.some(source => source.sourceKey === "avison-young" && source.error)) {
+    for (let index = listings.length - 1; index >= 0; index--) {
+      if (listings[index].sourceKey === "avison-young") listings.splice(index, 1);
+    }
+    for (const source of sources) {
+      if (source.sourceKey === "avison-young" && !source.error) {
+        source.error = "Avison Young listings held after a failed transaction";
+        source.listingsCollected = 0;
+        source.truncated = true;
+      }
+    }
+  }
   let partialCaptureAttached = false;
   let partialSourceFailed = false;
   for (const key of PARTIAL_PAGE_SOURCES) {
@@ -457,6 +490,10 @@ async function main() {
     // and a source emitting 0 rows is never evaluated for disappearance because its
     // key is absent from run_source_keys.
     if (!MONITOR && !evidenceOnly && !terminalCaptureFailure) {
+      if (avisonBlockedExit !== undefined) {
+        process.exitCode = avisonBlockedExit;
+        return;
+      }
       throw new Error("no listings collected from any source");
     }
     if (MONITOR) {
@@ -496,8 +533,19 @@ async function main() {
     brokers: brokers.map((b) => prune(b) ?? {}),
     totalListings: listings.length,
   };
+  const avisonHeldInventory = sources.some(source => source.sourceKey === "avison-young" &&
+    source.retainedObservations?.some((receipt: any) => receipt?.schema === "avison-young-held-inventory-v1"));
+  const avisonPrivateEvidence = avisonHeldInventory || (Boolean(OUT_PATH) && avisonBlockedExit !== undefined);
+  if (avisonPrivateEvidence) {
+    for (const listing of listings) {
+      if (avisonRawByListing.has(listing)) listing.rawSharpLaunch = avisonRawByListing.get(listing);
+    }
+    // The listing rows are indexed for review in a rejected artifact. The live
+    // writer accepts partial mode only under an existing source-specific claim.
+    Object.assign(out.runMeta, { mode: "partial", evidenceOnly: true, evidencePurpose: "avison_young_inventory_holds" });
+  }
   const json = JSON.stringify(out);
-  const privateEvidence = partialCaptureAttached || sources.some((source) => Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0) ||
+  const privateEvidence = avisonPrivateEvidence || partialCaptureAttached || sources.some((source) => Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0) ||
     listings.some((listing) => listing.srsRawRetention || listing.buildoutRawRetention || listing.kidderRawRetention || listing.newmarkNimRawRetention);
   const franklinFallback = !partialCaptureAttached && sources.some(source => source.sourceKey === "franklin-street" &&
       Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0) &&
@@ -575,6 +623,15 @@ async function main() {
     console.error(`wrote ${OUT_PATH} (${(json.length / 1e6).toFixed(1)} MB)`);
   }
   if (terminalCaptureFailure) process.exitCode = 1;
+  if (avisonBlockedExit !== undefined) {
+    process.exitCode = avisonBlockedExit;
+    return;
+  }
+  if (avisonHeldInventory) {
+    console.error("Avison Young peer observations retained privately; coverage is incomplete");
+    process.exitCode = AVISON_YOUNG_PRIVATE_PARTIAL_EXIT_CODE;
+    return;
+  }
   if (evidenceOnly) {
     console.error("no listings collected from any source");
     process.exitCode = avisonTerminal404 ? AVISON_YOUNG_TERMINAL_404_EXIT_CODE : 1;
@@ -734,5 +791,5 @@ async function dispatch(): Promise<void> {
 
 dispatch().catch((err) => {
   console.error(err);
-  process.exit(1);
+  process.exit(avisonBlockedExit ?? 1);
 });

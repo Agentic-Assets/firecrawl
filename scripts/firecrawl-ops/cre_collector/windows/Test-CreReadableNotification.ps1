@@ -897,6 +897,61 @@ foreach ($failure in @('unverified','conflict','audit-failed','nonpipeline')) {
     if ($failure -eq 'nonpipeline') { Assert-Cre (-not $record.Contains('notificationSummaryCapture')) 'A nonpipeline failure does not dispatch a summary reader.' }
 }
 
+$Pipeline=$true
+$selectedSourceKeys=@('avison-young','savills')
+$selectedSourceArgument=$selectedSourceKeys -join ','
+$avisonSummary=New-Summary
+$avisonSummary['selected_source_keys']=$selectedSourceKeys
+$avisonSummary['qualified_subset_source_keys']=@('avison-young')
+$avisonSummary['failed_source_keys']=@('savills')
+$avisonSummary['pending_source_keys']=@()
+$avisonSummary['complete']=$false
+$avisonRow=[ordered]@{source_key='avison-young';verified_listings=2;emitted_count=2;held_count=3;database_held_count=1;measurement='generation_exact_verified_subset';qualification='qualified_partial_subset';partial=$true;whole_source_coverage=$false;
+    transaction_breakdown=[ordered]@{sale=2;lease=1;both=1;measurement='database_readback_transaction_types'}}
+$avisonSummary['per_source_summaries']=@($avisonRow)
+Save-Summary $avisonSummary
+$avisonRead=Get-CreVerifiedSummary (New-Record) 'avison-pipeline-exact'
+$avisonText=Get-CreNotificationText (New-Record) 'Terminal' 1 $avisonRead
+Assert-Cre ($null -ne $avisonRead -and $avisonText.Contains('2 active listings verified by database readback') -and
+    $avisonText.Contains('*For sale:* 2 | *For lease:* 1 | *Both:* 1') -and
+    $avisonText.Contains('3 source observations held') -and $avisonText.Contains('1 database identities held') -and
+    $avisonText.Contains('*Savills:* Failed')) 'Avison pipeline reports exact active counts and retains failed peers.'
+$avisonRow.transaction_breakdown.measurement='current_staged_inventory_transaction_types'
+Save-Summary $avisonSummary
+Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'avison-pipeline-unbound-tenure')) 'Avison requires database-readback sale and lease membership.'
+$avisonRow.transaction_breakdown.measurement='database_readback_transaction_types'
+$avisonRow.verified_listings=0; $avisonRow.emitted_count=0
+$avisonRow.transaction_breakdown.sale=0; $avisonRow.transaction_breakdown.lease=0; $avisonRow.transaction_breakdown.both=0
+Save-Summary $avisonSummary
+$avisonAllHeld=Get-CreVerifiedSummary (New-Record) 'avison-pipeline-all-held'
+$avisonAllHeldText=Get-CreNotificationText (New-Record) 'Terminal' 1 $avisonAllHeld
+Assert-Cre ($null -ne $avisonAllHeld -and $avisonAllHeldText.Contains('0 active listings verified by database readback') -and
+    $avisonAllHeldText.Contains('1 database identities held') -and $avisonAllHeldText.Contains('*Savills:* Failed')) 'Avison all-held pipeline exposes the proved zero and preserves peers.'
+$avisonRow.verified_listings=2; $avisonRow.emitted_count=2
+$avisonRow.transaction_breakdown.sale=2; $avisonRow.transaction_breakdown.lease=1; $avisonRow.transaction_breakdown.both=1
+$Pipeline=$false
+$Source='avison-young'; $selectedSourceArgument='avison-young'; $selectedSourceKeys=@('avison-young')
+$avisonSingle=New-Summary
+foreach ($key in @('verified_listings','emitted_count','held_count','database_held_count','measurement','qualification','partial','whole_source_coverage','transaction_breakdown')) {
+    $avisonSingle[$key]=$avisonRow[$key]
+}
+Save-Summary $avisonSingle
+$avisonSingleRead=Get-CreVerifiedSummary (New-Record) 'avison-serial-exact'
+$avisonSingleText=Get-CreNotificationText (New-Record) 'Terminal' 0 $avisonSingleRead
+Assert-Cre ($null -ne $avisonSingleRead -and $avisonSingleText.Contains('2 active listings verified by database readback') -and
+    $avisonSingleText.Contains('*For sale:* 2 | *For lease:* 1')) 'Avison serial publishing uses the same exact database counts.'
+$avisonSingle['verified_listings']=0; $avisonSingle['emitted_count']=0
+$avisonSingle.transaction_breakdown.sale=0; $avisonSingle.transaction_breakdown.lease=0; $avisonSingle.transaction_breakdown.both=0
+Save-Summary $avisonSingle
+$avisonSingleAllHeld=Get-CreVerifiedSummary (New-Record) 'avison-serial-all-held'
+$allHeldText=Get-CreNotificationText (New-Record) 'Terminal' 0 $avisonSingleAllHeld
+Assert-Cre ($null -ne $avisonSingleAllHeld -and $allHeldText.Contains('0 active listings verified by database readback') -and
+    $allHeldText.Contains('Needs attention') -and -not $allHeldText.Contains('Verified subset refreshed')) 'An exact all-held singleton has a zero count and attention status.'
+$avisonSingle['database_held_count']=0
+Save-Summary $avisonSingle
+Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'avison-serial-unexplained-zero')) 'An unexplained Avison zero is refused.'
+Remove-Variable selectedSourceKeys,selectedSourceArgument -ErrorAction SilentlyContinue
+
 $Tier='enrich'; $Source='newmark'
 $record=New-Record; $record.nativeExitCode=20
 $text=Get-CreNotificationText $record 'Terminal' 20 $null

@@ -920,7 +920,8 @@ def run_database_unit(
                 or refresh.lyon_partial_candidate(manifest, source)
                 or refresh.nai_post_partial_candidate(manifest, source)
                 or refresh.cushman_partial_candidate(manifest, source)
-                or refresh.dealflow_shortfall_candidate(manifest, source)):
+                or refresh.dealflow_shortfall_candidate(manifest, source)
+                or refresh.avison_positive_candidate(manifest, source)):
             aggregate = refresh._load_json(evidence / "aggregate-gate.json")
             refresh._admit_current_inventory(
                 run_dir, manifest, aggregate, existing[0], "aggregate", source=source
@@ -1630,6 +1631,13 @@ def run_bounded_pipeline(
                             if dealflow_summary is None:
                                 raise refresh.GlobalStageError("Deal Flow shortfall readback lacks exact scope")
                             state["source_results"][source].update(dealflow_summary)
+                        elif refresh.avison_positive_candidate(manifest, source):
+                            from avison.reporting import avison_positive_summary
+
+                            summary = avison_positive_summary(checkpoint, manifest["run_id"])
+                            if summary is None:
+                                raise refresh.GlobalStageError("Avison positive partition lacks exact active readback")
+                            state["source_results"][source].update(summary)
                         elif refresh.verified_subset_candidate(manifest, source):
                             binding = checkpoint.get("gate", {}).get("current_inventory_proof", {})
                             state["source_results"][source].update(

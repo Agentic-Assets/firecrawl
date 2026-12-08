@@ -169,6 +169,12 @@ COLLIERS_MAIN_BOOTSTRAP_FAILURE_CODE = "COLLIERS_MAIN_BOOTSTRAP_HTTP_403"
 COLLIERS_MAIN_RATE_LIMIT_FAILURE_CODE = "COLLIERS_MAIN_HTTP_429"
 AVISON_YOUNG_TERMINAL_404_EXIT_CODE = 78
 AVISON_YOUNG_TERMINAL_FAILURE_CODE = "AVISON_YOUNG_REQUIRED_DETAIL_HTTP_404"
+AVISON_YOUNG_RAW_BLOCKED_EXITS = {74: 100, 73: 101, 72: 102}
+AVISON_YOUNG_BLOCKED_CODES = {
+    100: "AVISON_YOUNG_ACCESS_DENIED",
+    101: "AVISON_YOUNG_READ_UNSETTLED",
+    102: "AVISON_YOUNG_PRIVATE_PARTIAL",
+}
 COHORT_SETTLED_EXIT_CODES = frozenset(
     {
         0, COHORT_SETTLED_FAILURE_EXIT, COHORT_SETTLED_INTERRUPT_EXIT,
@@ -180,7 +186,9 @@ COHORT_SETTLED_EXIT_CODES = frozenset(
 
 
 def cohort_exit_proves_settlement(source: str, rc: int | None) -> bool:
-    """Require source ownership for Kidder and Colliers rate-limit receipts."""
+    """Require source ownership for source-specific settlement receipts."""
+    if rc in AVISON_YOUNG_BLOCKED_CODES:
+        return source == "avison-young"
     if rc in COHORT_SETTLED_KIDDER_EXITS.values():
         return source == "kidder-mathews"
     if rc == COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT:
@@ -3019,12 +3027,18 @@ def dealflow_shortfall_candidate(manifest: Mapping[str, Any], source: str) -> bo
             and (manifest["sources"].get(source, {}).get("artifact") or {}).get("dealflow_shortfall") is True)
 
 
+def avison_positive_candidate(manifest: Mapping[str, Any], source: str) -> bool:
+    return (source == "avison-young"
+            and (manifest["sources"].get(source, {}).get("artifact") or {}).get("avison_positive") is True)
+
+
 def verified_subset_candidate(manifest: Mapping[str, Any], source: str) -> bool:
     return (current_inventory.is_verified_subset(manifest["config"], source)
             or pyramid_subset_candidate(manifest, source) or jll_partial_candidate(manifest, source)
             or franklin_partial_candidate(manifest, source) or colliers_partial_candidate(manifest, source)
             or lyon_partial_candidate(manifest, source) or nai_post_partial_candidate(manifest, source)
-            or cushman_partial_candidate(manifest, source) or dealflow_shortfall_candidate(manifest, source))
+            or cushman_partial_candidate(manifest, source) or dealflow_shortfall_candidate(manifest, source)
+            or avison_positive_candidate(manifest, source))
 
 
 def subset_claims_key(manifest: Mapping[str, Any], source: str) -> str:
@@ -3032,6 +3046,8 @@ def subset_claims_key(manifest: Mapping[str, Any], source: str) -> str:
         return "cushman_partial_claims"
     if dealflow_shortfall_candidate(manifest, source):
         return "dealflow_shortfall_claims"
+    if avison_positive_candidate(manifest, source):
+        return "avison_positive_claims"
     if nai_post_partial_candidate(manifest, source):
         return "nai_post_claims"
     if lyon_partial_candidate(manifest, source):
@@ -3235,6 +3251,23 @@ def _validate_source_artifact_local(
                 "freshness_generation_id": expected_generation_id,
                 "freshness_generation_started_at": parse_iso8601(generation_start, field="generation_started_at").isoformat(),
                 "sha256": digest, "bytes": size}
+    if isinstance(data, dict) and data.get("schema") == "avison-young-verified-peers-v1":
+        # The source-specific gate rederives the exact owned producer bytes.
+        from avison.admission import stats as avison_stats
+
+        try:
+            info = avison_stats(data)
+            cutoff = (now or datetime.now(timezone.utc)) - timedelta(hours=max_observation_age_hours)
+            if (expected_source != "avison-young" or tuple(expected_transactions) != TRANSACTIONS
+                    or info["freshness_generation_id"] != expected_generation_id
+                    or parse_iso8601(info["finished_at"], field="Avison finished") < cutoff):
+                raise ValueError("Avison derived source scope differs")
+            measured = compute_staged_stats(data)
+            if measured["staged_unique"] != info["staged_unique"] or measured["rejected_by_ingest"]:
+                raise ValueError("Avison staging counts differ")
+            return {**info, **measured, "sha256": sha256_file(path), "bytes": path.stat().st_size}
+        except (OSError, TypeError, KeyError, ValueError, OverflowError) as exc:
+            raise ArtifactValidationError("Avison derived artifact invalid") from exc
     if isinstance(data, dict) and data.get("schema") == "lyon-search-partial/v1":
         # Structure only: source custody and database identity are independently
         # rechecked at the source-specific subset gate before any write.
@@ -4165,8 +4198,13 @@ def run_cohort_collection_worker(
         # Only this worker converts a raw result into a settlement receipt.
         if rc in COHORT_SETTLED_KIDDER_EXITS.values():
             return 1
-    if source == "avison-young" and rc == AVISON_YOUNG_TERMINAL_404_EXIT_CODE:
-        return COHORT_SETTLED_AVISON_TERMINAL_404_EXIT
+    if source == "avison-young":
+        if rc == AVISON_YOUNG_TERMINAL_404_EXIT_CODE:
+            return COHORT_SETTLED_AVISON_TERMINAL_404_EXIT
+        if rc in AVISON_YOUNG_RAW_BLOCKED_EXITS:
+            return AVISON_YOUNG_RAW_BLOCKED_EXITS[rc]
+        if rc in AVISON_YOUNG_BLOCKED_CODES:
+            return 1
     if source == "pyramid-brokerage":
         for status, exit_code in PYRAMID_DENIED_EXITS.items():
             if rc == exit_code:
@@ -4567,6 +4605,9 @@ def _finalize_cohort_collection(
         )
         seal_source_evidence(run_dir, manifest, item.source, item.attempt,
                              run_dir / item.attempt["rejected_artifact"] if item.attempt["rejected_artifact"] else item.tmp_artifact)
+        if (item.source == "avison-young" and AVISON_YOUNG_BLOCKED_CODES.get(rc) == "AVISON_YOUNG_PRIVATE_PARTIAL"
+                and prepare_avison_positive_candidate(run_dir, manifest, item.attempt, candidate_only=candidate_only)):
+            return True
         if (item.source == "franklin-street" and rc == COHORT_SETTLED_FAILURE_EXIT
                 and prepare_franklin_partial_candidate(run_dir, manifest, item.attempt, candidate_only=candidate_only)):
             return True
@@ -4577,8 +4618,11 @@ def _finalize_cohort_collection(
                 if rc == exit_code:
                     terminal = {"code": KIDDER_TERMINAL_CODE, "http_status": status}
                     break
-        elif item.source == "avison-young" and rc == COHORT_SETTLED_AVISON_TERMINAL_404_EXIT:
-            terminal = {"code": AVISON_YOUNG_TERMINAL_FAILURE_CODE, "http_status": 404}
+        elif item.source == "avison-young":
+            if rc == COHORT_SETTLED_AVISON_TERMINAL_404_EXIT:
+                terminal = {"code": AVISON_YOUNG_TERMINAL_FAILURE_CODE, "http_status": 404}
+            elif rc in AVISON_YOUNG_BLOCKED_CODES:
+                terminal = {"code": AVISON_YOUNG_BLOCKED_CODES[rc]}
         elif item.source == "colliers-main" and rc == COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT:
             terminal = {"code": COLLIERS_MAIN_BOOTSTRAP_FAILURE_CODE, "http_status": 403}
         elif item.source == "colliers-main" and rc == COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT:
@@ -4595,7 +4639,7 @@ def _finalize_cohort_collection(
             item.attempt["error"] = (
                 "typed terminal Kidder inventory response; see private attempt log"
                 if item.source == "kidder-mathews"
-                else "typed terminal required-detail HTTP 404; see private attempt log"
+                else f"typed terminal {terminal['code']}; see private attempt log"
                 if item.source == "avison-young"
                 else "typed terminal Pyramid access denial; see private attempt log"
                 if item.source == "pyramid-brokerage"
@@ -5189,6 +5233,34 @@ def archive_rejected_with_evidence(tmp_artifact: Path, run_dir: Path, manifest: 
         raise
 
 
+def prepare_avison_positive_candidate(run_dir, manifest, attempt, *, candidate_only):
+    from avison.admission import prepare
+
+    try:
+        path, info = prepare(run_dir, manifest, attempt, producer=git_identity())
+        measured = validate_source_artifact(
+            path, "avison-young", attempt["started_at"], expected_generation_id=manifest["run_id"],
+            expected_generation_started_at=manifest["started_at"],
+            expected_transactions=tuple(manifest["config"]["transactions"]),
+        )
+    except (OSError, TypeError, KeyError, ValueError, RuntimeError, ArtifactValidationError):
+        return None
+    checkpoint = manifest["sources"]["avison-young"]
+    if candidate_only:
+        identity = path.stat()
+        checkpoint["candidate"] = {
+            "path": info["path"], "attempt_started_at": attempt["started_at"], "attempt_number": attempt["number"],
+            "file_identity": [identity.st_dev, identity.st_ino, identity.st_size, identity.st_mtime_ns, identity.st_ctime_ns],
+            "bytes": identity.st_size, "original_sha256": info["original_sha256"],
+        }
+        checkpoint["state"] = "candidate"
+    else:
+        checkpoint["artifact"] = {**measured, **info}
+        checkpoint["state"] = "validated"
+    save_manifest(run_dir, manifest)
+    return path, {**measured, **info}
+
+
 def prepare_franklin_partial_candidate(run_dir, manifest, attempt, *, candidate_only):
     """Publish preliminary Franklin cards; later gates still require exact claims."""
     relative = attempt.get("rejected_artifact")
@@ -5521,7 +5593,8 @@ def has_terminal_collection_failure(source: str, checkpoint: Mapping[str, Any]) 
     return isinstance(terminal, Mapping) and (
         (source == "kidder-mathews" and terminal.get("code") == KIDDER_TERMINAL_CODE
          and type(terminal.get("http_status")) is int and terminal["http_status"] in (401, 403, 429))
-        or (source == "avison-young" and terminal.get("code") == AVISON_YOUNG_TERMINAL_FAILURE_CODE)
+        or (source == "avison-young" and terminal.get("code") in
+            (AVISON_YOUNG_TERMINAL_FAILURE_CODE, *AVISON_YOUNG_BLOCKED_CODES.values()))
         or (source == "colliers-main" and terminal.get("code") == COLLIERS_MAIN_BOOTSTRAP_FAILURE_CODE)
         or (source == "colliers-main" and terminal.get("code") == COLLIERS_MAIN_RATE_LIMIT_FAILURE_CODE
             and type(terminal.get("http_status")) is int and terminal["http_status"] == 429)
@@ -5682,6 +5755,10 @@ def collect_source(
             seal_source_evidence(run_dir, manifest, source, attempt,
                                  run_dir / attempt["rejected_artifact"] if attempt["rejected_artifact"] else tmp_artifact)
             pump_source_evidence(run_dir, manifest)
+            if source == "avison-young" and AVISON_YOUNG_RAW_BLOCKED_EXITS.get(rc) == 102:
+                partial = prepare_avison_positive_candidate(run_dir, manifest, attempt, candidate_only=False)
+                if partial:
+                    return partial
             if source == "franklin-street" and rc == 1:
                 partial = prepare_franklin_partial_candidate(run_dir, manifest, attempt, candidate_only=False)
                 if partial:
@@ -5693,8 +5770,11 @@ def collect_source(
                     if rc == exit_code:
                         terminal = {"code": KIDDER_TERMINAL_CODE, "http_status": status}
                         break
-            elif source == "avison-young" and rc == AVISON_YOUNG_TERMINAL_404_EXIT_CODE:
-                terminal = {"code": AVISON_YOUNG_TERMINAL_FAILURE_CODE, "http_status": 404}
+            elif source == "avison-young":
+                if rc == AVISON_YOUNG_TERMINAL_404_EXIT_CODE:
+                    terminal = {"code": AVISON_YOUNG_TERMINAL_FAILURE_CODE, "http_status": 404}
+                elif rc in AVISON_YOUNG_RAW_BLOCKED_EXITS:
+                    terminal = {"code": AVISON_YOUNG_BLOCKED_CODES[AVISON_YOUNG_RAW_BLOCKED_EXITS[rc]]}
             elif source == "colliers-main" and rc == COLLIERS_MAIN_BOOTSTRAP_DENIED_EXIT_CODE:
                 terminal = {"code": COLLIERS_MAIN_BOOTSTRAP_FAILURE_CODE, "http_status": 403}
             elif source == "colliers-main" and rc == COLLIERS_MAIN_RATE_LIMIT_EXIT_CODE:
@@ -5711,7 +5791,7 @@ def collect_source(
                 attempt["error"] = (
                     "typed terminal Kidder inventory response; see private attempt log"
                     if source == "kidder-mathews"
-                    else "typed terminal required-detail HTTP 404; see private attempt log"
+                    else f"typed terminal {terminal['code']}; see private attempt log"
                     if source == "avison-young"
                     else "typed terminal Pyramid access denial; see private attempt log"
                     if source == "pyramid-brokerage"
@@ -5869,6 +5949,10 @@ def _admit_current_inventory(
         if dealflow_shortfall_candidate(manifest, source):
             from source_fields.cbre_dealflow_shortfall import admit
             return admit(artifact, manifest, report, producer_sha=git_sha, dirty=git_dirty, phase=phase)["binding"]
+        if avison_positive_candidate(manifest, source):
+            from avison.admission import admit as admit_avison
+
+            return admit_avison(artifact, manifest, report, code_sha=git_sha, dirty=git_dirty, phase=phase)
         if nai_post_partial_candidate(manifest, source):
             from nai_partial.admission import admit as admit_nai_post
             return admit_nai_post(artifact, manifest, report, code_sha=git_sha, dirty=git_dirty, phase=phase)
@@ -6014,7 +6098,7 @@ def gate_source(
                 or jll_partial_candidate(manifest, source) or franklin_partial_candidate(manifest, source)
                 or colliers_partial_candidate(manifest, source) or lyon_partial_candidate(manifest, source)
                 or nai_post_partial_candidate(manifest, source) or cushman_partial_candidate(manifest, source)
-                or dealflow_shortfall_candidate(manifest, source)):
+                or dealflow_shortfall_candidate(manifest, source) or avison_positive_candidate(manifest, source)):
             if nai_post_partial_candidate(manifest, source):
                 from nai_partial.admission import NaiSourceProbeRefusal, run_identity_probe
                 try:
@@ -6193,6 +6277,7 @@ def subset_ingest_arguments(run_dir, manifest, source):
         raise GlobalStageError("verified subset attempt changed")
     flag = ("--cushman-partial-claims" if cushman_partial_candidate(manifest, source)
             else "--dealflow-shortfall-claims" if dealflow_shortfall_candidate(manifest, source)
+            else "--avison-positive-claims" if avison_positive_candidate(manifest, source)
             else "--nai-post-claims" if nai_post_partial_candidate(manifest, source)
             else "--lyon-partial-claims" if lyon_partial_candidate(manifest, source)
             else "--colliers-partial-claims" if colliers_partial_candidate(manifest, source)
@@ -6460,6 +6545,7 @@ def ingest_source(
           if interra_binding is not None or buildout_partial_attempt or nai_post_partial_candidate(manifest, source)
           or cushman_partial_candidate(manifest, source)
           or dealflow_shortfall_candidate(manifest, source)
+          or avison_positive_candidate(manifest, source)
           else run_command(argv, log_path, env=safe_process_env()))
     checkpoint["ingest"]["finished_at"] = utc_now()
     checkpoint["ingest"]["rc"] = rc
@@ -6539,7 +6625,8 @@ def ingest_source(
                 raise CpuGuardTrip(trip)
             raise SettledIngestFailure(f"{source} ingest failed; exact rollback verified")
         if (source in {"transwestern", "pyramid-brokerage", "jll"}
-                or franklin_partial_candidate(manifest, source) or poll_hook() is not None):
+                or franklin_partial_candidate(manifest, source) or avison_positive_candidate(manifest, source)
+                or poll_hook() is not None):
             checkpoint["state"] = "ingest_recovery_required"
             save_manifest(run_dir, manifest)
             raise GlobalStageError("pipeline ingest requires manual exact-generation reconciliation")
@@ -6941,7 +7028,7 @@ def run_aggregate_gate(
                 or jll_partial_candidate(manifest, source) or franklin_partial_candidate(manifest, source)
                 or colliers_partial_candidate(manifest, source) or lyon_partial_candidate(manifest, source)
                 or nai_post_partial_candidate(manifest, source) or cushman_partial_candidate(manifest, source)
-                or dealflow_shortfall_candidate(manifest, source)):
+                or dealflow_shortfall_candidate(manifest, source) or avison_positive_candidate(manifest, source)):
             _admit_current_inventory(run_dir, manifest, result, artifact, "aggregate", source=source)
             atomic_write_json(output, result)
     full_transaction_scope = tuple(manifest["config"]["transactions"]) == TRANSACTIONS
@@ -7182,6 +7269,11 @@ def recover_interrupted_ingest(
         checkpoint["ingest_recovery"] = {"reason": "interrupted_dealflow_shortfall_ingest", "readback_ok": False}
         save_manifest(run_dir, manifest)
         raise GlobalStageError("interrupted Deal Flow shortfall ingest requires exact settlement")
+    if avison_positive_candidate(manifest, source):
+        checkpoint["state"] = "ingest_recovery_required"
+        checkpoint["ingest_recovery"] = {"reason": "interrupted_avison_positive_ingest", "readback_ok": False}
+        save_manifest(run_dir, manifest)
+        raise GlobalStageError("interrupted Avison ingest requires exact readback")
     if nai_post_partial_candidate(manifest, source):
         checkpoint["state"] = "ingest_recovery_required"
         checkpoint["ingest_recovery"] = {"reason": "interrupted_nai_post_partial_ingest", "readback_ok": False}
@@ -7598,6 +7690,21 @@ def _generation_evidence_values(row: Mapping[str, Any], field: str) -> set[str] 
     return values if len(values) == len(value) and values else None
 
 
+def avison_positive_readback(run_dir, manifest, env_file):
+    from avison.admission import run_readback
+
+    source = "avison-young"
+    checkpoint = manifest["sources"][source]
+    arguments = subset_ingest_arguments(run_dir, manifest, source)
+    if len(arguments) < 2:
+        raise GlobalStageError("Avison positive readback lacks sealed claims")
+    result = run_readback(run_dir / checkpoint["artifact"]["path"], _load_json(Path(arguments[1])),
+                          target=manifest_database_target_sha256(manifest),
+                          attempt_id=checkpoint["subset_ingest_attempt_id"], env_file=env_file)
+    subset_ingest_arguments(run_dir, manifest, source)
+    return result
+
+
 def nai_post_partial_readback(run_dir, manifest, env_file):
     """Revalidate sealed claims and read the exact post-scoped outcome."""
     from nai_partial.admission import run_readback
@@ -7805,6 +7912,23 @@ def verify_validation_readback(
             observed = validation.get("dealflow_shortfall_readback")
             ok = matches_observation(checkpoint, manifest["run_id"], observed)
             checkpoint["readback"] = {"ok": ok, "kind": "cbre_dealflow_canonical_shortfall_v1",
+                                      "whole_source_coverage": False, "observation": observed}
+            if not ok:
+                failures.append(source)
+            continue
+        if avison_positive_candidate(manifest, source):
+            observed = validation.get("avison_positive_readback") or {}
+            binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
+            ok = (observed.get("ok") is True and observed.get("whole_source_coverage") is False
+                  and observed.get("artifact_sha256") == artifact.get("sha256") == binding.get("artifact_sha256")
+                  and observed.get("generation_id") == binding.get("generation_id")
+                  and observed.get("attempt_id") == checkpoint.get("subset_ingest_attempt_id")
+                  and observed.get("database_target_sha256") == binding.get("database_target_sha256")
+                  and type(observed.get("active_count")) is int and observed["active_count"] >= 0
+                  and type(observed.get("database_held_count")) is int and observed["database_held_count"] >= 0
+                  and observed["active_count"] + observed["database_held_count"] == binding.get("candidate_count")
+                  and type(observed.get("held_count")) is int and observed["held_count"] == binding.get("held_count"))
+            checkpoint["readback"] = {"ok": ok, "kind": "avison_positive_only_v1",
                                       "whole_source_coverage": False, "observation": observed}
             if not ok:
                 failures.append(source)
@@ -8498,6 +8622,9 @@ def run_final_validation(
     if (sources is None or "cbre-dealflow" in sources) and dealflow_shortfall_candidate(manifest, "cbre-dealflow"):
         from source_fields.cbre_dealflow_checkpoint import run_readback
         result["dealflow_shortfall_readback"] = run_readback(run_dir, manifest, env_file)
+        atomic_write_json(output, result)
+    if (sources is None or "avison-young" in sources) and avison_positive_candidate(manifest, "avison-young"):
+        result["avison_positive_readback"] = avison_positive_readback(run_dir, manifest, env_file)
         atomic_write_json(output, result)
     if (sources is None or "nai-global" in sources) and nai_post_partial_candidate(manifest, "nai-global"):
         result["nai_post_partial_readback"] = nai_post_partial_readback(run_dir, manifest, env_file)
@@ -9398,7 +9525,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if (args._cohort_collect_source == "kidder-mathews"
                     and worker_rc in {*COHORT_SETTLED_KIDDER_EXITS.values(), COHORT_KIDDER_CLEANUP_UNKNOWN_EXIT}):
                 return worker_rc
-            if worker_rc == COHORT_SETTLED_AVISON_TERMINAL_404_EXIT:
+            if (args._cohort_collect_source == "avison-young" and worker_rc in
+                    (COHORT_SETTLED_AVISON_TERMINAL_404_EXIT, *AVISON_YOUNG_BLOCKED_CODES)):
                 return worker_rc
             if (
                 args._cohort_collect_source == "colliers-main"

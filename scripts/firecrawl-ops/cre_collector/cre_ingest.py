@@ -6001,7 +6001,12 @@ WITH ins AS (
                                     ELSE '{}'::jsonb END
                                 )
                               ELSE EXCLUDED.raw_data
-                            END,
+                            END
+                            || CASE WHEN jsonb_typeof(t.raw_data->'avisonPositiveObservations') = 'array'
+                                 AND EXISTS (SELECT 1 FROM credeals.cre_brokerages b
+                                             WHERE b.id=t.brokerage_id AND b.slug='avison-young')
+                                 THEN jsonb_build_object('avisonPositiveObservations', t.raw_data->'avisonPositiveObservations')
+                                 ELSE '{}'::jsonb END,
         source_lastmod    = COALESCE(EXCLUDED.source_lastmod, t.source_lastmod),
         canonical_key     = COALESCE(EXCLUDED.canonical_key, t.canonical_key),
         deleted_at        = CASE
@@ -7983,6 +7988,7 @@ def main():
     ap.add_argument("--cushman-partial-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--franklin-site-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--dealflow-shortfall-claims", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--avison-positive-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--nai-post-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--colliers-partial-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--lyon-partial-claims", default=None, help=argparse.SUPPRESS)
@@ -8060,6 +8066,13 @@ def main():
         from interra.checkpoint import require_active_ingest
 
         interra_binding, inherited_fds = require_active_ingest(args)
+    if args.avison_positive_claims:
+        try:
+            from avison.admission import run_ingest as run_avison_ingest
+            run_avison_ingest(args)
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+            sys.exit(f"refusing Avison positive ingest: {exc}")
+        return
     if args.nai_post_claims:
         try:
             from nai_partial.admission import run_ingest
@@ -8288,6 +8301,8 @@ def main():
         if (cushman_partial_claims is not None
                 and hashlib.sha256(image_transition_input).hexdigest() != cushman_partial_claims["artifact_sha256"]):
             sys.exit("Cushman partial artifact changed after gate revalidation")
+        if data.get("schema") == "avison-young-verified-peers-v1":
+            sys.exit("refusing Avison positive artifact without guarded checkpoint admission")
         if data.get("schema") in {"nai-post-inventory-recovery/v1", "nai-post-coverage-partial/v1"}:
             sys.exit("refusing NAI partial artifact without guarded checkpoint admission")
         if is_lyon_partial != (lyon_partial_claims is not None):
