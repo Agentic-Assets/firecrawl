@@ -25,6 +25,7 @@ from avison.partition import (
     project,
     stage,
 )
+from avison.settled_rate_limit import read_capture
 
 CLAIMS_KEY = "avison_positive_claims"
 
@@ -43,7 +44,7 @@ def prepare(run_dir, manifest, attempt, *, producer):
     if producer != (manifest["collector_git_sha"], False):
         raise ValueError("Avison producer differs from run")
     raw = _original(run_dir, manifest, attempt)
-    value = project(raw, manifest, attempt)
+    value = project(raw, manifest, attempt, spool=read_capture(run_dir, attempt, maximum=PRIVATE_LIMIT))
     rows = stage(value)
     encoded = encode(value)
     destination = run_dir / "sources" / "avison-young.json"
@@ -85,7 +86,7 @@ def verify(artifact, manifest, *, code_sha, dirty):
     run_dir = artifact.parent.parent
     attempt = checkpoint["attempts"][-1]
     raw = _original(run_dir, manifest, attempt)
-    data = project(raw, manifest, attempt)
+    data = project(raw, manifest, attempt, spool=read_capture(run_dir, attempt, maximum=PRIVATE_LIMIT))
     stage_raw = _read_private(artifact, PRIVATE_LIMIT)
     if (len(stage_raw) != info["bytes"] or hashlib.sha256(stage_raw).hexdigest() != info["sha256"]
             or stage_raw != encode(data) or info.get("original_sha256") != data["sourceArtifactSha256"]):

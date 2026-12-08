@@ -8,6 +8,7 @@ from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 
+from avison.settled_rate_limit import RATE_LIMIT_EXITS, recover_capture
 from cre_ingest import merge_rows, parse_strict_freshness_timestamp, to_row
 
 SOURCE = "avison-young"
@@ -47,23 +48,24 @@ def _clock(value):
     return parse_strict_freshness_timestamp(value, field="Avison observation clock")
 
 
-def _sealed_attempt(manifest, attempt):
+def _sealed_attempt(manifest, attempt, *, rate_limited):
     config = manifest["config"]
     if (config.get("additive") is not True or config.get("mark_missing") is not False
             or config.get("status_activation") is not False or config.get("transactions") != list(TENURES)
             or config.get("max_items") != 0 or SOURCE not in config.get("sources", [])
             or manifest.get("collector_git_dirty") is not False
             or not re.fullmatch(r"[0-9a-f]{40}", manifest.get("collector_git_sha", ""))
-            or type(attempt.get("rc")) is not int or attempt["rc"] not in (72, 102)
+            or type(attempt.get("rc")) is not int or attempt["rc"] not in (RATE_LIMIT_EXITS if rate_limited else (72, 102))
             or attempt.get("rejected_artifact") != f"rejected/{SOURCE}-attempt-{attempt.get('number')}.json"
             or type(attempt.get("number")) is not int or attempt["number"] < 1 or not attempt.get("finished_at")):
         raise ValueError("Avison unsettled or incompatible checkpoint")
     return _clock(manifest["started_at"]), _clock(attempt["started_at"]), _clock(attempt["finished_at"])
 
 
-def project(raw, manifest, attempt, *, now=None):
+def project(raw, manifest, attempt, *, now=None, spool=None):
     """From a settled private producer result, exclude all conflicted IDs and URL peers."""
-    generation, start, finish = _sealed_attempt(manifest, attempt)
+    rate_limited = spool is not None
+    generation, start, finish = _sealed_attempt(manifest, attempt, rate_limited=rate_limited)
     digest = hashlib.sha256(raw).hexdigest()
     if digest != attempt.get("rejected_artifact_sha256") or len(raw) > PRIVATE_LIMIT:
         raise ValueError("Avison rejected producer bytes changed")
@@ -84,6 +86,8 @@ def project(raw, manifest, attempt, *, now=None):
             or finished > finish + timedelta(seconds=1)
             or finished < now - timedelta(hours=24)):
         raise ValueError("Avison producer scope, clock or freshness differs")
+    if rate_limited:
+        data = recover_capture(data, spool, manifest, attempt, started=started, finished=finished)
     entries = data["sources"]
     if (not isinstance(entries, list) or len(entries) != len(TENURES)
             or any(not isinstance(item, dict) or item.get("sourceKey") != SOURCE
@@ -97,6 +101,9 @@ def project(raw, manifest, attempt, *, now=None):
     by_id = defaultdict(list)
     owners = defaultdict(set)
     held_ids, held_urls, held_positions = set(), set(), set()
+    held_states = {"failed", "required_detail_404"}
+    if rate_limited:
+        held_states.add("unattempted")
     validated_positions = {}
     for row in rows:
         tx = row.get("transactionMode")
@@ -132,14 +139,19 @@ def project(raw, manifest, attempt, *, now=None):
         total, selected = receipt.get("inventoryRows"), receipt.get("selectedRows")
         held = receipt.get("held")
         ordinals = receipt.get("validatedOrdinals")
+        if rate_limited:
+            count_valid = isinstance(held, list) and receipt.get("observedPositions") == len(ids) + len(held)
+        else:
+            count_valid = (type(total) is int and type(selected) is int and 0 <= len(ids) <= selected <= total
+                           and bool(held))
         if (receipt.get("schema") != "avison-young-held-inventory-v1" or receipt.get("transaction") != tx
                 or receipt.get("generationId") != manifest["run_id"] or receipt.get("validatedIds") != ids
                 or not started <= _clock(receipt.get("inventoryObservedAt")) <= finished
-                or type(total) is not int or type(selected) is not int or not 0 <= len(ids) <= selected <= total
-                or not isinstance(held, list) or not held):
+                or not count_valid or not isinstance(held, list)):
             raise ValueError("Avison held receipt differs")
         if (not isinstance(ordinals, list) or len(ordinals) != len(ids)
-                or any(type(ordinal) is not int or not 0 <= ordinal < total for ordinal in ordinals)
+                or any(type(ordinal) is not int or ordinal < 0
+                       or (not rate_limited and ordinal >= total) for ordinal in ordinals)
                 or len(set(ordinals)) != len(ordinals)):
             raise ValueError("Avison validated source positions differ")
         rows_by_ordinal = dict(zip(ordinals, by_tx[tx], strict=True))
@@ -148,8 +160,8 @@ def project(raw, manifest, attempt, *, now=None):
             ordinal = hold.get("sourceOrdinal")
             state = hold.get("state")
             proof = hold.get("feedObservation")
-            if (type(ordinal) is not int or not 0 <= ordinal < total
-                    or state not in {"failed", "required_detail_404"}
+            if (type(ordinal) is not int or ordinal < 0 or (not rate_limited and ordinal >= total)
+                    or state not in held_states
                     or not isinstance(proof, dict) or proof.get("state") == "retention_failed"
                     or proof.get("sourceKey") != SOURCE or proof.get("qualification") != "unverified"
                     or proof.get("observedAt") != receipt["inventoryObservedAt"]):
@@ -199,7 +211,10 @@ def project(raw, manifest, attempt, *, now=None):
     for flag in ("evidenceOnly", "evidencePurpose"):
         derived_meta.pop(flag)
     derived_meta["mode"] = "full"
+    capture_binding = ({"sourceRateLimited": True, "sourceSpoolSha256": attempt["avison-young_partial"]["sha256"]}
+                       if rate_limited else {})
     return {"schema": SCHEMA, "sourceArtifactSha256": digest,
+            **capture_binding,
             "sourceHeldOccurrences": len(held_positions) + added_holds,
             "heldProviderIds": sorted(held_ids), "runMeta": derived_meta,
             "sources": qualified_sources, "listings": surviving, "brokers": data["brokers"],

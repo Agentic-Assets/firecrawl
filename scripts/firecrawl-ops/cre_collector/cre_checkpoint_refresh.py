@@ -4696,7 +4696,7 @@ def _finalize_cohort_collection(
         )
         seal_source_evidence(run_dir, manifest, item.source, item.attempt,
                              run_dir / item.attempt["rejected_artifact"] if item.attempt["rejected_artifact"] else item.tmp_artifact)
-        if (item.source == "avison-young" and AVISON_YOUNG_BLOCKED_CODES.get(rc) == "AVISON_YOUNG_PRIVATE_PARTIAL"
+        if (item.source == "avison-young"
                 and prepare_avison_positive_candidate(run_dir, manifest, item.attempt, candidate_only=candidate_only)):
             return True
         if item.source == "matthews":
@@ -5369,7 +5369,16 @@ def prepare_foundry_active_peers_candidate(run_dir, manifest, attempt, *, candid
 
 def prepare_avison_positive_candidate(run_dir, manifest, attempt, *, candidate_only):
     from avison.admission import prepare
+    from avison.settled_rate_limit import RATE_LIMIT_EXITS
 
+    rc = attempt.get("rc")
+    if rc not in (72, 102, *RATE_LIMIT_EXITS):
+        return None
+    checkpoint = manifest["sources"]["avison-young"]
+    if rc in RATE_LIMIT_EXITS:
+        terminal = {"code": "AVISON_YOUNG_ACCESS_DENIED", "attempt_number": attempt["number"]}
+        attempt["terminal_failure"] = terminal
+        checkpoint["terminal_collection_failure"] = terminal
     try:
         path, info = prepare(run_dir, manifest, attempt, producer=git_identity())
         measured = validate_source_artifact(
@@ -5379,7 +5388,6 @@ def prepare_avison_positive_candidate(run_dir, manifest, attempt, *, candidate_o
         )
     except (OSError, TypeError, KeyError, ValueError, RuntimeError, ArtifactValidationError):
         return None
-    checkpoint = manifest["sources"]["avison-young"]
     if candidate_only:
         identity = path.stat()
         checkpoint["candidate"] = {
@@ -5945,7 +5953,7 @@ def collect_source(
             seal_source_evidence(run_dir, manifest, source, attempt,
                                  run_dir / attempt["rejected_artifact"] if attempt["rejected_artifact"] else tmp_artifact)
             pump_source_evidence(run_dir, manifest)
-            if source == "avison-young" and AVISON_YOUNG_RAW_BLOCKED_EXITS.get(rc) == 102:
+            if source == "avison-young":
                 partial = prepare_avison_positive_candidate(run_dir, manifest, attempt, candidate_only=False)
                 if partial:
                     return partial
