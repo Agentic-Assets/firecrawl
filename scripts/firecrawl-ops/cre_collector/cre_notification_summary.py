@@ -613,21 +613,26 @@ def verified_summary(series_directory, source, expected_sha, windows_admission_m
         readback, artifact = checkpoint["readback"], checkpoint["artifact"]
         from avison.reporting import avison_positive_candidate, avison_positive_summary
 
-        avison_summary = None
-        if source == "avison-young" and avison_positive_candidate(checkpoint):
-            avison_summary = avison_positive_summary(checkpoint, run_id)
-            require(avison_summary is not None)
+        from foundry.reporting import foundry_active_peers_candidate, foundry_active_peers_summary
+
+        active_peer_summary = None
+        avison_peer = source == "avison-young" and avison_positive_candidate(checkpoint)
+        foundry_peer = source == "foundry-commercial" and foundry_active_peers_candidate(checkpoint)
+        if avison_peer or foundry_peer:
+            summarize = avison_positive_summary if avison_peer else foundry_active_peers_summary
+            active_peer_summary = summarize(checkpoint, run_id)
+            require(active_peer_summary is not None)
             validation_relative = validation["path"]
             require(isinstance(validation_relative, str) and "/" not in validation_relative)
             report = read(child_fd, validation_relative)
             from cre_checkpoint_series import _pipeline_member_report_matches
 
             require(_pipeline_member_report_matches(report, checkpoint, source, run_id))
-            count = avison_summary["emitted_count"]
+            count = active_peer_summary["emitted_count"]
         else:
             count = readback["expected_staged_unique"]
         require(type(count) is int and 0 <= count <= 500000)
-        if avison_summary is None:
+        if active_peer_summary is None:
             require(count > 0)
             require(
                 readback.get("ok") is True
@@ -651,8 +656,8 @@ def verified_summary(series_directory, source, expected_sha, windows_admission_m
         breakdown_basis = "none"
         breakdown_reason = "staging_stats_absent"
         staged_stats = artifact.get("transaction_breakdown")
-        if avison_summary is not None:
-            transaction_breakdown = {**avison_summary.pop("transaction_counts"),
+        if active_peer_summary is not None:
+            transaction_breakdown = {**active_peer_summary.pop("transaction_counts"),
                                      "measurement": "database_readback_transaction_types"}
             breakdown_basis = "bound_emitted_partition"
             breakdown_reason = None
@@ -779,7 +784,7 @@ def verified_summary(series_directory, source, expected_sha, windows_admission_m
                 transaction_started,
             ),
         }
-        subset_fields = avison_summary or _subset_summary_fields(child, source, count)
+        subset_fields = active_peer_summary or _subset_summary_fields(child, source, count)
         if subset_fields:
             require(transaction_breakdown is not None)
         result.update(subset_fields)
@@ -1193,6 +1198,13 @@ def verified_pipeline_summary(
                 failed.append(source)
                 unverifiable.append(source)
                 continue
+            from foundry.reporting import foundry_active_peers_candidate, foundry_active_peers_summary
+
+            foundry_candidate = source == "foundry-commercial" and foundry_active_peers_candidate(checkpoint)
+            if foundry_candidate and parent_entry.get("state") != "qualified_partial_subset":
+                failed.append(source)
+                unverifiable.append(source)
+                continue
             if source != "nai-global" and ((isinstance(source_artifact, dict) and source_artifact.get("nai_post_partial") is True)
                     or (isinstance(source_binding, dict) and (source_binding.get("schema") == "nai-public-post-partial-v1"
                         or source_binding.get("scope") == "nai_public_post_partial_v1"))):
@@ -1271,7 +1283,7 @@ def verified_pipeline_summary(
                     or jll_partial_candidate or colliers_partial_candidate or lyon_partial_candidate
                     or franklin_partial_candidate or nai_partial_candidate
                     or buildout_partition_candidate or colliers_main_candidate
-                    or cushman_partial_candidate or dealflow_partial or avison_candidate) else "complete"))
+                    or cushman_partial_candidate or dealflow_partial or avison_candidate or foundry_candidate) else "complete"))
                 and parent_entry.get("pipeline_result") == result
                 and parent_entry.get("checkpoint_status") == child.get("status"))
             )
@@ -1361,10 +1373,11 @@ def verified_pipeline_summary(
                            "inventory_count": observed["expected"] + observed["provisional_held"]}
                 qualified.append((source, observed["emitted"], checkpoint, unit, 0, summary, breakdown))
                 continue
-            if avison_candidate:
+            if avison_candidate or foundry_candidate:
                 from cre_checkpoint_series import _pipeline_member_report_matches
 
-                summary = avison_positive_summary(checkpoint, run_id, result=result)
+                summarize = avison_positive_summary if avison_candidate else foundry_active_peers_summary
+                summary = summarize(checkpoint, run_id, result=result)
                 if (summary is None or parent_entry.get("state") != "qualified_partial_subset"
                         or not _pipeline_member_report_matches(validated_units[unit_id], checkpoint, source, run_id)):
                     failed.append(source)

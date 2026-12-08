@@ -952,6 +952,41 @@ Save-Summary $avisonSingle
 Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'avison-serial-unexplained-zero')) 'An unexplained Avison zero is refused.'
 Remove-Variable selectedSourceKeys,selectedSourceArgument -ErrorAction SilentlyContinue
 
+$Pipeline=$true
+$selectedSourceKeys=@('foundry-commercial','savills')
+$selectedSourceArgument=$selectedSourceKeys -join ','
+$foundrySummary=New-Summary
+$foundrySummary['selected_source_keys']=$selectedSourceKeys
+$foundrySummary['qualified_subset_source_keys']=@('foundry-commercial')
+$foundrySummary['failed_source_keys']=@('savills')
+$foundrySummary['pending_source_keys']=@()
+$foundrySummary['complete']=$false
+$foundryRow=[ordered]@{source_key='foundry-commercial';verified_listings=2;emitted_count=2;held_count=3;database_held_count=1;measurement='generation_exact_verified_subset';qualification='qualified_partial_subset';partial=$true;whole_source_coverage=$false;
+    transaction_breakdown=[ordered]@{sale=2;lease=1;both=1;measurement='database_readback_transaction_types'}}
+$foundrySummary['per_source_summaries']=@($foundryRow)
+Save-Summary $foundrySummary
+$foundryRead=Get-CreVerifiedSummary (New-Record) 'foundry-pipeline-exact'
+$foundryText=Get-CreNotificationText (New-Record) 'Terminal' 1 $foundryRead
+Assert-Cre ($null -ne $foundryRead -and $foundryText.Contains('2 active listings verified by database readback') -and
+    $foundryText.Contains('*For sale:* 2 | *For lease:* 1 | *Both:* 1') -and
+    $foundryText.Contains('3 observations held') -and $foundryText.Contains('*Savills:* Failed')) 'Foundry pipeline reports exact active counts and retains failed peers.'
+$foundryRow.transaction_breakdown.measurement='current_staged_inventory_transaction_types'
+Save-Summary $foundrySummary
+Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'foundry-pipeline-unbound-tenure')) 'Foundry requires database-readback sale and lease membership.'
+$foundryRow.transaction_breakdown.measurement='database_readback_transaction_types'
+$Pipeline=$false
+$Source='foundry-commercial'; $selectedSourceArgument='foundry-commercial'; $selectedSourceKeys=@('foundry-commercial')
+$foundrySingle=New-Summary
+foreach ($key in @('verified_listings','emitted_count','held_count','database_held_count','measurement','qualification','partial','whole_source_coverage','transaction_breakdown')) {
+    $foundrySingle[$key]=$foundryRow[$key]
+}
+Save-Summary $foundrySingle
+$foundrySingleRead=Get-CreVerifiedSummary (New-Record) 'foundry-serial-exact'
+$foundrySingleText=Get-CreNotificationText (New-Record) 'Terminal' 0 $foundrySingleRead
+Assert-Cre ($null -ne $foundrySingleRead -and $foundrySingleText.Contains('2 active listings verified by database readback') -and
+    $foundrySingleText.Contains('*For sale:* 2 | *For lease:* 1')) 'Foundry serial publishing uses the same exact database counts.'
+Remove-Variable selectedSourceKeys,selectedSourceArgument -ErrorAction SilentlyContinue
+
 $Tier='enrich'; $Source='newmark'
 $record=New-Record; $record.nativeExitCode=20
 $text=Get-CreNotificationText $record 'Terminal' 20 $null

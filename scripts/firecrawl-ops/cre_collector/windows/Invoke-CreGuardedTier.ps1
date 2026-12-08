@@ -444,7 +444,7 @@ function Test-CreSourceSubsetSummary {
             if ($breakdown.both -gt $breakdown.sale -or $breakdown.both -gt $breakdown.lease -or
                 $breakdown.sale + $breakdown.lease - $breakdown.both -ne $Summary.emitted_count) { return $false }
         }
-        if ($SourceKey -ceq 'avison-young') {
+        if (@('avison-young','foundry-commercial') -ccontains $SourceKey) {
             $breakdown = $Summary.transaction_breakdown
             if ($Summary.held_count -le 0 -or $breakdown.measurement -cne 'database_readback_transaction_types' -or
                 -not ($Summary.database_held_count -is [int] -or $Summary.database_held_count -is [long]) -or
@@ -599,7 +599,7 @@ function Get-CreVerifiedSummary {
                     $null -ne $entry.PSObject.Properties['qualification'] -or
                     ($null -ne $entry.PSObject.Properties['measurement'] -and $entry.measurement -ceq 'generation_exact_verified_subset')
                 $buildoutSubset = $subsetMarked -and (Test-CreBuildoutIdentitySource $entry.source_key)
-                $sourceBoundSubset = $buildoutSubset -or @('colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield','cbre-dealflow','avison-young') -ccontains $entry.source_key
+                $sourceBoundSubset = $buildoutSubset -or @('colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield','cbre-dealflow','avison-young','foundry-commercial') -ccontains $entry.source_key
                 $expectsSubset = ($subsetRequested -and $entry.source_key -ceq 'daum-commercial') -or
                     ($subsetMarked -and $entry.source_key -ceq 'pyramid-brokerage' -and $pyramidAdmitted) -or
                     ($subsetMarked -and $entry.source_key -ceq 'jll-investor') -or
@@ -622,7 +622,7 @@ function Get-CreVerifiedSummary {
                 if ($buildoutSubset -and $null -eq $breakdownProperty) { return $null }
                 if ($null -ne $breakdownProperty) {
                     $breakdown = $breakdownProperty.Value
-                    $breakdownMeasurement = if ($entry.source_key -ceq 'avison-young' -and $expectsSubset) {
+                    $breakdownMeasurement = if ((@('avison-young','foundry-commercial') -ccontains $entry.source_key) -and $expectsSubset) {
                         'database_readback_transaction_types'
                     } else { 'current_staged_inventory_transaction_types' }
                     try {
@@ -656,7 +656,7 @@ function Get-CreVerifiedSummary {
                 $unverifiableKeys = @($summary.unverifiable_source_keys)
                 if (@($unverifiableKeys | Sort-Object -Unique).Count -ne $unverifiableKeys.Count) { return $null }
                 foreach ($key in $unverifiableKeys) {
-                    if ((@('jll-investor','colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield','cbre-dealflow','avison-young') -cnotcontains $key -and
+                    if ((@('jll-investor','colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield','cbre-dealflow','avison-young','foundry-commercial') -cnotcontains $key -and
                          -not (Test-CreBuildoutIdentitySource $key)) -or
                         @($summary.failed_source_keys) -cnotcontains $key) { return $null }
                 }
@@ -681,12 +681,12 @@ function Get-CreVerifiedSummary {
     $jllSubset = $subsetMarked -and $notificationSource -ceq 'jll-investor'
     $interraAdmission = Get-Variable -Name AdmitCurrentInventorySource -ValueOnly -ErrorAction SilentlyContinue
     $interraSubset = $subsetMarked -and $notificationSource -ceq 'interra-realty' -and $interraAdmission -ceq 'interra-realty'
-    $avisonSubset = $subsetMarked -and $notificationSource -ceq 'avison-young'
-    $expectsSubset = $subsetRequested -or $pyramidSubset -or $jllSubset -or $interraSubset -or $avisonSubset
+    $activePeerSubset = $subsetMarked -and (@('avison-young','foundry-commercial') -ccontains $notificationSource)
+    $expectsSubset = $subsetRequested -or $pyramidSubset -or $jllSubset -or $interraSubset -or $activePeerSubset
     if ($subsetMarked -ne $expectsSubset) { return $null }
     if ($expectsSubset -and (($jllSubset -and -not (Test-CreJllSubsetSummary $summary)) -or
-        (($interraSubset -or $avisonSubset) -and -not (Test-CreSourceSubsetSummary $summary $notificationSource)) -or
-        (-not $jllSubset -and -not $interraSubset -and -not $avisonSubset -and -not (Test-CreDaumSubsetSummary $summary $notificationSource)) -or
+        (($interraSubset -or $activePeerSubset) -and -not (Test-CreSourceSubsetSummary $summary $notificationSource)) -or
+        (-not $jllSubset -and -not $interraSubset -and -not $activePeerSubset -and -not (Test-CreDaumSubsetSummary $summary $notificationSource)) -or
         ($subsetRequested -and $notificationSource -cne 'daum-commercial'))) { return $null }
     $expectedMeasurement = if ($expectsSubset) { 'generation_exact_verified_subset' } else { 'generation_exact_current_inventory' }
     if (-not ($summary.schema_version -is [int] -or $summary.schema_version -is [long]) -or
@@ -697,7 +697,7 @@ function Get-CreVerifiedSummary {
         $summary.run_id -cnotmatch '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z-[0-9a-f]{12}$' -or
         $summary.local_settlement -cne 'confirmed' -or $summary.quality_no_regression -isnot [bool] -or -not $summary.quality_no_regression -or
         -not ($summary.verified_listings -is [long] -or $summary.verified_listings -is [int]) -or
-        $summary.verified_listings -lt 0 -or (-not $avisonSubset -and $summary.verified_listings -eq 0) -or
+        $summary.verified_listings -lt 0 -or (-not $activePeerSubset -and $summary.verified_listings -eq 0) -or
         $summary.verified_listings -gt 500000 -or
         ($summary.transaction_scope -join ',') -cne 'sale,lease') { return $null }
     if ((Get-Variable -Name AdmitBaselineHoldAdditively -ValueOnly -ErrorAction SilentlyContinue) -and ($summary.PSObject.Properties['whole_source_coverage'] -eq $null -or
@@ -710,7 +710,7 @@ function Get-CreVerifiedSummary {
     $breakdownProperty = $summary.PSObject.Properties['transaction_breakdown']
     if ($null -ne $breakdownProperty) {
         $breakdown = $breakdownProperty.Value
-        $breakdownMeasurement = if ($avisonSubset) { 'database_readback_transaction_types' } else { 'current_staged_inventory_transaction_types' }
+        $breakdownMeasurement = if ($activePeerSubset) { 'database_readback_transaction_types' } else { 'current_staged_inventory_transaction_types' }
         try {
             $validBreakdown = $null -ne $breakdown -and
                 $breakdown.measurement -is [string] -and
@@ -797,9 +797,11 @@ function Get-CreNotificationText {
                     continue
                 }
                 $buildoutSubset = Test-CreBuildoutIdentitySource $entry.source_key
-                if ($buildoutSubset -or @('colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield','cbre-dealflow','avison-young') -ccontains $entry.source_key) {
+                if ($buildoutSubset -or @('colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield','cbre-dealflow','avison-young','foundry-commercial') -ccontains $entry.source_key) {
                     if ($buildoutSubset) {
                         $lines += "$bullet *$broker* $count listings verified. $held held for identity conflicts. Brokerage coverage is incomplete."
+                    } elseif ($entry.source_key -ceq 'foundry-commercial') {
+                        $lines += "$bullet *$broker* $count active listings verified by database readback. $held observations held. Brokerage coverage is incomplete."
                     } elseif ($entry.source_key -ceq 'avison-young') {
                         $databaseHeld = ([long]$entry.database_held_count).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
                         $lines += "$bullet *$broker* $count active listings verified by database readback. $held source observations held. $databaseHeld database identities held. Brokerage coverage is incomplete."
@@ -927,6 +929,13 @@ function Get-CreNotificationText {
                 $inventory = ([long]$Summary.inventory_count).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
                 $success = [char]::ConvertFromUtf32(0x2705)
                 return "`n$success *$name | Verified subset refreshed*`n`n$bullet *Duration:* $duration`n$bullet *Inventory:* $inventory observed; $count verified; $held held for legacy URL identity conflicts.`n$transactionLine`n$bullet *Database readback:* passed; no quality regression.`n$bullet *Coverage:* whole brokerage incomplete."
+            }
+            if ($Summary.source -ceq 'foundry-commercial') {
+                if ($Summary.verified_listings -eq 0) {
+                    return "`n$warning *$name | No active listings qualified*`n`n$bullet *Duration:* $duration`n$bullet $held observations held.`n$transactionLine`n$bullet *Coverage:* whole brokerage incomplete."
+                }
+                $success = [char]::ConvertFromUtf32(0x2705)
+                return "`n$success *$name | Verified subset refreshed*`n`n$bullet *Duration:* $duration`n$bullet $count active listings verified by database readback; $held observations held.`n$transactionLine`n$bullet *Coverage:* whole brokerage incomplete."
             }
             if ($Summary.source -ceq 'avison-young') {
                 $databaseHeld = ([long]$Summary.database_held_count).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
