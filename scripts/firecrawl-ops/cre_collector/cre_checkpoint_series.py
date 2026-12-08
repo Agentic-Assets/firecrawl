@@ -309,6 +309,8 @@ def jll_partial_child(child: Mapping[str, Any]) -> bool:
                 and binding.get("collector_git_sha") == child.get("collector_git_sha")
                 and binding.get("database_target_sha256") == child["preflight"]["database_target"]["value"]
                 and type(binding.get("held_count")) is int and binding["held_count"] >= 0
+                and ((binding.get("complete_capture") is True) == (artifact.get("jll_db_identity_holds") is True))
+                and (binding.get("complete_capture") is not True or binding["held_count"] > 0)
                 and isinstance(binding.get("held"), list)
                 and len(binding["held"]) == binding["held_count"]
                 and type(binding.get("emitted_count")) is int and binding["emitted_count"] > 0

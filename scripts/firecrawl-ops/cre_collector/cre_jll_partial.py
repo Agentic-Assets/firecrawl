@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 from cre_ingest import jll_structured_child_preservation_is_valid, to_row
 
 
-def verified_members(data, generation_id):
+def verified_members(data, generation_id, *, complete_capture=False):
     """Return observed members; omitted candidates remain unknown.
 
     The caller must separately enforce artifact custody, freshness, and both
@@ -26,8 +26,17 @@ def verified_members(data, generation_id):
     if any(entry.get("sourceKey") != "jll-investor" or entry.get("supported") is not True
            or entry.get("error") for entry in entries):
         raise ValueError("JLL partial source failed")
-    if sale.get("truncated") is not True or lease.get("truncated") is not False:
+    if sale.get("truncated") is not (not complete_capture) or lease.get("truncated") is not False:
         raise ValueError("JLL partial truncation differs")
+    if complete_capture and (
+        type(sale.get("totalAvailableOnSource")) is not int
+        or sale["totalAvailableOnSource"] != len(rows)
+        or type(lease.get("totalAvailableOnSource")) is not int
+        or lease["totalAvailableOnSource"] != 0
+        or any(entry.get("jllInvestorHeldObservations") or entry.get("retainedObservations")
+               for entry in entries)
+    ):
+        raise ValueError("JLL identity holds require complete captured inventory")
     if (type(sale.get("listingsCollected")) is not int or sale["listingsCollected"] != len(rows)
             or type(lease.get("listingsCollected")) is not int or lease["listingsCollected"] != 0
             or type(data.get("totalListings")) is not int or data["totalListings"] != len(rows)):
@@ -75,9 +84,9 @@ def verified_members(data, generation_id):
     return sorted(members, key=lambda item: item["native_id"])
 
 
-def stage_members(data, generation_id):
+def stage_members(data, generation_id, *, complete_capture=False):
     """Bind the producer's rows to the actual canonical staging mapper."""
-    members = verified_members(data, generation_id)
+    members = verified_members(data, generation_id, complete_capture=complete_capture)
     expected = {item["native_id"]: item for item in members}
     brokers = {i: value for i, value in enumerate(data.get("brokers") or [])}
     finished = (data.get("runMeta") or {}).get("finishedAt")
@@ -96,42 +105,54 @@ def stage_members(data, generation_id):
     return sorted(staged, key=lambda row: row["external_id"])
 
 
-def identity_probe_sql(staged):
+def identity_probe_sql(staged, *, complete_capture=False):
     """Classify new URL conflicts; unchanged historical pairs are not new conflicts."""
     import json
 
     from cre_ingest import sql_lit
 
     payload = sql_lit(json.dumps(staged, sort_keys=True, separators=(",", ":")))
+    # A complete writer can move staged counterparts off a URL. If a row is
+    # held, its current URL stays in place, so hold its dependent rows too.
+    own_is_unchanged = ("own.deleted_at IS NULL AND own.source_url IS NOT DISTINCT FROM s.source_url"
+                        if complete_capture else
+                        "(own.deleted_at IS NOT NULL OR own.source_url IS NOT DISTINCT FROM s.source_url)")
+    counterpart_is_staged = """EXISTS (
+      SELECT 1 FROM scoped replacement
+      WHERE replacement.brokerage_id = other.brokerage_id
+        AND replacement.external_id = other.external_id
+    )""" if complete_capture else "false"
     return f"""
-WITH candidate AS (
+WITH RECURSIVE candidate AS (
   SELECT * FROM jsonb_to_recordset({payload}::jsonb)
     AS s(slug text, external_id text, source_url text, canonical_url text, transaction_type text)
 ), scoped AS (
   SELECT b.id AS brokerage_id, c.*
   FROM candidate c JOIN credeals.cre_brokerages b ON b.slug = c.slug AND b.slug = 'jll'
 ), conflicts AS (
-  SELECT DISTINCT s.external_id
+  SELECT s.external_id, other.external_id AS counterpart_id,
+         {counterpart_is_staged} AS counterpart_is_staged
   FROM scoped s
   LEFT JOIN credeals.cre_listings own
     ON own.brokerage_id = s.brokerage_id AND own.external_id = s.external_id
-  WHERE NOT (own.id IS NOT NULL AND
-             (own.deleted_at IS NOT NULL OR own.source_url IS NOT DISTINCT FROM s.source_url))
-    AND EXISTS (
-      SELECT 1 FROM credeals.cre_listings other
-      WHERE other.brokerage_id = s.brokerage_id
-        AND other.deleted_at IS NULL
-        AND other.source_url = s.source_url
-        AND (own.id IS NULL OR other.id <> own.id)
-    )
+  JOIN credeals.cre_listings other
+    ON other.brokerage_id = s.brokerage_id
+    AND other.deleted_at IS NULL
+    AND other.source_url = s.source_url
+    AND (own.id IS NULL OR other.id <> own.id)
+  WHERE NOT (own.id IS NOT NULL AND {own_is_unchanged})
+), held AS (
+  SELECT external_id FROM conflicts WHERE NOT counterpart_is_staged
+  UNION
+  SELECT c.external_id FROM conflicts c JOIN held h ON c.counterpart_id = h.external_id
 )
 SELECT (SELECT count(*) FROM candidate) AS staged,
        (SELECT count(*) FROM scoped) AS joined,
-       COALESCE((SELECT json_agg(external_id ORDER BY external_id)::text FROM conflicts), '[]') AS held
+       COALESCE((SELECT json_agg(external_id ORDER BY external_id)::text FROM held), '[]') AS held
 """
 
 
-def transaction_guard_sql(staged, held):
+def transaction_guard_sql(staged, held, *, complete_capture=False):
     """Recheck the sealed partition before writing; retain held rows in the artifact."""
     import json
 
@@ -150,7 +171,7 @@ FROM jsonb_to_recordset({payload}::jsonb)
  AS m(slug text, external_id text, source_url text, canonical_url text, transaction_type text)
 JOIN credeals.cre_brokerages b ON b.slug = m.slug AND b.slug = 'jll';
 CREATE TEMP TABLE _jll_partial_probe ON COMMIT DROP AS
-{identity_probe_sql(staged)};
+{identity_probe_sql(staged, complete_capture=complete_capture)};
 DO $$
 BEGIN
  IF (SELECT count(*) FROM _jll_partial_members) <> {len(staged)}
@@ -234,6 +255,10 @@ def admit(artifact_path, manifest, report, *, current_code_sha, current_git_dirt
         raise ValueError("JLL partial owner or configuration invalid")
     path = Path(artifact_path)
     info = manifest["sources"][source]["artifact"]
+    complete_capture = info.get("jll_db_identity_holds") is True
+    if complete_capture and (config.get("pipeline") is not True or info.get("jll_partial") is not True
+                             or config.get("page_cap") not in (None, 0)):
+        raise ValueError("JLL complete-capture identity holds require the guarded pipeline")
     if path.is_symlink() or not path.is_file():
         raise ValueError("JLL partial artifact unavailable")
     raw = path.read_bytes()
@@ -250,7 +275,9 @@ def admit(artifact_path, manifest, report, *, current_code_sha, current_git_dirt
             or fresh.get("requireFreshDetails") is not True):
         raise ValueError("JLL partial generation differs")
     validate_strict_artifact_freshness(data, require_strict_freshness=True)
-    staged = stage_members(data, manifest["run_id"])
+    if complete_capture and meta.get("pageCap") not in (None, 0):
+        raise ValueError("JLL complete-capture identity holds require uncapped inventory")
+    staged = stage_members(data, manifest["run_id"], complete_capture=complete_capture)
     target = manifest["preflight"]["database_target"]
     if (target.get("algorithm") != "sha256"
             or not re.fullmatch(r"[a-f0-9]{64}", target.get("value") or "")):
@@ -262,14 +289,18 @@ def admit(artifact_path, manifest, report, *, current_code_sha, current_git_dirt
             or probe.get("generation_id") != manifest["run_id"]
             or probe.get("producer_sha") != current_code_sha
             or probe.get("database_target_sha256") != target["value"]
-            or probe.get("staged_sha256") != staged_hash):
+            or probe.get("staged_sha256") != staged_hash
+            or (probe.get("complete_capture") is True) != complete_capture):
         raise ValueError("JLL partial identity probe changed")
     held = probe.get("held")
-    transaction_guard_sql(staged, held)
+    transaction_guard_sql(staged, held, complete_capture=complete_capture)
+    if complete_capture and not held:
+        raise ValueError("JLL complete-capture identity partition requires a held identity")
     if len(held) == len(staged):
         raise ValueError("JLL partial has no verified writable members")
     current, errors, sources, _, rejects = count_artifacts([str(path)], True)
-    if (sources != {source} or errors.get(source) != "source pass truncated"
+    expected_error = None if complete_capture else "source pass truncated"
+    if (sources != {source} or errors.get(source) != expected_error
             or rejects != 0 or current.get(source) != len(staged)):
         raise ValueError("JLL partial gate evidence differs")
     validate_report_scope(report, manifest, source, path)
@@ -288,7 +319,11 @@ def admit(artifact_path, manifest, report, *, current_code_sha, current_git_dirt
         raw_pair = (gate.get("raw_verdict"), gate.get("raw_reason"))
     else:
         raw_pair = (gate.get("verdict"), gate.get("reason"))
-    if raw_pair not in expected_reasons or gate.get("mark_missing_safe") is not False:
+    if complete_capture:
+        marked = gate.get("verdict") == verdict
+        if raw_pair != ("ok", None) or gate.get("mark_missing_safe") is not (not marked):
+            raise ValueError("JLL complete-capture gate reason differs")
+    elif raw_pair not in expected_reasons or gate.get("mark_missing_safe") is not False:
         raise ValueError("JLL partial gate reason differs")
     binding = {
         "schema": "jll-investor-partial-v1", "scope": "jll_investor_partial_v1", "source_key": source,
@@ -297,6 +332,7 @@ def admit(artifact_path, manifest, report, *, current_code_sha, current_git_dirt
         "generation_started_at": manifest["started_at"], "staged_sha256": staged_hash,
         "held": held, "held_count": len(held), "emitted_count": len(staged) - len(held),
         "excluded_source_identities": "unknown", "whole_source_coverage": False,
+        **({"complete_capture": True} if complete_capture else {}),
     }
     if phase == "aggregate" and manifest["sources"][source].get("gate", {}).get("current_inventory_proof") != binding:
         raise ValueError("JLL partial source gate changed")
@@ -325,7 +361,8 @@ def admit(artifact_path, manifest, report, *, current_code_sha, current_git_dirt
     return binding
 
 
-def run_identity_probe(artifact_path, artifact_sha256, generation, producer, target_sha256, env_file):
+def run_identity_probe(artifact_path, artifact_sha256, generation, producer, target_sha256, env_file,
+                       *, complete_capture=False):
     """Read-only identity partition bound to the exact artifact and database."""
     import hashlib
     import json
@@ -342,13 +379,16 @@ def run_identity_probe(artifact_path, artifact_sha256, generation, producer, tar
     raw = read_file(artifact_path)
     if hashlib.sha256(raw).hexdigest() != artifact_sha256 or git_identity() != (producer, False):
         raise ValueError("JLL partial identity probe input changed")
-    rows = stage_members(json.loads(raw), generation)
+    rows = stage_members(json.loads(raw), generation, complete_capture=complete_capture)
     db_url, _ = load_db_url(env_file)
     if database_target_fingerprint_from_url(db_url).get("value") != target_sha256:
         raise ValueError("JLL partial identity probe target differs")
+    bound = ("SET LOCAL statement_timeout = '7s'; SET LOCAL lock_timeout = '750ms';\n"
+             if complete_capture else "")
     sql = ("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
-           + PIN_STRING_LITERALS + "\n" + identity_probe_sql(rows) + ";\nROLLBACK;\n")
-    result = _run_psql_script(find_psql(), db_url, sql, timeout=45)
+           + bound + PIN_STRING_LITERALS + "\n"
+           + identity_probe_sql(rows, complete_capture=complete_capture) + ";\nROLLBACK;\n")
+    result = _run_psql_script(find_psql(), db_url, sql, timeout=15 if complete_capture else 45)
     if result.returncode:
         raise RuntimeError("JLL partial identity probe failed")
     data = parse_tsv(result.stdout)
@@ -356,7 +396,7 @@ def run_identity_probe(artifact_path, artifact_sha256, generation, producer, tar
             or data[0]["staged"] != str(len(rows)) or data[0]["joined"] != str(len(rows))):
         raise ValueError("JLL partial identity probe shape differs")
     held = json.loads(data[0]["held"])
-    transaction_guard_sql(rows, held)
+    transaction_guard_sql(rows, held, complete_capture=complete_capture)
     current_url, _ = load_db_url(env_file)
     if (database_target_fingerprint_from_url(current_url).get("value") != target_sha256
             or read_file(artifact_path) != raw or git_identity() != (producer, False)):
@@ -365,7 +405,7 @@ def run_identity_probe(artifact_path, artifact_sha256, generation, producer, tar
             "producer_sha": producer, "database_target_sha256": target_sha256,
             "staged_sha256": hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":"),
                                                       ensure_ascii=False).encode()).hexdigest(),
-            "held": held}
+            "held": held, **({"complete_capture": True} if complete_capture else {})}
 
 
 def ingest_subset_context(artifact_path, envelope, *, current_code_sha, current_git_dirty,
@@ -390,9 +430,10 @@ def ingest_subset_context(artifact_path, envelope, *, current_code_sha, current_
                          current_git_dirty=current_git_dirty, phase=phase) != binding):
             raise ValueError("JLL partial gate claim changed")
     data = json.loads(artifact_path.read_bytes())
-    staged = stage_members(data, binding["generation_id"])
+    complete_capture = binding.get("complete_capture") is True
+    staged = stage_members(data, binding["generation_id"], complete_capture=complete_capture)
     held = list(binding["held"])
-    transaction_guard_sql(staged, held)
+    transaction_guard_sql(staged, held, complete_capture=complete_capture)
     return {"binding": binding, "staged": staged, "held": held, "attempt_id": attempt_id}
 
 

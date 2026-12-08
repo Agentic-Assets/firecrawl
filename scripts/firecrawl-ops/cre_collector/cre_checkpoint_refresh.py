@@ -5956,6 +5956,31 @@ def gate_source(
     try:
         result = _load_json(gate_path)
         per_source = result["per_source"][source]
+        config = manifest["config"]
+        if (
+            source == "jll-investor" and full_transaction_scope
+            and not jll_partial_candidate(manifest, source)
+            and config.get("pipeline") is True and config.get("additive") is True
+            and config.get("mark_missing") is False and config.get("status_activation") is False
+            and config.get("max_items") == 0 and config.get("page_cap") in (None, 0)
+            and per_source.get("verdict") == "ok" and per_source.get("mark_missing_safe") is True
+        ):
+            from cre_jll_partial import run_identity_probe
+
+            try:
+                probe = run_identity_probe(
+                    artifact, checkpoint["artifact"]["sha256"], manifest["run_id"],
+                    manifest["collector_git_sha"], manifest_database_target_sha256(manifest), env_file,
+                    complete_capture=True,
+                )
+            except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError, SystemExit):
+                # Leave complete writing subject to the original transaction guard
+                # when a preflight cannot prove a held partition.
+                probe = None
+            staged_count = checkpoint["artifact"].get("staged_unique")
+            if probe is not None and type(staged_count) is int and 0 < len(probe["held"]) < staged_count:
+                checkpoint["jll_identity_probe"] = probe
+                checkpoint["artifact"].update(jll_partial=True, jll_db_identity_holds=True)
         if (source == "nai-global" and full_transaction_scope
                 and manifest["config"].get("pipeline") is True
                 and manifest["config"].get("additive") is True
@@ -6012,7 +6037,7 @@ def gate_source(
                     checkpoint["colliers_identity_probe"] = run_identity_probe(artifact, manifest, env_file)
                 except (OSError, RuntimeError, ValueError, TypeError, KeyError, SystemExit) as exc:
                     raise GlobalStageError("Colliers partial identity classification failed") from exc
-            if jll_partial_candidate(manifest, source):
+            if jll_partial_candidate(manifest, source) and checkpoint["artifact"].get("jll_db_identity_holds") is not True:
                 from cre_jll_partial import run_identity_probe
                 try:
                     checkpoint["jll_identity_probe"] = run_identity_probe(

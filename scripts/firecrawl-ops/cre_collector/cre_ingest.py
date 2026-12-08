@@ -4480,7 +4480,10 @@ WHERE p.image_id IS NULL;
         staged, jll_partial_held = jll_partial_claims["staged"], jll_partial_claims["held"]
         if jll_partial_ids != {row["external_id"] for row in staged}:
             raise ValueError("JLL partial staged identities differ")
-        jll_partial_guard = transaction_guard_sql(staged, jll_partial_held)
+        jll_partial_guard = transaction_guard_sql(
+            staged, jll_partial_held,
+            complete_capture=jll_partial_claims.get("binding", {}).get("complete_capture") is True,
+        )
     if any(not isinstance(value, str) or not re.fullmatch(r"investor:006[A-Za-z0-9]{15}", value)
            for value in jll_partial_ids):
         raise ValueError("invalid JLL Investor partial identity")
@@ -8307,7 +8310,9 @@ def main():
             isinstance(entry, dict) and entry.get("sourceKey") == "jll-investor"
             and entry.get("transaction") == "sale" and entry.get("truncated") is True
             for entry in data.get("sources", []))
-        if is_jll_partial != (jll_partial_claims is not None):
+        complete_jll_capture = (jll_partial_claims is not None
+                                and jll_partial_claims["binding"].get("complete_capture") is True)
+        if is_jll_partial != (jll_partial_claims is not None and not complete_jll_capture):
             sys.exit("refusing JLL partial artifact without its guarded claims")
         if (jll_partial_claims is not None
                 and hashlib.sha256(image_transition_input).hexdigest() != jll_partial_claims["binding"]["artifact_sha256"]):
