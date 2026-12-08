@@ -48,6 +48,7 @@ def recover_capture(data, spool, manifest, attempt, *, started, finished):
     pages = defaultdict(dict)
     outcomes = {}
     count = 0
+    previous_observed_at = started
     for raw in lines:
         count += 1
         record = json.loads(raw)
@@ -58,12 +59,14 @@ def recover_capture(data, spool, manifest, attempt, *, started, finished):
                 or type(record.get("pass")) is not int or record["pass"] != 1
                 or tx in outcomes or (tx == "lease" and "sale" not in outcomes)
                 or not isinstance(documents, list) or any(not isinstance(item, dict) for item in documents)
-                or not started <= observed_at <= finished):
+                or not previous_observed_at <= observed_at <= finished):
             raise ValueError("Avison rate-limited capture record differs")
+        previous_observed_at = observed_at
         if kind == "validated_detail" and len(documents) == 1 and page - 1 not in pages[tx]:
-            if not started <= _clock(documents[0]["detailObservedAt"]) <= observed_at:
-                raise ValueError("Avison rate-limited detail time differs")
-            pages[tx][page - 1] = documents[0]
+            detail = documents[0]
+            if detail.get("transactionMode") != tx or not started <= _clock(detail["detailObservedAt"]) <= observed_at:
+                raise ValueError("Avison rate-limited detail scope or time differs")
+            pages[tx][page - 1] = detail
         elif kind == "detail_outcomes" and page == 1 and documents:
             outcomes[tx] = documents
         else:
