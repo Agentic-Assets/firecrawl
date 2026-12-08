@@ -3014,17 +3014,24 @@ def cushman_partial_candidate(manifest: Mapping[str, Any], source: str) -> bool:
             and (manifest["sources"].get(source, {}).get("artifact") or {}).get("cushman_partial") is True)
 
 
+def dealflow_shortfall_candidate(manifest: Mapping[str, Any], source: str) -> bool:
+    return (source == "cbre-dealflow"
+            and (manifest["sources"].get(source, {}).get("artifact") or {}).get("dealflow_shortfall") is True)
+
+
 def verified_subset_candidate(manifest: Mapping[str, Any], source: str) -> bool:
     return (current_inventory.is_verified_subset(manifest["config"], source)
             or pyramid_subset_candidate(manifest, source) or jll_partial_candidate(manifest, source)
             or franklin_partial_candidate(manifest, source) or colliers_partial_candidate(manifest, source)
             or lyon_partial_candidate(manifest, source) or nai_post_partial_candidate(manifest, source)
-            or cushman_partial_candidate(manifest, source))
+            or cushman_partial_candidate(manifest, source) or dealflow_shortfall_candidate(manifest, source))
 
 
 def subset_claims_key(manifest: Mapping[str, Any], source: str) -> str:
     if cushman_partial_candidate(manifest, source):
         return "cushman_partial_claims"
+    if dealflow_shortfall_candidate(manifest, source):
+        return "dealflow_shortfall_claims"
     if nai_post_partial_candidate(manifest, source):
         return "nai_post_claims"
     if lyon_partial_candidate(manifest, source):
@@ -5859,6 +5866,9 @@ def _admit_current_inventory(
         if cushman_partial_candidate(manifest, source):
             from cushman.partial import admit as admit_cushman
             return admit_cushman(artifact, manifest, report, code_sha=git_sha, dirty=git_dirty, phase=phase)
+        if dealflow_shortfall_candidate(manifest, source):
+            from source_fields.cbre_dealflow_shortfall import admit
+            return admit(artifact, manifest, report, producer_sha=git_sha, dirty=git_dirty, phase=phase)["binding"]
         if nai_post_partial_candidate(manifest, source):
             from nai_partial.admission import admit as admit_nai_post
             return admit_nai_post(artifact, manifest, report, code_sha=git_sha, dirty=git_dirty, phase=phase)
@@ -5960,10 +5970,26 @@ def gate_source(
                 from cre_refresh_pipeline import _OWNER_CHECK
                 from nai_partial.coverage_candidate import prepare_owned
                 artifact = prepare_owned(run_dir, manifest, getattr(_OWNER_CHECK.get(), "__self__", None))
+        if source == "cbre-dealflow":
+            from source_fields.cbre_dealflow_shortfall import count_only_gate, eligible_configuration, project_artifact
+            if (eligible_configuration(manifest["config"]) and rc == 2
+                    and count_only_gate(result, checkpoint["artifact"].get("staged_unique"))):
+                code_sha, dirty = git_identity()
+                if dirty is not False:
+                    raise GlobalStageError("Deal Flow shortfall collector identity changed")
+                try:
+                    project_artifact(artifact, manifest, producer_sha=code_sha)
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    # Leave the ordinary count hold when the source-specific
+                    # identity or scope evidence is insufficient.
+                    pass
+                else:
+                    checkpoint["artifact"]["dealflow_shortfall"] = True
         if (current_inventory.admission_configuration(manifest["config"], source)
                 or jll_partial_candidate(manifest, source) or franklin_partial_candidate(manifest, source)
                 or colliers_partial_candidate(manifest, source) or lyon_partial_candidate(manifest, source)
-                or nai_post_partial_candidate(manifest, source) or cushman_partial_candidate(manifest, source)):
+                or nai_post_partial_candidate(manifest, source) or cushman_partial_candidate(manifest, source)
+                or dealflow_shortfall_candidate(manifest, source)):
             if nai_post_partial_candidate(manifest, source):
                 from nai_partial.admission import NaiSourceProbeRefusal, run_identity_probe
                 try:
@@ -6141,6 +6167,7 @@ def subset_ingest_arguments(run_dir, manifest, source):
     if claims.get("attempt_id") != attempt:
         raise GlobalStageError("verified subset attempt changed")
     flag = ("--cushman-partial-claims" if cushman_partial_candidate(manifest, source)
+            else "--dealflow-shortfall-claims" if dealflow_shortfall_candidate(manifest, source)
             else "--nai-post-claims" if nai_post_partial_candidate(manifest, source)
             else "--lyon-partial-claims" if lyon_partial_candidate(manifest, source)
             else "--colliers-partial-claims" if colliers_partial_candidate(manifest, source)
@@ -6201,6 +6228,7 @@ def dry_run_source(
         ) + subset_ingest_arguments(run_dir, manifest, source)
     rc = (_run_checkpoint_owned_command(argv, log_path, manifest)
           if nai_post_partial_candidate(manifest, source) or cushman_partial_candidate(manifest, source)
+          or dealflow_shortfall_candidate(manifest, source)
           else run_command(argv, log_path, env=safe_process_env()))
     sql_path = sql_dir / "ingest.sql"
     sql_info = None
@@ -6406,6 +6434,7 @@ def ingest_source(
     rc = (_run_checkpoint_owned_command(argv, log_path, manifest)
           if interra_binding is not None or buildout_partial_attempt or nai_post_partial_candidate(manifest, source)
           or cushman_partial_candidate(manifest, source)
+          or dealflow_shortfall_candidate(manifest, source)
           else run_command(argv, log_path, env=safe_process_env()))
     checkpoint["ingest"]["finished_at"] = utc_now()
     checkpoint["ingest"]["rc"] = rc
@@ -6416,6 +6445,37 @@ def ingest_source(
             "readback_ok": False,
         }
         save_manifest(run_dir, manifest)
+        if dealflow_shortfall_candidate(manifest, source):
+            from source_fields.cbre_dealflow_checkpoint import run_readback, verify_rollback
+
+            checkpoint["state"] = "ingest_recovery_required"
+            save_manifest(run_dir, manifest)
+            observed = run_readback(run_dir, manifest, env_file, allow_exact_rollback=True)
+            relative = f"recovery/{source}-shortfall-settlement.json"
+            outcome_path = run_dir / relative
+            outcome_path.parent.mkdir(exist_ok=True)
+            atomic_write_json(outcome_path, observed)
+            make_private_artifact(outcome_path)
+            checkpoint["ingest_recovery"] = {
+                "reason": "settled_ingest_failure", "outcome": observed["outcome"],
+                "validation_path": relative, "validation_sha256": sha256_file(outcome_path),
+                "subprocess_rc": rc, "replay_safe": not observed["ok"], "readback_ok": observed["ok"],
+            }
+            if observed["ok"]:
+                checkpoint["ingest"]["recovered_from_exact_readback"] = True
+                checkpoint["state"] = "ingested"
+                save_manifest(run_dir, manifest)
+                return
+            checkpoint["state"] = "settled_ingest_failed"
+            if not verify_rollback(run_dir, manifest):
+                checkpoint["state"] = "ingest_recovery_required"
+                save_manifest(run_dir, manifest)
+                raise GlobalStageError("Deal Flow rollback evidence is not bound")
+            save_manifest(run_dir, manifest)
+            trip = _peek_cpu_guard_trip()
+            if trip is not None:
+                raise CpuGuardTrip(trip)
+            raise SettledIngestFailure("Deal Flow shortfall ingest failed; exact rollback verified")
         if atomic_recovery:
             if git_identity() != (code_sha, False):
                 checkpoint["state"] = "ingest_recovery_required"
@@ -6855,7 +6915,8 @@ def run_aggregate_gate(
         if (current_inventory.admission_configuration(manifest["config"], source)
                 or jll_partial_candidate(manifest, source) or franklin_partial_candidate(manifest, source)
                 or colliers_partial_candidate(manifest, source) or lyon_partial_candidate(manifest, source)
-                or nai_post_partial_candidate(manifest, source) or cushman_partial_candidate(manifest, source)):
+                or nai_post_partial_candidate(manifest, source) or cushman_partial_candidate(manifest, source)
+                or dealflow_shortfall_candidate(manifest, source)):
             _admit_current_inventory(run_dir, manifest, result, artifact, "aggregate", source=source)
             atomic_write_json(output, result)
     full_transaction_scope = tuple(manifest["config"]["transactions"]) == TRANSACTIONS
@@ -7091,6 +7152,11 @@ def recover_interrupted_ingest(
 ) -> None:
     """Resolve an interrupted live-ingest window without replaying writes."""
     checkpoint = manifest["sources"][source]
+    if dealflow_shortfall_candidate(manifest, source):
+        checkpoint["state"] = "ingest_recovery_required"
+        checkpoint["ingest_recovery"] = {"reason": "interrupted_dealflow_shortfall_ingest", "readback_ok": False}
+        save_manifest(run_dir, manifest)
+        raise GlobalStageError("interrupted Deal Flow shortfall ingest requires exact settlement")
     if nai_post_partial_candidate(manifest, source):
         checkpoint["state"] = "ingest_recovery_required"
         checkpoint["ingest_recovery"] = {"reason": "interrupted_nai_post_partial_ingest", "readback_ok": False}
@@ -7709,6 +7775,15 @@ def verify_validation_readback(
     for source in selected:
         checkpoint = manifest["sources"][source]
         artifact = checkpoint.get("artifact") or {}
+        if dealflow_shortfall_candidate(manifest, source):
+            from source_fields.cbre_dealflow_checkpoint import matches_observation
+            observed = validation.get("dealflow_shortfall_readback")
+            ok = matches_observation(checkpoint, manifest["run_id"], observed)
+            checkpoint["readback"] = {"ok": ok, "kind": "cbre_dealflow_canonical_shortfall_v1",
+                                      "whole_source_coverage": False, "observation": observed}
+            if not ok:
+                failures.append(source)
+            continue
         if nai_post_partial_candidate(manifest, source):
             observed = validation.get("nai_post_partial_readback")
             binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
@@ -8394,6 +8469,10 @@ def run_final_validation(
     absolute_quality = verify_absolute_validation_quality(result)
     if (sources is None or "jll-investor" in sources) and jll_partial_candidate(manifest, "jll-investor"):
         result["jll_partial_readback"] = jll_partial_readback(run_dir, manifest, env_file)
+        atomic_write_json(output, result)
+    if (sources is None or "cbre-dealflow" in sources) and dealflow_shortfall_candidate(manifest, "cbre-dealflow"):
+        from source_fields.cbre_dealflow_checkpoint import run_readback
+        result["dealflow_shortfall_readback"] = run_readback(run_dir, manifest, env_file)
         atomic_write_json(output, result)
     if (sources is None or "nai-global" in sources) and nai_post_partial_candidate(manifest, "nai-global"):
         result["nai_post_partial_readback"] = nai_post_partial_readback(run_dir, manifest, env_file)

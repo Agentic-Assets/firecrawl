@@ -919,7 +919,8 @@ def run_database_unit(
                 or refresh.franklin_partial_candidate(manifest, source)
                 or refresh.lyon_partial_candidate(manifest, source)
                 or refresh.nai_post_partial_candidate(manifest, source)
-                or refresh.cushman_partial_candidate(manifest, source)):
+                or refresh.cushman_partial_candidate(manifest, source)
+                or refresh.dealflow_shortfall_candidate(manifest, source)):
             aggregate = refresh._load_json(evidence / "aggregate-gate.json")
             refresh._admit_current_inventory(
                 run_dir, manifest, aggregate, existing[0], "aggregate", source=source
@@ -1450,8 +1451,10 @@ def run_bounded_pipeline(
                     # completed siblings therefore use the normal verified
                     # unit/baseline chain before a source-local rollback.
                     from source_fields.buildout_checkpoint_partition import selected as buildout_partition_selected
+                    from source_fields.cbre_dealflow_shortfall import eligible_configuration as dealflow_shortfall_enabled
 
                     guarded = next((source for source in ready[:take] if source in {"pyramid-brokerage", "transwestern", "jll", "daum-commercial"}
+                                    or (source == "cbre-dealflow" and dealflow_shortfall_enabled(manifest["config"]))
                                     or buildout_partition_selected(manifest, source)
                                     or refresh.colliers_partial_candidate(manifest, source)
                                     or (source == "colliers" and
@@ -1621,6 +1624,12 @@ def run_bounded_pipeline(
                                 whole_source_coverage=False,
                                 emitted_count=proof["emitted_count"], held_count=proof["held_count"],
                             )
+                        elif refresh.dealflow_shortfall_candidate(manifest, source):
+                            from source_fields.cbre_dealflow_checkpoint import qualified_summary
+                            dealflow_summary = qualified_summary(checkpoint, manifest["run_id"])
+                            if dealflow_summary is None:
+                                raise refresh.GlobalStageError("Deal Flow shortfall readback lacks exact scope")
+                            state["source_results"][source].update(dealflow_summary)
                         elif refresh.verified_subset_candidate(manifest, source):
                             binding = checkpoint.get("gate", {}).get("current_inventory_proof", {})
                             state["source_results"][source].update(

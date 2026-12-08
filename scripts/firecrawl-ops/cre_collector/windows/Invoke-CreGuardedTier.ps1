@@ -431,6 +431,19 @@ function Test-CreSourceSubsetSummary {
                 if ($null -ne $Summary.PSObject.Properties[$field]) { return $false }
             }
         }
+        if ($SourceKey -ceq 'cbre-dealflow') {
+            if (-not ($Summary.inventory_count -is [int] -or $Summary.inventory_count -is [long]) -or
+                $Summary.inventory_count -gt 500000 -or $Summary.emitted_count -le 0 -or
+                $Summary.inventory_count -ne ($Summary.emitted_count + $Summary.held_count)) { return $false }
+            $breakdown = $Summary.transaction_breakdown
+            if ($null -eq $breakdown -or $breakdown.measurement -cne 'current_staged_inventory_transaction_types') { return $false }
+            foreach ($field in @('sale','lease','both')) {
+                if (-not ($breakdown.$field -is [int] -or $breakdown.$field -is [long]) -or
+                    $breakdown.$field -lt 0 -or $breakdown.$field -gt 500000) { return $false }
+            }
+            if ($breakdown.both -gt $breakdown.sale -or $breakdown.both -gt $breakdown.lease -or
+                $breakdown.sale + $breakdown.lease - $breakdown.both -ne $Summary.emitted_count) { return $false }
+        }
         if ($SourceKey -ceq 'franklin-street') {
             foreach ($field in @('buildout_pending','held_observations')) {
                 if (-not ($Summary.$field -is [int] -or $Summary.$field -is [long]) -or
@@ -573,7 +586,7 @@ function Get-CreVerifiedSummary {
                     $null -ne $entry.PSObject.Properties['qualification'] -or
                     ($null -ne $entry.PSObject.Properties['measurement'] -and $entry.measurement -ceq 'generation_exact_verified_subset')
                 $buildoutSubset = $subsetMarked -and (Test-CreBuildoutIdentitySource $entry.source_key)
-                $sourceBoundSubset = $buildoutSubset -or @('colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield') -ccontains $entry.source_key
+                $sourceBoundSubset = $buildoutSubset -or @('colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield','cbre-dealflow') -ccontains $entry.source_key
                 $expectsSubset = ($subsetRequested -and $entry.source_key -ceq 'daum-commercial') -or
                     ($subsetMarked -and $entry.source_key -ceq 'pyramid-brokerage' -and $pyramidAdmitted) -or
                     ($subsetMarked -and $entry.source_key -ceq 'jll-investor') -or
@@ -627,7 +640,7 @@ function Get-CreVerifiedSummary {
                 $unverifiableKeys = @($summary.unverifiable_source_keys)
                 if (@($unverifiableKeys | Sort-Object -Unique).Count -ne $unverifiableKeys.Count) { return $null }
                 foreach ($key in $unverifiableKeys) {
-                    if ((@('jll-investor','colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield') -cnotcontains $key -and
+                    if ((@('jll-investor','colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield','cbre-dealflow') -cnotcontains $key -and
                          -not (Test-CreBuildoutIdentitySource $key)) -or
                         @($summary.failed_source_keys) -cnotcontains $key) { return $null }
                 }
@@ -765,7 +778,7 @@ function Get-CreNotificationText {
                     continue
                 }
                 $buildoutSubset = Test-CreBuildoutIdentitySource $entry.source_key
-                if ($buildoutSubset -or @('colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield') -ccontains $entry.source_key) {
+                if ($buildoutSubset -or @('colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield','cbre-dealflow') -ccontains $entry.source_key) {
                     if ($buildoutSubset) {
                         $lines += "$bullet *$broker* $count listings verified. $held held for identity conflicts. Brokerage coverage is incomplete."
                     } elseif ($entry.source_key -ceq 'colliers-main') {

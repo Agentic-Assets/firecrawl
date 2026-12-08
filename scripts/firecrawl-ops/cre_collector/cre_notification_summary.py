@@ -1150,6 +1150,19 @@ def verified_pipeline_summary(
                 failed.append(source)
                 unverifiable.append(source)
                 continue
+            from source_fields.cbre_dealflow_checkpoint import REPORT_KEY as DEALFLOW_REPORT, SCOPE as DEALFLOW_SCOPE
+            dealflow_marker = ((isinstance(source_artifact, dict) and source_artifact.get("dealflow_shortfall") is True)
+                or (isinstance(source_binding, dict) and source_binding.get("schema") == DEALFLOW_SCOPE)
+                or (isinstance(source_readback, dict) and source_readback.get("kind") == DEALFLOW_SCOPE))
+            if source != "cbre-dealflow" and dealflow_marker:
+                failed.append(source)
+                unverifiable.append(source)
+                continue
+            dealflow_partial = source == "cbre-dealflow" and (dealflow_marker or parent_entry.get("state") == "qualified_partial_subset")
+            if dealflow_partial and parent_entry.get("state") != "qualified_partial_subset":
+                failed.append(source)
+                unverifiable.append(source)
+                continue
             if source != "nai-global" and ((isinstance(source_artifact, dict) and source_artifact.get("nai_post_partial") is True)
                     or (isinstance(source_binding, dict) and (source_binding.get("schema") == "nai-public-post-partial-v1"
                         or source_binding.get("scope") == "nai_public_post_partial_v1"))):
@@ -1227,7 +1240,8 @@ def verified_pipeline_summary(
                     or (source == "pyramid-brokerage" and __import__("cre_checkpoint_series").pyramid_partial_child(child))
                     or jll_partial_candidate or colliers_partial_candidate or lyon_partial_candidate
                     or franklin_partial_candidate or nai_partial_candidate
-                    or buildout_partition_candidate or colliers_main_candidate or cushman_partial_candidate) else "complete"))
+                    or buildout_partition_candidate or colliers_main_candidate
+                    or cushman_partial_candidate or dealflow_partial) else "complete"))
                 and parent_entry.get("pipeline_result") == result
                 and parent_entry.get("checkpoint_status") == child.get("status"))
             )
@@ -1297,6 +1311,26 @@ def verified_pipeline_summary(
                 franklin_partial_candidate = True
             if source == "nai-global" and "nai_post_partial_readback" in validated_units[unit_id]:
                 nai_partial_candidate = True
+            if dealflow_partial or (source == "cbre-dealflow" and DEALFLOW_REPORT in validated_units[unit_id]):
+                from cre_checkpoint_series import _pipeline_member_report_matches
+                from source_fields.cbre_dealflow_checkpoint import qualified_summary
+
+                summary = qualified_summary(checkpoint, run_id, result=result)
+                if (summary is None or checkpoint.get("state") != "ingested"
+                        or parent_entry.get("state") != "qualified_partial_subset"
+                        or type(source_ingest.get("rc")) is not int
+                        or (source_ingest["rc"] != 0 and source_ingest.get("recovered_from_exact_readback") is not True)
+                        or not _pipeline_member_report_matches(validated_units[unit_id], checkpoint, source, run_id)):
+                    failed.append(source)
+                    unverifiable.append(source)
+                    continue
+                observed = source_readback["observation"]
+                breakdown = {key: observed[key] for key in ("sale", "lease", "both")}
+                breakdown["measurement"] = "current_staged_inventory_transaction_types"
+                summary = {**summary, "measurement": "generation_exact_verified_subset",
+                           "inventory_count": observed["expected"] + observed["provisional_held"]}
+                qualified.append((source, observed["emitted"], checkpoint, unit, 0, summary, breakdown))
+                continue
             if nai_partial_candidate:
                 from cre_checkpoint_series import _pipeline_member_report_matches, nai_post_partial_child
 

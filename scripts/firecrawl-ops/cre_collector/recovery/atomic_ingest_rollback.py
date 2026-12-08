@@ -52,6 +52,9 @@ def verified_rollback(run_dir, manifest, source):
     import cre_checkpoint_refresh as refresh
 
     try:
+        if refresh.dealflow_shortfall_candidate(manifest, source):
+            from source_fields.cbre_dealflow_checkpoint import verify_rollback
+            return verify_rollback(run_dir, manifest)
         if not eligible(manifest, source):
             return False
         root = Path(run_dir)

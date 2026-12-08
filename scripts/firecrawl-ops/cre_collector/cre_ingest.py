@@ -5529,6 +5529,19 @@ DO $$ BEGIN
  IF EXISTS (SELECT 1 FROM _src s WHERE s.slug='lyon-stahl' AND s.raw_data ? 'lyonSearchObservations')
  THEN RAISE EXCEPTION 'Lyon search evidence key collision'; END IF;
 END $$;
+-- Preserve the opaque positive-only Deal Flow history after a full refresh.
+CREATE TEMP TABLE _dealflow_shortfall_prior ON COMMIT DROP AS
+SELECT t.id, t.raw_data->'cbreDealflowShortfallObservations' AS evidence
+FROM credeals.cre_listings t JOIN _src s
+ ON s.brokerage_id=t.brokerage_id AND s.external_id=t.external_id
+WHERE s.slug='cbre' AND s.external_id LIKE 'dealflow:%' AND s.external_id NOT LIKE 'dealflow:card:%'
+ AND jsonb_typeof(t.raw_data)='object' AND t.raw_data ? 'cbreDealflowShortfallObservations';
+DO $$ BEGIN
+ IF EXISTS (SELECT 1 FROM _src s WHERE s.slug='cbre' AND s.external_id LIKE 'dealflow:%'
+    AND s.external_id NOT LIKE 'dealflow:card:%'
+    AND jsonb_path_exists(s.raw_data, '$.**.cbreDealflowShortfallObservations'))
+ THEN RAISE EXCEPTION 'Deal Flow shortfall evidence key collision'; END IF;
+END $$;
 -- Retain source-post observations when a later complete NAI ingest refreshes
 -- the parent. An incoming reserved key is ambiguous and cannot replace them.
 CREATE TEMP TABLE _nai_post_prior ON COMMIT DROP AS
@@ -6025,6 +6038,15 @@ END $$;
 UPDATE credeals.cre_listings t
  SET raw_data=t.raw_data || jsonb_build_object('lyonSearchObservations',p.evidence)
 FROM _lyon_search_prior p JOIN _up u ON u.id=p.id WHERE t.id=p.id;
+
+DO $$ BEGIN
+ IF EXISTS (SELECT 1 FROM _dealflow_shortfall_prior p JOIN _up u ON u.id=p.id
+             JOIN credeals.cre_listings t ON t.id=p.id WHERE jsonb_typeof(t.raw_data) IS DISTINCT FROM 'object')
+ THEN RAISE EXCEPTION 'Deal Flow shortfall evidence parent is not an object'; END IF;
+END $$;
+UPDATE credeals.cre_listings t
+ SET raw_data=t.raw_data || jsonb_build_object('cbreDealflowShortfallObservations',p.evidence)
+FROM _dealflow_shortfall_prior p JOIN _up u ON u.id=p.id WHERE t.id=p.id;
 
 DO $$ BEGIN
  IF EXISTS (SELECT 1 FROM _nai_post_prior p JOIN _up u ON u.id=p.id
@@ -7957,6 +7979,7 @@ def main():
     ap.add_argument("--jll-partial-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--cushman-partial-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--franklin-site-claims", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--dealflow-shortfall-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--nai-post-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--colliers-partial-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--lyon-partial-claims", default=None, help=argparse.SUPPRESS)
@@ -8016,6 +8039,14 @@ def main():
         ),
     )
     args = ap.parse_args()
+    if args.dealflow_shortfall_claims:
+        try:
+            from source_fields.cbre_dealflow_checkpoint import run_ingest
+
+            run_ingest(args)
+        except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
+            sys.exit(f"refusing Deal Flow shortfall ingest: {exc}")
+        return
     interra_binding = None
     inherited_fds = ()
     cushman_partial_claims = None

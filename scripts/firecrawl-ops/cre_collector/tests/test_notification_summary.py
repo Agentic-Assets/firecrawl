@@ -436,13 +436,11 @@ def rewrite_pipeline_validation(evidence, setup, mutate):
     raw = json.dumps(report, separators=(",", ":")).encode()
     path.write_bytes(raw)
     digest = hashlib.sha256(raw).hexdigest()
-    setup["child"]["pipeline"]["units"][0]["validation_sha256"] = digest
-    setup["child"]["pipeline"]["source_results"][SOURCE][
-        "validation_sha256"
-    ] = digest
-    setup["parent"]["sources"][SOURCE]["pipeline_result"][
-        "validation_sha256"
-    ] = digest
+    unit = setup["child"]["pipeline"]["units"][0]
+    unit["validation_sha256"] = digest
+    for source in unit["sources"]:
+        setup["child"]["pipeline"]["source_results"][source]["validation_sha256"] = digest
+        setup["parent"]["sources"][source]["pipeline_result"]["validation_sha256"] = digest
     evidence["save"]()
 
 
@@ -2194,3 +2192,54 @@ def test_cushman_pipeline_summary_requires_partial_parent_and_exact_readback(evi
         assert rows[cushman]["verified_listings"] == 3
         assert rows[cushman]["held_count"] == 2
         assert "transaction_breakdown" not in rows[cushman]
+
+
+@pytest.mark.parametrize("tamper", [None, "foreign_attempt", "lost_scope", "overreported_provisional", "false_complete"])
+def test_dealflow_shortfall_exposes_only_exact_positives_and_keeps_peer(evidence, tamper):
+    from source_fields.cbre_dealflow_checkpoint import REPORT_KEY, SCOPE, VERDICT
+
+    source = "cbre-dealflow"
+    setup = pipeline_evidence(evidence, primary_source=source)
+    qualify_pipeline_second_source(evidence, setup)
+    parent, child = setup["parent"], setup["child"]
+    checkpoint = child["sources"][source]
+    artifact = checkpoint["artifact"]
+    target = {"algorithm": "sha256", "value": "d" * 64}
+    child["preflight"]["database_target"] = parent["database_target"] = target
+    artifact.update(dealflow_shortfall=True, staged_unique=4)
+    binding = {"schema": SCOPE, "scope": SCOPE, "source_key": source, "artifact_sha256": artifact["sha256"],
+               "generation_id": RUN, "database_target_sha256": target["value"], "canonical_count": 4,
+               "provisional_count": 2, "whole_source_coverage": False, "collector_git_sha": SHA}
+    observed = {"kind": SCOPE, "ok": True, "outcome": "exact_commit", "artifact_sha256": artifact["sha256"],
+                "generation_id": RUN, "attempt_id": "f" * 32, "database_target_sha256": target["value"],
+                "whole_source_coverage": False, "expected": 4, "emitted": 3, "held": 1, "provisional_held": 2,
+                "sale": 3, "lease": 1, "both": 1, "inserted": 1}
+    checkpoint.update(gate={"verdict": VERDICT, "raw_verdict": "hold", "mark_missing_safe": False,
+                           "admission_scope": SCOPE, "current_inventory_proof": binding}, subset_ingest_attempt_id="f" * 32,
+                      readback={"ok": True, "kind": SCOPE, "whole_source_coverage": False, "observation": observed})
+    result = child["pipeline"]["source_results"][source]
+    result.update(qualification="qualified_partial_subset", partial=True, whole_source_coverage=False,
+                  emitted_count=3, held_count=3)
+    parent["sources"][source]["state"] = "qualified_partial_subset"
+    rewrite_pipeline_validation(evidence, setup, lambda report: report.update({REPORT_KEY: copy.deepcopy(observed)}))
+    if tamper == "foreign_attempt":
+        observed["attempt_id"] = "e" * 32
+    elif tamper == "lost_scope":
+        observed["whole_source_coverage"] = True
+    elif tamper == "overreported_provisional":
+        observed["provisional_held"] = 3
+    elif tamper == "false_complete":
+        parent["sources"][source]["state"] = "complete"
+    evidence["save"]()
+    summary = read_pipeline(evidence, source_keys=[source, setup["source2"]])
+    rows = {row["source_key"]: row for row in summary["per_source_summaries"]}
+    assert summary["complete"] is False
+    assert setup["source2"] in rows
+    if tamper is None:
+        assert rows[source]["verified_listings"] == rows[source]["emitted_count"] == 3
+        assert rows[source]["held_count"] == 3 and rows[source]["inventory_count"] == 6
+        assert rows[source]["partial"] is True and rows[source]["whole_source_coverage"] is False
+        assert rows[source]["transaction_breakdown"] == {
+            "sale": 3, "lease": 1, "both": 1, "measurement": "current_staged_inventory_transaction_types"}
+    else:
+        assert source not in rows and source in summary["unverifiable_source_keys"]
