@@ -7955,6 +7955,7 @@ def main():
     ap.add_argument("--daum-verified-subset-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--pyramid-verified-subset-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--jll-partial-claims", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--cushman-partial-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--franklin-site-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--nai-post-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--colliers-partial-claims", default=None, help=argparse.SUPPRESS)
@@ -8017,6 +8018,10 @@ def main():
     args = ap.parse_args()
     interra_binding = None
     inherited_fds = ()
+    cushman_partial_claims = None
+    if args.cushman_partial_claims:
+        from cushman.partial import authorize_ingest as authorize_cushman_ingest
+        cushman_partial_claims, inherited_fds = authorize_cushman_ingest(args)
     if args.checkpoint_interra_identity_holds:
         from interra.checkpoint import require_active_ingest
 
@@ -8243,6 +8248,12 @@ def main():
         except ValueError as exc:
             sys.exit(str(exc))
         is_lyon_partial = data.get("schema") == "lyon-search-partial/v1"
+        from cushman.partial import marked as cushman_partial_marked
+        if cushman_partial_marked(data) != (cushman_partial_claims is not None):
+            sys.exit("refusing Cushman partial artifact without guarded checkpoint admission")
+        if (cushman_partial_claims is not None
+                and hashlib.sha256(image_transition_input).hexdigest() != cushman_partial_claims["artifact_sha256"]):
+            sys.exit("Cushman partial artifact changed after gate revalidation")
         if data.get("schema") in {"nai-post-inventory-recovery/v1", "nai-post-coverage-partial/v1"}:
             sys.exit("refusing NAI partial artifact without guarded checkpoint admission")
         if is_lyon_partial != (lyon_partial_claims is not None):
@@ -8828,7 +8839,7 @@ def main():
     out_dir = args.keep_artifacts or tempfile.mkdtemp(prefix="cre_ingest_")
     os.makedirs(out_dir, exist_ok=True)
     sql_path = os.path.join(out_dir, "ingest.sql")
-    if colliers_partial_claims is not None or lyon_partial_claims is not None:
+    if colliers_partial_claims is not None or lyon_partial_claims is not None or cushman_partial_claims is not None:
         descriptor = os.open(sql_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(descriptor, "w") as f:
             f.write(sql)
@@ -8849,6 +8860,9 @@ def main():
         raise ValueError("Interra checkpoint inputs changed before dispatch")
     if args.checkpoint_buildout_partition and require_buildout_ingest(args, scope) != inherited_fds:
         raise ValueError("Buildout checkpoint inputs changed before dispatch")
+    if (cushman_partial_claims is not None
+            and authorize_cushman_ingest(args) != (cushman_partial_claims, inherited_fds)):
+        raise ValueError("Cushman partial checkpoint inputs changed before dispatch")
     print(f"credentials: {env_path}", file=sys.stderr)
     psql = find_psql()
     proc = subprocess.run(

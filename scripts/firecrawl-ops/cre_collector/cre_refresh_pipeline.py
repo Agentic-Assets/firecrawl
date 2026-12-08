@@ -918,7 +918,8 @@ def run_database_unit(
                 or refresh.colliers_partial_candidate(manifest, source)
                 or refresh.franklin_partial_candidate(manifest, source)
                 or refresh.lyon_partial_candidate(manifest, source)
-                or refresh.nai_post_partial_candidate(manifest, source)):
+                or refresh.nai_post_partial_candidate(manifest, source)
+                or refresh.cushman_partial_candidate(manifest, source)):
             aggregate = refresh._load_json(evidence / "aggregate-gate.json")
             refresh._admit_current_inventory(
                 run_dir, manifest, aggregate, existing[0], "aggregate", source=source

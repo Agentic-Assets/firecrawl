@@ -320,7 +320,7 @@ def ingest_subset_context(artifact_path, envelope, *, code_sha, dirty, target_sh
             "started_at": info["started_at"], "finished_at": info["finished_at"], "attempt_id": attempt_id}
 
 
-def _require_active_checkpoint(args, claims_raw, envelope):
+def _require_active_checkpoint(args, claims_raw, envelope, *, source_key=SOURCE, claims_key="nai_post_claims"):
     """Bind execution to a direct coordinator holding the real lock FDs."""
     from cre_checkpoint_refresh import canonical_shared_lock_dir
     from cre_code_handoff_git import read_file
@@ -332,14 +332,14 @@ def _require_active_checkpoint(args, claims_raw, envelope):
     sync_fd = int(os.environ["CRE_TIER_LOCK_SYNC_FD"])
     artifact = Path(args.inputs[0])
     run_dir = artifact.parent.parent
-    claims_path = Path(args.nai_post_claims)
+    claims_path = Path(getattr(args, claims_key))
     if (not artifact.is_absolute() or not claims_path.is_absolute()
             or not claims_path.is_relative_to(run_dir)
             or not claims_path.resolve().is_relative_to(run_dir.resolve())):
-        raise ValueError("NAI checkpoint path differs")
+        raise ValueError(f"{source_key} checkpoint path differs")
     current = json.loads(read_file(run_dir / "manifest.json"))
-    source = current["sources"][SOURCE]
-    claims = source["nai_post_claims"]
+    source = current["sources"][source_key]
+    claims = source[claims_key]
     if (current.get("run_id") != run_dir.name
             or (current.get("preflight") or {}).get("shared_lock") != str(canonical_shared_lock_dir())
             or (current.get("preflight") or {}).get("database_target") != {"algorithm": "sha256", "value": args.expected_db_target_sha256}
@@ -351,11 +351,11 @@ def _require_active_checkpoint(args, claims_raw, envelope):
             or (source.get("artifact") or {}).get("path") != str(artifact.relative_to(run_dir))
             or (source.get("artifact") or {}).get("sha256") != envelope["binding"].get("artifact_sha256")
             or not _exact_json_equal((source.get("gate") or {}).get("current_inventory_proof"), envelope["binding"])):
-        raise ValueError("NAI active checkpoint binding differs")
+        raise ValueError(f"{source_key} active checkpoint binding differs")
     if not args.dry_run and (source.get("state") != "ingesting"
             or (source.get("ingest") or {}).get("attempt_id") != args.checkpoint_ingest_attempt
             or (source.get("ingest") or {}).get("rc") is not None):
-        raise ValueError("NAI active checkpoint write attempt differs")
+        raise ValueError(f"{source_key} active checkpoint write attempt differs")
     return authority_fd, sync_fd
 
 
@@ -372,6 +372,7 @@ def run_ingest(args):
 
     other_claims = ("franklin_site_claims", "lyon_partial_claims", "colliers_partial_claims",
                     "jll_partial_claims", "daum_verified_subset_claims", "pyramid_verified_subset_claims",
+                    "cushman_partial_claims",
                     "matthews_targeted_claims", "newmark_page_attempt", "newmark_page_claims",
                     "checkpoint_collector_git_sha", "checkpoint_pyramid_code_sha", "checkpoint_jll_code_sha",
                     "checkpoint_jll_transactions")

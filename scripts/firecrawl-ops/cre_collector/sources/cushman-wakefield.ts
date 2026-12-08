@@ -15,6 +15,7 @@ import {
   detailObservation,
   refreshGenerationId,
   requireFreshDetails,
+  summarizeListingFreshness,
 } from "../lib/freshness.js";
 
 
@@ -76,7 +77,7 @@ export function canonicalCushmanUrl(url: string | null): string | null {
 }
 
 function cushmanInventoryUrl(row: any): string | null {
-  const relativePath = row.relative_url;
+  const relativePath = row?.relative_url;
   // The first-party feed sometimes emits an upgrade deployment origin.
   // Use the public lease route only when both feed URL fields name the same path.
   if (
@@ -86,7 +87,8 @@ function cushmanInventoryUrl(row: any): string | null {
   ) {
     return CUSHMAN_HOST + relativePath;
   }
-  return canonicalCushmanUrl(row.url ?? relativePath);
+  const url = row?.url ?? relativePath;
+  return typeof url === "string" ? canonicalCushmanUrl(url) : null;
 }
 
 /**
@@ -410,7 +412,8 @@ export function assertCushmanInventoryPage(
   data: any,
   offset: number,
   expected: CushmanInventoryPageEvidence | null = null,
-  strict = requireFreshDetails()
+  strict = requireFreshDetails(),
+  deferIdentityChecks = false,
 ): CushmanInventoryPageEvidence {
   if (!strict) {
     const rows = Array.isArray(data?.content) ? data.content : [];
@@ -459,6 +462,7 @@ export function assertCushmanInventoryPage(
       `Cushman strict inventory offset ${offset} expected ${expectedRows} rows, received ${data.content.length}`
     );
   }
+  if (deferIdentityChecks) return { total };
   const identities = new Set<string>();
   for (const [index, row] of data.content.entries()) {
     const identity = cushmanProviderIdentity(row);
@@ -480,6 +484,100 @@ export function assertCushmanInventoryPage(
     }
   }
   return { total };
+}
+
+export function partitionCushmanInventory(rows: any[], total: number) {
+  if (rows.length !== total) {
+    throw new Error(`Cushman strict inventory expected ${total} rows, collected ${rows.length}`);
+  }
+  const occurrences = new Map<string, number>();
+  for (const row of rows) {
+    const id = cushmanProviderIdentity(row);
+    if (id) occurrences.set(id, (occurrences.get(id) ?? 0) + 1);
+  }
+  const accepted: { position: number; row: any }[] = [];
+  const held: { position: number; row: unknown; reason: string }[] = [];
+  for (const [position, row] of rows.entries()) {
+    const id = cushmanProviderIdentity(row);
+    if (!id) held.push({ position, row, reason: "missing_provider_id" });
+    else if (occurrences.get(id) !== 1) held.push({ position, row, reason: "duplicate_provider_id" });
+    else if (!cushmanCanonicalIdentity(cushmanInventoryUrl(row))) {
+      held.push({ position, row, reason: "invalid_canonical_url" });
+    } else accepted.push({ position, row });
+  }
+  return { accepted, held };
+}
+
+function cushmanInventoryIdentityKeys(row: any): Set<string> {
+  const keys = new Set<string>();
+  const nativeId = cushmanProviderIdentity(row);
+  if (nativeId) keys.add(`provider:${nativeId}`);
+  const primary = cushmanCanonicalIdentity(cushmanInventoryUrl(row));
+  if (primary) keys.add(primary);
+  const relative = row?.relative_url;
+  if (typeof relative === "string" && relative.startsWith("/") && !relative.startsWith("//")) {
+    const alias = cushmanCanonicalIdentity(relative);
+    if (alias) keys.add(alias);
+  }
+  return keys;
+}
+
+// An unresolved observation can name a property through either pass, even if
+// its primary URL is unusable. Use these aliases only to hold related rows.
+export function isolateCushmanHeldKeys(sources: any[], listings: any[]): any[] {
+  const passes = sources.filter(source => source.sourceKey === "cushman-wakefield" && !source.error);
+  const queue = passes.flatMap(source =>
+    (source.retainedObservations?.[0].held ?? []).map((hold: { row: unknown }) => hold.row)
+  );
+  if (!queue.length) return listings;
+  const byKey = new Map<string, any[]>();
+  const cushman = listings.filter(listing => listing.sourceKey === "cushman-wakefield");
+  for (const listing of cushman) {
+    for (const key of cushmanInventoryIdentityKeys(listing.rawCushmanApi)) {
+      let peers = byKey.get(key);
+      if (!peers) {
+        peers = [];
+        byKey.set(key, peers);
+      }
+      peers.push(listing);
+    }
+  }
+  const removed = new Set<any>();
+  const visitedKeys = new Set<string>();
+  for (let index = 0; index < queue.length; index++) {
+    for (const key of cushmanInventoryIdentityKeys(queue[index])) {
+      if (visitedKeys.has(key)) continue;
+      visitedKeys.add(key);
+      for (const listing of byKey.get(key) ?? []) {
+        if (removed.has(listing)) continue;
+        removed.add(listing);
+        queue.push(listing.rawCushmanApi);
+      }
+    }
+  }
+  if (!removed.size) return listings;
+
+  for (const source of passes) {
+    const rows = cushman.filter(listing => listing.transactionMode === source.transaction);
+    if (!rows.some(listing => removed.has(listing))) continue;
+    const proof = source.retainedObservations?.[0] ?? {
+      schema: "cushman-inventory-holds-v1", total: source.totalAvailableOnSource, held: [],
+    };
+    for (const [index, listing] of rows.entries()) {
+      const position = listing.cushmanInventoryPosition ?? index;
+      if (removed.has(listing)) {
+        proof.held.push({ position, row: listing.rawCushmanApi, reason: "held_identity_alias" });
+      } else {
+        listing.cushmanInventoryPosition = position;
+      }
+    }
+    const peers = rows.filter(listing => !removed.has(listing));
+    source.truncated = true;
+    source.retainedObservations = [proof];
+    source.listingsCollected = peers.length;
+    source.freshness = summarizeListingFreshness(peers);
+  }
+  return listings.filter(listing => !removed.has(listing));
 }
 
 export function assertCushmanInventoryReconciled(
@@ -733,6 +831,7 @@ export async function enrichCushmanListing(
 export async function srcCushman(tx: Tx, max: number, monitor: boolean): Promise<SourceResult> {
   assertCushmanFreshnessMode(monitor);
   const strict = requireFreshDetails();
+  const allowRowHolds = strict && !monitor && max === Infinity;
   const sourceUrl =
     tx === "sale"
       ? "https://www.cushmanwakefield.com/en/united-states/properties/invest/search"
@@ -743,7 +842,7 @@ export async function srcCushman(tx: Tx, max: number, monitor: boolean): Promise
     ...(strict ? { maxAge: 0 } : {}),
   };
   const first = await scrapeJson(cushmanSearchApiUrl(tx, 0), strictApiOpts);
-  const firstPage = assertCushmanInventoryPage(first, 0, null, strict);
+  const firstPage = assertCushmanInventoryPage(first, 0, null, strict, allowRowHolds);
   const content = Array.isArray(first.content) ? first.content : [];
   const total: number = strict
     ? firstPage.total
@@ -771,7 +870,7 @@ export async function srcCushman(tx: Tx, max: number, monitor: boolean): Promise
         d = await scrapeJson(url, strictApiOpts);
       }
       const rows = Array.isArray(d.content) ? d.content : [];
-      assertCushmanInventoryPage(d, offset, firstPage, strict);
+      assertCushmanInventoryPage(d, offset, firstPage, strict, allowRowHolds);
       console.error(`  cushman-wakefield/${tx}: API offset ${offset}, ${rows.length} rows`);
       return rows;
     });
@@ -783,11 +882,13 @@ export async function srcCushman(tx: Tx, max: number, monitor: boolean): Promise
   // short later page as truncation rather than failing the whole collection.
   // Both paths report a finite output cap below the provider total.
   const collectedRows = chunks.flat();
-  assertCushmanInventoryReconciled(collectedRows, total, strict);
+  const partition = allowRowHolds ? partitionCushmanInventory(collectedRows, total) : null;
+  if (!partition) assertCushmanInventoryReconciled(collectedRows, total, strict);
+  const held = partition?.held ?? [];
   const truncated =
     (strict ? collectedRows.length < total : collectedRows.length < want)
-    || want < total;
-  const rows = collectedRows.slice(0, want);
+    || want < total || held.length > 0;
+  const rows = (partition?.accepted ?? collectedRows.map((row, position) => ({ row, position }))).slice(0, want);
   const inventoryObservedAt = observationNow();
   let done = 0;
   // Strict refreshes, monitor mode, and explicit API-base mode skip rendered
@@ -796,10 +897,12 @@ export async function srcCushman(tx: Tx, max: number, monitor: boolean): Promise
   // fields and child collections.
   const useBaseRows = cushmanUseBaseRows(monitor);
   const listings = useBaseRows
-    ? rows.map((row) =>
-        cushmanBaseRefreshListing(row, tx, inventoryObservedAt, strict)
-      )
-    : await pmap(rows, CUSHMAN_DETAIL_CONCURRENCY, async (row) => {
+    ? rows.map(({ row, position }) => {
+        const listing = cushmanBaseRefreshListing(row, tx, inventoryObservedAt, strict);
+        if (held.length) listing.cushmanInventoryPosition = position;
+        return listing;
+      })
+    : await pmap(rows, CUSHMAN_DETAIL_CONCURRENCY, async ({ row }) => {
         const enriched = await enrichCushmanListing(row, tx, inventoryObservedAt);
         done++;
         if (done % 25 === 0 || done === rows.length) {
@@ -812,11 +915,14 @@ export async function srcCushman(tx: Tx, max: number, monitor: boolean): Promise
     sourceUrl,
     method: useBaseRows
       ? strict
-        ? "Cushman public /api/properties/search JSON authoritative inventory feed (uncached complete pagination with exact provider reconciliation; detail children preserved)"
+        ? held.length
+          ? "Cushman authoritative inventory feed (uncached reconciled pages with record-local holds; detail children preserved)"
+          : "Cushman public /api/properties/search JSON authoritative inventory feed (uncached complete pagination with exact provider reconciliation; detail children preserved)"
         : "Cushman public /api/properties/search JSON pagination (API-base mode; detail children preserved)"
       : "Cushman public /api/properties/search JSON pagination plus detail-page raw HTML enrichment",
     totalAvailable: total,
     listings,
     truncated,
+    ...(held.length ? { retainedObservations: [{ schema: "cushman-inventory-holds-v1", total, held }] } : {}),
   };
 }

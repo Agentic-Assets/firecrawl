@@ -392,6 +392,8 @@ function Test-CreSourceSubsetSummary {
             if (-not ($Summary.$field -is [int] -or $Summary.$field -is [long]) -or
                 $Summary.$field -lt 0 -or $Summary.$field -gt $limit) { return $false }
         }
+        if ($SourceKey -ceq 'cushman-wakefield' -and
+            ($Summary.held_count -le 0 -or $Summary.emitted_count -le 0)) { return $false }
         if ($SourceKey -ceq 'colliers-main') {
             foreach ($field in @('unavailable_count','identity_conflict_count')) {
                 if (-not ($Summary.$field -is [int] -or $Summary.$field -is [long]) -or
@@ -571,7 +573,7 @@ function Get-CreVerifiedSummary {
                     $null -ne $entry.PSObject.Properties['qualification'] -or
                     ($null -ne $entry.PSObject.Properties['measurement'] -and $entry.measurement -ceq 'generation_exact_verified_subset')
                 $buildoutSubset = $subsetMarked -and (Test-CreBuildoutIdentitySource $entry.source_key)
-                $sourceBoundSubset = $buildoutSubset -or @('colliers','colliers-main','lyon-stahl','franklin-street','nai-global') -ccontains $entry.source_key
+                $sourceBoundSubset = $buildoutSubset -or @('colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield') -ccontains $entry.source_key
                 $expectsSubset = ($subsetRequested -and $entry.source_key -ceq 'daum-commercial') -or
                     ($subsetMarked -and $entry.source_key -ceq 'pyramid-brokerage' -and $pyramidAdmitted) -or
                     ($subsetMarked -and $entry.source_key -ceq 'jll-investor') -or
@@ -625,7 +627,7 @@ function Get-CreVerifiedSummary {
                 $unverifiableKeys = @($summary.unverifiable_source_keys)
                 if (@($unverifiableKeys | Sort-Object -Unique).Count -ne $unverifiableKeys.Count) { return $null }
                 foreach ($key in $unverifiableKeys) {
-                    if ((@('jll-investor','colliers','colliers-main','lyon-stahl','franklin-street','nai-global') -cnotcontains $key -and
+                    if ((@('jll-investor','colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield') -cnotcontains $key -and
                          -not (Test-CreBuildoutIdentitySource $key)) -or
                         @($summary.failed_source_keys) -cnotcontains $key) { return $null }
                 }
@@ -763,7 +765,7 @@ function Get-CreNotificationText {
                     continue
                 }
                 $buildoutSubset = Test-CreBuildoutIdentitySource $entry.source_key
-                if ($buildoutSubset -or @('colliers','colliers-main','lyon-stahl','franklin-street','nai-global') -ccontains $entry.source_key) {
+                if ($buildoutSubset -or @('colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield') -ccontains $entry.source_key) {
                     if ($buildoutSubset) {
                         $lines += "$bullet *$broker* $count listings verified. $held held for identity conflicts. Brokerage coverage is incomplete."
                     } elseif ($entry.source_key -ceq 'colliers-main') {

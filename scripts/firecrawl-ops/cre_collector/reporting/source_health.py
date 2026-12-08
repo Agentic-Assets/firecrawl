@@ -477,6 +477,18 @@ def _qualified_subset_attempt(checkpoint, child, observation, *, computed_at, so
             and None not in (start, observed, finished) and start <= observed <= finished
             and _within_clock_skew(observation, computed_at)
         )
+    if source_key == "cushman-wakefield" and checkpoint.get("state") == "qualified_partial_subset" and isinstance(child, Mapping):
+        from cushman.partial import qualified_summary
+
+        source = _source_checkpoint(child, source_key)
+        result = _paired_pipeline_result(checkpoint, child, source_key)
+        start, finish = (_parse_timestamp(value) for value in
+                         (child.get("started_at"), child.get("finished_at")))
+        return (child.get("status") in {"qualified_partial_subset", "failed"}
+                and source.get("state") == "ingested" and result is not None
+                and qualified_summary(source, child.get("run_id"), result=result) is not None
+                and None not in (start, finish) and start <= finish
+                and _within_clock_skew(child.get("finished_at"), computed_at))
     if source_key == "nai-global" and checkpoint.get("state") == "qualified_partial_subset" and isinstance(child, Mapping):
         from cre_checkpoint_series import _pipeline_member_report_matches, nai_post_partial_child
 

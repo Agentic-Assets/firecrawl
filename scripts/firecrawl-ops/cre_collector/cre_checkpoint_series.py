@@ -1971,6 +1971,8 @@ def _verified_pipeline_source_state(child, source, config):
         bool(child["sources"][source].get("partial_windows"))
         or colliers_partial_child(child)
     )
+    from cushman.partial import SOURCE as CUSHMAN, qualified_summary as cushman_summary
+
     partial = (
         (source == "daum-commercial" and current_subset(config))
         or (source == "pyramid-brokerage" and pyramid_partial_child(child))
@@ -1983,6 +1985,7 @@ def _verified_pipeline_source_state(child, source, config):
         )
         or (source == "lyon-stahl" and lyon_partial_child(child))
         or (source == "nai-global" and nai_post_partial_child(child))
+        or (source == CUSHMAN and cushman_summary(child["sources"][source], child["run_id"]) is not None)
         or buildout_partial_child(child, source)
     )
     return "qualified_partial_subset" if partial else "complete"
@@ -2399,13 +2402,17 @@ def _pipeline_member_report_matches(
         if row.get("source_key") == source
     ]
     fingerprint = readback["inventory_fingerprint"]
+    from cushman.partial import SOURCE as CUSHMAN, qualified_summary as cushman_summary
+    cushman_partial = source == CUSHMAN and artifact.get("cushman_partial") is True
+    if cushman_partial and cushman_summary(checkpoint, run_id) is None:
+        return False
     colliers_main_partial = source == "colliers-main" and colliers_main_held_candidate(checkpoint)
     if colliers_main_partial and colliers_main_held_summary(checkpoint, run_id) is None:
         return False
     if (
         len(fingerprint_rows) != 1
         or fingerprint["sourceId"] != source
-        or fingerprint["publicationStatus"] != ("partial" if partition is not None or colliers_main_partial else "complete")
+        or fingerprint["publicationStatus"] != ("partial" if partition is not None or colliers_main_partial or cushman_partial else "complete")
         or type(fingerprint["rowCount"]) is not int
         or int(fingerprint_rows[0]["row_count"]) != fingerprint["rowCount"]
     ):
@@ -2686,6 +2693,12 @@ def pipeline_source_qualified(
             checkpoint = child["sources"][key]
             proof = results[key]
             binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
+            from cushman.partial import SCHEMA as CUSHMAN_SCHEMA, SOURCE as CUSHMAN, qualified_summary as cushman_summary
+            cushman_partial = key == CUSHMAN and (
+                (checkpoint.get("artifact") or {}).get("cushman_partial") is True
+                or binding.get("schema") == CUSHMAN_SCHEMA)
+            if cushman_partial and cushman_summary(checkpoint, run_id, result=proof) is None:
+                return False
             pyramid_partial = key == "pyramid-brokerage" and pyramid_partial_child(child)
             jll_partial = key == "jll-investor" and jll_partial_child(child)
             franklin_partial = key == "franklin-street" and franklin_partial_child(child)
@@ -2723,7 +2736,7 @@ def pipeline_source_qualified(
                 return False
             if ((key == "daum-commercial" and current_subset(child.get("config") or {}))
                     or any((pyramid_partial, jll_partial, franklin_partial, colliers_partial,
-                            lyon_partial, nai_partial, buildout_partial, colliers_main_partial))):
+                            lyon_partial, nai_partial, buildout_partial, colliers_main_partial, cushman_partial))):
                 if (proof.get("qualification") != "qualified_partial_subset"
                     or proof.get("partial") is not True
                     or proof.get("whole_source_coverage") is not False
