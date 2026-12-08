@@ -1,3 +1,4 @@
+import type { PartialPageSpool } from "../lib/partial-page-spool.js";
 import { observationNow } from "../lib/observation-clock.js";
 import * as cheerio from "cheerio";
 import { brokerRef } from "../lib/broker.js";
@@ -15,7 +16,7 @@ import { matthewsSpaceFacts } from "./pure/matthews-space-facts.js";
 import { RetainedSourceError } from "../lib/source-observations.js";
 import { captureSourcePageContext, isSourceChallengeShell } from "../lib/source-page-context/index.js";
 
-import { matthewsFetch } from "./matthews-transport.js";
+import { matthewsFetch, MatthewsRedirectCleanupUnknown } from "./matthews-transport.js";
 export {
   MATTHEWS_FETCH_TIMEOUT_MS,
   MATTHEWS_MAX_RESPONSE_BYTES,
@@ -713,7 +714,19 @@ export function matthewsParsedCoverage(
   };
 }
 
-export async function srcMatthews(tx: Tx, max: number, monitor: boolean): Promise<SourceResult> {
+/** A settled, record-local partial, distinct from provider or cleanup failure. */
+export class MatthewsPartialOutcomeError extends Error {
+  readonly outcome: Readonly<{ schema: "matthews-partial-outcome/v1"; transaction: Tx;
+    temporaryRedirects: number; detailFailures: number; httpFailures: number }>;
+
+  constructor(tx: Tx, temporaryRedirects: number, detailFailures: number, httpFailures: number) {
+    super(`Matthews strict ${tx} partial: ${temporaryRedirects} temporary redirect(s) held; ${detailFailures} detail parse or identity failure(s) held; ${httpFailures} settled HTTP detail failure(s) held`);
+    this.outcome = Object.freeze({ schema: "matthews-partial-outcome/v1", transaction: tx,
+      temporaryRedirects, detailFailures, httpFailures });
+  }
+}
+
+export async function srcMatthews(tx: Tx, max: number, monitor: boolean, spool?: PartialPageSpool): Promise<SourceResult> {
   const { detailUrls, inventoryObservedAt } = await matthewsFreshInventory();
 
   const urls = detailUrls.filter((url) => matthewsTenureFromUrl(url) === tx);
@@ -752,6 +765,20 @@ export async function srcMatthews(tx: Tx, max: number, monitor: boolean): Promis
   // unchanged. pmap settles already-started workers before rejecting.
   const observations: unknown[] = new Array(take.length);
   const parsedObservations: unknown[] = new Array(take.length);
+  let heldRedirects = 0;
+  let heldDetailFailures = 0;
+  let heldHttpFailures = 0;
+  let cleanupUnknown: MatthewsRedirectCleanupUnknown | undefined;
+  let spoolFailureReported = false;
+  const record = (observation: unknown) => {
+    if (!spool || spoolFailureReported) return;
+    spool.record({ transaction: tx, pass: 1, page: 0, observedAt: observationNow(),
+      kind: "matthews_detail_outcome", documents: [observation] });
+    if (!spool.writable) {
+      spoolFailureReported = true;
+      console.error("Matthews private evidence spool failed; interrupted observations may be lost");
+    }
+  };
   const retain = (error: unknown): never => {
     const completed = take.map((_, index) => observations[index] ?? parsedObservations[index])
       .filter((value) => value !== undefined);
@@ -760,7 +787,29 @@ export async function srcMatthews(tx: Tx, max: number, monitor: boolean): Promis
   };
   const parsed = await pmap(take, Math.min(CONCURRENCY, 2), async (url, index) => {
     try {
-      const response = await matthewsFetch(url, true);
+      const response = await matthewsFetch(url, true, requireFreshDetails(), requireFreshDetails(), requireFreshDetails());
+      if (requireFreshDetails() && response.status === 307) {
+        observations[index] = {
+          schema: "matthews-detail-redirect-observation/v1",
+          sourceKey: "matthews", requestedUrl: url, requestedTransaction: tx,
+          inventoryObservedAt, detailObservedAt: observationNow(), httpStatus: response.status,
+          identity: "unverified", coverage: "unverified", outcome: "held_temporary_redirect",
+        };
+        record(observations[index]);
+        heldRedirects++;
+        return { listing: null, providerNotFound: false, permanentRedirectAlias: false };
+      }
+      if (requireFreshDetails() && (response.status === 404 || response.status === 410)) {
+        observations[index] = {
+          schema: "matthews-detail-http-observation/v1", sourceKey: "matthews",
+          requestedUrl: url, requestedTransaction: tx, inventoryObservedAt,
+          detailObservedAt: observationNow(), httpStatus: response.status,
+          identity: "unverified", coverage: "unverified", outcome: "held_http_error",
+        };
+        record(observations[index]);
+        heldHttpFailures++;
+        return { listing: null, providerNotFound: false, permanentRedirectAlias: false };
+      }
       const permanentRedirectTarget = matthewsPermanentRedirectTarget(
         response.status,
         response.location,
@@ -801,7 +850,6 @@ export async function srcMatthews(tx: Tx, max: number, monitor: boolean): Promis
       }
       const detailObservedAt = observationNow();
       const retainPage = () => {
-        try { if (isSourceChallengeShell(html)) return; } catch { return; }
         const metadata = {
           schema: "matthews-detail-observation/v1",
           sourceKey: "matthews",
@@ -814,6 +862,10 @@ export async function srcMatthews(tx: Tx, max: number, monitor: boolean): Promis
           coverage: "unverified",
         };
         try {
+          if (isSourceChallengeShell(html)) {
+            observations[index] = { ...metadata, contextStatus: "omitted", reason: "challenge_shell" };
+            return;
+          }
           observations[index] = { ...metadata, contextStatus: "captured",
             pageContext: captureSourcePageContext(html, { sourceUrl: url, detailObservedAt,
               descriptionSelector: "section:has(#propertyTitle), .prose" }) };
@@ -829,28 +881,38 @@ export async function srcMatthews(tx: Tx, max: number, monitor: boolean): Promis
         listing = parseMatthewsDetail(html, url, tx, { inventoryObservedAt, detailObservedAt });
       } catch (error) {
         retainPage();
-        throw error;
+        if (observations[index]) record(observations[index]);
+        if (!requireFreshDetails()) throw error;
+        console.error(`  matthews/${tx}: ${url} detail parse failed: ${error}`);
+        heldDetailFailures++;
+        return { listing: null, providerNotFound: false, permanentRedirectAlias: false };
       }
       if (!listing) {
         retainPage();
+        if (observations[index]) record(observations[index]);
         console.error(`  matthews/${tx}: ${url} failed identity or detail validation`);
         if (requireFreshDetails()) {
-          throw new Error(`Matthews strict ${tx} detail failed identity or detail validation: ${url}`);
+          heldDetailFailures++;
         }
       } else {
         parsedObservations[index] = { schema: "matthews-completed-parse-observation/v1",
           sourceKey: "matthews", reason: "source_run_failed_after_completed_parse",
           observation: listing };
+        record(parsedObservations[index]);
       }
       return { listing, providerNotFound: false, permanentRedirectAlias: false };
     } catch (err) {
+      if (err instanceof MatthewsRedirectCleanupUnknown) cleanupUnknown = err;
       console.error(`  matthews/${tx}: ${url} failed: ${err}`);
       if (requireFreshDetails()) {
         throw err;
       }
       return { listing: null, providerNotFound: false, permanentRedirectAlias: false };
     }
-  }).catch(retain);
+  }).catch(error => retain(cleanupUnknown ?? error));
+  if (heldRedirects || heldDetailFailures || heldHttpFailures) {
+    retain(new MatthewsPartialOutcomeError(tx, heldRedirects, heldDetailFailures, heldHttpFailures));
+  }
   const coverage = matthewsParsedCoverage(
     parsed.map((result) => result.listing),
     parsed.filter((result) => result.providerNotFound).length,

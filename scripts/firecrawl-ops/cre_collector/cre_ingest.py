@@ -8054,6 +8054,8 @@ def main():
     ap.add_argument("--colliers-partial-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--lyon-partial-claims", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--matthews-targeted-claims", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--matthews-partial-claims", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--matthews-partial-claims-sha256", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--checkpoint-ingest-attempt", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--checkpoint-interra-identity-holds", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--newmark-page-attempt", default=None, help=argparse.SUPPRESS)
@@ -8109,6 +8111,15 @@ def main():
         ),
     )
     args = ap.parse_args()
+    if args.matthews_partial_claims:
+        try:
+            from matthews_partial.worker import run_ingest
+            run_ingest(args)
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+            sys.exit(f"refusing Matthews partial ingest: {exc}")
+        return
+    if args.matthews_partial_claims_sha256:
+        sys.exit("refusing Matthews partial claims digest without claims")
     essex_positive_claims = None
     essex_inherited_fds = ()
     if args.essex_positive_claims:
