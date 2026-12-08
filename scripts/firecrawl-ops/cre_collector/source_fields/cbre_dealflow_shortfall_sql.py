@@ -7,7 +7,7 @@ import re
 import uuid
 
 from cre_ingest import lifecycle_transaction_lock_sql, sql_lit
-from source_fields.cbre_dealflow_shortfall import SCOPE, SOURCE
+from source_fields.cbre_dealflow_shortfall import DETAIL_REQUEST_FAILED, SCOPE, SOURCE
 
 HISTORY = "cbreDealflowShortfallObservations"
 
@@ -49,6 +49,7 @@ SET LOCAL standard_conforming_strings=on;
 {lifecycle_transaction_lock_sql()}
 CREATE TEMP TABLE _flow_offer ON COMMIT DROP AS
 SELECT x.*, substring(x.external_id from 10) AS pv,
+    (x.raw_data#>>'{{detailUnavailable,reason}}'='{DETAIL_REQUEST_FAILED}') IS TRUE AS detail_held,
     (NOT (x.raw_data ? 'detailUnavailable')
       AND x.raw_data#>>'{{cbreDealflowCard,status}}'='Available'
       AND x.raw_data#>>'{{cbreDealflowDetail,status}}'='Available') IS TRUE AS available
@@ -63,19 +64,20 @@ DO $$ BEGIN
   END IF;
   PERFORM si.id FROM credeals.cre_source_index si JOIN _flow_owner b ON b.id=si.brokerage_id
   WHERE si.external_id NOT LIKE 'dealflow:card:%'
-    AND EXISTS (SELECT FROM _flow_offer p WHERE si.external_id=p.external_id OR si.url=p.source_url
-    OR substring(si.url from '[?&]pv=([^&#]+)')=p.pv)
+    AND EXISTS (SELECT FROM _flow_offer p WHERE NOT p.detail_held
+    AND (si.external_id=p.external_id OR si.url=p.source_url OR substring(si.url from '[?&]pv=([^&#]+)')=p.pv))
   ORDER BY si.id FOR UPDATE OF si;
   PERFORM l.id FROM credeals.cre_listings l JOIN _flow_owner b ON b.id=l.brokerage_id
-  WHERE EXISTS (SELECT FROM _flow_offer p WHERE l.external_id=p.external_id OR l.source_url=p.source_url
+  WHERE EXISTS (SELECT FROM _flow_offer p WHERE NOT p.detail_held
+    AND (l.external_id=p.external_id OR l.source_url=p.source_url
     OR l.canonical_url=p.source_url OR substring(l.source_url from '[?&]pv=([^&#]+)')=p.pv
     OR substring(l.canonical_url from '[?&]pv=([^&#]+)')=p.pv
-    OR p.pv IN (l.raw_data->>'listingPv',l.raw_data#>>'{{primary,listingPv}}',l.raw_data#>>'{{secondary_pass,listingPv}}'))
+    OR p.pv IN (l.raw_data->>'listingPv',l.raw_data#>>'{{primary,listingPv}}',l.raw_data#>>'{{secondary_pass,listingPv}}')))
   ORDER BY l.id FOR UPDATE OF l;
 END $$;
 CREATE TEMP TABLE _flow_partition ON COMMIT DROP AS
 SELECT p.*,
-    CASE WHEN t.candidates=1 AND t.active=1 AND ix.conflicts=0 THEN t.listing_id
+    CASE WHEN NOT p.detail_held AND t.candidates=1 AND t.active=1 AND ix.conflicts=0 THEN t.listing_id
          WHEN t.candidates=0 AND ix.matches=0 AND p.available THEN gen_random_uuid() END AS listing_id,
     (t.candidates=0 AND ix.matches=0 AND p.available) AS inserted
 FROM _flow_offer p
@@ -160,6 +162,7 @@ WITH job AS (
     count(*) FILTER (WHERE p.listing_id IS NOT NULL AND (
        l.id IS NULL OR l.external_id IS DISTINCT FROM offered.external_id
        OR l.source_url IS DISTINCT FROM offered.source_url OR l.canonical_url IS DISTINCT FROM offered.source_url
+       OR offered.raw_data#>>'{{detailUnavailable,reason}}'='{DETAIL_REQUEST_FAILED}'
        OR l.deleted_at IS NOT NULL OR p.inserted IS NULL
        OR (p.inserted AND (l.status IS DISTINCT FROM 'active' OR l.transaction_type IS DISTINCT FROM offered.transaction_type))
        OR (l.raw_data->'{HISTORY}'->{generation}) IS DISTINCT FROM offered.raw_data)) mismatches,
@@ -191,6 +194,8 @@ def qualify_readback(observed, projection):
             or not 0 < int(row["emitted"]) <= expected):
         raise ValueError("Deal Flow exact positive readback differs")
     emitted, sale, lease, both = (int(row[key]) for key in ("emitted", "sale", "lease", "both"))
+    if int(row["attempted_job"]) != 1 or int(row["generation_rows"]) != emitted:
+        raise ValueError("Deal Flow whole generation footprint differs")
     inserted = int(row["inserted"])
     if not (0 <= both <= min(sale, lease) and sale + lease - both == emitted and 0 <= inserted <= emitted):
         raise ValueError("Deal Flow readback transaction partition differs")

@@ -22,6 +22,7 @@ from cre_ingest import (
 SOURCE = "cbre-dealflow"
 SCOPE = "cbre_dealflow_canonical_shortfall_v1"
 VERDICT = "ok_additive_verified_subset"
+DETAIL_REQUEST_FAILED = "detail_request_failed"
 _LANDING_URL = "https://www.cbredealflow.com/handler/landing.aspx?pv="
 
 
@@ -66,13 +67,14 @@ def _canonical_member(listing, brokers, observed_at):
     pv = listing.get("listingPv")
     card = listing.get("cbreDealflowCard")
     unavailable = listing.get("detailUnavailable")
-    if unavailable is not None and (
-        not isinstance(unavailable, dict)
-        or unavailable.get("reason") not in {"landing_not_setup", "public_html_only"}
-        or unavailable.get("publicCardObserved") is not True
-        or unavailable.get("publicPageObserved") is not True
-    ):
-        raise ValueError("Deal Flow detail availability is not independently bounded")
+    if unavailable is not None:
+        if not isinstance(unavailable, dict) or unavailable.get("publicCardObserved") is not True:
+            raise ValueError("Deal Flow detail availability is not independently bounded")
+        reason, page_observed = unavailable.get("reason"), unavailable.get("publicPageObserved")
+        observed_page = reason in ("landing_not_setup", "public_html_only") and page_observed is True
+        failed_request = reason == DETAIL_REQUEST_FAILED and (page_observed is None or page_observed is False)
+        if not (observed_page or failed_request):
+            raise ValueError("Deal Flow detail availability is not independently bounded")
     if (not isinstance(pv, str) or not re.fullmatch(r"[A-Za-z0-9_-]{64}", pv)
             or listing["id"] != pv or listing.get("urlKind") != "detail"
             or listing.get("url") != _LANDING_URL + pv or listing.get("canonicalUrl") != listing["url"]

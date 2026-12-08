@@ -115,7 +115,34 @@ def test_only_canonical_record_enters_the_projection(case):
     assert [row["external_id"] for row in proof["rows"]] == ["dealflow:" + "x" * 64]
 
 
-@pytest.mark.parametrize("fault", ["target", "artifact", "gate", "source_error", "pv", "provisional", "lifecycle"])
+def test_detail_request_failure_preserves_other_canonical_candidates(case):
+    from cre_gate import verdict_for
+
+    run, _, _, manifest, payload, report, seal = case
+    failed = deepcopy(payload["listings"][0])
+    pv = "y" * 64
+    failed.update(id=pv, listingPv=pv, url=_LANDING_URL + pv, canonicalUrl=_LANDING_URL + pv,
+                  cbreDealflowCard={"listingPv": pv},
+                  detailUnavailable={"reason": "detail_request_failed", "publicCardObserved": True})
+    payload["listings"].append(failed)
+    payload["totalListings"] = payload["sources"][0]["listingsCollected"] = 3
+    reason = verdict_for(2, False, None, {"median": 4}, 1, 0.3)[1]
+    checkpoint = manifest["sources"][SOURCE]
+    checkpoint["artifact"]["staged_unique"] = 2
+    checkpoint["gate"]["reason"] = reason
+    report["per_source"][SOURCE].update(current_active=2, reason=reason)
+    seal()
+
+    proof = project_settled_source(run, manifest, producer_sha=SHA, now=NOW)
+    healthy, held = proof["rows"]
+    assert proof["binding"]["canonical_count"] == 2
+    assert healthy["external_id"] == "dealflow:" + "x" * 64
+    assert held["external_id"] == "dealflow:" + pv
+    assert held["raw_data"]["detailUnavailable"] == failed["detailUnavailable"]
+
+
+@pytest.mark.parametrize("fault", ["target", "artifact", "gate", "source_error", "pv", "provisional", "lifecycle",
+                                   "unbounded_detail"])
 def test_refuses_other_errors_or_changed_authority(case, fault):
     run, artifact, gate, manifest, payload, report, seal = case
     if fault == "target":
@@ -131,6 +158,9 @@ def test_refuses_other_errors_or_changed_authority(case, fault):
             payload["sources"][0]["error"] = "unavailable source pass"
         elif fault == "pv":
             payload["listings"][0]["cbreDealflowCard"]["listingPv"] = "y" * 64
+        elif fault == "unbounded_detail":
+            payload["listings"][0]["detailUnavailable"] = {
+                "reason": "detail_request_failed", "publicCardObserved": True, "publicPageObserved": True}
         else:
             payload["listings"].append(deepcopy(payload["listings"][1]))
             payload["totalListings"] = payload["sources"][0]["listingsCollected"] = 3

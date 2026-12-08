@@ -152,8 +152,6 @@ def run_readback(run_dir, manifest, env_file, *, allow_exact_rollback=False):
     if allow_exact_rollback and len(rows) == 1 and rows[0].get("attempted_job") == rows[0].get("generation_rows") == "0":
         return {**common, "ok": False, "outcome": "exact_rollback"}
     observed = qualify_readback(rows, projection)
-    if int(rows[0]["attempted_job"]) != 1 or int(rows[0]["generation_rows"]) != observed["emitted"]:
-        raise ValueError("Deal Flow whole generation footprint differs")
     return {**common, **observed, "ok": True, "outcome": "exact_commit",
             "provisional_held": binding["provisional_count"]}
 
