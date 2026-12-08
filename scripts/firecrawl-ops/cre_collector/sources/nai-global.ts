@@ -1,4 +1,5 @@
 import { NativeEvidenceTerminalError } from "../lib/source-evidence/terminal-error.js";
+import { RetainedSourceError } from "../lib/source-observations.js";
 // sources/nai-global.ts - extracted verbatim from collect.ts (see tasks/tmp backup)
 import { createHash } from "node:crypto";
 import * as cheerio from "cheerio";
@@ -8,6 +9,7 @@ import { harvestDetail } from "../lib/harvest.js";
 import {
   detailObservation,
   generationMatches,
+  refreshGenerationId,
   requireFreshDetails,
 } from "../lib/freshness.js";
 import { parseAmountIgnoringCurrencyLabel, normBuildingClass } from "../lib/parse.js";
@@ -417,11 +419,27 @@ export function naiResultTruncated(
   );
 }
 
+const NAI_OFFICE_TRANSPORT_CODES = new Set([
+  "EAI_AGAIN", "ENOTFOUND", "EHOSTUNREACH", "ENETUNREACH", "ECONNREFUSED",
+  "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET",
+]);
+
+class NaiOfficeFetchRejectedError extends Error {
+  readonly causeCode: string | null;
+
+  constructor(error: TypeError) {
+    super("NAI Infabode fetch failed before a response");
+    const code: unknown = (error.cause as { code?: unknown } | undefined)?.code;
+    this.causeCode = typeof code === "string" && NAI_OFFICE_TRANSPORT_CODES.has(code) ? code : null;
+  }
+}
+
 export async function naiGraphqlPost(
   url: string,
   body: any,
   referer: string,
-  timeoutMs = NAI_GRAPHQL_TIMEOUT_MS
+  timeoutMs = NAI_GRAPHQL_TIMEOUT_MS,
+  retainOfficeTransportFailure = false
 ): Promise<any> {
   const controller = new AbortController();
   let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -443,6 +461,13 @@ export async function naiGraphqlPost(
     },
     body: requestBody,
     signal: controller.signal,
+  }).catch((error: unknown) => {
+    // Only a failure of fetch itself before headers earns this receipt.
+    // HTTP, response-body, deadline, and native custody failures keep their original paths.
+    if (retainOfficeTransportFailure && !capture && error instanceof TypeError && error.message === "fetch failed") {
+      throw new NaiOfficeFetchRejectedError(error);
+    }
+    throw error;
   });
   // Keep the deadline live through both fetch and response-body consumption.
   // `fetch()` can settle as soon as response headers arrive; clearing a timer
@@ -515,7 +540,11 @@ export async function naiGraphqlPost(
   return parsed.data;
 }
 
-export async function fetchNaiFeedPage(offset: number, sourceIds: number[] = NAI_SOURCE_IDS): Promise<any[]> {
+export async function fetchNaiFeedPage(
+  offset: number,
+  sourceIds: number[] = NAI_SOURCE_IDS,
+  retainOfficeTransportFailure = false
+): Promise<any[]> {
   const cacheKey = naiFeedPageCacheKey(offset, sourceIds);
   const cached = naiFeedPageCache.get(cacheKey);
   if (cached) return cached;
@@ -535,7 +564,9 @@ export async function fetchNaiFeedPage(offset: number, sourceIds: number[] = NAI
         },
       },
     },
-    NAI_WIDGET_URL
+    NAI_WIDGET_URL,
+    NAI_GRAPHQL_TIMEOUT_MS,
+    retainOfficeTransportFailure
   );
   if (!Array.isArray(data?.publicPosts)) {
     throw new Error("Infabode GraphQL response lacks a publicPosts array");
@@ -839,19 +870,57 @@ export function naiListingFromFeed(
   };
 }
 
-export async function srcNaiGlobal(tx: Tx, max: number, monitor: boolean): Promise<SourceResult> {
+type NaiOfficeInterruption = {
+  officeBatch: number;
+  offset: number;
+  observedAt: string;
+  causeCode: string | null;
+  httpStatus: null;
+};
+
+type NaiOfficeBatchResult = {
+  rows: any[];
+  enumeratedFeedRows: number;
+  complete: boolean;
+  evidence: {
+    officeBatch: number;
+    posts: Array<{ offset: number; observation: DetailObservation; publicPost: unknown }>;
+  } | null;
+};
+
+export async function srcNaiGlobal(
+  tx: Tx, max: number, monitor: boolean, ownsPrivateRejectedOutput = false
+): Promise<SourceResult> {
   const sourceIdDiscovery = await resolveNaiSourceIds(naiStrictSourceDiscovery(monitor));
   if (sourceIdDiscovery.warning) console.error(`  nai-global/${tx}: ${sourceIdDiscovery.warning}`);
   const sourceBatches = naiSourceIdBatches(sourceIdDiscovery.sourceIds);
-  const collectBatch = async (sourceIds: number[], batchIndex: number) => {
+  const generationId = refreshGenerationId();
+  const retainInterrupted = ownsPrivateRejectedOutput && !monitor && !Number.isFinite(max) && PAGE_CAP === 0 &&
+    requireFreshDetails() && !!generationId && !process.env.CRE_NAI_NATIVE_CAPTURE_DIR;
+  const interruptions: NaiOfficeInterruption[] = [];
+  const collectBatch = async (sourceIds: number[], batchIndex: number): Promise<NaiOfficeBatchResult> => {
+    const evidence: NaiOfficeBatchResult["evidence"] =
+      retainInterrupted && interruptions.length === 0 ? { officeBatch: batchIndex + 1, posts: [] } : null;
     const batchRows: any[] = [];
     const seenPageSignatures = new Set<string>();
     const seenIds = new Set<string>();
     let enumeratedFeedRows = 0;
     let stoppedOnShortPage = false;
     let identityOverlap = false;
-    for (let offset = 0; (PAGE_CAP === 0 || offset < PAGE_CAP * NAI_PAGE_SIZE); offset += NAI_PAGE_SIZE) {
-      const page = await fetchNaiFeedPage(offset, sourceIds);
+    for (let offset = 0;
+      interruptions.length === 0 && (PAGE_CAP === 0 || offset < PAGE_CAP * NAI_PAGE_SIZE);
+      offset += NAI_PAGE_SIZE) {
+      let page: any[];
+      try {
+        page = await fetchNaiFeedPage(offset, sourceIds, retainInterrupted);
+      } catch (error) {
+        if (!(error instanceof NaiOfficeFetchRejectedError)) throw error;
+        interruptions.push({
+          officeBatch: batchIndex + 1, offset, observedAt: observationNow(),
+          causeCode: error.causeCode, httpStatus: null,
+        });
+        break;
+      }
       const signature = naiPageSignature(page);
       if (signature && seenPageSignatures.has(signature)) {
         console.error(
@@ -873,6 +942,15 @@ export async function srcNaiGlobal(tx: Tx, max: number, monitor: boolean): Promi
       // inventories cannot diverge and manufacture false monitor changes.
       const matching = page.filter((row: any) => naiIsSourceEligible(row, tx));
       batchRows.push(...matching);
+      if (evidence) {
+        for (const publicPost of matching) {
+          const observation = naiFeedRowObservations.get(publicPost);
+          if (naiPublicPostId(publicPost?.id) && observation?.cacheDisposition === "live" &&
+              generationMatches(observation.generationId)) {
+            evidence.posts.push({ offset, observation, publicPost });
+          }
+        }
+      }
       console.error(
         `  nai-global/${tx}: office batch ${batchIndex + 1}/${sourceBatches.length}, API offset ${offset}, ` +
           `${page.length} feed rows, ${batchRows.length} ${tx} collected`
@@ -891,13 +969,13 @@ export async function srcNaiGlobal(tx: Tx, max: number, monitor: boolean): Promi
         break;
       }
     }
-    return { rows: batchRows, enumeratedFeedRows, complete: stoppedOnShortPage && !identityOverlap };
+    return { rows: batchRows, enumeratedFeedRows, complete: stoppedOnShortPage && !identityOverlap, evidence };
   };
 
   // An unlimited run can enumerate disjoint source batches in a small bounded
   // fan-out. Capped runs stay sequential so a probe stops after enough
   // source-eligible rows have been found.
-  const batchResults: Array<{ rows: any[]; enumeratedFeedRows: number; complete: boolean }> = [];
+  const batchResults: NaiOfficeBatchResult[] = [];
   if (Number.isFinite(max) && !requireFreshDetails()) {
     for (const [batchIndex, sourceIds] of sourceBatches.entries()) {
       const result = await collectBatch(sourceIds, batchIndex);
@@ -909,6 +987,29 @@ export async function srcNaiGlobal(tx: Tx, max: number, monitor: boolean): Promi
       ...(await pmap(sourceBatches, NAI_ENUMERATION_CONCURRENCY, (sourceIds, batchIndex) =>
         collectBatch(sourceIds, batchIndex)
       ))
+    );
+  }
+
+  if (interruptions.length > 0) {
+    // Bound the remaining work to in-flight pages. These posts are evidence only
+    // and remain outside ordinary staging until separately qualified by post.
+    const { officeBatch, offset } = interruptions[0]!;
+    throw new RetainedSourceError(
+      new Error(`NAI Infabode fetch failed before a response in office batch ${officeBatch} at offset ${offset}`),
+      [{
+        schema: "nai-global-office-interruption-v1",
+        sourceKey: "nai-global",
+        requestedTransaction: tx,
+        generationId,
+        sourceUrl: NAI_PUBLIC_POST_URL,
+        operation: "GET_LISTINGS_PUBLIC_POSTS",
+        sourceIdsSha256: sourceIdDiscovery.provenance.sourceIdsSha256,
+        officeBatchCount: sourceBatches.length,
+        pageSize: NAI_PAGE_SIZE,
+        failures: interruptions,
+        batches: batchResults.flatMap(({ evidence, complete, enumeratedFeedRows }) => evidence
+          ? [{ ...evidence, completed: complete, enumeratedFeedRows }] : []),
+      }],
     );
   }
 
