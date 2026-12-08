@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 
-PARTIAL_PAGE_SOURCES = ("cbre", "colliers", "avison-young", "lyon-stahl")
+PARTIAL_PAGE_SOURCES = ("cbre", "colliers", "avison-young", "lyon-stahl", "matthews")
 
 
 def capture_finished_at(meta, attempt, *, generation, generation_started_at):

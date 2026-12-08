@@ -90,6 +90,7 @@ from reporting.partial_qualification import (
     franklin_partial_child,
     interra_partial_child,
     lyon_partial_child,
+    matthews_partial_child,
     partial_member_report_matches,
 )
 
@@ -1272,6 +1273,12 @@ def _child_succeeded(
                 and isinstance(scope, Mapping) and scope.get("kind") == "collector_registry_verified_subset"
                 and scope.get("whole_source_coverage") is False
                 and _exact_json_equal(child_manifest.get("config"), _expected_child_config("nai-global", config)))
+    if matthews_partial_child(child_manifest):
+        scope = child_manifest.get("scope")
+        return (child_manifest.get("status") == "qualified_partial_subset"
+                and isinstance(scope, Mapping) and scope.get("kind") == "collector_registry_verified_subset"
+                and scope.get("whole_source_coverage") is False
+                and _exact_json_equal(child_manifest.get("config"), _expected_child_config("matthews", config)))
     if franklin_partial_child(child_manifest):
         scope = child_manifest.get("scope")
         return (child_manifest.get("status") == "qualified_partial_subset"
@@ -1342,7 +1349,7 @@ def _reconciled_state(
             or jll_partial_child(child_manifest) or franklin_partial_child(child_manifest)
             or nai_post_partial_child(child_manifest) or interra_partial_child(child_manifest)
             or foundry_active_peers_child(child_manifest)
-            or avison_positive_child(child_manifest)
+            or avison_positive_child(child_manifest) or matthews_partial_child(child_manifest)
         )
         return "qualified_partial_subset" if partial else "complete"
     if status == RESOURCE_GUARD_STATUS:
@@ -2013,6 +2020,7 @@ def _verified_pipeline_source_state(child, source, config):
         or (source == "jll-investor" and jll_partial_child(child))
         or (source == "essex-realty" and essex_positive_child(child))
         or (source == "franklin-street" and franklin_partial_child(child))
+        or (source == "matthews" and matthews_partial_child(child))
         or colliers_subset
         or (
             source == "colliers-main"
@@ -2774,6 +2782,7 @@ def pipeline_source_qualified(
                 return False
             jll_partial = key == "jll-investor" and jll_partial_child(child)
             franklin_partial = key == "franklin-street" and franklin_partial_child(child)
+            matthews_partial = key == "matthews" and matthews_partial_child(child)
             colliers_partial = key == "colliers" and colliers_partial_child(child)
             lyon_partial = key == "lyon-stahl" and lyon_partial_child(child)
             nai_partial = key == "nai-global" and nai_post_partial_child(child)
@@ -2801,6 +2810,10 @@ def pipeline_source_qualified(
                     or binding.get("schema") == "lyon-search-partial-v1"
                     or binding.get("scope") == "lyon_partial_search_v1") and not lyon_partial:
                 return False
+            if ((checkpoint.get("artifact") or {}).get("matthews_partial") is True
+                    or binding.get("schema") == "matthews-existing-parent-partial-v1"
+                    or binding.get("scope") == "matthews_existing_parent_partial_v1") and not matthews_partial:
+                return False
             if ((checkpoint.get("artifact") or {}).get("franklin_partial") is True
                     or binding.get("schema") == "franklin-site-partial-v1"
                     or binding.get("scope") == "franklin_site_partial_v1") and not franklin_partial:
@@ -2824,7 +2837,7 @@ def pipeline_source_qualified(
             if ((key == "daum-commercial" and current_subset(child.get("config") or {}))
                     or any((pyramid_partial, jll_partial, franklin_partial, colliers_partial,
                             lyon_partial, nai_partial, buildout_partial, colliers_main_partial,
-                            cushman_partial, dealflow_partial, avison_partial, foundry_partial, essex_partial))):
+                            cushman_partial, dealflow_partial, avison_partial, foundry_partial, essex_partial, matthews_partial))):
                 if (proof.get("qualification") != "qualified_partial_subset"
                     or proof.get("partial") is not True
                     or proof.get("whole_source_coverage") is not False
@@ -2838,6 +2851,16 @@ def pipeline_source_qualified(
                 if (jll_partial or franklin_partial or colliers_partial or lyon_partial or nai_partial or essex_partial) and any(not _exact_json_equal(proof.get(name), binding.get(name))
                                        for name in ("emitted_count", "held_count")):
                     return False
+                if matthews_partial:
+                    observed = (checkpoint.get("readback") or {}).get("observation") or {}
+                    if (proof.get("candidate_count") != binding.get("candidate_count")
+                            or proof.get("source_held_count") != binding.get("source_held_count")
+                            or not _exact_json_equal(proof.get("receipt_warnings", []), binding.get("receipt_warnings", []))
+                            or not isinstance(observed.get("held"), list) or not isinstance(observed.get("updated"), list)
+                            or proof.get("held_count") != len(observed["held"])
+                            or proof.get("emitted_count") != len(observed["updated"])
+                            or proof.get("unchanged_count") != binding.get("candidate_count") - len(observed["held"]) - len(observed["updated"])):
+                        return False
                 if franklin_partial and any(not _exact_json_equal(proof.get(name), binding.get(name))
                                             for name in ("buildout_pending", "held_observations", "identity_uncertainty")):
                     return False
@@ -3470,6 +3493,11 @@ def run_series(
                         "emitted_count": proof["emitted_count"],
                         "held_count": len(proof["held_external_ids"]),
                     }
+                if matthews_partial_child(child_manifest):
+                    binding = child_manifest["sources"]["matthews"]["gate"]["current_inventory_proof"]
+                    checkpoint["partial_counts"] = {"source_held_count": binding["source_held_count"],
+                        "candidate_count": binding["candidate_count"],
+                        "receipt_warnings": binding.get("receipt_warnings", [])}
                 if nai_post_partial_child(child_manifest):
                     binding = child_manifest["sources"]["nai-global"]["gate"]["current_inventory_proof"]
                     checkpoint["partial_counts"] = {key: binding[key] for key in ("emitted_count", "held_count")}
