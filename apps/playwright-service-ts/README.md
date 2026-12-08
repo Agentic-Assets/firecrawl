@@ -83,6 +83,12 @@ fetched by the route guard or the SSRF proxy. `/browser-batch-fetch` also
 returns `503` `TARGET_DNS_UNAVAILABLE` (instead of `400`) when its bootstrap
 host cannot be resolved.
 
+Browser-batch callers can set `stopOnRateLimit: true` to stop at the first
+inner HTTP 429. The batch responds with the bootstrap status and
+`terminal: { status: 429, requestIndex }`, where the request index starts at
+zero. The response contains no provider bodies or partial results. Callers
+that omit the option keep full batch accounting.
+
 A caller disconnect removes its queued waiter or interrupts the active phase
 wait and closes the owning browser context. A late context allocation keeps
 its permit until closure is confirmed; uncertain closure stays quarantined.

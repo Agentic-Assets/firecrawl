@@ -30,6 +30,7 @@ test("accepts a bounded same-origin POST batch", () => {
   assert.equal(parsed.requests[0].url, "https://example.com/api/search");
   assert.equal(parsed.timeoutMs, 30_000);
   assert.equal(parsed.waitAfterLoadMs, 0);
+  assert.equal(parsed.stopOnRateLimit, false);
 });
 
 test("rejects credentials and cross-origin requests", () => {
@@ -183,4 +184,17 @@ test("timed-out semaphore waiter is removed and cannot consume a later permit", 
   await semaphore.acquire(10);
   assert.equal(semaphore.getAvailablePermits(), 0);
   semaphore.release();
+});
+
+test("browser batch stop-on-rate-limit is a strict opt-in", () => {
+  assert.equal(
+    parseBrowserBatchFetchInput({ ...validInput(), stopOnRateLimit: true }).stopOnRateLimit,
+    true,
+  );
+  for (const value of [null, 1, "true"]) {
+    assert.throws(
+      () => parseBrowserBatchFetchInput({ ...validInput(), stopOnRateLimit: value }),
+      /stopOnRateLimit must be a boolean/,
+    );
+  }
 });
