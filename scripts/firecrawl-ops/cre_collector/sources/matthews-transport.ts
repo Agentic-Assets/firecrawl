@@ -232,7 +232,7 @@ export async function matthewsFetch(
         return { html: null, status, location: null };
       }
       if (manualRedirect && (status === 301 || status === 308 || (observeTemporaryRedirect && status === 307))) {
-        if (status === 307 && requireRedirectSettlement) {
+        if (requireRedirectSettlement) {
           confirmRedirectCleanup = true;
           if (!await cancelResponseBody(res.body, 1000)) throw new MatthewsRedirectCleanupUnknown("Matthews redirect body cleanup unknown");
         }

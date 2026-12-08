@@ -402,7 +402,7 @@ for (const spoolFails of [true, false]) test(`mixed Essex mismatch and failed pr
 });
 
 
-for (const status of [307, 404, 410]) test(`settled HTTP ${status} Matthews artifact derives generation-bound valid peers`, () => {
+for (const status of [301, 307, 308, 404, 410]) test(`settled HTTP ${status} Matthews artifact derives generation-bound valid peers`, () => {
   const dir=mkdtempSync(join(tmpdir(),"matthews-partial-custody-"));
   try {
     const preload=join(dir,"preload.mjs"), out=join(dir,"artifact.json");
@@ -414,7 +414,9 @@ for (const status of [307, 404, 410]) test(`settled HTTP ${status} Matthews arti
       const host="https://www.matthews.com", urls=["redirect","good-sale","leasing-good"].map(x=>host+"/properties/"+x);
       globalThis.fetch=async input=>{const url=String(input);
         if(url===host+"/sitemap.xml") return new Response("<urlset>"+urls.map(u=>"<url><loc>"+u+"</loc></url>").join("")+"</urlset>");
-        if(url===urls[0]) return new Response(null,{status:${status},headers:{location:"/listings"}});
+        if(url===urls[0]) return new Response(null,{status:${status},headers:{
+          location:[301,308].includes(${status}) ? "/properties/unlisted-target" : "/listings"
+        }});
         if(url===urls[1]||url===urls[2]) return new Response('<html><head><link rel="canonical" href="'+url+'"></head><body><section><h1 id="propertyTitle">Good peer</h1><div id="propertyPrice">Contact broker</div><div class="prose">Peer</div></section></body></html>');
         throw new Error("UNEXPECTED_FIXTURE_URL");
       };
@@ -445,6 +447,11 @@ assert {x["external_id"] for x in z["rows"]}=={"good-sale","leasing-good"} and l
 assert z["receipt_warnings"][0]["reported"]==[0,0,0]
 partial["error"]="renamed operator text"
 original=next(x for x in partial["retainedObservations"] if x.get("requestedUrl"))
+if ${status} in (301, 308):
+    assert original["outcome"] == "held_unlisted_permanent_redirect"
+    assert original["httpStatus"] == ${status}
+    assert original["targetUrl"] == "https://www.matthews.com/properties/unlisted-target"
+    assert original["inventoryObservedAt"] <= original["detailObservedAt"]
 duplicate=dict(original)
 wrong_source={**original,"sourceKey":"other","requestedUrl":"https://www.matthews.com/properties/wrong-source"}
 wrong_tx={**original,"requestedTransaction":"lease","requestedUrl":"https://www.matthews.com/properties/wrong-tx"}
@@ -468,7 +475,7 @@ else: raise AssertionError("partial gate artifact admitted as canonical")
 `;
     const verify=spawnSync("python3",["-c",check,out,started,finished],{cwd:root,encoding:"utf8",timeout:30000});
     assert.ifError(verify.error); assert.equal(verify.status,0,verify.stderr);
-    if (status === 307 && process.env.CRE_MATTHEWS_POSTGRES_FIXTURE === "1") {
+    if ([307, 308].includes(status) && process.env.CRE_MATTHEWS_POSTGRES_FIXTURE === "1") {
       const zeroOut=join(dir,"zero-count.json");
       const zeroData=JSON.parse(readFileSync(out,"utf8"));
       const zeroSource=zeroData.sources.find((item: any)=>item.matthewsPartialOutcome);
@@ -476,7 +483,7 @@ else: raise AssertionError("partial gate artifact admitted as canonical")
       writeFileSync(zeroOut,JSON.stringify(zeroData),{mode:0o600});
       for (const mode of ["pipeline", "serial"]) {
         const input=mode === "serial" ? zeroOut : out;
-        const postgres=spawnSync("python3",["tests/run_matthews_collector_fill_postgres.py",input,started,finished,mode],
+        const postgres=spawnSync("python3",["tests/run_matthews_collector_fill_postgres.py",input,started,finished,mode,String(status)],
           {cwd:root,encoding:"utf8",timeout:90000});
         assert.ifError(postgres.error); assert.equal(postgres.status,0,postgres.stderr);
       }

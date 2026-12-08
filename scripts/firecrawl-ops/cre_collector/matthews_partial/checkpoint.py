@@ -13,11 +13,30 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from cre_ingest import parse_strict_freshness_timestamp
-
+from cre_partial_page_custody import capture_finished_at
 from matthews_partial.fill import stage_observations
 
 
-def derive(raw, *, generation_id, generation_started_at, attempt_started_at, attempt_finished_at):
+def _owned_identity(url):
+    try:
+        parsed = urlsplit(url) if isinstance(url, str) else None
+        if (parsed is None or parsed.scheme != "https" or parsed.netloc != "www.matthews.com"
+                or parsed.query or parsed.fragment or not re.fullmatch(r"/properties/[^/]+", parsed.path)
+                or re.search(r"%(?![0-9a-fA-F]{2})", parsed.path)
+                or any(ord(c) < 33 or ord(c) == 127 for c in url)):
+            return None
+    except ValueError:
+        return None
+    return re.sub(r"%[0-9a-fA-F]{2}", lambda match: match[0].lower(), parsed.path[12:])
+
+
+def _tenure(identity):
+    # Match sources/pure/matthews-identity.ts.
+    return "lease" if identity.lower().startswith("leasing-") else "sale"
+
+
+def derive(raw, *, generation_id, generation_started_at, attempt_started_at, attempt_finished_at,
+           settled_capture=None):
     if not isinstance(raw, bytes) or not isinstance(generation_id, str) or not generation_id:
         raise ValueError("invalid Matthews source bytes or generation")
     source = json.loads(raw)
@@ -33,12 +52,20 @@ def derive(raw, *, generation_id, generation_started_at, attempt_started_at, att
     f = parse_strict_freshness_timestamp(attempt_finished_at, field="attempt_finished_at")
     started = parse_strict_freshness_timestamp(meta.get("startedAt"), field="startedAt")
     finished = parse_strict_freshness_timestamp(meta.get("finishedAt"), field="finishedAt")
-    # The reaped worker and coordinator may sample UTC across a small wall
-    # correction. Keep the exact archived capture clock and bound its lead.
     if (parse_strict_freshness_timestamp(fresh.get("generationStartedAt"), field="generationStartedAt") != g
-            or not g <= a <= started <= min(finished, f)
-            or finished > f + timedelta(seconds=1)):
+            or not g <= a <= started <= min(finished, f)):
         raise ValueError("Matthews source attempt clocks differ")
+    # Reconcile a larger producer lead only for the new observation shape, using
+    # the existing authenticated capture clock and its independent bound.
+    needs_capture_clock = finished - f > timedelta(seconds=1)
+    if needs_capture_clock:
+        if (not isinstance(settled_capture, dict) or settled_capture.get("state") != "sealed_local"
+                or settled_capture.get("outcome") != "source_error" or settled_capture.get("coverage") != "unverified"
+                or settled_capture.get("main_sha256") != hashlib.sha256(raw).hexdigest()):
+            raise ValueError("Matthews source attempt clocks differ")
+        capture_finished_at(meta, {"started_at": attempt_started_at, "finished_at": attempt_finished_at},
+                            generation=generation_id, generation_started_at=generation_started_at)
+    verified_permanent_redirect = False
     entries, listings = source.get("sources"), source.get("listings")
     if (not isinstance(entries, list) or len(entries) != 2 or not isinstance(listings, list)
             or type(source.get("totalListings")) is not int or source["totalListings"] != len(listings)
@@ -88,12 +115,32 @@ def derive(raw, *, generation_id, generation_started_at, attempt_started_at, att
                     candidates.append((tx, "retained", ordinal, observation))
                     continue
                 category = None
+                target_identity = None
                 if isinstance(observation, dict):
                     schema = observation.get("schema")
                     if (schema == "matthews-detail-redirect-observation/v1"
                             and observation.get("outcome") == "held_temporary_redirect"
                             and type(observation.get("httpStatus")) is int and observation["httpStatus"] == 307):
                         category = 0
+                    elif (typed is not None and schema == "matthews-detail-redirect-observation/v1"
+                            and observation.get("outcome") == "held_unlisted_permanent_redirect"
+                            and type(observation.get("httpStatus")) is int and observation["httpStatus"] in (301, 308)
+                            and observation.get("identity") == observation.get("coverage") == "unverified"):
+                        target_identity = _owned_identity(observation.get("targetUrl"))
+                        requested_identity = _owned_identity(observation.get("requestedUrl"))
+                        try:
+                            inventory_at = parse_strict_freshness_timestamp(
+                                observation.get("inventoryObservedAt"), field="inventoryObservedAt"
+                            )
+                            detail_at = parse_strict_freshness_timestamp(
+                                observation.get("detailObservedAt"), field="detailObservedAt"
+                            )
+                        except (TypeError, ValueError, OverflowError):
+                            pass
+                        else:
+                            if (target_identity and requested_identity and target_identity != requested_identity
+                                    and started <= inventory_at <= detail_at <= finished):
+                                category = 2
                     elif (schema == "matthews-detail-observation/v1"
                             and type(observation.get("httpStatus")) is int and 200 <= observation["httpStatus"] < 300):
                         category = 1
@@ -103,30 +150,20 @@ def derive(raw, *, generation_id, generation_started_at, attempt_started_at, att
                         category = 2
                 reason = "invalid_held_observation"
                 if category is not None and observation.get("sourceKey") == "matthews" and observation.get("requestedTransaction") == tx:
-                    url = observation.get("requestedUrl")
-                    try:
-                        parsed = urlsplit(url) if isinstance(url, str) else None
-                        valid_url = (parsed is not None and parsed.scheme == "https"
-                            and parsed.netloc == "www.matthews.com" and not parsed.query and not parsed.fragment
-                            and re.fullmatch(r"/properties/[^/]+", parsed.path)
-                            and not re.search(r"%(?![0-9a-fA-F]{2})", parsed.path)
-                            and all(ord(c) >= 33 and ord(c) != 127 for c in url))
-                    except ValueError:
-                        valid_url = False
-                    if valid_url:
-                        # Match sources/pure/matthews-identity.ts: only the
-                        # leasing- property family belongs to the lease pass.
-                        url_tx = "lease" if re.search(r"/properties/leasing-", url, re.IGNORECASE) else "sale"
-                        if url_tx != tx:
+                    identity = _owned_identity(observation.get("requestedUrl"))
+                    if identity:
+                        if _tenure(identity) != tx:
                             held.append({"transaction": tx, "ordinal": ordinal, "reason": "held_tenure_mismatch"})
                             continue
-                        identity = re.sub(r"%[0-9a-fA-F]{2}", lambda m: m[0].lower(), parsed.path[12:])
+                        if target_identity:
+                            held_identities.add((_tenure(target_identity), target_identity))
                         if identity in requested_identities:
                             reason = "duplicate_held_identity"
                         else:
                             requested_identities.add(identity)
                             held_identities.add((tx, identity))
                             verified_counts[category] += 1
+                            verified_permanent_redirect |= target_identity is not None
                             reason = "source_observation_held"
                 held.append({"transaction": tx, "ordinal": ordinal, "reason": reason})
             if sum(verified_counts) == 0:
@@ -144,6 +181,8 @@ def derive(raw, *, generation_id, generation_started_at, attempt_started_at, att
                     raise ValueError("Matthews successful source key differs")
                 candidates.append((tx, "listing", ordinal, {"schema": "matthews-completed-parse-observation/v1",
                                                  "sourceKey": "matthews", "observation": row}))
+    if needs_capture_clock and not verified_permanent_redirect:
+        raise ValueError("Matthews source attempt clocks differ")
     if not errors or sum(1 for row in listings if isinstance(row, dict) and row.get("transactionMode") in by_tx) != len(listings):
         raise ValueError("Matthews source is not a supported partial artifact")
     accepted = []
@@ -153,8 +192,7 @@ def derive(raw, *, generation_id, generation_started_at, attempt_started_at, att
             if observed.get("transactionType") != ("Sale" if tx == "sale" else "Lease"):
                 raise ValueError("Matthews transaction mode differs")
             one = stage_observations([item], generation_id, meta["startedAt"], meta["finishedAt"])[0]
-            actual_tx = "lease" if one["external_id"].lower().startswith("leasing-") else "sale"
-            if actual_tx != tx:
+            if _tenure(one["external_id"]) != tx:
                 raise ValueError("Matthews completed property URL tenure differs")
         except (ValueError, TypeError, KeyError, OverflowError):
             held.append({"transaction": tx, "ordinal": ordinal, "reason": "invalid_completed_observation"})
@@ -237,7 +275,8 @@ def prepare_candidate(run_dir, manifest, attempt, *, git_identity, settled_rcs=(
     if hashlib.sha256(raw).hexdigest() != expected_sha:
         raise ValueError("Matthews original hash changed")
     result = derive(raw, generation_id=manifest["run_id"], generation_started_at=manifest["started_at"],
-                    attempt_started_at=attempt["started_at"], attempt_finished_at=attempt["finished_at"])
+                    attempt_started_at=attempt["started_at"], attempt_finished_at=attempt["finished_at"],
+                    settled_capture=attempt.get("matthews_partial"))
     if git_identity() != (manifest["collector_git_sha"], False) or _read_private(original) != raw:
         raise ValueError("Matthews original or code changed during projection")
     destination = root / "sources" / f"matthews-partial-fill-attempt-{attempt['number']}.json"
@@ -311,7 +350,8 @@ def recheck_candidate(run_dir, manifest, attempt, *, git_identity, target_sha256
             or len(raw_gate) != candidate.get("gate_bytes")):
         raise ValueError("Matthews sealed evidence changed")
     recomputed = derive(original, generation_id=manifest["run_id"], generation_started_at=manifest["started_at"],
-                        attempt_started_at=attempt["started_at"], attempt_finished_at=attempt["finished_at"])
+                        attempt_started_at=attempt["started_at"], attempt_finished_at=attempt["finished_at"],
+                        settled_capture=attempt.get("matthews_partial"))
     if (json.loads(raw_candidate) != recomputed or candidate.get("candidate_count") != len(recomputed["rows"])
             or candidate.get("held_count") != len(recomputed["held"])
             or candidate.get("receipt_warnings", []) != recomputed["receipt_warnings"]

@@ -11,20 +11,20 @@ test("dispatcher destroy confirmation distinguishes fulfillment, rejection and t
   assert.equal(await confirmMatthewsDestroy(() => new Promise(() => {}), 10), false);
 });
 
-test("strict full-source redirect path settles an actual loopback dispatcher", async () => {
-  const server=createServer((_req,res)=>{res.writeHead(307,{location:"/other"});res.end("redirect");});
+for (const status of [301, 307, 308]) test("strict full-source HTTP " + status + " settles a loopback dispatcher", async () => {
+  const server=createServer((_req,res)=>{res.writeHead(status,{location:"/other"});res.end("redirect");});
   server.listen(0,"127.0.0.1"); await once(server,"listening");
   try {
     const address=server.address(); assert.ok(address && typeof address !== "string");
     const result=await matthewsFetch(`http://127.0.0.1:${address.port}/detail`,true,true,true,true);
-    assert.equal(result.status,307);
+    assert.equal(result.status,status);
   } finally {server.close(); await once(server,"close");}
 });
 
-test("unacknowledged redirect body cancellation stops instead of retrying", async t => {
+for (const status of [301, 307, 308]) test("unacknowledged HTTP " + status + " body cancellation stops instead of retrying", async t => {
   const original=globalThis.fetch;
   let calls=0;
-  globalThis.fetch=async ()=>{calls++; return {ok:false,status:307,headers:new Headers({location:"/other"}),
+  globalThis.fetch=async ()=>{calls++; return {ok:false,status,headers:new Headers({location:"/other"}),
     body:{cancel:()=>Promise.reject(new Error("unsettled"))}} as unknown as Response;};
   t.after(()=>{globalThis.fetch=original});
   await assert.rejects(matthewsFetch("https://www.matthews.com/properties/test",true,true,true,true),MatthewsRedirectCleanupUnknown);
