@@ -40,7 +40,10 @@ import { srcFoundryCommercial } from "./sources/foundry-commercial.js";
 import { srcFranklinStreet } from "./sources/franklin-street.js";
 import { srcHanley } from "./sources/hanley.js";
 import { srcInterraRealty } from "./sources/interra-realty.js";
-import { preserveJllSubleaseFact, srcJll } from "./sources/jll.js";
+import {
+  JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT, JllSearchOperationRejectedError,
+  preserveJllSubleaseFact, srcJll,
+} from "./sources/jll.js";
 import { srcJllInvestor } from "./sources/jll-investor.js";
 import {
   KIDDER_CLEANUP_UNKNOWN_EXIT, KIDDER_INVENTORY_TERMINAL_EXIT,
@@ -262,6 +265,7 @@ async function main() {
   }> = [];
   let avisonOtherFailures = 0;
   let terminalCaptureFailure = false;
+  let jllTerminalRejection = false;
 
   sourceLoop: for (const key of requestedSources) {
     if (UNSUPPORTED[key]) {
@@ -384,6 +388,26 @@ async function main() {
           sources.push({ sourceKey: key, transaction: tx, supported: true, error: err.message });
           break;
         }
+        if (key === "jll" && err instanceof RetainedSourceError
+            && err.cause instanceof JllSearchOperationRejectedError) {
+          console.error(JSON.stringify({
+            event: "jll_main_terminal_search_operation_rejection",
+            code: err.cause.code,
+            http_status: err.cause.status,
+          }));
+          sources.push({
+            sourceKey: key, transaction: tx, supported: true, error: err.message,
+            ...(err.retainedObservations.length ? { retainedObservations: err.retainedObservations } : {}),
+          });
+          if (requestedSources.length === 1) {
+            if (listings.length === 0 && err.retainedObservations.length === 0) {
+              process.exitCode = JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT;
+              return;
+            }
+            jllTerminalRejection = true;
+          }
+          break;
+        }
         if (key === "avison-young") {
           if (isAvisonYoungTerminalSourceError(err)) {
             avisonTerminalFailures.push({ transaction: tx, failures: err.failures });
@@ -502,7 +526,7 @@ async function main() {
       );
     }
   }
-  if (!evidenceOnly && !terminalCaptureFailure) {
+  if (!evidenceOnly && !terminalCaptureFailure && !jllTerminalRejection) {
     console.error(
       `done: ${listings.length} listings from ${succeeded} sources, ${brokers.length} unique brokers`
     );
@@ -518,7 +542,9 @@ async function main() {
       pageCap: PAGE_CAP,
       mode: MONITOR ? "monitor" : "full",
       ...(terminalCaptureFailure ? { terminalCaptureFailure: true } : {}),
-      ...(evidenceOnly ? { evidenceOnly: true, evidencePurpose: "private_unqualified_source_observations" } : {}),
+      ...(evidenceOnly || jllTerminalRejection
+        ? { evidenceOnly: true, evidencePurpose: "private_unqualified_source_observations" }
+        : {}),
       startedAt,
       finishedAt: observationNow(),
       freshness: {
@@ -581,6 +607,26 @@ async function main() {
     writeCollectorArtifact(outputCollision ? undefined : OUT_PATH, JSON.stringify(projection), false);
     if (outputCollision) console.error("existing output unchanged; Franklin projection written to stdout");
   };
+  if (jllTerminalRejection) {
+    try {
+      const path = writeTerminalCollectorArtifact(OUT_PATH, json);
+      console.error(`terminal partial artifact: ${path}`);
+    } catch {
+      // A local evidence-output failure does not make the provider refusal retryable.
+      if (OUT_PATH) {
+        try {
+          const path = writeTerminalCollectorArtifact(undefined, json);
+          console.error(`JLL Main private fallback artifact: ${path}`);
+        } catch {
+          console.error("JLL Main rejected search observations could not be retained");
+        }
+      } else {
+        console.error("JLL Main rejected search observations could not be retained");
+      }
+    }
+    process.exitCode = JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT;
+    return;
+  }
   if (terminalCaptureFailure) {
     const path = writeTerminalCollectorArtifact(OUT_PATH, json);
     console.error(`terminal partial artifact: ${path}`);

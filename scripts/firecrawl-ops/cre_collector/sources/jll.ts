@@ -22,6 +22,7 @@ import {
 import { normBuildingClass, parseMoney } from "../lib/parse.js";
 import { recordJllDetailCache } from "../lib/performance.js";
 import { scrapeDoc } from "../lib/scrape.js";
+import { RetainedSourceError } from "../lib/source-observations.js";
 import { DocItem, MediaItem, ScrapedDoc, SourceResult, Tx } from "../types.js";
 import {
   boundedInt,
@@ -287,6 +288,32 @@ class JllGraphqlRequestError extends Error {
   ) {
     super(message);
     this.name = "JllGraphqlRequestError";
+  }
+}
+
+export const JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT = 90;
+const JLL_SEARCH_OPERATION_REJECTED = 'Operation "SearchResults" does not match the allowed query.';
+
+export class JllSearchOperationRejectedError extends JllGraphqlRequestError {
+  readonly code = "JLL_MAIN_SEARCH_OPERATION_REJECTED";
+  readonly status = 400;
+
+  constructor() {
+    super("JLL GraphQL rejected the configured SearchResults operation (HTTP 400)", false);
+    this.name = "JllSearchOperationRejectedError";
+  }
+}
+
+function isJllSearchOperationRejection(status: number, contentType: string, body: string): boolean {
+  if (status !== 400 || contentType.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
+    return false;
+  }
+  try {
+    const value = JSON.parse(body);
+    return value !== null && typeof value === "object" && !Array.isArray(value)
+      && Object.hasOwn(value, "error") && value.error === JLL_SEARCH_OPERATION_REJECTED;
+  } catch {
+    return false;
   }
 }
 
@@ -1000,6 +1027,9 @@ async function requestJllGraphqlPage(
     const contentType = response.headers.get("content-type") ?? "";
     const body = await response.text();
     if (!response.ok) {
+      if (isJllSearchOperationRejection(response.status, contentType, body)) {
+        throw new JllSearchOperationRejectedError();
+      }
       throw new JllGraphqlRequestError(
         `JLL GraphQL HTTP ${response.status}`,
         response.status === 408 ||
@@ -1038,12 +1068,15 @@ export async function fetchJllSearchPage(
   tx: Tx,
   propertyType: string,
   page: number,
+  terminalStop?: () => JllSearchOperationRejectedError | undefined,
 ): Promise<{
   total: number | null;
   listings: any[];
 }> {
   let lastError: unknown = null;
   for (let attempt = 1; attempt <= JLL_GRAPHQL_RETRIES; attempt++) {
+    const terminal = terminalStop?.();
+    if (terminal) throw terminal;
     try {
       const payload = await requestJllGraphqlPage(tx, propertyType, page);
       const parsed = parseJllGraphqlSearchPage(payload, tx, propertyType, page);
@@ -1063,6 +1096,8 @@ export async function fetchJllSearchPage(
       return parsed;
     } catch (error) {
       lastError = error;
+      const terminal = terminalStop?.();
+      if (terminal) throw terminal;
       const retryable =
         error instanceof JllGraphqlRequestError && error.retryable;
       if (!retryable || attempt === JLL_GRAPHQL_RETRIES) throw error;
@@ -2014,11 +2049,21 @@ export async function srcJll(
     });
     if (!activePropertyTypes.length) break;
 
+    const rejection: { error?: JllSearchOperationRejectedError } = {};
+    const settledPageCards: any[] = [];
     const pageResults = await pmap(
       activePropertyTypes,
       CONCURRENCY,
       async (propertyType) => {
-        const parsed = await fetchJllSearchPage(tx, propertyType, page);
+        if (rejection.error) return null;
+        let parsed: Awaited<ReturnType<typeof fetchJllSearchPage>>;
+        try {
+          parsed = await fetchJllSearchPage(tx, propertyType, page, () => rejection.error);
+        } catch (error) {
+          if (!(error instanceof JllSearchOperationRejectedError)) throw error;
+          rejection.error ??= error;
+          return null;
+        }
         if (filterTotals[propertyType] === undefined) {
           filterTotals[propertyType] = parsed.total;
           maxByFilterPage[propertyType] =
@@ -2043,11 +2088,29 @@ export async function srcJll(
         console.error(
           `  jll/${tx}/${propertyType}: page ${page}, ${parsed.listings.length} cards (filter total ${parsed.total ?? "?"})`,
         );
+        settledPageCards.push(...parsed.listings);
         return { propertyType, ...parsed };
       },
-    );
+    ).catch((error) => {
+      if (!rejection.error) throw error;
+      return [];
+    });
+    if (rejection.error) {
+      const cards = [...observedIdentityPairs, ...settledPageCards];
+      // Search cards have no verified numeric property identity. Keep them in
+      // the rejected artifact and apply the same withholding rules as detail output.
+      const observations = cards.map((card) => ({
+        schema: "jll-main-unqualified-search-card-v1",
+        transaction: tx,
+        card: jllPriceWithheld(jllStoredWithholdingControl(card.jllSearchResult))
+          ? jllWithheldPublicProjection(card)
+          : card,
+      }));
+      throw new RetainedSourceError(rejection.error, observations);
+    }
+    const acceptedResults = [...pageResults].filter((result) => result !== null);
 
-    for (const result of pageResults) {
+    for (const result of acceptedResults) {
       const urls = filterUrls.get(result.propertyType)!;
       const before = urls.size;
       for (const listing of result.listings) {
@@ -2075,7 +2138,7 @@ export async function srcJll(
     let addedOrSeenOnPage = 0;
     for (let offset = 0; ; offset++) {
       let advanced = false;
-      for (const result of pageResults) {
+      for (const result of acceptedResults) {
         const candidate = result.listings[offset];
         if (!candidate) continue;
         advanced = true;
