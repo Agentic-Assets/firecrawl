@@ -154,6 +154,30 @@ def test_projection_binds_reviewed_overlay_config_files_label():
                                        expected_config_files=expected_files, expected_replace="api-1")
 
 
+def test_snapshot_treats_null_and_empty_docker_dns_settings_equally():
+    from cre_runtime_maintenance_images import snapshot_container
+
+    dns_fields = ("Dns", "DnsOptions", "DnsSearch")
+    container = {"Id": "browser", "Image": "browser-image",
+                 "State": {"Status": "running", "StartedAt": "created"},
+                 "Config": {"Env": [], "Labels": {"com.docker.compose.service": "playwright-service"},
+                            "User": "", "Entrypoint": None, "Cmd": [], "WorkingDir": "/app"},
+                 "HostConfig": {"RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0},
+                                "Memory": 0, "NanoCpus": 0, "ShmSize": 0, "ReadonlyRootfs": False,
+                                "Privileged": False, "SecurityOpt": [], "CapAdd": None, "CapDrop": [],
+                                "PortBindings": {}, "NetworkMode": "bridge", **{field: [] for field in dns_fields}},
+                 "NetworkSettings": {"Networks": {}}, "Mounts": []}
+    expected = snapshot_container(container)
+    observed = copy.deepcopy(container)
+    observed["HostConfig"].update(dict.fromkeys(dns_fields))
+    assert snapshot_container(observed) == expected
+    assert all(observed["HostConfig"][field] is None for field in dns_fields)
+    for field, values in zip(dns_fields, (["192.0.2.1"], ["ndots:2"], ["example.org"]), strict=True):
+        altered = copy.deepcopy(observed)
+        altered["HostConfig"][field] = values
+        assert snapshot_container(altered)["config_sha256"] != expected["config_sha256"]
+
+
 def test_prepare_builds_only_source_tar_with_exclusive_receipts(tmp_path, monkeypatch):
     import cre_runtime_maintenance_build as build
 
