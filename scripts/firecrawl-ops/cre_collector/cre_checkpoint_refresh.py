@@ -160,6 +160,9 @@ KIDDER_TERMINAL_CODE = "KIDDER_INVENTORY_HTTP_TERMINAL"
 PYRAMID_GUARD_SETTLED_EXIT = 86
 DAUM_ALL_HELD_SETTLED_EXIT = 87
 COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT = 89
+JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT = 90
+COHORT_SETTLED_JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT = 91
+JLL_MAIN_SEARCH_OPERATION_REJECTED_CODE = "JLL_MAIN_SEARCH_OPERATION_REJECTED"
 PYRAMID_DENIED_EXITS = {401: 76, 403: 77}
 COHORT_SETTLED_PYRAMID_DENIED_EXITS = {401: 84, 403: 85}
 PYRAMID_DENIED_FAILURE_CODE = "PYRAMID_HTTP_ACCESS_DENIED"
@@ -193,6 +196,8 @@ def cohort_exit_proves_settlement(source: str, rc: int | None) -> bool:
         return source == "kidder-mathews"
     if rc == COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT:
         return source == "colliers-main"
+    if rc == COHORT_SETTLED_JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT:
+        return source == "jll"
     return rc in COHORT_SETTLED_EXIT_CODES
 
 
@@ -4205,6 +4210,11 @@ def run_cohort_collection_worker(
             return AVISON_YOUNG_RAW_BLOCKED_EXITS[rc]
         if rc in AVISON_YOUNG_BLOCKED_CODES:
             return 1
+    if source == "jll":
+        if rc == JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT:
+            return COHORT_SETTLED_JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT
+        if rc == COHORT_SETTLED_JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT:
+            return 1
     if source == "pyramid-brokerage":
         for status, exit_code in PYRAMID_DENIED_EXITS.items():
             if rc == exit_code:
@@ -4627,6 +4637,8 @@ def _finalize_cohort_collection(
             terminal = {"code": COLLIERS_MAIN_BOOTSTRAP_FAILURE_CODE, "http_status": 403}
         elif item.source == "colliers-main" and rc == COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT:
             terminal = {"code": COLLIERS_MAIN_RATE_LIMIT_FAILURE_CODE, "http_status": 429}
+        elif item.source == "jll" and rc == COHORT_SETTLED_JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT:
+            terminal = {"code": JLL_MAIN_SEARCH_OPERATION_REJECTED_CODE, "http_status": 400}
         elif item.source == "pyramid-brokerage":
             for status, exit_code in COHORT_SETTLED_PYRAMID_DENIED_EXITS.items():
                 if rc == exit_code:
@@ -4643,6 +4655,8 @@ def _finalize_cohort_collection(
                 if item.source == "avison-young"
                 else "typed terminal Pyramid access denial; see private attempt log"
                 if item.source == "pyramid-brokerage"
+                else "typed terminal JLL Main SearchResults HTTP 400; see private attempt log"
+                if item.source == "jll"
                 else "typed terminal Colliers Main HTTP 429; see private attempt log"
                 if terminal["http_status"] == 429
                 else "typed terminal browser bootstrap HTTP 403; see private attempt log"
@@ -5598,6 +5612,8 @@ def has_terminal_collection_failure(source: str, checkpoint: Mapping[str, Any]) 
         or (source == "colliers-main" and terminal.get("code") == COLLIERS_MAIN_BOOTSTRAP_FAILURE_CODE)
         or (source == "colliers-main" and terminal.get("code") == COLLIERS_MAIN_RATE_LIMIT_FAILURE_CODE
             and type(terminal.get("http_status")) is int and terminal["http_status"] == 429)
+        or (source == "jll" and terminal.get("code") == JLL_MAIN_SEARCH_OPERATION_REJECTED_CODE
+            and type(terminal.get("http_status")) is int and terminal["http_status"] == 400)
         or (source == "pyramid-brokerage" and terminal.get("code") == PYRAMID_DENIED_FAILURE_CODE
             and terminal.get("http_status") in (401, 403))
     )
@@ -5779,6 +5795,8 @@ def collect_source(
                 terminal = {"code": COLLIERS_MAIN_BOOTSTRAP_FAILURE_CODE, "http_status": 403}
             elif source == "colliers-main" and rc == COLLIERS_MAIN_RATE_LIMIT_EXIT_CODE:
                 terminal = {"code": COLLIERS_MAIN_RATE_LIMIT_FAILURE_CODE, "http_status": 429}
+            elif source == "jll" and rc == JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT:
+                terminal = {"code": JLL_MAIN_SEARCH_OPERATION_REJECTED_CODE, "http_status": 400}
             elif source == "pyramid-brokerage":
                 for status, exit_code in PYRAMID_DENIED_EXITS.items():
                     if rc == exit_code:
@@ -5795,6 +5813,8 @@ def collect_source(
                     if source == "avison-young"
                     else "typed terminal Pyramid access denial; see private attempt log"
                     if source == "pyramid-brokerage"
+                    else "typed terminal JLL Main SearchResults HTTP 400; see private attempt log"
+                    if source == "jll"
                     else "typed terminal Colliers Main HTTP 429; see private attempt log"
                     if terminal["http_status"] == 429
                     else "typed terminal browser bootstrap HTTP 403; see private attempt log"
@@ -9527,6 +9547,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return worker_rc
             if (args._cohort_collect_source == "avison-young" and worker_rc in
                     (COHORT_SETTLED_AVISON_TERMINAL_404_EXIT, *AVISON_YOUNG_BLOCKED_CODES)):
+                return worker_rc
+            if (args._cohort_collect_source == "jll"
+                    and worker_rc == COHORT_SETTLED_JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT):
                 return worker_rc
             if (
                 args._cohort_collect_source == "colliers-main"

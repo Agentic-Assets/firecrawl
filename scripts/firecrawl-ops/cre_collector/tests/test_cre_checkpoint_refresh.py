@@ -6700,6 +6700,118 @@ def test_final_validation_refuses_aliased_report_before_publication(tmp_path, mo
     assert foreign.read_text() == "{}"
 
 
+@pytest.mark.parametrize(
+    ("source", "rc", "attempt_count"),
+    [
+        ("jll", refresh.JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT, 1),
+        ("jll", 1, 2),
+        ("jll-investor", refresh.JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT, 2),
+    ],
+)
+def test_jll_main_terminal_rejection_is_source_local(
+    tmp_path, monkeypatch, source, rc, attempt_count,
+):
+    run_dir = tmp_path / "jll-operation-rejection"
+    manifest = refresh.new_manifest(
+        run_dir, git_sha="abc", git_dirty=False, sources=(source,), page_cap=0, concurrency=2,
+    )
+    calls = []
+    evidence = {"runMeta": {"evidenceOnly": True}, "sources": [], "listings": []}
+
+    def command(argv, *_args, **_kwargs):
+        calls.append(argv)
+        output = Path(next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--out=")))
+        output.write_text(json.dumps(evidence), encoding="utf-8")
+        return rc
+
+    monkeypatch.setattr(refresh, "run_command", command)
+
+    def collect():
+        return refresh.collect_source(
+            run_dir, manifest, source, transactions=("sale", "lease"), page_cap=0,
+            concurrency=2, attempts_this_run=2,
+        )
+
+    assert collect() is None
+    checkpoint = manifest["sources"][source]
+    assert checkpoint["state"] == "collect_failed"
+    assert checkpoint["artifact"] is None
+    assert len(calls) == attempt_count
+    for attempt in checkpoint["attempts"]:
+        retained = run_dir / attempt["rejected_artifact"]
+        assert json.loads(retained.read_text(encoding="utf-8")) == evidence
+        assert attempt["rejected_artifact_sha256"]
+    if attempt_count == 1:
+        assert checkpoint["terminal_collection_failure"] == {
+            "code": refresh.JLL_MAIN_SEARCH_OPERATION_REJECTED_CODE,
+            "http_status": 400,
+            "attempt_number": 1,
+        }
+        assert not refresh._cohort_needs_collection(
+            run_dir, manifest, source, attempts_before=0, attempts_this_run=2,
+        )
+        assert collect() is None
+        assert len(calls) == 1
+    else:
+        assert "terminal_collection_failure" not in checkpoint
+
+
+def test_jll_main_terminal_cohort_settlement_requires_jll_main(tmp_path, monkeypatch):
+    monkeypatch.setattr(refresh, "fresh_source_env", lambda *_a, **_k: ({}, {}))
+    monkeypatch.setattr(refresh, "build_collect_argv", lambda *_a, **_k: ["collector"])
+    settled = refresh.COHORT_SETTLED_JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT
+    results = iter((refresh.JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT, settled))
+    monkeypatch.setattr(refresh, "run_command", lambda *_a, **_k: next(results))
+
+    def worker():
+        return refresh.run_cohort_collection_worker(
+            "jll", tmp_path / "jll.json", run_dir=tmp_path, attempt_log=tmp_path / "jll.log",
+            attempt_number=1, generation_started_at=ATTEMPT, page_cap=0, concurrency=2,
+            transactions=("sale", "lease"),
+        )
+
+    assert worker() == settled
+    assert worker() == 1
+    assert refresh.cohort_exit_proves_settlement("jll", settled)
+    assert not refresh.cohort_exit_proves_settlement("jll-investor", settled)
+    assert not refresh.cohort_exit_proves_settlement(
+        "jll", refresh.JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT,
+    )
+
+    run_dir = tmp_path / "jll-cohort"
+    manifest = refresh.new_manifest(
+        run_dir, git_sha="abc", git_dirty=False, sources=("jll",), page_cap=0,
+        concurrency=2, pipeline=True,
+    )
+    attempt = {
+        "number": 1, "started_at": ATTEMPT, "finished_at": None, "rc": None,
+        "temporary_artifact": "sources/jll.attempt-1.json.tmp",
+    }
+    checkpoint = manifest["sources"]["jll"]
+    checkpoint["state"] = "collecting"
+    checkpoint["attempts"].append(attempt)
+    monkeypatch.setattr(refresh, "utc_now", lambda: ATTEMPT)
+    monkeypatch.setattr(refresh, "_require_completed_group_settlement", lambda _group: None)
+
+    class SettledProcess:
+        def poll(self):
+            return settled
+
+    item = refresh.CohortCollectionProcess(
+        source="jll", process=SettledProcess(), log_handle=io.StringIO(),
+        tmp_artifact=run_dir / attempt["temporary_artifact"], attempt=attempt,
+        attempt_started_at=ATTEMPT, owned_group=object(),
+    )
+    assert refresh._finalize_cohort_collection(run_dir, manifest, item) is False
+    assert checkpoint["state"] == "collect_failed"
+    assert checkpoint["artifact"] is None
+    assert checkpoint["terminal_collection_failure"] == {
+        "code": refresh.JLL_MAIN_SEARCH_OPERATION_REJECTED_CODE,
+        "http_status": 400,
+        "attempt_number": 1,
+    }
+
+
 def test_avison_typed_terminal_404_stops_serial_attempts_and_resume(tmp_path, monkeypatch):
     run_dir = tmp_path / "avison-terminal"
     manifest = refresh.new_manifest(
