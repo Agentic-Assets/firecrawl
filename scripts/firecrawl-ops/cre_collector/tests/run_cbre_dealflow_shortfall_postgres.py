@@ -119,6 +119,18 @@ JOIN credeals.cre_listing_images i USING (listing_id);"""
         assert sql(f"SELECT count(*) FROM credeals.cre_listings WHERE external_id={sql_lit(f['external_id'])}") == "0"
         assert sql(f"SELECT title||'|'||address||'|'||(raw_data->>'prior') FROM credeals.cre_listings WHERE external_id={sql_lit(a['external_id'])}") == "prior title|observed address A|retained"
         assert sql(f"SELECT title FROM credeals.cre_listings WHERE external_id={sql_lit(b['external_id'])}") == "observed B"
+        held_id = sql_lit(g["external_id"])
+        generation = sql_lit(pr["binding"]["generation_id"])
+        unexpected_write = sql(f"BEGIN; UPDATE credeals.cre_listings SET raw_data=raw_data || jsonb_build_object("
+                               f"'{HISTORY}',jsonb_build_object({generation},'{{}}'::jsonb)) "
+                               f"WHERE external_id={held_id}; {exact_readback_sql(pr, attempt)}; ROLLBACK;")
+        try:
+            qualify_readback([dict(zip(fields, unexpected_write.split("|"), strict=True))], pr)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("readback accepted generation evidence on a held detail")
+        assert sql(untouched) == before_held
         replay = sql(write, check=False)
         assert replay.returncode and "duplicate key" in replay.stderr
         assert sql(exact_readback_sql(pr, attempt)) == result

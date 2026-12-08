@@ -194,6 +194,8 @@ def qualify_readback(observed, projection):
             or not 0 < int(row["emitted"]) <= expected):
         raise ValueError("Deal Flow exact positive readback differs")
     emitted, sale, lease, both = (int(row[key]) for key in ("emitted", "sale", "lease", "both"))
+    if int(row["attempted_job"]) != 1 or int(row["generation_rows"]) != emitted:
+        raise ValueError("Deal Flow whole generation footprint differs")
     inserted = int(row["inserted"])
     if not (0 <= both <= min(sale, lease) and sale + lease - both == emitted and 0 <= inserted <= emitted):
         raise ValueError("Deal Flow readback transaction partition differs")
