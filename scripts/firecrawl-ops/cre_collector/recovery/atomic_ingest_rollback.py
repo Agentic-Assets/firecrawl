@@ -43,7 +43,8 @@ def eligible(manifest, source):
         refresh.nai_post_partial_candidate,
     )):
         return False
-    return source == "daum-commercial" or not refresh.verified_subset_candidate(manifest, source)
+    return (source == "daum-commercial" or refresh.cushman_partial_candidate(manifest, source)
+            or not refresh.verified_subset_candidate(manifest, source))
 
 
 def verified_rollback(run_dir, manifest, source):

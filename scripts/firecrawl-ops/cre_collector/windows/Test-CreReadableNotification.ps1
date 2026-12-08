@@ -570,6 +570,23 @@ Assert-Cre ($null -ne $buildoutRead -and $buildoutText.Contains('*Gibson Commerc
     $buildoutText.Contains('*Greysteel* 172 listings verified. 1 held for identity conflicts. Brokerage coverage is incomplete.') -and
     $buildoutText.Contains('*For sale:* 18 | *For lease:* 12 | *Both:* 3') -and
     $buildoutText.Contains('*Complete brokerages:* 1 | *Qualified subsets:* 2') -and $buildoutText -notmatch 'Completed') 'Buildout reports exact eligible and held counts alongside the complete peer.'
+$selectedSourceKeys = @('newmark','cushman-wakefield')
+$selectedSourceArgument = $selectedSourceKeys -join ','
+$cushman = New-Summary
+$cushman['selected_source_keys'] = $selectedSourceKeys
+$cushman['per_source_summaries'] = @(
+    [ordered]@{source_key='newmark';verified_listings=100},
+    [ordered]@{source_key='cushman-wakefield';verified_listings=11402;emitted_count=11402;held_count=1;measurement='generation_exact_verified_subset';qualification='qualified_partial_subset';partial=$true;whole_source_coverage=$false})
+$cushman['qualified_subset_source_keys'] = @('cushman-wakefield')
+$cushman['failed_source_keys'] = @(); $cushman['pending_source_keys'] = @(); $cushman['complete'] = $false
+Save-Summary $cushman
+$cushmanRead = Get-CreVerifiedSummary (New-Record) 'cushman-identity-partial'
+$cushmanText = Get-CreNotificationText (New-Record) 'Terminal' 0 $cushmanRead
+Assert-Cre ($null -ne $cushmanRead -and $cushmanText.Contains('11,402 emitted; 1 held; whole brokerage incomplete.') -and
+    $cushmanText.Contains('100 listings verified by database readback')) 'Cushman holds preserve the verified Cushman and peer counts.'
+$cushman.per_source_summaries[1].held_count = 0
+Save-Summary $cushman
+Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'cushman-invalid-zero-holds')) 'Cushman partial proof requires positive holds.'
 $buildoutPartialDisplayNames = [ordered]@{'metro-commercial'='Metro Commercial';'nai-hallmark'='NAI Hallmark'}
 foreach ($sourceKey in $buildoutPartialDisplayNames.Keys) {
     $partial = $buildout | ConvertTo-Json -Depth 10 | ConvertFrom-Json

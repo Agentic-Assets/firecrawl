@@ -3009,14 +3009,22 @@ def nai_post_partial_candidate(manifest: Mapping[str, Any], source: str) -> bool
             and (manifest["sources"].get(source, {}).get("artifact") or {}).get("nai_post_partial") is True)
 
 
+def cushman_partial_candidate(manifest: Mapping[str, Any], source: str) -> bool:
+    return (source == "cushman-wakefield"
+            and (manifest["sources"].get(source, {}).get("artifact") or {}).get("cushman_partial") is True)
+
+
 def verified_subset_candidate(manifest: Mapping[str, Any], source: str) -> bool:
     return (current_inventory.is_verified_subset(manifest["config"], source)
             or pyramid_subset_candidate(manifest, source) or jll_partial_candidate(manifest, source)
             or franklin_partial_candidate(manifest, source) or colliers_partial_candidate(manifest, source)
-            or lyon_partial_candidate(manifest, source) or nai_post_partial_candidate(manifest, source))
+            or lyon_partial_candidate(manifest, source) or nai_post_partial_candidate(manifest, source)
+            or cushman_partial_candidate(manifest, source))
 
 
 def subset_claims_key(manifest: Mapping[str, Any], source: str) -> str:
+    if cushman_partial_candidate(manifest, source):
+        return "cushman_partial_claims"
     if nai_post_partial_candidate(manifest, source):
         return "nai_post_claims"
     if lyon_partial_candidate(manifest, source):
@@ -3393,6 +3401,15 @@ def _validate_source_artifact_local(
             verified_members(data, generation)
         except (KeyError, TypeError, ValueError) as exc:
             raise ArtifactValidationError("JLL partial source identity evidence refused") from exc
+    cushman_partial = False
+    if expected_source == "cushman-wakefield":
+        from cushman.partial import marked, verify_partition
+        cushman_partial = marked(data)
+        if cushman_partial:
+            try:
+                verify_partition(data)
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise ArtifactValidationError("Cushman partial partition refused") from exc
     run_meta = data.get("runMeta")
     if not isinstance(run_meta, dict):
         raise ArtifactValidationError("runMeta must be an object")
@@ -3458,7 +3475,7 @@ def _validate_source_artifact_local(
             f"{expected_source} requires "
             "runMeta.freshness.requireFreshPropertyDetails=true"
         )
-    if require_strict_freshness and not strict_freshness:
+    if (require_strict_freshness or cushman_partial) and not strict_freshness:
         raise ArtifactValidationError(
             f"{expected_source} requires runMeta.freshness.requireFreshDetails=true"
         )
@@ -3553,11 +3570,12 @@ def _validate_source_artifact_local(
         if entry.get("error"):
             raise ArtifactValidationError(f"{expected_source}/{tx} reported an error")
         truncated = entry.get("truncated")
-        if truncated is True and not (daum_verified_subset or pyramid_partial or jll_partial):
+        subset = daum_verified_subset or pyramid_partial or jll_partial or cushman_partial
+        if truncated is True and not subset:
             raise ArtifactValidationError(
                 f"{expected_source}/{tx} reported truncated=true"
             )
-        if truncated is not False and not (daum_verified_subset or pyramid_partial or jll_partial):
+        if truncated is not False and not subset:
             raise ArtifactValidationError(
                 f"{expected_source}/{tx} is missing explicit truncated=false"
             )
@@ -3887,6 +3905,7 @@ def _validate_source_artifact_local(
         "property_detail_freshness": property_detail_freshness,
         **({"pyramid_subset": True} if pyramid_partial else {}),
         **({"jll_partial": True} if jll_partial else {}),
+        **({"cushman_partial": True} if cushman_partial else {}),
         "freshness_generation_id": generation_id,
         "freshness_generation_started_at": (
             generation_started.isoformat() if generation_started is not None else None
@@ -5837,6 +5856,9 @@ def _admit_current_inventory(
             pyramid_subset_allowed=pyramid_subset_authorized(manifest["config"], source),
         )
         git_sha, git_dirty = git_identity()
+        if cushman_partial_candidate(manifest, source):
+            from cushman.partial import admit as admit_cushman
+            return admit_cushman(artifact, manifest, report, code_sha=git_sha, dirty=git_dirty, phase=phase)
         if nai_post_partial_candidate(manifest, source):
             from nai_partial.admission import admit as admit_nai_post
             return admit_nai_post(artifact, manifest, report, code_sha=git_sha, dirty=git_dirty, phase=phase)
@@ -5891,6 +5913,12 @@ def gate_source(
     env_file: str | None,
 ) -> None:
     checkpoint = manifest["sources"][source]
+    if cushman_partial_candidate(manifest, source) and manifest["config"].get("pipeline") is not True:
+        checkpoint["state"] = "gate_blocked"
+        checkpoint["gate"] = {"verdict": "hold", "mark_missing_safe": False,
+                              "reason": "Cushman partial writes require the guarded pipeline owner"}
+        save_manifest(run_dir, manifest)
+        return
     full_transaction_scope = tuple(manifest["config"]["transactions"]) == TRANSACTIONS
     additive_hold_enabled = (
         manifest["config"].get("admit_baseline_hold_additively") is True
@@ -5935,7 +5963,7 @@ def gate_source(
         if (current_inventory.admission_configuration(manifest["config"], source)
                 or jll_partial_candidate(manifest, source) or franklin_partial_candidate(manifest, source)
                 or colliers_partial_candidate(manifest, source) or lyon_partial_candidate(manifest, source)
-                or nai_post_partial_candidate(manifest, source)):
+                or nai_post_partial_candidate(manifest, source) or cushman_partial_candidate(manifest, source)):
             if nai_post_partial_candidate(manifest, source):
                 from nai_partial.admission import NaiSourceProbeRefusal, run_identity_probe
                 try:
@@ -6112,7 +6140,8 @@ def subset_ingest_arguments(run_dir, manifest, source):
     attempt = checkpoint.get("subset_ingest_attempt_id")
     if claims.get("attempt_id") != attempt:
         raise GlobalStageError("verified subset attempt changed")
-    flag = ("--nai-post-claims" if nai_post_partial_candidate(manifest, source)
+    flag = ("--cushman-partial-claims" if cushman_partial_candidate(manifest, source)
+            else "--nai-post-claims" if nai_post_partial_candidate(manifest, source)
             else "--lyon-partial-claims" if lyon_partial_candidate(manifest, source)
             else "--colliers-partial-claims" if colliers_partial_candidate(manifest, source)
             else "--jll-partial-claims" if jll_partial_candidate(manifest, source)
@@ -6170,7 +6199,8 @@ def dry_run_source(
             sql_dir,
             require_strict_freshness=source in STRICT_FRESHNESS_SOURCE_KEYS,
         ) + subset_ingest_arguments(run_dir, manifest, source)
-    rc = (_run_checkpoint_owned_command(argv, log_path, manifest) if nai_post_partial_candidate(manifest, source)
+    rc = (_run_checkpoint_owned_command(argv, log_path, manifest)
+          if nai_post_partial_candidate(manifest, source) or cushman_partial_candidate(manifest, source)
           else run_command(argv, log_path, env=safe_process_env()))
     sql_path = sql_dir / "ingest.sql"
     sql_info = None
@@ -6375,6 +6405,7 @@ def ingest_source(
     save_manifest(run_dir, manifest)
     rc = (_run_checkpoint_owned_command(argv, log_path, manifest)
           if interra_binding is not None or buildout_partial_attempt or nai_post_partial_candidate(manifest, source)
+          or cushman_partial_candidate(manifest, source)
           else run_command(argv, log_path, env=safe_process_env()))
     checkpoint["ingest"]["finished_at"] = utc_now()
     checkpoint["ingest"]["rc"] = rc
@@ -6824,7 +6855,7 @@ def run_aggregate_gate(
         if (current_inventory.admission_configuration(manifest["config"], source)
                 or jll_partial_candidate(manifest, source) or franklin_partial_candidate(manifest, source)
                 or colliers_partial_candidate(manifest, source) or lyon_partial_candidate(manifest, source)
-                or nai_post_partial_candidate(manifest, source)):
+                or nai_post_partial_candidate(manifest, source) or cushman_partial_candidate(manifest, source)):
             _admit_current_inventory(run_dir, manifest, result, artifact, "aggregate", source=source)
             atomic_write_json(output, result)
     full_transaction_scope = tuple(manifest["config"]["transactions"]) == TRANSACTIONS
@@ -8214,7 +8245,8 @@ def verify_validation_readback(
                     "rowCount": fingerprint_count,
                     "maxRowUpdatedAt": fingerprint_updated.isoformat(),
                     "maxObservationAt": fingerprint_observed.isoformat(),
-                    "publicationStatus": "partial" if buildout_proof or colliers_main_held else "complete",
+                    "publicationStatus": ("partial" if buildout_proof or colliers_main_held
+                                          or cushman_partial_candidate(manifest, source) else "complete"),
                 }
         checkpoint["readback"] = {
             "ok": ok,
@@ -8271,6 +8303,8 @@ def verify_validation_readback(
                 "buildout_partition_proof": buildout_proof} if buildout_proof is not None else {}),
             **({"colliers_main_held": colliers_main_held, "whole_source_coverage": False}
                if colliers_main_held is not None else {}),
+            **({"kind": "cushman_inventory_partial_v1", "whole_source_coverage": False}
+               if cushman_partial_candidate(manifest, source) else {}),
             "inventory_only": inventory_details,
             "inventory_fingerprint": inventory_fingerprint,
             "queue_health": (

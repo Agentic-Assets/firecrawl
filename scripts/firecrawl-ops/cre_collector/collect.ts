@@ -28,7 +28,7 @@ import {
   ColliersMainBootstrapDeniedError, ColliersMainRateLimitedError, srcColliersMain,
 } from "./sources/colliers-main.js";
 import { API_URL, OUT_PATH, PAGE_CAP, flags } from "./lib/config.js";
-import { srcCushman } from "./sources/cushman-wakefield.js";
+import { isolateCushmanHeldKeys, srcCushman } from "./sources/cushman-wakefield.js";
 import { srcDaumCommercial } from "./sources/daum-commercial.js";
 import { srcEssexRealty } from "./sources/essex-realty.js";
 import { srcFoundryCommercial } from "./sources/foundry-commercial.js";
@@ -246,7 +246,7 @@ async function main() {
     }
   }
   const sources: any[] = [];
-  const listings: any[] = [];
+  let listings: any[] = [];
   const avisonTerminalFailures: Array<{
     transaction: Tx;
     failures: Array<{ listingId: string; role: string; status: 404 }>;
@@ -295,6 +295,7 @@ async function main() {
         });
         for (const l of res.listings) {
           const listing = prune({ sourceKey: key, sourceCompany: res.company, transactionMode: tx, ...l });
+          if (key === "cushman-wakefield" && l.rawCushmanApi) listing.rawCushmanApi = l.rawCushmanApi;
           if (l.buildoutRawRetention) preserveBuildoutRaw(listing, l.rawBuildout, l.buildoutRawRetention, key);
           if (key === "newmark" && l.newmarkNimRawRetention) preserveNewmarkNimRaw(listing, l.rawNewmarkNimRecord, l.newmarkNimRawRetention);
           if (key === "kidder-mathews") preserveKidderRaw(listing, l.rawKidder, l.kidderRawRetention);
@@ -389,6 +390,7 @@ async function main() {
     }
   }
 
+  listings = isolateCushmanHeldKeys(sources, listings);
   let partialCaptureAttached = false;
   let partialSourceFailed = false;
   for (const key of PARTIAL_PAGE_SOURCES) {

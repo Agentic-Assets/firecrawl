@@ -2142,3 +2142,55 @@ def test_colliers_main_summary_requires_exact_unavailable_reproof(evidence, tamp
         assert source in observed["failed_source_keys"]
         assert source in observed["unverifiable_source_keys"]
         assert source not in by_source
+
+
+@pytest.mark.parametrize("parent_state", ["qualified_partial_subset", "complete"])
+def test_cushman_pipeline_summary_requires_partial_parent_and_exact_readback(evidence, parent_state):
+    from cushman.partial import SCHEMA, SCOPE, SOURCE as cushman, VERDICT
+
+    setup = pipeline_evidence(evidence, primary_source=cushman)
+    parent, child = setup["parent"], setup["child"]
+    checkpoint = child["sources"][cushman]
+    artifact, readback = checkpoint["artifact"], checkpoint["readback"]
+    result = child["pipeline"]["source_results"][cushman]
+    clock = child["started_at"]
+    clocks = {"earliest_inventory_observed_at": clock, "latest_inventory_observed_at": clock,
+              "earliest_detail_observed_at": None, "latest_detail_observed_at": None}
+    artifact.update(cushman_partial=True, freshness_generation_id=RUN)
+    binding = {"schema": SCHEMA, "scope": SCOPE, "source_key": cushman, "generation_id": RUN,
+               "artifact_sha256": artifact["sha256"], "whole_source_coverage": False,
+               "emitted_count": 3, "held_count": 2}
+    checkpoint["gate"] = {"verdict": VERDICT, "admission_scope": SCOPE,
+                          "mark_missing_safe": False, "current_inventory_proof": binding}
+    readback.update(clocks, kind=SCOPE, evidence_class="authoritative_inventory_feed",
+                    whole_source_coverage=False, latest_inventory_batch_active=3, generation_id=RUN,
+                    inventory_fingerprint={"sourceId": cushman, "publicationStatus": "partial", "rowCount": 3,
+                                           "maxRowUpdatedAt": clock, "maxObservationAt": clock})
+    result.update(qualification="qualified_partial_subset", partial=True, whole_source_coverage=False,
+                  emitted_count=3, held_count=2)
+    parent["sources"][cushman]["state"] = parent_state
+    path = evidence["series"] / "runs" / RUN / result["validation_path"]
+    report = json.loads(path.read_text())
+    report["queries"]["freshness_generations"] = [{
+        "source_key": cushman, "generation_id": RUN, "active": "3", "persisted_inventory_observed": "3",
+        "evidence_class": "authoritative_inventory_feed", **clocks,
+    }]
+    report["queries"]["inventory_generation_fingerprints"] = [{
+        "source_key": cushman, "row_count": "3", "max_row_updated_at": clock, "max_observation_at": clock,
+    }]
+    raw = json.dumps(report, separators=(",", ":")).encode()
+    path.write_bytes(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    result["validation_sha256"] = digest
+    child["pipeline"]["units"][0]["validation_sha256"] = digest
+    evidence["save"]()
+    observed = read_pipeline(evidence, source_keys=[cushman, setup["source2"]])
+    rows = {row["source_key"]: row for row in observed["per_source_summaries"]}
+    if parent_state == "complete":
+        assert cushman in observed["unverifiable_source_keys"]
+        assert cushman not in rows
+    else:
+        assert observed["qualified_subset_source_keys"] == [cushman]
+        assert rows[cushman]["verified_listings"] == 3
+        assert rows[cushman]["held_count"] == 2
+        assert "transaction_breakdown" not in rows[cushman]

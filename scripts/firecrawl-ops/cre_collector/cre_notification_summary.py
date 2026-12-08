@@ -1135,6 +1135,21 @@ def verified_pipeline_summary(
             )
             source_gate = checkpoint.get("gate")
             source_binding = source_gate.get("current_inventory_proof") if isinstance(source_gate, dict) else None
+            from cushman.partial import SCHEMA as CUSHMAN_SCHEMA, SCOPE as CUSHMAN_SCOPE
+
+            cushman_partial_candidate = source == "cushman-wakefield" and (
+                parent_entry.get("state") == "qualified_partial_subset"
+                or result.get("partial") is True
+                or (isinstance(source_artifact, dict) and source_artifact.get("cushman_partial") is True)
+                or (isinstance(source_readback, dict) and source_readback.get("kind") == CUSHMAN_SCOPE)
+                or (isinstance(source_binding, dict) and (
+                    source_binding.get("schema") == CUSHMAN_SCHEMA or source_binding.get("scope") == CUSHMAN_SCOPE
+                ))
+            )
+            if cushman_partial_candidate and parent_entry.get("state") != "qualified_partial_subset":
+                failed.append(source)
+                unverifiable.append(source)
+                continue
             if source != "nai-global" and ((isinstance(source_artifact, dict) and source_artifact.get("nai_post_partial") is True)
                     or (isinstance(source_binding, dict) and (source_binding.get("schema") == "nai-public-post-partial-v1"
                         or source_binding.get("scope") == "nai_public_post_partial_v1"))):
@@ -1212,7 +1227,7 @@ def verified_pipeline_summary(
                     or (source == "pyramid-brokerage" and __import__("cre_checkpoint_series").pyramid_partial_child(child))
                     or jll_partial_candidate or colliers_partial_candidate or lyon_partial_candidate
                     or franklin_partial_candidate or nai_partial_candidate
-                    or buildout_partition_candidate or colliers_main_candidate) else "complete"))
+                    or buildout_partition_candidate or colliers_main_candidate or cushman_partial_candidate) else "complete"))
                 and parent_entry.get("pipeline_result") == result
                 and parent_entry.get("checkpoint_status") == child.get("status"))
             )
@@ -1555,6 +1570,17 @@ def verified_pipeline_summary(
                     unverifiable.append(source)
                     continue
                 source_summary = {"measurement": "generation_exact_verified_subset", **held}
+            if cushman_partial_candidate:
+                from cre_checkpoint_series import _pipeline_member_report_matches
+                from cushman.partial import qualified_summary
+
+                partial = qualified_summary(checkpoint, run_id, result=result)
+                if (parent_entry.get("state") != "qualified_partial_subset" or partial is None
+                        or not _pipeline_member_report_matches(validated_units[unit_id], checkpoint, source, run_id)):
+                    failed.append(source)
+                    unverifiable.append(source)
+                    continue
+                source_summary = {"measurement": "generation_exact_verified_subset", **partial}
             if not jll_partial_candidate:
                 inventory_only = _verified_inventory_only(
                     source, artifact, readback, child["started_at"]
@@ -1677,7 +1703,9 @@ def verified_pipeline_summary(
             )
             if breakdown is not None:
                 row["transaction_breakdown"] = breakdown
-            if row.get("partial") is True and source not in {"lyon-stahl", "franklin-street", "nai-global"}:
+            if row.get("partial") is True and source not in {
+                "lyon-stahl", "franklin-street", "nai-global", "cushman-wakefield",
+            }:
                 require(breakdown is not None)
             result_rows.append(row)
         for descriptor, name, limit, raw in snapshots:

@@ -34,6 +34,7 @@ import {
   assertCushmanFreshnessMode,
   assertCushmanInventoryPage,
   assertCushmanInventoryReconciled,
+  isolateCushmanHeldKeys,
   srcCushman,
 } from "../../../sources/cushman-wakefield.js";
 import { parseLeaseRate } from "../../../lib/parse.js";
@@ -899,6 +900,85 @@ test("strict Cushman collection admits exact complete API coverage before cappin
   }
 });
 
+test("unlimited strict Cushman inventory keeps peers and privately retains each bad row position", async (t) => {
+  const oldStrict = process.env.CRE_REQUIRE_FRESH_DETAILS;
+  const oldGeneration = process.env.CRE_REFRESH_GENERATION;
+  t.after(() => {
+    if (oldStrict === undefined) delete process.env.CRE_REQUIRE_FRESH_DETAILS;
+    else process.env.CRE_REQUIRE_FRESH_DETAILS = oldStrict;
+    if (oldGeneration === undefined) delete process.env.CRE_REFRESH_GENERATION;
+    else process.env.CRE_REFRESH_GENERATION = oldGeneration;
+  });
+  process.env.CRE_REQUIRE_FRESH_DETAILS = "1";
+  process.env.CRE_REFRESH_GENERATION = "cushman-generation-1";
+  const observations = [
+    { id: "sale-present", url: "/property/sale-present", nav_title: "Sale present", is_sublease: false },
+    { id: "bad-url", url: "https://unknown.example/property/hold", title: "Hold me", extra: null },
+    { id: "duplicate", url: "/property/dup-first" },
+    { id: "duplicate", url: "/property/dup-other" },
+    { url: "/property/no-provider-id" },
+    { id: "another", url: "/property/another", nav_title: "Another" },
+  ];
+  t.mock.method(firecrawl, "scrape", async () => ({ rawHtml: JSON.stringify({
+    total_item: observations.length, content: observations,
+  }) }));
+  const result = await srcCushman("sale", Infinity, false);
+  assert.equal(result.totalAvailable, observations.length);
+  assert.equal(result.truncated, true);
+  assert.deepEqual(result.listings.map(row => [row.name, row.cushmanInventoryPosition]), [
+    ["Sale present", 0], ["Another", 5],
+  ]);
+  assert.equal(result.listings[0].rawCushmanApi.is_sublease, false);
+  assert.deepEqual(result.retainedObservations, [{
+    schema: "cushman-inventory-holds-v1",
+    total: observations.length,
+    held: ["invalid_canonical_url", "duplicate_provider_id", "duplicate_provider_id", "missing_provider_id"]
+      .map((reason, index) => ({ reason, position: index + 1, row: observations[index + 1] })),
+  }]);
+});
+
+test("Cushman isolates a held key from both transactions and leaves distinct peers", () => {
+  const sourceKey = "cushman-wakefield";
+  const raw = { id: "lease-native", url: "/property/shared" };
+  const originalHold = { position: 0, row: { url: raw.url }, reason: "missing_provider_id" };
+  const sources = [
+    { sourceKey, transaction: "sale", truncated: true, listingsCollected: 0,
+      retainedObservations: [{ schema: "cushman-inventory-holds-v1", total: 1, held: [originalHold] }] },
+    { sourceKey, transaction: "lease", truncated: false, totalAvailableOnSource: 2, listingsCollected: 2 },
+  ];
+  const peer = { sourceKey, transactionMode: "lease", id: "unrelated" };
+  const listings = [{ sourceKey, transactionMode: "lease", rawCushmanApi: raw,
+    id: cushmanCanonicalIdentity(raw.url) }, peer];
+  assert.deepEqual(isolateCushmanHeldKeys(sources, listings), [{ ...peer, cushmanInventoryPosition: 1 }]);
+  assert.equal(sources[1].truncated, true);
+  assert.equal(sources[1].listingsCollected, 1);
+  assert.deepEqual(sources[1].retainedObservations?.[0].held, [
+    { position: 0, row: raw, reason: "held_identity_alias" },
+  ]);
+});
+
+test("Cushman holds transitive native and relative aliases without adding unverified identities", () => {
+  const sourceKey = "cushman-wakefield";
+  const seed = { id: "same-native", url: "https://unrelated.example/property/bad" };
+  const first = { id: "same-native", url: "/property/lease", relative_url: "/property/second" };
+  const second = { id: "different-native", url: "/property/second" };
+  const peer = { id: "unrelated", url: "/property/other" };
+  const sources = [
+    { sourceKey, transaction: "sale", truncated: true, listingsCollected: 0,
+      retainedObservations: [{ schema: "cushman-inventory-holds-v1", total: 1,
+        held: [{ position: 0, row: seed, reason: "invalid_canonical_url" }] }] },
+    { sourceKey, transaction: "lease", truncated: false, totalAvailableOnSource: 3, listingsCollected: 3 },
+  ];
+  const listings = [first, second, peer].map(raw => ({
+    sourceKey, transactionMode: "lease", rawCushmanApi: raw, id: cushmanCanonicalIdentity(raw.url),
+  }));
+  assert.deepEqual(isolateCushmanHeldKeys(sources, listings), [{ ...listings[2], cushmanInventoryPosition: 2 }]);
+  assert.deepEqual(sources[1].retainedObservations?.[0].held, [
+    { position: 0, row: first, reason: "held_identity_alias" },
+    { position: 1, row: second, reason: "held_identity_alias" },
+  ]);
+});
+
 test("non-strict Cushman finite output caps report provider inventory truncation", async () => {
   const oldScrape = firecrawl.scrape;
   const oldStrict = process.env.CRE_REQUIRE_FRESH_DETAILS;
@@ -1138,13 +1218,13 @@ for (const scenario of [
   { name: "numeric zero recovers", first: 101, page: { total_item: 0, content: [] }, retry: true },
   { name: "string zero recovers", first: 101, page: { total_item: "0", content: [] }, retry: true },
   { name: "persistent zero fails", first: 101, page: { total_item: 0, content: [] }, retry: true, second: { total_item: 0, content: [] }, error: /total changed/ },
-  { name: "recovered aggregate duplicate fails", first: 101, page: { total_item: 0, content: [] }, retry: true, second: { total_item: 101, content: [recoveryFirstRows[0]] }, error: /duplicate provider identity/ },
+  { name: "recovered aggregate duplicate holds both occurrences", first: 101, page: { total_item: 0, content: [] }, retry: true, second: { total_item: 101, content: [recoveryFirstRows[0]] }, held: [0, 100] },
   { name: "recovered drift fails", first: 101, page: { total_item: 0, content: [] }, retry: true, second: { total_item: 102, content: [recoveryLastRow] }, error: /total changed/ },
   { name: "positive total drift is not retried", first: 101, page: { total_item: 102, content: [recoveryLastRow] }, error: /total changed/ },
   { name: "empty positive-total page is not retried", first: 101, page: { total_item: 101, content: [] }, error: /expected 1 rows/ },
   { name: "short nonempty page is not retried", first: 102, page: { total_item: 102, content: [recoveryLastRow] }, error: /expected 2 rows/ },
-  { name: "page duplicate is not retried", first: 102, page: { total_item: 102, content: [recoveryLastRow, recoveryLastRow] }, error: /duplicate provider identity/ },
-  { name: "invalid URL is not retried", first: 101, page: { total_item: 101, content: [{ id: "other", url: "javascript:void(0)" }] }, error: /canonical URL/ },
+  { name: "page duplicate holds both occurrences without retrying", first: 102, page: { total_item: 102, content: [recoveryLastRow, recoveryLastRow] }, held: [100, 101] },
+  { name: "invalid URL holds the row without retrying", first: 101, page: { total_item: 101, content: [{ id: "other", url: "javascript:void(0)" }] }, held: [100] },
   { name: "unknown-settlement transport is not semantically retried", first: 101, page: { total_item: 0, content: [] }, transportError: true, error: /timed out/i },
   { name: "null total is not retried", first: 101, page: { total_item: null, content: [] }, error: /valid integer total/ },
   { name: "false total is not retried", first: 101, page: { total_item: false, content: [] }, error: /valid integer total/ },
@@ -1222,6 +1302,14 @@ for (const scenario of [
     }
     if (!scenario.nonStrict) for (const call of calls) assert.equal(call.options.maxAge, 0);
     if (scenario.error) assert.match(String(settled.error), scenario.error);
+    else if (scenario.held) {
+      assert.ifError(settled.error);
+      assert.equal(settled.result!.totalAvailable, scenario.first);
+      assert.equal(settled.result!.listings.length, scenario.first - scenario.held.length);
+      assert.equal(settled.result!.truncated, true);
+      const proof = settled.result!.retainedObservations?.[0] as { held: { position: number }[] };
+      assert.deepEqual(proof.held.map(item => item.position), scenario.held);
+    }
     else {
       assert.equal(settled.error, undefined);
       assert.equal(settled.result!.totalAvailable, 101);
