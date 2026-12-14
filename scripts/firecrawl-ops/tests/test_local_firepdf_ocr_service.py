@@ -272,6 +272,58 @@ class PhysicalPageMarkdownTests(unittest.TestCase):
         self.assertEqual(error.exception.status, 422)
         self.assertEqual(error.exception.details["code"], "LOCAL_FIREPDF_LOW_QUALITY")
 
+    def test_quality_does_not_count_separators_as_repeated_text(self) -> None:
+        bodies = ["Cedar grove.", "Marina lookout.", "Winter garden."]
+        self.mock_count_pages.return_value = len(bodies)
+        self.mock_post.return_value = self.docling_result(*enumerate(bodies, start=1))
+
+        with patch.object(service, "FAIL_LOW_QUALITY", True):
+            response = service.handle_ocr(self.request)
+
+        quality = response["metadata"]["quality"]
+        lengths = [len(body) for body in bodies]
+        self.assertEqual(quality["chars_per_page"], lengths)
+        self.assertEqual(quality["total_chars"], sum(lengths))
+        self.assertEqual(quality["repeated_boilerplate_ratio"], 0)
+        self.assertEqual(response["metadata"]["page_boundaries"]["marker_count"], 2)
+        self.assertEqual([page["text_char_count"] for page in response["metadata"]["pages"]], lengths)
+
+    def test_quality_does_not_count_separators_toward_text_density(self) -> None:
+        topics = zip(("cedar", "marina", "winter", "summer"), "bwxy")
+        bodies = [f"Distinct page about {topic}.".ljust(170, filler) for topic, filler in topics]
+        self.mock_count_pages.return_value = len(bodies)
+        self.mock_post.return_value = self.docling_result(*enumerate(bodies, start=1))
+
+        with patch.object(service, "FAIL_LOW_QUALITY", True), self.assertRaises(service.AdapterError) as error:
+            service.handle_ocr(self.request)
+
+        self.assertEqual(error.exception.status, 422)
+        quality = error.exception.details["metadata"]["quality"]
+        self.assertEqual(quality["chars_per_expected_page"], 170)
+        self.assertEqual(quality["warnings"], ["very_low_text_density"])
+
+    def test_page_content_requires_provenance_inside_structural_groups(self) -> None:
+        self.mock_post.return_value = self.docling_result((1, self.first_page), (2, self.second_page))
+        document = self.mock_post.return_value["document"]
+        content = document["json_content"]
+        page_one_ref = content["body"]["children"][0]
+        group = {"self_ref": "#/groups/0", "name": "group", "children": [page_one_ref]}
+        content["groups"] = [group]
+        content["body"]["children"][0] = {"$ref": group["self_ref"]}
+
+        response = service.handle_ocr(self.request)
+        self.assertEqual([page["page"] for page in response["pages"]], [1, 2])
+
+        node = {"self_ref": "#/texts/2", "text": "Unproven text.", "children": []}
+        content["texts"].append(node)
+        group["children"].append({"$ref": node["self_ref"]})
+        document["md_content"] = document["md_content"].replace(
+            self.first_page, f"{self.first_page}\n\n{node['text']}",
+        )
+        with self.assertRaises(service.AdapterError) as error:
+            service.handle_ocr(self.request)
+        self.assertEqual(error.exception.status, 502)
+
 
 class MarkdownQualityTests(unittest.TestCase):
     def test_flat_markdown_without_page_marker_is_not_treated_as_empty_pages(self) -> None:
@@ -315,9 +367,7 @@ class MarkdownQualityTests(unittest.TestCase):
         markdown += "\n\nFIRECRAWLPAGEBREAK\n\n"
 
         pages = service.compact_page_summaries(
-            markdown,
-            processed_pages=2,
-            marker="FIRECRAWLPAGEBREAK",
+            service.quality_pages(markdown, processed_pages=2, marker="FIRECRAWLPAGEBREAK"),
             boundary_source="docling_markdown_page_break",
         )
 

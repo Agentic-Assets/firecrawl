@@ -665,12 +665,12 @@ def physical_page_markdown(docling_result: Any, page_count: int | None) -> list[
     # pages cannot be mistaken for one physical page per returned chunk.
     pages = []
     try:
-        pending = [content["body"]]
+        pending = ["#/body"]
         visited = set()
         while pending:
-            item = pending.pop()
-            ref = item["self_ref"]
-            if ref in visited:
+            ref = pending.pop()
+            item = resolve_json_ref(content, ref)
+            if item["self_ref"] != ref or ref in visited:
                 raise error
             visited.add(ref)
             if item.get("content_layer", "body") != "body":
@@ -684,9 +684,13 @@ def physical_page_markdown(docling_result: Any, page_count: int | None) -> list[
                     raise error
                 if not pages or page != pages[-1]:
                     pages.append(page)
-            elif "prov" in item and page_count > 1:
-                raise error
-            pending.extend(resolve_json_ref(content, child["$ref"]) for child in reversed(item["children"]))
+            elif page_count > 1:
+                # Docling's body and group objects are structural. A content
+                # item, including a table or picture, needs page provenance.
+                is_group = ref == "#/body" or re.fullmatch(r"#/groups/\d+", ref)
+                if not is_group or any(field in item for field in ("text", "orig", "data")):
+                    raise error
+            pending.extend(child["$ref"] for child in reversed(item["children"]))
     except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
         raise error from exc
 
@@ -861,8 +865,7 @@ def detect_boilerplate_families(normalized: str) -> list[str]:
     return matches
 
 
-def compact_page_summaries(markdown: str, processed_pages: int | None, marker: str, boundary_source: str) -> list[dict[str, Any]]:
-    pages = quality_pages(markdown, processed_pages, marker)
+def compact_page_summaries(pages: list[str], boundary_source: str) -> list[dict[str, Any]]:
     summaries: list[dict[str, Any]] = []
     for index, page in enumerate(pages, start=1):
         text = page.strip()
@@ -889,15 +892,22 @@ def compact_page_summaries(markdown: str, processed_pages: int | None, marker: s
     return summaries
 
 
-def analyze_markdown_quality(markdown: str, processed_pages: int | None, marker: str) -> dict[str, Any]:
-    pages = quality_pages(markdown, processed_pages, marker)
+def analyze_markdown_quality(
+    markdown: str,
+    processed_pages: int | None,
+    marker: str,
+    *,
+    verified_pages: list[str] | None = None,
+) -> dict[str, Any]:
+    pages = verified_pages if verified_pages is not None else quality_pages(markdown, processed_pages, marker)
     chars_per_page = [len(page.strip()) for page in pages]
     populated_pages = sum(1 for count in chars_per_page if count > 0)
     empty_pages = sum(1 for count in chars_per_page if count == 0)
     page_count = len(chars_per_page)
-    total_chars = len(markdown.strip())
+    total_chars = sum(chars_per_page) if verified_pages is not None else len(markdown.strip())
 
-    lines = [line.strip() for line in markdown.splitlines() if line.strip()]
+    texts = verified_pages if verified_pages is not None else [markdown]
+    lines = [line.strip() for text in texts for line in text.splitlines() if line.strip()]
     normalized_lines = [normalized_line(line) for line in lines]
     repeated_counts: dict[str, int] = {}
     for line in normalized_lines:
@@ -1147,10 +1157,17 @@ def handle_ocr(request_body: dict[str, Any]) -> dict[str, Any]:
         if not markdown.strip():
             raise AdapterError("Docling returned no markdown/text content", status=502, details=docling_result)
 
-        quality = analyze_markdown_quality(markdown, processed_pages, page_marker)
-        json_summary = docling_json_summary(docling_result)
         page_break_count = markdown.count(page_marker) if page_marker else 0
-        page_summaries = compact_page_summaries(markdown, processed_pages, page_marker, boundary_source)
+        verified_pages = None
+        if pages is not None:
+            verified_pages = [page["markdown"] for page in pages]
+            markdown = "\n\n".join(verified_pages)
+            page_break_count = len(verified_pages) - 1
+
+        quality = analyze_markdown_quality(markdown, processed_pages, page_marker, verified_pages=verified_pages)
+        json_summary = docling_json_summary(docling_result)
+        summary_pages = verified_pages if verified_pages is not None else quality_pages(markdown, processed_pages, page_marker)
+        page_summaries = compact_page_summaries(summary_pages, boundary_source)
         metadata = {
             "engine": ENGINE,
             "adapter_version": ADAPTER_VERSION,
@@ -1216,7 +1233,7 @@ def handle_ocr(request_body: dict[str, Any]) -> dict[str, Any]:
             )
 
         return {
-            "markdown": "\n\n".join(page["markdown"] for page in pages) if pages else markdown,
+            "markdown": markdown,
             **({"pages": pages} if pages is not None else {}),
             "failed_pages": [],
             "pages_processed": processed_pages or 1,
