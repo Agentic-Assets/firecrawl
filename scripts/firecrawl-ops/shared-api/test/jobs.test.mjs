@@ -265,6 +265,31 @@ test("uses an independent token only for loopback and refuses redirects", async 
   });
   await assert.rejects(
     engine("http://127.0.0.1:3002", client.hosts, key)(submit.job),
-    /blocked/,
+    /engine_401/,
   );
+});
+
+test("engine auth failure leaves a reclaimable job, target auth failure stays local", async (t) => {
+  let calls = 0;
+  const gateway = {
+    async request(path) {
+      assert.equal(path, "/v1/claim");
+      calls++;
+      return { job: submit.job };
+    },
+  };
+  let refused = true;
+  t.mock.method(globalThis, "fetch", async () =>
+    refused
+      ? new Response(null, { status: 401 })
+      : Response.json({
+          success: true,
+          data: { metadata: { statusCode: 401 } },
+        }),
+  );
+  const execute = engine("http://127.0.0.1:3002", client.hosts);
+  await assert.rejects(step(gateway, execute), /engine_401/);
+  assert.equal(calls, 1);
+  refused = false;
+  await assert.rejects(execute(submit.job), /blocked/);
 });

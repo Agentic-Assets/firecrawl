@@ -52,11 +52,15 @@ assert.match(
 console.log("Access, idempotency, isolation and public scrape passed");
 
 for (const name of ["codex", "claude"]) {
-  const child = spawn(
-    process.execPath,
-    [fileURLToPath(new URL("./mcp.mjs", import.meta.url))],
-    { env: { SHARED_URL: endpoint, SHARED_TOKEN: token(name) } },
-  );
+  const child = process.env.CLIENT_DIR
+    ? spawn(process.env.CLIENT_DIR + "/agent.sh", [name], {
+        env: { PATH: process.env.PATH },
+      })
+    : spawn(
+        process.execPath,
+        [fileURLToPath(new URL("./mcp.mjs", import.meta.url))],
+        { env: { SHARED_URL: endpoint, SHARED_TOKEN: token(name) } },
+      );
   const output = createInterface({ input: child.stdout })[
     Symbol.asyncIterator
   ]();

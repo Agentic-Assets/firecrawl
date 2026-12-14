@@ -22,7 +22,7 @@ using `scrape`, `map` or `crawl`. Save the job ID, then call `status`.
 A large result is available through the server client. Never put tokens
 into chat, MCP arguments, a browser bundle or a public environment variable.
 
-From a trusted Node 24 backend with its own credential, use the local module.
+From a trusted Node 24.2+ backend with its own credential, use the local module.
 
 ```js
 import { connect } from "./client.mjs";
@@ -45,7 +45,7 @@ survive partial failures. No result proves full inventory coverage.
 ## Install and verify
 
 Use a clean checkout with the pinned upstream commit fetched. Run commands
-from this directory. Node 24 and Python 3 are required for development.
+from this directory. Node 24.2+ and Python 3 are required for development.
 Only the gateway build needs npm dependencies. Use `npm ci`, `npm test`,
 `npm run build`, and `sh generate.sh && git diff --exit-code -- limits.mjs`.
 [Central limits](../limits_and_budgets.py) control per-client quotas,
@@ -61,7 +61,10 @@ node_modules/.bin/cf deploy --dry-run --secrets-file "$KEY_DIR/gateway.json"
 Confirm the intended account and worker name before deploying without
 `--dry-run`. Only the SHA-256 lookup table goes to the gateway. Supply
 a dedicated runner with just its runner credential, the exact HTTPS
-gateway origin and the matching comma-separated host list. All clients share one network allowlist, including redirects and sitemap discovery. Use separate engines for distinct network policies. Direct scrapes do not enforce robots rules. Keep each client
+gateway origin and the matching comma-separated host list. All clients share one network
+allowlist, including redirects and sitemap discovery. Use separate engines
+for distinct network policies. Direct scrapes do not enforce robots rules.
+Keep each client
 key in its own server secret store. For local stdio clients, install
 `agent.sh`, `mcp.mjs`, `client.mjs`, `limits.mjs` and `contract.mjs` in a
 private, stable directory alongside an `endpoint` file and only the applicable
@@ -77,7 +80,7 @@ claude mcp add --scope user --transport stdio firecrawl-private -- "$CLIENT_DIR/
 The engine is a modified [Firecrawl Local](https://github.com/firecrawl/firecrawl/tree/e60c2bec873eb567acf6e2c9b52af5d41ef7699a/apps/local)
 under [AGPL-3.0](https://github.com/firecrawl/firecrawl/blob/e60c2bec873eb567acf6e2c9b52af5d41ef7699a/LICENSE).
 The pinned source including the [native dependency](https://github.com/firecrawl/firecrawl/tree/e60c2bec873eb567acf6e2c9b52af5d41ef7699a/apps/api/native),
-[both patches and preparation script](engine/), and the following instructions
+[patches and preparation script](engine/), and the following instructions
 provide the corresponding source. Keep source links available to users.
 Build from the clean archive with Rust 1.100.1 and its locked dependencies.
 
@@ -87,7 +90,7 @@ sh engine/prepare.sh "$NEW_BUILD_DIR"
 ```
 
 On a dedicated Linux host create a root-owned release directory below
-`/opt/aa-firecrawl`. Install the resulting `firecrawl-local`, verified Node 24
+`/opt/aa-firecrawl`. Install the resulting `firecrawl-local`, verified Node 24.2+
 executable as `node`, `engine/start.sh` as `start.sh`, plus `worker.mjs`, `contract.mjs`, `client.mjs` and
 `limits.mjs`. Make binaries executable and modules readable by the dynamic
 service users. Point `/opt/aa-firecrawl/current` to that directory. Keep
@@ -102,11 +105,13 @@ service users. Point `/opt/aa-firecrawl/current` to that directory. Keep
 
 Install the [service units](systemd/) under `/etc/systemd/system`.
 Verify with `systemd-analyze verify`, reload systemd, start the engine first,
-check its local `/health` and loopback-only listener, then start the runner.
+check its loopback-only listener and local `/health` (401 without a token,
+200 with the engine credential supplied as a Bearer header via a private
+configuration stream), then start the runner.
 Keep browser and cloud fallback off. Never run the unpatched binary.
 From the provisioning machine test the running service with
 `LIVE_RUNNER=1 SHARED_URL="$ORIGIN" KEY_DIR="$KEY_DIR" node pilot-check.mjs`.
-That exercises two stdio identities and two backend identities. Verify native
+Set `CLIENT_DIR` as well to test installed launchers. The check exercises two stdio identities and two backend identities. Verify native
 client registration and each protected product preview separately.
 
 ### Recovery and shutdown
@@ -114,7 +119,7 @@ client registration and each protected product preview separately.
 Review `journalctl -u aa-firecrawl-runner` for job ID, host, state, reason
 and duration. Do not log raw requests, results or credentials. A lost lease
 can be reclaimed after expiry, and old reports cannot overwrite a new lease.
-An auth failure stops the runner with exit 77. Replace the credential and
+An engine or gateway credential rejection stops the runner with exit 77. Replace the credential and
 restart. Expired jobs are inaccessible and swept by alarm and on requests.
 Provider backups can outlast this window.
 

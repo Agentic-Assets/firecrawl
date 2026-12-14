@@ -1,5 +1,4 @@
 import { readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
 import { limits as L } from "./limits.mjs";
 import { readJson, validatedJob } from "./contract.mjs";
 import { connect, pause } from "./client.mjs";
@@ -43,6 +42,8 @@ export function engine(endpoint, hosts, token) {
       if (error.name === "TimeoutError") throw error;
       throw new Error("unavailable");
     });
+    // A loopback 401 concerns the runner. Target status lives in metadata.
+    if (response.status === 401) throw new Error("engine_401");
     checkStatus(response.status);
     const result = await readJson(response, L.engineBytes);
     if (!result?.success || result.data?.source === "firecrawl-cloud")
@@ -101,6 +102,7 @@ export function engine(endpoint, hosts, token) {
       try {
         pages.push(await scrape(target));
       } catch (error) {
+        if (error.message === "engine_401") throw error;
         if (!pages.length && error.message === "rate_limited") throw error;
         if (error.name === "TimeoutError" || error.message === "unavailable")
           transient = error;
@@ -123,6 +125,7 @@ export async function step(gateway, execute) {
     if (Buffer.byteLength(JSON.stringify(report)) > L.resultBytes)
       throw new Error("size");
   } catch (error) {
+    if (error.message === "engine_401") throw error;
     const reason =
       error.name === "TimeoutError"
         ? "timeout"
@@ -153,10 +156,8 @@ export async function step(gateway, execute) {
   return true;
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+// systemd invokes the release through a symlink. Node resolves import.meta.url.
+if (import.meta.main) {
   const gateway = connect({
     endpoint: process.env.SHARED_URL,
     token: process.env.CREDENTIALS_DIRECTORY
@@ -181,11 +182,11 @@ if (
       if (!(await step(gateway, execute))) await pause(L.idleMs);
     } catch (error) {
       console.error(
-        /^gateway_\d+$/.test(error.message)
+        /^(?:gateway_\d+|engine_401)$/.test(error.message)
           ? error.message
           : "gateway_unavailable",
       );
-      if (["gateway_401", "gateway_403"].includes(error.message))
+      if (["gateway_401", "gateway_403", "engine_401"].includes(error.message))
         process.exit(77);
       await pause(L.retryMs);
     }
