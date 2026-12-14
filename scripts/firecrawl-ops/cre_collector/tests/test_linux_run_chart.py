@@ -60,12 +60,53 @@ def test_long_labels_are_distinct_and_resist_svg_injection():
     assert len(set(labels)) == len(rows)
     assert chart._labels(rows[::-1]) == labels[::-1]
     assert "Cushman & Wake." in labels and "Marcus & Mill." in labels
-    assert labels[0].endswith("(1)") and labels[1].endswith("(2)")
     image, _, _ = chart._svg(rows, 'Name & <image href="file:///etc/passwd">')
     root = ElementTree.fromstring(image)
     assert not root.findall(f".//{SVG}image")
     assert all("href" not in node.attrib for node in root.iter())
     assert any(node.text == "Cushman & Wake." for node in root.iter(f"{SVG}text"))
+
+
+def test_truncated_labels_stay_stable_when_earlier_sibling_is_added():
+    prefix = "an-unusually-long-brokerage-name-with-same-start-for-both-"
+    original = chart.build_chart_rows([prefix + "b", prefix + "c"], {})
+    expanded = chart.build_chart_rows([prefix + "a", prefix + "b", prefix + "c"], {})
+    assert chart._labels(original) == chart._labels(expanded)[1:]
+    assert chart._labels(original[:1]) == chart._labels(original)[:1]
+
+
+def test_label_collision_groups_remain_distinct_after_shortening():
+    keys = [
+        f"aaaaaaaaaaaaa{group}-acquisitions-{office}"
+        for group in ("b", "c")
+        for office in ("one", "two")
+    ]
+    rows = chart.build_chart_rows(keys, {keys[0]: (0, 0, 0, 0)}, partial=keys[:1])
+    labels = chart._labels(rows)
+    assert len({label.rstrip("*").casefold() for label in labels}) == len(keys)
+    assert labels[0].endswith("*")
+    assert all(
+        chart._estimate(label, chart.LABEL_SIZE) <= chart.LABEL_WIDTH for label in labels
+    )
+    svg, _, _ = chart._svg(rows)
+    text = [node.text for node in ElementTree.fromstring(svg).iter(f"{SVG}text")]
+    assert all(text.count(label) == 1 for label in labels)
+
+
+def test_labels_stay_readable_with_new_keys_matching_display_names():
+    original = chart.build_chart_rows(("jll", "colliers"), {})
+    expanded = chart.build_chart_rows(
+        ("jll", "jll-main", "jll--main", "colliers", "colliers-sales"), {}
+    )
+    original_labels = dict(
+        zip((row.key for row in original), chart._labels(original), strict=True)
+    )
+    expanded_labels = dict(
+        zip((row.key for row in expanded), chart._labels(expanded), strict=True)
+    )
+    assert original_labels == {"jll": "JLL Main", "colliers": "Colliers Sales"}
+    assert {key: expanded_labels[key] for key in original_labels} == original_labels
+    assert len(set(expanded_labels.values())) == len(expanded)
 
 
 @pytest.mark.parametrize("size", [1, 2, 5, 52, 72, 74, chart.CRE_CHART_MAX_FEEDS])

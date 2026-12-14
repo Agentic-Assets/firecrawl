@@ -7,9 +7,9 @@ import os
 import shutil
 import struct
 import subprocess
-from collections import Counter
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
+from hashlib import blake2s
 from itertools import groupby
 from xml.sax.saxutils import escape
 
@@ -22,7 +22,7 @@ from limits_and_budgets import (
     CRE_CHART_MAX_WIDTH,
     CRE_CHART_RENDER_SECONDS,
 )
-from reporting.fleet_watch import FEED_KEY, Feed
+from reporting.fleet_watch import DISPLAY_NAMES, FEED_KEY, Feed
 
 Counts = tuple[int, int, int, int]
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -144,35 +144,37 @@ def _estimate(value: str, size: int) -> float:
 
 
 def _labels(rows: list[ChartRow]) -> list[str]:
-    # Assign ordinals by source key only where the human-readable labels collide.
-    def shorten(name):
+    def abbreviate(name: str) -> str:
         if _estimate(name, LABEL_SIZE) <= LABEL_WIDTH:
             return name
-        while _estimate(name.rstrip() + "…", LABEL_SIZE) > LABEL_WIDTH:
-            name = name[:-1]
-        return name.rstrip() + "…"
+        return " ".join(SHORT_WORDS.get(word, word) for word in name.split())
 
-    names = {}
+    # A newly added key can spell an existing display name, e.g. jll-main.
+    aliases = {abbreviate(name).casefold(): key for key, name in DISPLAY_NAMES.items()}
+    partial_marker = STATES["Partial"][2]
+    names = []
     for row in rows:
-        name = row.name
-        if _estimate(name, LABEL_SIZE) > LABEL_WIDTH:
-            name = " ".join(SHORT_WORDS.get(word, word) for word in name.split())
-        names[row.key] = shorten(name)
-    frequency = Counter(label.casefold() for label in names.values())
-    occurrences = Counter()
-    for key, label in sorted(names.items()):
-        folded = label.casefold()
-        if frequency[folded] > 1:
-            occurrences[folded] += 1
-            suffix = f" ({occurrences[folded]})"
-            label = label.rstrip("…")
-            while _estimate(label.rstrip() + suffix, LABEL_SIZE) > LABEL_WIDTH:
-                label = label[:-1]
-            names[key] = label.rstrip() + suffix
-    labels = [names[row.key] + ("*" if row.state == "Partial" else "") for row in rows]
-    if len(set(labels)) != len(rows):
+        name = abbreviate(row.name)
+        if (
+            _estimate(name, LABEL_SIZE) > LABEL_WIDTH
+            or aliases.get(name.casefold(), row.key) != row.key
+            or "--" in row.key
+            or row.key.endswith("-")
+        ):
+            # Reserve the key suffix and partial marker before cutting the name.
+            digest = blake2s(row.key.encode(), digest_size=4).hexdigest()
+            suffix = f"… {digest}"
+            available = LABEL_WIDTH - _estimate(suffix + partial_marker, LABEL_SIZE)
+            while _estimate(name.rstrip(), LABEL_SIZE) > available:
+                name = name[:-1]
+            name = name.rstrip() + suffix
+        names.append(name)
+    if len({" ".join(name.casefold().split()) for name in names}) != len(rows):
         raise ChartError("Chart labels could not be distinguished")
-    return labels
+    return [
+        name + (partial_marker if row.state == "Partial" else "")
+        for row, name in zip(rows, names, strict=True)
+    ]
 
 
 def _svg(rows: list[ChartRow], caption: str = "") -> tuple[bytes, int, int]:
