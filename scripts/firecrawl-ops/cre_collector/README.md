@@ -19,6 +19,25 @@ The dashboard only needs Python 3. It reads the local summary once a second
 and follows later runs on the same board. Leave it open between runs. In a
 noninteractive shell, or with `--once`, it prints a single snapshot.
 
+To compare the last ten matching runs, use the same board with `--history`.
+Omit `--feed` for all feeds in the last ten runs.
+
+```sh
+./scripts/firecrawl-ops/cre-watch.command --history --feed colliers-main
+./scripts/firecrawl-ops/cre-watch.command /path/to/board --history
+```
+
+History reads run summaries only. It excludes earlier results carried forward
+on the dashboard. Times are UTC. The revision is the collector checkout HEAD
+and does not certify a clean tree or an API image. Older runs can lack a
+revision or platform. The private run's `summary.json` also records the sample
+cap, mode, exit codes and any recognized failure stage, status or retry count.
+A missing diagnostic means unknown. Colliers sitemap retries distinguish a
+slow response from an explicit refusal. Inspect the same run's private
+`<feed>/log` for details. Keep logs and evidence out of public issue comments.
+External `--out` runs leave a compact summary on the board when finished.
+History lasts as long as these local directories are retained.
+
 If the agent runs the [sampler](cre_sample.py) in a separate clone or uses
 `--board`, run its **Watch with** command from your permanent checkout's
 repository root. Only the board path is absolute. To keep using an

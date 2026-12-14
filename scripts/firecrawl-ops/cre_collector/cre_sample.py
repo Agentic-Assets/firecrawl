@@ -8,10 +8,11 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -263,12 +264,95 @@ def classify(key: str, path: Path, code: int, log: Path) -> tuple[str, int, str]
     return "Sample", count, "Local collector sample"
 
 
+@dataclass(frozen=True)
+class SampleResult(Feed):
+    started_utc: str = ""
+    exit_code: int | None = None
+    stage: str | None = None
+    http_status: int | None = None
+    retries: int | None = None
+
+
+def sample_revision() -> str | None:
+    """Identify the checkout without requiring Git on a packaged host."""
+    try:
+        sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=ROOT,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            text=True,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return sha if re.fullmatch(r"[a-f0-9]{40}", sha) else None
+
+
+def sample_diagnostics(log: Path, key: str, state: str, note: str):
+    # Extract only fixed stage names and bounded numbers. No URLs or response text.
+    try:
+        with log.open(errors="replace") as stream:
+            text = stream.read(65536)
+    except OSError:
+        text = ""
+    stage = None
+    retries = None
+    status = None
+    if key == "colliers-main":
+        for line in text.splitlines():
+            if not line.startswith('{"event":"colliers_sitemap_') or len(line) > 256:
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if event.get("event") == "colliers_sitemap_recovered":
+                if state == "Sample" and retries:
+                    label = "retry" if retries == 1 else "retries"
+                    cause = f" HTTP {status}" if status else ""
+                    note = f"{note}, {stage}{cause} recovered after {retries} {label}"
+                else:
+                    # A later failure in details must not be blamed on discovery.
+                    stage = status = None
+                continue
+            if event["event"] != "colliers_sitemap_request_failed" or event.get(
+                "stage"
+            ) not in ("index", "properties"):
+                continue
+            stage = "sitemap " + event["stage"]
+            code = event.get("status")
+            status = code if type(code) is int and 400 <= code <= 599 else None
+            if type(event.get("retry_ms")) is int:
+                retries = (retries or 0) + 1
+            elif event.get("access_wall") is True:
+                note = f"{stage} access wall" + (f" HTTP {status}" if status else "")
+            elif event.get("settlement_unknown") is True:
+                note = f"{stage} cleanup unknown"
+            else:
+                note = f"{stage} HTTP {status}" if status else f"{stage} failed"
+    if stage is None and state != "Sample":
+        if "JLL GraphQL" in text:
+            stage = "search"
+        elif "inventory HTTP" in text:
+            stage = "inventory"
+        elif note == "Listing details failed":
+            stage = "details"
+        match = re.fullmatch(r"HTTP ([45][0-9]{2})", note)
+        if match:
+            status = int(match[1])
+            if stage:
+                note = f"{stage} {note}"
+    return stage, status, retries, note
+
+
 def run_feed(key: str, folder: Path, cap: int | None) -> Feed:
     start = time.monotonic()
+    started = datetime.now(timezone.utc).isoformat()
+    code = None
+    log = folder / "log"
     try:
         folder.mkdir(mode=0o700)
         cmd, output = command(key, folder, cap)
-        log = folder / "log"
         env = {
             "PATH": os.environ["PATH"],
             "HOME": str(folder),
@@ -289,7 +373,8 @@ def run_feed(key: str, folder: Path, cap: int | None) -> Feed:
                 stderr=subprocess.STDOUT,
                 check=False,
             )
-        state, rows, note = classify(key, output, result.returncode, log)
+        code = result.returncode
+        state, rows, note = classify(key, output, code, log)
     except subprocess.TimeoutExpired:
         state, rows, note = "Check", 0, "Time limit reached"
     except (
@@ -302,7 +387,19 @@ def run_feed(key: str, folder: Path, cap: int | None) -> Feed:
         RecursionError,
     ):
         state, rows, note = "Check", 0, "Could not run or read sample"
-    return Feed(key, state, rows, round(time.monotonic() - start, 1), note)
+    stage, status, retries, note = sample_diagnostics(log, key, state, note)
+    return SampleResult(
+        key,
+        state,
+        rows,
+        round(time.monotonic() - start, 1),
+        note,
+        started_utc=started,
+        exit_code=code,
+        stage=stage,
+        http_status=status,
+        retries=retries,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -348,14 +445,19 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("use separate boards for registered feeds and candidates")
     if previous is None and (board / "summary.json").exists():
         parser.error("board already contains an unreadable summary")
-    out = (
-        args.out.resolve()
-        if args.out
-        else board / datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
-    )
+    started = datetime.now(timezone.utc)
+    stamp = started.strftime("%Y%m%d-%H%M%S-%f")
+    out = args.out.resolve() if args.out else board / stamp
     if out.exists():
         parser.error("choose a fresh directory")
     out.mkdir(parents=True, mode=0o700)
+    run = {
+        "started_utc": started.isoformat(),
+        "revision": sample_revision(),
+        "platform": sys.platform,
+        "mode": "inventory" if args.inventory else "sample",
+        "max_items": None if args.inventory else args.max_items,
+    }
     feeds = {
         k: Feed(k, "Waiting", None, None, "")
         for k in (SOURCES if args.all else args.keys)
@@ -375,7 +477,7 @@ def main(argv: list[str] | None = None) -> int:
             pending = folder / f".summary-{os.getpid()}.pending"
             pending.write_text(
                 json.dumps(
-                    {"feeds": [asdict(row) for row in (*feeds.values(), *extra)]}
+                    {**run, "feeds": [asdict(row) for row in (*feeds.values(), *extra)]}
                 )
             )
             pending.replace(folder / "summary.json")
@@ -457,6 +559,20 @@ def main(argv: list[str] | None = None) -> int:
             if row.state in ("Running", "Waiting"):
                 feeds[key] = Feed(key, "Check", None, None, "Interrupted")
         snapshot()
+    # External --out may be disposable. Keep only its safe summary on the board.
+    if out.parent != board:
+        history = board / stamp
+        try:
+            history.mkdir(mode=0o700)
+            pending = history / ".pending"
+            pending.write_bytes((out / "summary.json").read_bytes())
+            pending.replace(history / "summary.json")
+        except OSError:
+            print(
+                "History copy unavailable. Original run summary retained.",
+                file=sys.stderr,
+            )
+    if stop.is_set():
         return 130
     return int(any(feed.state != "Sample" for feed in feeds.values()))
 
