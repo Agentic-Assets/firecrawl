@@ -28,7 +28,6 @@ LINUX_DIR = COLLECTOR_DIR / "linux"
 sys.path.insert(0, str(LINUX_DIR))
 
 import cre_series_launcher as launcher
-
 from cre_ingest import SOURCE_TO_BROKERAGE
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
@@ -486,7 +485,9 @@ def test_parent_cgroup_limit_can_refuse_admission(collector):
     assert not result["admitted"]
 
 
-def test_missing_psi_prevents_false_ready(collector, capsys):
+def test_missing_psi_prevents_false_ready(collector, capsys, monkeypatch):
+    # The macOS fixture snapshots stderr before pytest starts call-phase capture.
+    monkeypatch.setattr(launcher.sys, "stderr", sys.stderr)
     (launcher.PROC_ROOT / "pressure/memory").unlink()
     assert launcher.main(["--check-only"]) == 1
     assert "PSI" in capsys.readouterr().err

@@ -131,7 +131,8 @@ def test_provision_renders_units_into_review_folder_only() -> None:
     text = PROVISION.read_text(encoding="utf-8")
     render = re.search(r"install_systemd\.py\"(.*?)--pipeline", text, flags=re.DOTALL)
     assert render is not None
-    assert '--output-dir "$REVIEW_DIR/daily"' in render.group(1)
+    assert '--output-dir "$REVIEW_DIR/$SHA/daily"' in render.group(1)
+    assert 'REVIEW_DIR="$SERVICE_HOME/units-review/$SHA/daily"' in VERIFY.read_text(encoding="utf-8")
     assert '--sources "$PILOT_SOURCES"' in render.group(1)
 
 
@@ -191,14 +192,20 @@ def _bash_function(script: Path, name: str) -> str:
     (VERIFY, "verify_no_series_units"),
 ])
 @pytest.mark.parametrize("systemd_state, want", [
-    ("clear", 0), ("installed", 1), ("loaded", 1), ("files-query-failed", 1), ("units-query-failed", 1),
+    ("clear", 0), ("installed", 1), ("loaded", 1), ("disabled-age", 1),
+    ("files-query-failed", 1), ("units-query-failed", 1),
 ])
 def test_scheduler_check_requires_successful_empty_queries(
     script: Path, function: str, systemd_state: str, want: int,
 ) -> None:
     stub = """
 systemctl() {
+    # Ubuntu 24.04 systemd 255 reports a nonzero status for unmatched globs.
+    case "$*" in *cre-*) return 1 ;; esac
+    printf 'cre-firecrawl-stack.service enabled enabled\\n'
+    printf 'other.timer loaded active waiting cre-series-daily.timer\\n'
     case "$1:$SYSTEMD_STATE" in
+        list-unit-files:disabled-age) printf 'cre-data-age-check.timer disabled enabled\\n' ;;
         list-unit-files:installed) printf 'cre-series-daily.timer enabled enabled\\n' ;;
         list-units:loaded) printf 'cre-series-daily.service loaded active running\\n' ;;
         list-unit-files:files-query-failed|list-units:units-query-failed) return 1 ;;
@@ -209,7 +216,7 @@ fail() { failed=1; }
 die() { exit 1; }
 failed=0
 """
-    wrapped = f'{stub}\n{_bash_function(script, function)}\n{function}\nexit "$failed"'
+    wrapped = f'set -o pipefail\n{stub}\n{_bash_function(script, function)}\n{function}\nexit "$failed"'
     env = {**os.environ, "SYSTEMD_STATE": systemd_state}
     result = subprocess.run(
         [BASH, "-c", wrapped], capture_output=True, text=True, timeout=5, check=False, env=env,

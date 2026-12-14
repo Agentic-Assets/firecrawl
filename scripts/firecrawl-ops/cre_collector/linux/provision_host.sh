@@ -138,9 +138,11 @@ at_origin_tip() {
 
 require_no_series_units() {
   local installed loaded
-  local patterns=('cre-series-*.service' 'cre-series-*.timer' 'cre-data-age-*.service' 'cre-data-age-*.timer')
-  installed=$(systemctl list-unit-files --no-legend --no-pager "${patterns[@]}") &&
-    loaded=$(systemctl list-units --all --plain --no-legend --no-pager "${patterns[@]}") ||
+  # systemd 255 returns 1 for a glob with no matching unit files. Filter a
+  # successful full query locally so pipefail still catches inspection errors.
+  local filter='$1 ~ /^cre-(series|data-age)-.*[.](service|timer)$/'
+  installed=$(systemctl list-unit-files --full --no-legend --no-pager | awk "$filter") &&
+    loaded=$(systemctl list-units --all --plain --full --no-legend --no-pager | awk "$filter") ||
     die "could not inspect CRE scheduler state"
   [ -z "$installed" ] && [ -z "$loaded" ] ||
     die "CRE series or data-age units are installed or loaded; provisioning requires a host before scheduler activation"
@@ -209,9 +211,19 @@ ok "node $(/opt/node/bin/node --version) ($(cat /opt/node/PROVENANCE 2>/dev/null
 
 # ---------------------------------------------------------------------------
 step "5. Swap"
-if [ "$SWAP_GIB" -gt 0 ] && ! swapon --show=NAME --noheadings | grep -qx /swapfile; then
-  [ -f /swapfile ] || { fallocate -l "${SWAP_GIB}G" /swapfile; chmod 600 /swapfile; mkswap /swapfile >/dev/null; }
-  swapon /swapfile
+if [ "$SWAP_GIB" -gt 0 ]; then
+  if ! swapon --show=NAME --noheadings | grep -qx /swapfile; then
+    if [ ! -e /swapfile ]; then
+      swap_tmp=$(mktemp /swapfile.XXXXXX)
+      trap 'rm -f "$swap_tmp"' EXIT
+      fallocate -l "${SWAP_GIB}G" "$swap_tmp"
+      mkswap "$swap_tmp" >/dev/null
+      mv -n "$swap_tmp" /swapfile
+      [ ! -e "$swap_tmp" ] || die "another process created /swapfile"
+      trap - EXIT
+    fi
+    swapon /swapfile
+  fi
   grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
   sysctl -q vm.swappiness=10
   echo 'vm.swappiness=10' > /etc/sysctl.d/90-cre-swap.conf
@@ -221,6 +233,7 @@ ok "swap: ${swap_size:-none}"
 
 # ---------------------------------------------------------------------------
 step "6. Firewall"
+ss -H -lnt '( sport = :22 )' | grep -q . || die "verify SSH on port 22 before enabling ufw"
 ufw default deny incoming >/dev/null
 ufw default allow outgoing >/dev/null
 ufw allow OpenSSH >/dev/null
@@ -362,10 +375,10 @@ install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$REVIEW_DIR"
 as_user python3 "$CHECKOUT/$COLLECTOR_REL/linux/install_systemd.py" \
   --name daily --user "$SERVICE_USER" --on-calendar '*-*-* 07:30:00 UTC' \
   --path /opt/node/bin:/usr/local/bin:/usr/bin:/bin \
-  --output-dir "$REVIEW_DIR/daily" \
+  --output-dir "$REVIEW_DIR/$SHA/daily" \
   -- --expected-sha "$SHA" --work-deadline-seconds 21600 --acknowledge-database-writes \
   --env-file "$CRED_DIR/equire.env" --sources "$PILOT_SOURCES" --pipeline
-ok "rendered into $REVIEW_DIR/daily; NOT installed, NOT enabled"
+ok "rendered into $REVIEW_DIR/$SHA/daily; NOT installed, NOT enabled"
 
 printf '\nProvisioning finished. Nothing is scheduled and nothing has written to the database.\n'
 printf 'Next: run linux/verify_host.sh, then the approved activation steps in linux/README.md.\n'

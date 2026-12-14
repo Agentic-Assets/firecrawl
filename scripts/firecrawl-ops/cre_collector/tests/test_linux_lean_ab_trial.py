@@ -297,18 +297,63 @@ def test_staged_artifact_reader_binds_directory_and_readable_regular_file(tmp_pa
         assert result.returncode != 0 and result.stdout == b""
 
 
-@pytest.mark.parametrize("unsafe", ["active", "enabled", "process", "locked"])
+@pytest.mark.parametrize("installed", [False, True])
+def test_idle_check_allows_no_matching_units_or_disabled_series_timer(monkeypatch, installed):
+    def check_output(argv, **kwargs):
+        if argv[:2] == ["systemctl", "list-units"]:
+            rows = "unrelated.timer loaded active waiting Daily unrelated job\n"
+            if installed:
+                rows += "cre-series-pilot.service loaded inactive dead CRE series\n"
+            return rows
+        if argv[:2] == ["systemctl", "list-unit-files"]:
+            if any(not arg.startswith("--") for arg in argv[2:]):
+                # Ubuntu's systemd returns 1 for a glob with no matching rows.
+                raise subprocess.CalledProcessError(1, argv)
+            assert "--state=enabled,enabled-runtime" not in argv
+            rows = "unrelated.timer enabled enabled\n"
+            if installed:
+                rows += "cre-series-pilot.service enabled enabled\ncre-series-pilot.timer disabled enabled\n"
+            return rows
+        assert argv == ["ps", "-eo", "args="]
+        return ""
+
+    commands = []
+    monkeypatch.setattr(ab.subprocess, "check_output", check_output)
+    monkeypatch.setattr(ab, "observe_writer_lock", lambda path: "absent")
+    monkeypatch.setattr(ab, "compose", lambda *args: commands.append(args))
+    ab.replace_stack(ab.BASE_FILES)
+    assert commands == [(ab.BASE_FILES, "up", "-d", "--no-build", "api")]
+
+
+@pytest.mark.parametrize("unsafe", ["active", "active-timer", "enabled", "enabled-runtime", "process", "locked"])
 def test_refuses_stack_transition_before_compose(monkeypatch, unsafe):
-    responses = [
-        "cre-series-pilot.service loaded active running\n" if unsafe == "active" else "",
-        "cre-series-pilot.timer enabled enabled\n" if unsafe == "enabled" else "",
-        "python3 /srv/cre/firecrawl/cre_checkpoint_series.py --sources svn\n" if unsafe == "process" else "",
-    ]
+    units = {
+        "active": "cre-series-pilot.service loaded active running\n",
+        "active-timer": "cre-series-pilot.timer loaded active waiting\n",
+    }
+    timer = f"cre-series-pilot.timer {unsafe} enabled\n" if unsafe in {"enabled", "enabled-runtime"} else ""
+    process = "python3 /srv/cre/firecrawl/cre_checkpoint_series.py --sources svn\n" if unsafe == "process" else ""
+    responses = [units.get(unsafe, ""), timer, process]
     commands = []
     monkeypatch.setattr(ab.subprocess, "check_output", lambda *a, **kw: responses.pop(0))
     monkeypatch.setattr(ab, "observe_writer_lock", lambda path: "armed-visible" if unsafe == "locked" else "absent")
     monkeypatch.setattr(ab, "compose", lambda *a: commands.append(a))
     with pytest.raises(SystemExit):
+        ab.replace_stack(ab.BASE_FILES)
+    assert not commands
+
+
+@pytest.mark.parametrize("failed_command", ["list-units", "list-unit-files"])
+def test_systemctl_failure_refuses_stack_transition(monkeypatch, failed_command):
+    def check_output(argv, **kwargs):
+        if argv[1] == failed_command:
+            raise subprocess.CalledProcessError(1, argv)
+        return ""
+
+    commands = []
+    monkeypatch.setattr(ab.subprocess, "check_output", check_output)
+    monkeypatch.setattr(ab, "compose", lambda *args: commands.append(args))
+    with pytest.raises(subprocess.CalledProcessError):
         ab.replace_stack(ab.BASE_FILES)
     assert not commands
 

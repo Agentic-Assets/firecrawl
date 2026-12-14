@@ -90,8 +90,7 @@ of a reviewed branch tip. The plan makes no changes.
 bash provision_host.sh --sha "$SHA" --plan
 # On the approved fresh trial host only
 sudo bash provision_host.sh --sha "$SHA"
-cd /srv/cre/firecrawl/scripts/firecrawl-ops/cre_collector
-sudo bash linux/verify_host.sh --sha "$SHA"
+sudo bash /srv/cre/firecrawl/scripts/firecrawl-ops/cre_collector/linux/verify_host.sh --sha "$SHA"
 ```
 
 The public fork uses HTTPS without a GitHub credential. An offline copy can
@@ -102,15 +101,15 @@ rerun. The administrator controls the deployment files in `/etc/cre-provision`.
 
 Provisioning installs packages, Docker Engine, Compose and Node 24. It enables
 security updates, prepares swap, enables ufw for SSH and starts the five-service
-Firecrawl stack at boot with the API bound to loopback. Confirm SSH access and
-provider firewall rules first. Never expose the API on the public network.
+Firecrawl stack at boot with the API bound to loopback. Confirm the provider firewall allows
+SSH on TCP port 22 and test that port before provisioning. Never expose the API on the public network.
 
 The administrator owns `/srv/cre`, its Git configuration and the clean
 `/srv/cre/firecrawl` checkout. The unprivileged `cre` account has no sudo or
 Docker access. It can write the npm cache, collector `node_modules` and `out`,
 the unit review directory and its private configuration. Provisioning creates
 an empty mode-0600 `/srv/cre/.config/cre/equire.env` if absent. It only renders
-collector units to `/srv/cre/units-review/daily`. Inspect these as untrusted
+collector units to `/srv/cre/units-review/<reviewed-sha>/daily`. Inspect these as untrusted
 review copies and regenerate from the reviewed checkout for any approved install.
 
 Verification checks the running API build against the checkout, loopback
@@ -132,8 +131,10 @@ The lean comparison samples sales only. Check leases separately where supported.
 Neither the plan nor a passing comparison authorizes a production run.
 
 ```bash
+sudo -iu cre
 cd /srv/cre/firecrawl/scripts/firecrawl-ops/cre_collector
 python3 linux/cre_series_launcher.py --check-only
+# Stop here unless a disposable database trial has been approved.
 python3 linux/cre_series_launcher.py --expected-sha <full-reviewed-sha> \
   --work-deadline-seconds 21600 --acknowledge-database-writes \
   --env-file /srv/cre/.config/cre/equire.env \

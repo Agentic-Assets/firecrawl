@@ -24,7 +24,6 @@ SERVICE_HOME="/srv/cre"
 CHECKOUT="$SERVICE_HOME/firecrawl"
 COLLECTOR="$CHECKOUT/scripts/firecrawl-ops/cre_collector"
 CRED_FILE="$SERVICE_HOME/.config/cre/equire.env"
-REVIEW_DIR="$SERVICE_HOME/units-review/daily"
 MIN_COMPOSE="2.24.4"
 NODE_MAJOR="24"
 PROBE_SOURCE="interra-realty"
@@ -55,9 +54,11 @@ version_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]; 
 
 verify_no_series_units() {
   local installed loaded
-  local patterns=('cre-series-*.service' 'cre-series-*.timer' 'cre-data-age-*.service' 'cre-data-age-*.timer')
-  if ! installed=$(systemctl list-unit-files --no-legend --no-pager "${patterns[@]}") ||
-     ! loaded=$(systemctl list-units --all --plain --no-legend --no-pager "${patterns[@]}"); then
+  # systemd 255 returns 1 for a glob with no matching unit files. Filter a
+  # successful full query locally so pipefail still catches inspection errors.
+  local filter='$1 ~ /^cre-(series|data-age)-.*[.](service|timer)$/'
+  if ! installed=$(systemctl list-unit-files --full --no-legend --no-pager | awk "$filter") ||
+     ! loaded=$(systemctl list-units --all --plain --full --no-legend --no-pager | awk "$filter"); then
     fail "could not inspect CRE scheduler state"
   elif [ -n "$installed" ] || [ -n "$loaded" ]; then
     fail "CRE series or data-age units are already installed or loaded"
@@ -193,6 +194,7 @@ fi
 
 # ---------------------------------------------------------------------------
 section "Series units (rendered, not active)"
+REVIEW_DIR="$SERVICE_HOME/units-review/$SHA/daily"
 for unit in cre-series-daily.service cre-series-daily.timer cre-data-age-daily.service cre-data-age-daily.timer; do
   [ -f "$REVIEW_DIR/$unit" ] && pass "rendered $unit" || fail "missing rendered $unit in $REVIEW_DIR"
 done

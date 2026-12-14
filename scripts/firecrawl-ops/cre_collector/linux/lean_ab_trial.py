@@ -37,6 +37,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
@@ -46,7 +47,6 @@ REPO_ROOT = COLLECTOR_DIR.parents[2]
 sys.path.insert(0, str(LINUX_DIR))
 
 import cre_series_launcher as launcher
-
 from scheduling.lock_status import observe as observe_writer_lock
 
 API_URL = "http://127.0.0.1:3002"
@@ -235,18 +235,25 @@ def running_containers(files: tuple[str, ...]) -> dict[str, tuple[str, str, str]
 
 
 def ensure_idle() -> None:
+    # systemd 255 can exit 1 when a list-unit-files pattern matches nothing.
+    # Read the full inventories and match locally so command failures still stop the trial.
     units = subprocess.check_output(
-        ["systemctl", "list-units", "--all", "--plain", "--no-legend", "--no-pager",
-         "cre-series-*.service", "cre-series-*.timer"], text=True, timeout=15,
+        ["systemctl", "list-units", "--all", "--plain", "--full", "--no-legend", "--no-pager"],
+        text=True, timeout=15,
     )
-    if any(line.split()[2] not in {"inactive", "failed"} for line in units.splitlines() if line.strip()):
-        raise SystemExit("stop the CRE series and its timers before restarting the trial stack")
+    for fields in (line.split() for line in units.splitlines() if line.strip()):
+        if fnmatchcase(fields[0], "cre-series-*.service") or fnmatchcase(fields[0], "cre-series-*.timer"):
+            _, _, active, *_ = fields
+            if active not in {"inactive", "failed"}:
+                raise SystemExit("stop the CRE series and its timers before restarting the trial stack")
     timers = subprocess.check_output(
-        ["systemctl", "list-unit-files", "--no-legend", "--no-pager", "--state=enabled,enabled-runtime",
-         "cre-series-*.timer"], text=True, timeout=15,
+        ["systemctl", "list-unit-files", "--full", "--no-legend", "--no-pager"], text=True, timeout=15,
     )
-    if timers.strip():
-        raise SystemExit("disable the CRE series timers before restarting the trial stack")
+    for fields in (line.split() for line in timers.splitlines() if line.strip()):
+        if fnmatchcase(fields[0], "cre-series-*.timer"):
+            _, state, *_ = fields
+            if state in {"enabled", "enabled-runtime"}:
+                raise SystemExit("disable the CRE series timers before restarting the trial stack")
     processes = subprocess.check_output(["ps", "-eo", "args="], text=True, timeout=15)
     if re.search(r"(?:^|[/\s])(?:cre_series_launcher\.py|cre_checkpoint_(?:series|refresh)\.py|"
                  r"cre_daily_update\.sh|cre_ingest\.py|collect\.ts)(?:\s|$)",
