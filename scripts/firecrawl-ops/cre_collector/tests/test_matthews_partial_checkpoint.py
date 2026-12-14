@@ -334,7 +334,7 @@ class MatthewsCandidateTest(unittest.TestCase):
 
     def test_candidate_is_derived_from_private_settled_attempt_and_refuses_mutation(self):
         with tempfile.TemporaryDirectory() as directory:
-            root=Path(directory)/"fixture"; (root/"rejected").mkdir(parents=True)
+            root=Path(directory).resolve()/"fixture"; (root/"rejected").mkdir(parents=True)
             source = artifact()
             source["sources"][0]["matthewsPartialOutcome"] = {"schema": "matthews-partial-outcome/v1",
                 "transaction": "sale", "temporaryRedirects": 0, "detailFailures": 0, "httpFailures": 0}
@@ -414,8 +414,19 @@ class MatthewsCandidateTest(unittest.TestCase):
             from matthews_partial.worker import context
             envelope={"manifest":manifest,"source_report":source_report,"aggregate_report":aggregate,
                 "binding":proof,"attempt_id":"d"*32}
-            bound=context(gate_path,envelope,code_sha="a"*40,dirty=False,target_sha256="b"*64,attempt_id="d"*32)
-            self.assertEqual(bound["rows"][0]["external_id"],"example")
+            def checked(claims):
+                return context(gate_path, claims, code_sha="a"*40, dirty=False, target_sha256="b"*64, attempt_id="d"*32)
+            with patch("matthews_partial.checkpoint.derive", wraps=derive) as projection:
+                bound = checked(envelope)
+                self.assertEqual(projection.call_count, 1)
+                bound["rows"][0]["external_id"] = "corrupt"
+                self.assertEqual(checked(envelope)["rows"][0]["external_id"], "example")
+                self.assertEqual(projection.call_count, 2)
+            for phase in ("source_report", "aggregate_report"):
+                invalid = copy.deepcopy(envelope)
+                invalid[phase]["summary"]["torow_errors"] = 1
+                with self.subTest(phase=phase), self.assertRaisesRegex(ValueError, "gate scope differs"):
+                    checked(invalid)
             invalid=copy.deepcopy(envelope); invalid["aggregate_report"]["per_source"]["matthews"]["current_inventory_proof"]["candidate_count"]=99
             with self.assertRaises(ValueError):
                 context(gate_path,invalid,code_sha="a"*40,dirty=False,target_sha256="b"*64,attempt_id="d"*32)
@@ -432,7 +443,7 @@ class MatthewsCandidateTest(unittest.TestCase):
         from cre_refresh_pipeline import archive_failed_candidate
 
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "fixture"; (root / "sources").mkdir(parents=True)
+            root = Path(directory).resolve() / "fixture"; (root / "sources").mkdir(parents=True)
             raw = json.dumps(artifact(), separators=(",", ":")).encode()
             candidate = root / "sources" / "matthews.json"; candidate.write_bytes(raw); os.chmod(candidate, 0o600)
             attempt = {"number": 1, "rc": 0, "started_at": "2026-11-06T23:59:00Z", "finished_at": "2026-11-07T00:02:00Z"}
@@ -526,9 +537,8 @@ class MatthewsCandidateTest(unittest.TestCase):
                      patch("cre_checkpoint_refresh.git_identity",return_value=("a"*40,False)), \
                      patch("cre_checkpoint_refresh._run_checkpoint_owned_command",return_value=1), \
                      patch("cre_checkpoint_refresh.matthews_partial_readback",side_effect=TimeoutError("lock timeout")), \
-                     patch("cre_checkpoint_refresh.save_manifest"):
-                    with self.assertRaises(refresh.GlobalStageError):
-                        refresh.ingest_source(root,manifest,"matthews",root/"sources/matthews.json",None)
+                     patch("cre_checkpoint_refresh.save_manifest"), self.assertRaises(refresh.GlobalStageError):
+                    refresh.ingest_source(root,manifest,"matthews",root/"sources/matthews.json",None)
                 self.assertTrue(refresh.serial_write_outcome_unknown(manifest))
                 # The same finalization condition in main must leave authority armed.
                 if not refresh.serial_write_outcome_unknown(manifest):

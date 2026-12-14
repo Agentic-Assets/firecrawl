@@ -10,7 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from matthews_partial.checkpoint import _read_private, admit_gate, recheck_candidate
+from matthews_partial.checkpoint import _read_private, recheck_gates
 from matthews_partial.fill import fill_sql, readback_sql
 
 
@@ -30,17 +30,17 @@ def context(artifact_path, envelope, *, code_sha, dirty, target_sha256, attempt_
     attempts = checkpoint.get("attempts") or []
     if not attempts or dirty or code_sha != manifest.get("collector_git_sha"):
         raise ValueError("Matthews partial code or attempt differs")
-    attempt = attempts[-1]
+    reports = (("source", copy.deepcopy(envelope["source_report"])), ("aggregate", copy.deepcopy(envelope["aggregate_report"])))
     binding = envelope["binding"]
-    for phase, name in (("source", "source_report"), ("aggregate", "aggregate_report")):
-        report = copy.deepcopy(envelope[name])
-        if (report.get("per_source", {}).get("matthews", {}).get("current_inventory_proof") != binding
-                or admit_gate(artifact, root, manifest, report, git_identity=lambda: (code_sha, dirty),
-                              target_sha256=target_sha256, phase=phase,
-                              settled_rcs=(0, 1, COHORT_SETTLED_FAILURE_EXIT)) != binding):
-            raise ValueError("Matthews partial gate claim changed")
-    candidate = recheck_candidate(root, manifest, attempt, git_identity=lambda: (code_sha, dirty),
-                                  target_sha256=target_sha256, settled_rcs=(0, 1, COHORT_SETTLED_FAILURE_EXIT))
+    if any(report.get("per_source", {}).get("matthews", {}).get("current_inventory_proof") != binding
+           for _, report in reports):
+        raise ValueError("Matthews partial gate claim changed")
+    candidate, checked = recheck_gates(
+        artifact, root, manifest, reports, git_identity=lambda: (code_sha, dirty),
+        target_sha256=target_sha256, settled_rcs=(0, 1, COHORT_SETTLED_FAILURE_EXIT),
+    )
+    if checked != binding:
+        raise ValueError("Matthews partial gate claim changed")
     sql_binding = {"artifact_sha256": binding["artifact_sha256"], "database_target_sha256": target_sha256,
                    "producer_sha": code_sha, "generation_id": manifest["run_id"], "attempt_id": attempt_id,
                    "started_at": candidate["started_at"], "finished_at": candidate["finished_at"]}
