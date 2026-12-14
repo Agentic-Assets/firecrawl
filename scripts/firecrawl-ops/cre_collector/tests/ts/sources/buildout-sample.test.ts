@@ -113,6 +113,11 @@ test("Buildout retries one settled connect timeout, without retrying unrelated e
 });
 
 test("a connect timeout does not consume the initial 429 backoff", async t => {
+  const jitter = process.env.BUILDOUT_PAGE_JITTER_MS;
+  delete process.env.BUILDOUT_PAGE_JITTER_MS;
+  t.after(() => {
+    if (jitter !== undefined) process.env.BUILDOUT_PAGE_JITTER_MS = jitter;
+  });
   let now = 0;
   t.mock.method(performance, "now", () => now);
   const request = t.mock.method(globalThis, "fetch", async (): Promise<Response> => {
@@ -123,12 +128,9 @@ test("a connect timeout does not consume the initial 429 backoff", async t => {
     throw new TypeError("fetch failed", { cause: { code: "UND_ERR_CONNECT_TIMEOUT" } });
   }, 0);
   request.mock.mockImplementationOnce(async () => new Response(null, { status: 429 }), 1);
-  t.mock.method(globalThis, "setTimeout", (resolve: () => void, ms: number) => {
-    if (ms === 3000) {
-      now += ms;
-      resolve();
-    }
-  });
+  t.mock.method(globalThis, "setTimeout", (resolve: () => void, ms: number) =>
+    setImmediate(() => { now += ms; resolve(); }));
+  t.mock.method(globalThis, "clearTimeout", clearImmediate);
   await sampleBuildout("svn", 1);
   assert.equal(now, 13_000);
   assert.equal(request.mock.callCount(), 3);
