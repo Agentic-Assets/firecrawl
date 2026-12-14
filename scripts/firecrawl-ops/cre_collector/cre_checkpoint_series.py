@@ -58,6 +58,7 @@ from cre_owned_processes import (
     settle_owned_groups,
 )
 from cre_performance_report import save_report
+from scheduling.source_holds import REFUSAL_ERRORS, settled_dependency_hold, verified_serial_refusal
 from cre_resource_recovery import (
     DEFAULT_LOW_CPU_PERCENT,
     DEFAULT_LOW_CPU_SECONDS,
@@ -2105,6 +2106,7 @@ def reconcile_pipeline_series(series_dir: Path, manifest: dict, *, publish: bool
             else ("failed_source" if ((child.get("sources", {}).get(key, {}).get("state") in {
                 "collect_failed", "artifact_rejected", "gate_failed", "gate_blocked",
                 "baseline_seed_required", "dry_run_failed", "partial_held_no_write"} or settled_clock_hold(child, key)
+                or settled_dependency_hold(child, key)
                 or settled_atomic_hold(child, key, series_dir / relative))
                 and child.get("pipeline", {}).get("source_results", {}).get(key, {}).get("state") == "failed"
                 and child.get("pipeline", {}).get("commit_outcome_unknown") is not True
@@ -2952,6 +2954,7 @@ def run_pipeline_series(
                 or any(((child.get("sources", {}).get(key, {}).get("state") not in {
                     "collect_failed", "artifact_rejected", "gate_failed", "gate_blocked",
                     "baseline_seed_required", "dry_run_failed", "partial_held_no_write"} and not settled_clock_hold(child, key)
+                    and not settled_dependency_hold(child, key)
                     and not settled_atomic_hold(child, key, series_dir / relative))
                     or pipeline.get("source_results", {}).get(key, {}).get("state") != "failed") for key in failed)):
             raise SeriesError("handled subset has unresolved source failure")
@@ -3131,6 +3134,10 @@ def run_pipeline_series(
                 outcome = "failed_source" if verified_rollback(child_run, child, key) else "failed_global"
             elif settled_atomic_hold(child, key, child_run):
                 outcome = "failed_source"
+            elif settled_dependency_hold(child, key):
+                row.update(state="failed_source", error="Firecrawl unavailable before collection")
+                row["checkpoint_status"] = child.get("status")
+                continue
             elif settled_clock_hold(child, key) or state in {
                 "collect_failed",
                 "artifact_rejected",
@@ -3566,52 +3573,24 @@ def run_series(
                     return cooldown_rc
                 resume_run = child_manifest_path.parent
                 continue
-            from cre_checkpoint_refresh import DAUM_ALL_HELD_SETTLED_EXIT, PYRAMID_GUARD_SETTLED_EXIT
-            if rc == DAUM_ALL_HELD_SETTLED_EXIT:
+            if rc in REFUSAL_ERRORS:
                 from cre_checkpoint_refresh import _require_completed_group_settlement
-                from daum.serial_hold import verified as verified_daum_serial_hold
+
                 try:
                     if control is None:
                         _require_completed_group_settlement(proc._cre_owned_group)
-                    local_hold = (source == "daum-commercial"
-                                  and child_manifest.get("status") == "failed"
-                                  and child_manifest.get("preflight", {}).get("database_target") == manifest.get("database_target")
-                                  and verified_daum_serial_hold(child_manifest_path.parent, child_manifest))
-                except ProcessCleanupUnknown:
-                    local_hold = False
-                if local_hold:
-                    checkpoint["state"] = "failed_source"
-                    save_manifest(series_dir, manifest)
-                    break
-                checkpoint["state"] = "failed_global"
-                manifest.update(status="failed", finished_at=utc_now(),
-                                error="DAUM serial hold or settlement evidence invalid")
-                save_manifest(series_dir, manifest)
-                return 1
-            if rc == PYRAMID_GUARD_SETTLED_EXIT:
-                from cre_checkpoint_refresh import _require_completed_group_settlement
-                from cre_pyramid_rollback_result import verified_rollback
-                try:
-                    if control is None:
-                        _require_completed_group_settlement(proc._cre_owned_group)
-                    from recovery.atomic_ingest_rollback import verified_rollback as verify_atomic
-                    local_guard = (
-                        child_manifest.get("status") == "failed"
-                        and child_manifest.get("serial_guard_holds") == [source]
-                        and child_manifest.get("preflight", {}).get("database_target") == manifest.get("database_target")
-                        and ((source in {"pyramid-brokerage", "transwestern", "jll"}
-                              and verified_rollback(child_manifest_path.parent, child_manifest, source))
-                             or verify_atomic(child_manifest_path.parent, child_manifest, source))
+                    settled = verified_serial_refusal(
+                        rc, source, child_manifest_path.parent, child_manifest,
+                        manifest.get("database_target"), fresh=fresh_run_id is not None,
                     )
                 except ProcessCleanupUnknown:
-                    local_guard = False
-                if local_guard:
+                    settled = False
+                if settled:
                     checkpoint["state"] = "failed_source"
                     save_manifest(series_dir, manifest)
                     break
                 checkpoint["state"] = "failed_global"
-                manifest.update(status="failed", finished_at=utc_now(),
-                                error="source guard rollback or settlement evidence invalid")
+                manifest.update(status="failed", finished_at=utc_now(), error=REFUSAL_ERRORS[rc])
                 save_manifest(series_dir, manifest)
                 return 1
             if source_local_failure(child_manifest):

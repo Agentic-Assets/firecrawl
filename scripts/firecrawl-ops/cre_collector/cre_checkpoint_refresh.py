@@ -78,6 +78,12 @@ from cre_owned_processes import (
     settle_owned_groups,
 )
 from cre_performance import capture_runtime_configuration, run_observed_command
+from scheduling.source_dependencies import (
+    DIRECT_HTTP_SOURCES,
+    requires_scraping_stack,
+    stack_receipt,
+    scope_requires_scraping_stack,
+)
 from cre_refresh_pipeline import (artifact_compute_enabled, artifact_compute_scope, compute_root, initial_preflight_binding, poll_hook, resolve_source_workers, run_artifact_compute, run_bounded_pipeline, wait_with_poll_hook)
 from cre_performance_report import save_report
 from cre_resource_usage import observe_resource_usage
@@ -161,6 +167,7 @@ COHORT_KIDDER_CLEANUP_UNKNOWN_EXIT = 99
 KIDDER_TERMINAL_CODE = "KIDDER_INVENTORY_HTTP_TERMINAL"
 PYRAMID_GUARD_SETTLED_EXIT = 86
 DAUM_ALL_HELD_SETTLED_EXIT = 87
+STACK_UNAVAILABLE_SETTLED_EXIT = 88
 COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT = 89
 JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT = 90
 COHORT_SETTLED_JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT = 91
@@ -4437,6 +4444,25 @@ def _terminate_cohort_processes(active: Iterable[CohortCollectionProcess]) -> No
         ) from first_error
 
 
+def source_dependency_ready(run_dir: Path, manifest: dict[str, Any], source: str) -> bool:
+    """Record a source-local hold after an ordinarily settled health refusal."""
+    preflight = manifest.get("preflight", {})
+    failure = None
+    if preflight.get("healthcheck_rc") == 1 and requires_scraping_stack(source):
+        failure = {"error": "Firecrawl unavailable before collection", "dependency": "scraping_stack"}
+    elif source == "colliers-main":
+        runtime_error = collector_runtime_dependency_error()
+        if runtime_error:
+            failure = {"error": runtime_error}
+    if failure is None:
+        return True
+    checkpoint = manifest["sources"][source]
+    checkpoint["state"] = "collect_infrastructure_failed"
+    checkpoint["collection_preflight"] = {"ok": False, "checked_at": utc_now(), **failure}
+    save_manifest(run_dir, manifest)
+    return False
+
+
 def _cohort_attempt(
     run_dir: Path,
     manifest: dict[str, Any],
@@ -4446,17 +4472,8 @@ def _cohort_attempt(
 ) -> tuple[dict[str, Any], Path, Path, str] | None:
     """Durably create one coordinator-owned source collection attempt."""
     checkpoint = manifest["sources"][source]
-    if source == "colliers-main":
-        runtime_error = collector_runtime_dependency_error()
-        if runtime_error:
-            checkpoint["state"] = "collect_infrastructure_failed"
-            checkpoint["collection_preflight"] = {
-                "ok": False,
-                "error": runtime_error,
-                "checked_at": utc_now(),
-            }
-            save_manifest(run_dir, manifest)
-            return None
+    if not source_dependency_ready(run_dir, manifest, source):
+        return None
     attempt_number = len(checkpoint["attempts"]) + 1
     attempt_started = utc_now()
     if (manifest["config"].get("pipeline") is True
@@ -5813,17 +5830,8 @@ def collect_source(
     if existing:
         return existing
 
-    if source == "colliers-main":
-        runtime_error = collector_runtime_dependency_error()
-        if runtime_error:
-            checkpoint["state"] = "collect_infrastructure_failed"
-            checkpoint["collection_preflight"] = {
-                "ok": False,
-                "error": runtime_error,
-                "checked_at": utc_now(),
-            }
-            save_manifest(run_dir, manifest)
-            return None
+    if not source_dependency_ready(run_dir, manifest, source):
+        return None
 
     canonical = run_dir / "sources" / f"{source}.json"
     canonical.parent.mkdir(parents=True, exist_ok=True)
@@ -10302,24 +10310,33 @@ def main(argv: Sequence[str] | None = None) -> int:
                 active_operation="healthcheck",
             )
             health_log = run_dir / "logs" / "healthcheck.log"
-            health_rc = run_command(
-                [
-                    "bash",
-                    str(REPO_ROOT / "scripts/firecrawl-ops/firecrawl_healthcheck.sh"),
-                ],
-                health_log,
-                env=safe_process_env(),
-            )
-            manifest["preflight"].update(
-                {
-                    "healthcheck_rc": health_rc,
-                    "healthcheck_log": _relative_to_run(health_log, run_dir),
-                    "shared_lock": str(lock_dir),
-                }
-            )
+            health_rc = None
+            if scope_requires_scraping_stack(sources):
+                health_rc = run_command(
+                    ["bash", str(REPO_ROOT / "scripts/firecrawl-ops/firecrawl_healthcheck.sh")],
+                    health_log,
+                    env=safe_process_env(),
+                )
+            manifest["preflight"].update({
+                "healthcheck_rc": health_rc,
+                "healthcheck_log": _relative_to_run(health_log, run_dir) if health_rc is not None else None,
+                "shared_lock": str(lock_dir),
+                "scraping_stack": stack_receipt(sources, health_rc),
+            })
             save_manifest(run_dir, manifest)
-            if health_rc != 0:
-                raise GlobalStageError(f"Firecrawl healthcheck failed (rc={health_rc})")
+            if health_rc not in (None, 0):
+                # Only an ordinary, settled health-script refusal is source-local.
+                # Signals, unexpected exits, resource trips and cleanup uncertainty
+                # retain their existing global failure path.
+                if health_rc == 1 and not args.resume and not args.pipeline and len(sources) == 1:
+                    lock._require_authority()
+                    manifest.update(status="failed", resource_stop=None,
+                                    error="Firecrawl unavailable before collection", finished_at=utc_now())
+                    persist_terminal()
+                    local_refusal = True
+                    return STACK_UNAVAILABLE_SETTLED_EXIT
+                if health_rc != 1 or DIRECT_HTTP_SOURCES.isdisjoint(sources):
+                    raise GlobalStageError(f"Firecrawl healthcheck failed (rc={health_rc})")
 
             set_cpu_guard_context(
                 cpu_guard,

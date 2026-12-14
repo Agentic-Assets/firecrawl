@@ -70,6 +70,25 @@ never the runtime checkout or its worktrees. Follow the dependency-complete
 
 ## Strict listing refresh
 
+**When Firecrawl is unavailable.** The guarded checkpoint runner skips the
+scrape probe only for an entirely direct HTTP selection. See the verified keys
+in [source dependencies](scheduling/source_dependencies.py). New, mixed and
+fallback adapters require a healthy scraper. Direct sources still need the
+normal toolchain, resource guards, database validation and writer protection.
+
+A mixed pipeline keeps the full requested scope. A settled scraper outage
+holds dependent sources before collection while direct peers can proceed.
+The job stays incomplete. A serial series may continue after a fresh child
+returns exit 88 with matching pre-collection evidence and confirmed settlement.
+An interrupted or uncertain write still stops the writer. A single multi-source
+refresh without pipeline mode still requires the whole prepared cohort before
+ingest. Rerun held sources on the next healthy cycle.
+
+Native Windows task admission still requires the API before launching the
+runner. Qualification of the Linux launcher is tracked in AGENTIC-6915.
+See [prebuilt scraper releases](../../../docs/firecrawl-ops/references/prebuilt-scraper-release.md)
+and the [independent freshness check](reporting/independent-freshness.md).
+
 Use `cre_checkpoint_refresh.py` for an operator-requested full refresh. It
 collects, validates, gates, and dry-runs each source into a resumable manifest.
 Default serial mode stops on a refused source gate and requires the complete

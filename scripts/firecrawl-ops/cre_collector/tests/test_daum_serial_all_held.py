@@ -101,7 +101,15 @@ def test_serial_singleton_classifies_only_rederived_settled_hold_locally(held_so
 @pytest.mark.parametrize("case", ["settled", "missing_receipt", "unsettled", "tampered_gate", "wrong_target", "prefix_spoof"])
 def test_stale_serial_hold_requires_exact_controlled_settlement(held_source, tmp_path, monkeypatch, case):
     import shutil
+    from types import SimpleNamespace
+
+    import cre_series_control
     from cre_series_control import publish_checkpoint_settlement
+
+    # This fixture constructs a synthetic Linux receipt, never a real launcher.
+    # Keep the platform simulation local to this module and leave sys untouched.
+    if cre_series_control.sys.platform == "darwin":
+        monkeypatch.setattr(cre_series_control, "sys", SimpleNamespace(platform="linux"))
 
     old_root, child, _gate = held_source
     series_dir = tmp_path / "series"
