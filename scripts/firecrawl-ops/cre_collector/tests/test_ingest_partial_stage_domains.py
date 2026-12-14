@@ -94,9 +94,10 @@ def test_partial_payload_domain_columns_use_the_shared_check(source):
 
 
 def test_foundry_populate_record_payload_preserves_evidence_without_domain_columns(tmp_path):
+    from run_foundry_active_peers_e2e_postgres import capture
+
     from foundry.partition import PRODUCER_ERROR, project, stage
     from foundry.sql import _payload
-    from run_foundry_active_peers_e2e_postgres import capture
 
     started = datetime(2026, 12, 14, tzinfo=UTC)
     observed = capture(tmp_path, started)
