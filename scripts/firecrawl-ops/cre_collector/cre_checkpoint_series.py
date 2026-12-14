@@ -671,6 +671,7 @@ def load_resume_manifest(
     git_sha: str,
     config: Mapping[str, Any],
     database_target: Mapping[str, str] | None = None,
+    reuse_pipeline_width: bool = False,
 ) -> dict[str, Any]:
     try:
         value = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -684,6 +685,13 @@ def load_resume_manifest(
         raise SeriesError("unsupported checkpoint-series manifest")
     if value.get("collector_git_sha") != git_sha:
         raise SeriesError("cannot resume series with a different collector Git SHA")
+    if reuse_pipeline_width and config.get("pipeline") is True:
+        # Fresh-run defaults must not change the width of a settled series.
+        recorded = value.get("config")
+        width = recorded.get("source_workers") if isinstance(recorded, dict) else None
+        if type(width) is not int or not 1 <= width <= 4:
+            raise SeriesError("invalid recorded pipeline worker count")
+        config = {**config, "source_workers": width}
     if not _exact_json_equal(value.get("config"), dict(config)):
         raise SeriesError("resume configuration differs from the series manifest")
     if database_target is not None and not _exact_json_equal(
@@ -4004,6 +4012,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     git_sha=git_sha,
                     config=config,
                     database_target=database_target,
+                    reuse_pipeline_width=args.pipeline and args.source_workers is None,
                 )
                 if args.reconcile_stale_series:
                     reconcile_stale_running_sources(series_dir, manifest)

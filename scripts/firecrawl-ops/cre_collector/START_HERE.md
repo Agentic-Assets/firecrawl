@@ -128,7 +128,9 @@ The same foreground pipeline runs on macOS and Linux/WSL. Serial behavior is
 still the default on both hosts. Opt in with `--pipeline`; its brokerage-slot
 setting is `--source-workers` (1–4). Native Linux defaults to four collection
 slots. macOS, Windows/WSL and the two-worker `--duration-priority` comparison
-default to two. Database transactions remain serial.
+default to two. On an eligible series resume, omitting the width keeps the
+recorded worker count. An explicit width must match. Database transactions
+remain serial.
 
 ```bash
 python3 cre_checkpoint_series.py --pipeline --source-workers 2 \
