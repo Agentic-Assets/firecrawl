@@ -16,6 +16,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from scheduling.source_dependencies import scraping_stack_evidence_valid
+
 from cre_checkpoint_refresh import (
     DEFAULT_MAX_OBSERVATION_AGE_HOURS,
     GlobalStageError,
@@ -323,7 +325,7 @@ def _validate_run(
             _failure(failures, "integrity_failure", "aggregate gate is not clean", run_path=run_path)
         if aggregate.get("hold_sources") not in ([], None) or aggregate.get("baseline_advisory_holds") not in ([], None):
             _failure(failures, "baseline_hold", "aggregate gate records a hold", run_path=run_path)
-        if preflight.get("healthcheck_rc") != 0 or preflight.get("validation_rc") != 0:
+        if not scraping_stack_evidence_valid(preflight, configured_sources) or preflight.get("validation_rc") != 0:
             _failure(failures, "integrity_failure", "preflight healthcheck or validation failed", run_path=run_path)
         for field in ("query_execution_ok", "quality_no_regression", "readback_ok"):
             if validation.get(field) is not True:

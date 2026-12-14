@@ -68,6 +68,7 @@ def run_schedule(
     buildout_partition=None,
     colliers_work_deadline_seconds=None,
     colliers_deadline_in_unit=False,
+    scraping_stack_rc=None,
 ):
     run_dir = tmp_path / "2026-10-15T120000Z"
     run_dir.mkdir()
@@ -83,6 +84,12 @@ def run_schedule(
         admit_current_inventory_sources=("pyramid-brokerage",) if pyramid_partial or pyramid_admitted else (),
         database_target={"algorithm": "sha256", "value": "d" * 64} if buildout_partition else None,
     )
+    if scraping_stack_rc is not None:
+        from scheduling.source_dependencies import requires_scraping_stack, stack_receipt
+
+        manifest["preflight"].update(
+            healthcheck_rc=scraping_stack_rc, scraping_stack=stack_receipt(sources, scraping_stack_rc)
+        )
     for relative in retained_paths:
         path = run_dir / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -117,6 +124,9 @@ def run_schedule(
     )
 
     def start(root, owner, source, **kwargs):
+        if scraping_stack_rc == 1 and requires_scraping_stack(source):
+            # Exercise the real pre-spawn admission; only actual acquisition is mocked.
+            return refresh._cohort_attempt(root, owner, source, collector_concurrency=1)
         if clock_deferrals and clock["now"] < clock_deferrals.get(("start", source), 0):
             events.append(("clock_start_pending", source, clock["now"]))
             raise refresh.ClockOrderingPending("synthetic wall reversal")
@@ -1414,3 +1424,24 @@ def test_daum_all_held_preseal_keeps_peer_running(tmp_path, monkeypatch):
     assert manifest["pipeline"]["source_results"]["savills"]["state"] == "verified"
     assert not any(event[0] == "db_start" and "daum-commercial" in event[1] for event in events)
     assert any(event[0] == "db_start" and "savills" in event[1] for event in events)
+
+
+@pytest.mark.parametrize("rc", [1, 0])
+def test_scraper_outage_holds_dependent_while_direct_peer_verifies(tmp_path, monkeypatch, rc):
+    scope = ("cbre", "matthews")
+    manifest, events, failures = run_schedule(tmp_path, monkeypatch, 2,
+        sources=scope, scraping_stack_rc=rc)
+    assert manifest["config"]["sources"] == list(scope)
+    assert manifest["pipeline"]["source_results"]["matthews"]["state"] == "verified"
+    if rc == 1:
+        from scheduling.source_holds import settled_dependency_hold
+
+        assert settled_dependency_hold(manifest, "cbre")
+        assert failures == ["cbre"]
+        assert manifest["sources"]["cbre"]["state"] == "collect_infrastructure_failed"
+        assert manifest["sources"]["cbre"]["attempts"] == []
+        assert not any(event[:2] == ("start", "cbre") for event in events)
+        assert manifest["pipeline"]["source_results"]["cbre"]["state"] == "failed"
+    else:
+        assert failures == []
+        assert manifest["pipeline"]["source_results"]["cbre"]["state"] == "verified"
