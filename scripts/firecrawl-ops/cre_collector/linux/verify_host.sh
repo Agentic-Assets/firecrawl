@@ -264,15 +264,19 @@ if [ "$SKIP_STACK" = 1 ] || [ "$PROBE" = 0 ] || [ "$checkout_safe" = 0 ]; then
   info "skipped"
 else
   if curl --disable --noproxy '*' -fsS --connect-timeout 5 --max-time 60 \
-       -H 'Content-Type: application/json' -d '{"url":"https://example.com","formats":["markdown"],"maxAge":0}' \
+       -H 'Content-Type: application/json' -d '{"url":"https://www.iana.org/domains/reserved","formats":["markdown"],"maxAge":0}' \
        http://127.0.0.1:3002/v2/scrape | python3 -I -c '
 import json, sys
 response = json.load(sys.stdin)
-markdown = (response.get("data") or {}).get("markdown")
-sys.exit(not (response.get("success") is True and isinstance(markdown, str) and "Example Domain" in markdown))'; then
-    pass "local /v2/scrape returned the expected example.com markdown"
+data = response.get("data") or {}
+markdown = data.get("markdown")
+status = (data.get("metadata") or {}).get("statusCode")
+sys.exit(not (response.get("success") is True and status == 200
+              and isinstance(markdown, str) and "iana" in markdown.lower()
+              and "rfc 2606" in markdown.lower()))'; then
+    pass "local /v2/scrape returned the IANA reserved domains reference"
   else
-    fail "local /v2/scrape did not return successful markdown"
+    fail "local /v2/scrape did not return the IANA reference with HTTP 200"
   fi
   probe_dir=$(as_user mktemp -d /tmp/cre-verify.XXXXXX) || { fail "could not create a private probe directory"; exit 1; }
   probe_logs=$(mktemp -d /tmp/cre-verify-logs.XXXXXX) || { fail "could not create a private probe log directory"; exit 1; }

@@ -164,10 +164,27 @@ def test_verify_requires_positive_ingress_and_a_real_scrape() -> None:
     assert '^Ingress: inspected API publications are loopback-only' in verify
     assert 'http://127.0.0.1:3002/v2/scrape | python3' in verify
     assert 'response.get("success") is True' in verify
-    assert '"Example Domain" in markdown' in verify
+    assert '"url":"https://www.iana.org/domains/reserved"' in verify
     assert '"maxAge":0' in verify
     assert 'cre_ingest.py' in verify and '--dry-run' in verify
     assert './node_modules/.bin/tsx collect.ts' in verify
+
+
+@pytest.mark.parametrize("success, status, markdown, expected", [
+    (True, 200, "IANA domains\n[ RFC 2606 ]", 0),
+    (True, 403, "IANA RFC 2606", 1),
+    (False, 200, "IANA RFC 2606", 1),
+    (True, 200, "IANA - access denied", 1),
+    (True, 200, None, 1),
+])
+def test_scrape_probe_checks_page_evidence(success, status, markdown, expected):
+    verify = VERIFY.read_text(encoding="utf-8")
+    check = verify.split("/v2/scrape | python3 -I -c '", 1)[1].split("'; then", 1)[0]
+    payload = {"success": success, "data": {"metadata": {"statusCode": status}, "markdown": markdown}}
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", check], input=json.dumps(payload), text=True, timeout=5, check=False,
+    )
+    assert result.returncode == expected
 
 
 @pytest.mark.parametrize("script", [PROVISION, VERIFY])
