@@ -98,10 +98,36 @@ argument. There are no automatic retries. A Gateway quota rejection returns
 `budget_exceeded` and suppresses later calls on that client. Start a fresh
 batch after budget recovery. Other records remain eligible after an invalid
 input, refusal, timeout, cancellation or provider failure. Preserve the
-original input locally for unresolved cases. A CLI process handles one record.
+original input locally for unresolved cases. The single-task commands handle one record.
 
 Answers are review suggestions. A probability may be absent for a choice or
 rounded by the provider. Rounded values may not sum to one. Never use model output alone to reconcile identities,
 infer listing disappearance, change market status or approve writes. Measure
 decisions on labeled examples before relying on them. The CLI reports token
 usage when supplied by Gateway. Usage can be incomplete on errors.
+
+## Review a batch after collection
+
+From this package, send a JSON array to the CLI. Select only the original
+`leaseRateText` field or one reviewed public `approvedExcerpt` per item.
+Keep your source references and the full artifact private. Match results back
+by zero-based input index. This command never opens the database.
+
+```sh
+echo '[{"leaseRateText":"$15 SF/year (NNN)"},{"approvedExcerpt":"Existing tenant pays $500 monthly."}]' | node dist/cli.js rent-review
+```
+
+The dry run shows local classifications and the number of distinct passages.
+Only `--live` sends the approved passages to Gateway. The field route never
+calls a model. An unparsed field stays unresolved. A numeric quote identifies
+a text pattern, with no conclusion about units, occupancy or availability.
+Check each passage for permission and sensitive information before submission.
+The shared limits reject oversized batches before the first call.
+
+Each duplicate points to the first result, including when that decision failed.
+Invalid entries, refusals and network failures leave other entries eligible.
+A quota or provider pause suppresses further requests for this client. Local
+checks still finish. Keep stdout even on nonzero exit to see partial results.
+Review the source whenever the model labels a market benchmark as asking rent
+or infers a payment period from the first year of a lease. The CLI never
+applies a suggestion to a listing.

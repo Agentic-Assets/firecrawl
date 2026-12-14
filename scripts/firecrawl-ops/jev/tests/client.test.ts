@@ -108,7 +108,8 @@ test("does not retry HTTP 429 or return provider error details", async () => {
       }, { status: 429 });
     },
   });
-  assert.deepEqual(await run(task, input), { ok: false, reason: "unavailable" });
+  assert.deepEqual(await run(task, input), { ok: false, reason: "deferred" });
+  assert.deepEqual(await run(task, input), { ok: false, reason: "deferred" });
   assert.equal(calls, 1);
 });
 

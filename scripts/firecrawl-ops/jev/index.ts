@@ -23,7 +23,7 @@ export interface DecisionTask<Q extends Questions = Questions> {
 export type Decision<Q extends Questions> =
   | ({ ok: true; model: typeof modelId } & Pick<Experimental_DecisionResult<Q>, "answers" | "usage">)
   | { ok: false; reason: "invalid_input" | "unconfigured" | "cancelled" | "timeout"
-      | "refused" | "budget_exceeded" | "invalid_response" | "unavailable" };
+      | "refused" | "deferred" | "budget_exceeded" | "invalid_response" | "unavailable" };
 
 export function projectState(task: DecisionTask, input: unknown): State {
   const state = task.project(input);
@@ -47,13 +47,13 @@ export function createJev({
 
   // One exhausted budget is enough evidence for every remaining item in
   // this batch. A new client can try again after the budget resets.
-  let budgetExceeded = false;
+  let paused: "deferred" | "budget_exceeded" | undefined;
   return async function run<const Q extends Questions>(
     task: DecisionTask<Q>, input: unknown, signal?: AbortSignal,
   ): Promise<Decision<Q>> {
     if (!model) return { ok: false, reason: "unconfigured" };
     if (signal?.aborted) return { ok: false, reason: "cancelled" };
-    if (budgetExceeded) return { ok: false, reason: "budget_exceeded" };
+    if (paused) return { ok: false, reason: paused };
     let state: State;
     try {
       state = projectState(task, input);
@@ -93,8 +93,13 @@ export function createJev({
         const status = error.cause.statusCode;
         const data = error.cause.data as { error?: { type?: unknown } } | undefined;
         if (status === 402 && data?.error?.type === "quota_for_entity_exceeded") {
-          budgetExceeded = true;
+          paused = "budget_exceeded";
           return { ok: false, reason: "budget_exceeded" };
+        }
+        if (status === 429 || status === 401 || status === 403 || status === 402 ||
+            error.cause.responseHeaders?.["retry-after"] !== undefined) {
+          paused = "deferred";
+          return { ok: false, reason: paused };
         }
         if (status && status >= 200 && status < 300) return { ok: false, reason: "invalid_response" };
       }
