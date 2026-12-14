@@ -19,6 +19,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -27,6 +28,7 @@ LINUX_DIR = COLLECTOR_DIR / "linux"
 sys.path.insert(0, str(LINUX_DIR))
 
 import cre_series_launcher as launcher
+
 from cre_ingest import SOURCE_TO_BROKERAGE
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
@@ -298,8 +300,19 @@ WORKER = textwrap.dedent(
 GIB_KB = 1024 * 1024
 
 
+def test_non_linux_is_refused_before_telemetry(monkeypatch, capsys):
+    monkeypatch.setattr(launcher, "sys", SimpleNamespace(platform="darwin", stderr=sys.stderr))
+    assert launcher.main(["--check-only"]) == 1
+    assert "run this launcher on Linux" in capsys.readouterr().err
+
+
 @pytest.fixture
 def collector(tmp_path, monkeypatch):
+    # Match the synthetic /proc below on macOS without changing the real interpreter.
+    if sys.platform != "linux":
+        monkeypatch.setattr(launcher, "sys", SimpleNamespace(
+            platform="linux", executable=sys.executable, stderr=sys.stderr,
+        ))
     root = tmp_path / "collector"
     (root / "data").mkdir(parents=True)
     (root / "data" / "cre-source-policy.json").write_bytes(
@@ -458,6 +471,9 @@ def test_sigterm_is_forwarded_once_and_runner_code_returned(api, collector, tmp_
             sys.path.insert(0, {str(LINUX_DIR)!r})
             from pathlib import Path
             import cre_series_launcher as launcher
+            if sys.platform != "linux":
+                from types import SimpleNamespace
+                launcher.sys = SimpleNamespace(platform="linux", executable=sys.executable, stderr=sys.stderr)
             launcher.COLLECTOR_DIR = Path({str(collector.root)!r})
             launcher.PROC_ROOT = Path({str(tmp_path / "proc")!r})
             launcher.LOCAL_API_URL = {fixture.url!r}

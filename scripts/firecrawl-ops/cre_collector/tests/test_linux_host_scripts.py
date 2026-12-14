@@ -47,6 +47,7 @@ def test_plan_lists_every_step_and_changes_nothing(tmp_path: Path) -> None:
     assert result.stdout.startswith("Plan (nothing changed):")
     steps = re.findall(r"^\s*(\d+)\. ", result.stdout, flags=re.MULTILINE)
     assert steps == [str(n) for n in range(1, 13)]
+    assert "cushman-wakefield,lee-associates,marcus-millichap,svn" in result.stdout
     assert "(SKIPPED)" in result.stdout
     assert "not installed or enabled" in result.stdout
 
@@ -123,6 +124,7 @@ def test_provision_renders_units_into_review_folder_only() -> None:
     render = re.search(r"install_systemd\.py\"(.*?)--pipeline", text, flags=re.DOTALL)
     assert render is not None
     assert '--output-dir "$REVIEW_DIR/daily"' in render.group(1)
+    assert '--sources "$PILOT_SOURCES"' in render.group(1)
 
 
 def test_stack_unit_starts_only_api_and_its_dependencies() -> None:

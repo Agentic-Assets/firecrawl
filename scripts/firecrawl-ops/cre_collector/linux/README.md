@@ -143,12 +143,19 @@ copy production Firecrawl configuration onto the host.
 
 ## Manual use
 
+The review units and lean comparison default to the four proposed pilot feeds.
+Keep this list explicit in manual commands too. Without it the launcher selects
+every eligible feed. Use a disposable database for the supervised trial.
+The lean comparison samples sales only. Check leases separately where supported.
+Neither the plan nor a passing comparison authorizes a production run.
+
 ```bash
 cd /srv/cre/firecrawl/scripts/firecrawl-ops/cre_collector
 python3 linux/cre_series_launcher.py --check-only
 python3 linux/cre_series_launcher.py --expected-sha <full-reviewed-sha> \
   --work-deadline-seconds 21600 --acknowledge-database-writes \
-  --env-file /srv/cre/.config/cre/equire.env --pipeline
+  --env-file /srv/cre/.config/cre/equire.env \
+  --sources cushman-wakefield,lee-associates,marcus-millichap,svn --pipeline
 ```
 
 Pipeline options match Windows: `--pipeline`, `--source-workers 1-4` (default
@@ -160,9 +167,10 @@ Savills-only `--admit-baseline-hold-additively`.
 
 ```bash
 # Preview (writes nothing)
-python3 linux/install_systemd.py --name daily --user cre --on-calendar '*-*-* 02:30:00' \
+python3 linux/install_systemd.py --name daily --user cre --on-calendar '*-*-* 07:30:00 UTC' \
   -- --expected-sha <sha> --work-deadline-seconds 21600 --acknowledge-database-writes \
-  --env-file /srv/cre/.config/cre/equire.env --pipeline
+  --env-file /srv/cre/.config/cre/equire.env \
+  --sources cushman-wakefield,lee-associates,marcus-millichap,svn --pipeline
 # Review copy, then after approval: --install (copies + daemon-reload only),
 # and --install --enable to enable and start both timers.
 ```
@@ -202,10 +210,27 @@ after `--install`, test delivery with
 `sudo systemctl start cre-notify@cre-series-daily.service`. Without the flag,
 the journal and the data-age unit's failed state are the only visible signal.
 
-Rollback: `sudo systemctl disable --now cre-series-<name>.timer cre-data-age-<name>.timer`,
-remove the four unit files (and `cre-notify@.service` when the alert was
-installed), `sudo systemctl daemon-reload`, then record the sole-writer change
-before any other host writes.
+## Rollback and writer handoff
+
+1. Disable new starts. For the daily example use
+   `sudo systemctl disable --now cre-series-daily.timer cre-data-age-daily.timer`.
+   Confirm both timers are disabled and inactive. Check any other scheduled
+   instances and manual launches too. Disabling a timer leaves a running
+   service alone.
+2. Let any active series finish. Inspect
+   `systemctl show cre-series-daily.service cre-data-age-daily.service -p ActiveState -p SubState -p MainPID -p Result`
+   and the journal. A oneshot can still be running while activating. If a stop
+   is unavoidable, use the approved interruption procedure and treat its last
+   write as unresolved until checked. Preserve the launcher audit and runner
+   receipts. Never delete a lock to make a handoff appear safe.
+3. Confirm both services have stopped, their worker groups are empty, and no
+   collector or writer owns the host locks. Reconcile the last generation
+   against database jobs and listing readback, including interrupted sources.
+   Keep other writers disabled while settlement is uncertain.
+4. Remove only the reviewed units for this instance. Keep a shared notifier
+   used elsewhere. Run `sudo systemctl daemon-reload` and recheck the timers.
+   Record the evidence and sole writer on the recovery issue before the next
+   host starts. Reversing the schedule cannot undo database writes.
 
 ## Data age
 
@@ -236,9 +261,15 @@ sudo python3 linux/lean_ab_trial.py --run      # baseline, lean, baseline again
 ```
 
 It records peak memory per container and the host's lowest MemAvailable for
-each run, and compares normalized listings. Exit 0 means lean matched wherever
-the two baselines agreed; a source whose baselines differ is reported as
-inconclusive, never as a match. It restarts the stack, so run it before any
+each run, and compares normalized listings. Exit 0 requires every selected
+source to match, successful collection exits, valid source-bound artifacts and
+error-free memory observations with at least 4 GiB host MemAvailable in every
+profile and for each source. The check compares referenced broker fields and
+rejects failed details, duplicate listing URLs, and empty or short partial
+samples. An intentional max-items cap is allowed. Baseline drift makes the
+trial inconclusive (exit 3) even if other sources match. Invalid evidence or
+mismatches return 1. This compares only the selected bounded sale samples.
+It restarts the stack, so run it before any
 series timer is enabled. The stack unit already starts only `api` and its four
 dependencies; the experimental FoundationDB services stay down. The queue,
 extract, prefetch and reconciler processes in the api container also go unused

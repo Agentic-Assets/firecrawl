@@ -38,6 +38,7 @@ CHECKOUT="$SERVICE_HOME/firecrawl"
 COLLECTOR_REL="scripts/firecrawl-ops/cre_collector"
 CRED_DIR="$SERVICE_HOME/.config/cre"
 REVIEW_DIR="$SERVICE_HOME/units-review"
+PILOT_SOURCES="cushman-wakefield,lee-associates,marcus-millichap,svn"
 STACK_UNIT="/etc/systemd/system/cre-firecrawl-stack.service"
 LOG_DIR="/var/log/cre-provision"
 REPO_URL="git@github.com:Agentic-Assets/firecrawl.git"
@@ -89,7 +90,7 @@ Plan (nothing changed):
 10. Firecrawl stack built and started, API bound to 127.0.0.1:3002 only,
     started at boot by cre-firecrawl-stack.service$( [ "$SKIP_STACK" = 1 ] && echo ' (SKIPPED)')
 11. Empty credentials file $CRED_DIR/equire.env (0600), not filled
-12. Series units rendered for review in $REVIEW_DIR, not installed or enabled
+12. Series units rendered for $PILOT_SOURCES in $REVIEW_DIR, not installed or enabled
 EOF
   exit 0
 fi
@@ -289,7 +290,7 @@ as_user python3 "$CHECKOUT/$COLLECTOR_REL/linux/install_systemd.py" \
   --path /opt/node/bin:/usr/local/bin:/usr/bin:/bin \
   --output-dir "$REVIEW_DIR/daily" \
   -- --expected-sha "$SHA" --work-deadline-seconds 21600 --acknowledge-database-writes \
-  --env-file "$CRED_DIR/equire.env" --pipeline
+  --env-file "$CRED_DIR/equire.env" --sources "$PILOT_SOURCES" --pipeline
 ok "rendered into $REVIEW_DIR/daily; NOT installed, NOT enabled"
 
 printf '\nProvisioning finished. Nothing is scheduled and nothing has written to the database.\n'
