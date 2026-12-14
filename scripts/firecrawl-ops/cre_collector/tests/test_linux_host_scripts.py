@@ -1,19 +1,19 @@
 """Offline tests for linux/provision_host.sh and linux/verify_host.sh.
 
-Only syntax, argument validation and --plan run here: each case exits before
-the scripts touch the host (both refuse non-root before any change). The full
-provisioning path is exercised in a disposable Ubuntu 24.04 container and on
-the supervised server trial, not in this suite. The static checks pin the
-activation boundary: neither script may install or enable a series unit, write
-a database credential, or read the credentials file.
+Syntax, argument validation and --plan run without touching the host. The
+scheduler and dry-run checks use a stubbed systemctl and local artifacts. The
+static checks pin the activation boundary: neither script may install or enable
+a series unit, write a database credential, or read the credentials file.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -48,6 +48,7 @@ def test_plan_lists_every_step_and_changes_nothing(tmp_path: Path) -> None:
     steps = re.findall(r"^\s*(\d+)\. ", result.stdout, flags=re.MULTILINE)
     assert steps == [str(n) for n in range(1, 13)]
     assert "cushman-wakefield,lee-associates,marcus-millichap,svn" in result.stdout
+    assert "https://github.com/Agentic-Assets/firecrawl.git" in result.stdout
     assert "(SKIPPED)" in result.stdout
     assert "not installed or enabled" in result.stdout
 
@@ -56,6 +57,7 @@ def test_plan_lists_every_step_and_changes_nothing(tmp_path: Path) -> None:
     "args, message",
     [
         ([], "--sha must be a full 40-character commit"),
+        (["--sha"], "--sha needs a value"),
         (["--sha", SHA[:39]], "--sha must be a full 40-character commit"),
         (["--sha", SHA.upper()], "--sha must be a full 40-character commit"),
         (["--sha", SHA, "--swap-gib", "x"], "--swap-gib must be 0 to 99"),
@@ -66,7 +68,7 @@ def test_plan_lists_every_step_and_changes_nothing(tmp_path: Path) -> None:
     ],
 )
 def test_provision_rejects_bad_arguments(args: list[str], message: str) -> None:
-    result = run(PROVISION, *args, "--plan")
+    result = run(PROVISION, "--plan", *args)
     assert result.returncode == 2
     assert message in result.stderr
     assert result.stdout == ""
@@ -79,7 +81,7 @@ def test_provision_refuses_non_root_before_any_change() -> None:
     assert "run as root" in result.stderr
 
 
-@pytest.mark.parametrize("args", [[], ["--sha", "abc"], ["--sha", SHA, "--surprise"]])
+@pytest.mark.parametrize("args", [[], ["--sha"], ["--sha", "abc"], ["--sha", SHA, "--surprise"]])
 def test_verify_rejects_bad_arguments(args: list[str]) -> None:
     result = run(VERIFY, *args)
     assert result.returncode == 2
@@ -108,6 +110,12 @@ def test_scripts_stop_short_of_activation(script: Path) -> None:
         assert "--check-only" in match.group(1)
 
 
+def test_private_checkout_is_still_explicitly_supported():
+    url = "git@github.com:example/private.git"
+    result = run(PROVISION, "--sha", SHA, "--repo-url", url, "--plan")
+    assert result.returncode == 0 and url in result.stdout
+
+
 def test_provision_pins_github_and_docker_keys() -> None:
     text = PROVISION.read_text(encoding="utf-8")
     assert "ssh-keyscan" not in text
@@ -125,6 +133,125 @@ def test_provision_renders_units_into_review_folder_only() -> None:
     assert render is not None
     assert '--output-dir "$REVIEW_DIR/daily"' in render.group(1)
     assert '--sources "$PILOT_SOURCES"' in render.group(1)
+
+
+def test_stack_and_systemd_inputs_are_administrator_controlled() -> None:
+    provision = PROVISION.read_text(encoding="utf-8")
+    assert 'install -d -m 0750 -o root -g "$SERVICE_USER" "$SERVICE_HOME"' in provision
+    assert 'PROVISION_DIR="/etc/cre-provision"' in provision
+    assert 'as_user git clone' not in provision
+    assert 'require_admin_checkout\ngit config' in provision
+    assert 'for name in node_modules out; do' in provision
+    verify = VERIFY.read_text(encoding="utf-8")
+    assert 'for path in "$SERVICE_HOME" "$CHECKOUT" "$CHECKOUT/.git"' in verify
+    assert '! -user root' in verify
+
+
+def test_provision_and_verify_require_a_matching_origin_tip() -> None:
+    ref_namespace = "refs/remotes/origin/"
+    provision = PROVISION.read_text(encoding="utf-8")
+    assert ref_namespace in provision
+    assert 'at_origin_tip || die' in provision
+    verify = VERIFY.read_text(encoding="utf-8")
+    assert ref_namespace in verify
+    assert 'fail "reviewed SHA has no matching local origin tracking tip"' in verify
+
+
+def test_verify_requires_positive_ingress_and_a_real_scrape() -> None:
+    verify = VERIFY.read_text(encoding="utf-8")
+    assert re.search(r'if ingress=\$\([^\n]+firecrawl_ingress_check\.py[^\n]+\) &&', verify)
+    assert '^Ingress: inspected API publications are loopback-only' in verify
+    assert 'http://127.0.0.1:3002/v2/scrape | python3' in verify
+    assert 'response.get("success") is True' in verify
+    assert '"Example Domain" in markdown' in verify
+    assert '"maxAge":0' in verify
+    assert 'cre_ingest.py' in verify and '--dry-run' in verify
+    assert './node_modules/.bin/tsx collect.ts' in verify
+
+
+@pytest.mark.parametrize("script", [PROVISION, VERIFY])
+def test_running_api_has_to_report_the_reviewed_build_sha(script: Path) -> None:
+    text = script.read_text(encoding="utf-8")
+    assert re.search(r'if !? ?built_sha=\$\([^\n]+exec -T api cat /app/BUILD_SHA\)', text)
+    assert re.search(r'\[ "\$built_sha" [!=]=? "\$SHA" \]', text)
+    if script == PROVISION:
+        assert 'build --build-arg "GIT_SHA=$SHA" api)' in text
+        assert 'up -d --no-build api)' in text
+
+
+def _bash_function(script: Path, name: str) -> str:
+    text = script.read_text(encoding="utf-8")
+    match = re.search(rf"^{name}\(\) \{{.*?^\}}$", text, flags=re.MULTILINE | re.DOTALL)
+    assert match is not None
+    return match[0]
+
+
+@pytest.mark.parametrize("script, function", [
+    (PROVISION, "require_no_series_units"),
+    (VERIFY, "verify_no_series_units"),
+])
+@pytest.mark.parametrize("systemd_state, want", [
+    ("clear", 0), ("installed", 1), ("loaded", 1), ("files-query-failed", 1), ("units-query-failed", 1),
+])
+def test_scheduler_check_requires_successful_empty_queries(
+    script: Path, function: str, systemd_state: str, want: int,
+) -> None:
+    stub = """
+systemctl() {
+    case "$1:$SYSTEMD_STATE" in
+        list-unit-files:installed) printf 'cre-series-daily.timer enabled enabled\\n' ;;
+        list-units:loaded) printf 'cre-series-daily.service loaded active running\\n' ;;
+        list-unit-files:files-query-failed|list-units:units-query-failed) return 1 ;;
+    esac
+}
+pass() { return 0; }
+fail() { failed=1; }
+die() { exit 1; }
+failed=0
+"""
+    wrapped = f'{stub}\n{_bash_function(script, function)}\n{function}\nexit "$failed"'
+    env = {**os.environ, "SYSTEMD_STATE": systemd_state}
+    result = subprocess.run(
+        [BASH, "-c", wrapped], capture_output=True, text=True, timeout=5, check=False, env=env,
+    )
+    assert result.returncode == want, result.stdout + result.stderr
+
+
+def test_probe_binds_interra_listing_identity_to_actual_ingest_dry_run(tmp_path: Path) -> None:
+    source = "interra-realty"
+    artifact = tmp_path / "probe.json"
+    artifact.write_text(json.dumps({
+        "runMeta": {"mode": "full", "transactions": ["sale"], "maxItemsPerSource": 3},
+        "sources": [{"sourceKey": source, "transaction": "sale", "supported": True, "listingsCollected": 1}],
+        "listings": [{
+            "sourceKey": source, "transactionMode": "sale", "id": "123", "name": "Fixture property",
+            "url": "https://interrarealty.com/listings/fixture/",
+        }],
+    }), encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, str(LINUX_DIR.parent / "cre_ingest.py"), "--in", str(artifact),
+         "--dry-run", "--keep-artifacts", str(tmp_path)],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "dry run: not connecting" in result.stderr
+
+    sql = tmp_path / "ingest.sql"
+    wrapped = (
+        'as_user() { shift; "$TEST_PYTHON" "$@"; }\n'
+        + _bash_function(VERIFY, "validate_interra_staging")
+        + '\nPROBE_SOURCE=interra-realty PROBE_LIMIT=3 validate_interra_staging "$@"'
+    )
+    command = [BASH, "-c", wrapped, "validate-probe", str(artifact), str(sql)]
+    env = {**os.environ, "TEST_PYTHON": sys.executable}
+    result = subprocess.run(command, capture_output=True, text=True, timeout=5, check=False, env=env)
+    assert result.returncode == 0, result.stderr
+    assert "1 identified Interra sale listings staged" in result.stdout
+
+    sql.write_text(sql.read_text(encoding="utf-8").replace(f"{source}\t123\t", f"{source}\t456\t", 1), encoding="utf-8")
+    result = subprocess.run(command, capture_output=True, text=True, timeout=5, check=False, env=env)
+    assert result.returncode == 1
+    assert "did not stage exactly the collected Interra listing IDs" in result.stderr
 
 
 def test_stack_unit_starts_only_api_and_its_dependencies() -> None:

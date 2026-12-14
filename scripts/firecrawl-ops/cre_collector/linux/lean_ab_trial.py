@@ -13,14 +13,15 @@ normalized listings: lean must match baseline. The second baseline measures
 how much the live sites changed on their own; when the two baselines differ,
 the result for those sources is "inconclusive", never "same".
 
-It writes report.json and prints a summary. Exit 0 requires every selected
-source to match with valid collection and memory evidence. Exit 1 means invalid
-evidence or a mismatch. Exit 3 means at least one source was inconclusive.
+It writes report.json and prints a summary. Exit 0 requires matching samples
+and lower observed peak memory than both baseline runs, beyond their spread.
+Exit 1 means invalid evidence, a mismatch, or savings not demonstrated.
+Exit 3 means at least one source was inconclusive.
 
-Without ``--run`` it only prints the plan. It never touches the database, the
-series units or the credentials file, and it leaves the stack on the baseline
-profile when it finishes. Run it only during the supervised trial, before any
-series timer is enabled (it restarts the stack).
+Without ``--run`` it only prints the plan. It never writes to the database or
+changes series units. It restores the baseline profile if the stack is still
+idle. Run it only during the supervised trial, before any series timer is
+enabled (it restarts the stack).
 """
 
 from __future__ import annotations
@@ -29,8 +30,10 @@ import argparse
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -44,6 +47,8 @@ sys.path.insert(0, str(LINUX_DIR))
 
 import cre_series_launcher as launcher
 
+from scheduling.lock_status import observe as observe_writer_lock
+
 API_URL = "http://127.0.0.1:3002"
 BASE_FILES = ("docker-compose.yaml", "docker-compose.loopback.yaml")
 LEAN_FILE = str((LINUX_DIR / "docker-compose.lean.yaml").relative_to(REPO_ROOT))
@@ -53,12 +58,28 @@ PROFILES = (
     ("baseline-repeat", BASE_FILES),
 )
 DEFAULT_SOURCES = ("cushman-wakefield", "lee-associates", "marcus-millichap", "svn")
-# Run-specific fields that differ between two identical collections.
-VOLATILE_KEY = re.compile(
-    r"(At|_at|Time|time|timestamp|Timestamp|generation|Generation|duration|Duration|elapsed|"
-    r"Elapsed|runId|run_id|requestId|request_id|generationId|generation_id|apiUrl|attempt)$"
-)
+EXPECTED_SERVICES = frozenset({"api", "playwright-service", "rabbitmq", "redis", "nuq-postgres"})
+MIN_MEMORY_SAMPLES = 2
+MAX_SAMPLE_BYTES = 64 * 2**20
 UNITS = {"B": 1, "KiB": 2**10, "MiB": 2**20, "GiB": 2**30, "kB": 10**3, "MB": 10**6, "GB": 10**9}
+READ_STAGED_ARTIFACT = """\
+import os, stat, sys
+
+directory = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+descriptor = os.open('artifact.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+with os.fdopen(descriptor, 'rb') as artifact:
+    before = os.fstat(artifact.fileno())
+    limit = int(sys.argv[2])
+    if not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid() or before.st_nlink != 1:
+        sys.exit(1)
+    if not 0 < before.st_size <= limit:
+        sys.exit(1)
+    payload = artifact.read(limit + 1)
+    after = os.fstat(artifact.fileno())
+    if len(payload) != before.st_size or (after.st_mtime_ns, after.st_ctime_ns) != (before.st_mtime_ns, before.st_ctime_ns):
+        sys.exit(1)
+sys.stdout.buffer.write(payload)
+"""
 
 
 # --------------------------------------------------------------------------- pure helpers
@@ -71,13 +92,20 @@ def parse_mem_usage(text: str) -> int:
     return int(float(match.group(1)) * UNITS[match.group(2)])
 
 
-def normalize(value: Any) -> Any:
-    """Drop run-specific keys recursively; keep everything that describes a listing."""
-    if isinstance(value, dict):
-        return {k: normalize(v) for k, v in sorted(value.items()) if not VOLATILE_KEY.search(k)}
-    if isinstance(value, list):
-        return [normalize(v) for v in value]
-    return value
+def normalize(row: dict[str, Any]) -> dict[str, Any]:
+    """Remove collector clocks without removing source facts or nested raw fields."""
+    normalized = {k: v for k, v in row.items() if k not in {"inventoryObservedAt", "detailObservedAt"}}
+    provenance = normalized.get("freshnessProvenance")
+    if isinstance(provenance, dict):
+        normalized["freshnessProvenance"] = {
+            k: v for k, v in provenance.items() if k not in {"generationId", "validatedAt", "observedAt"}
+        }
+    raw_receipt = normalized.get("buildoutRawRetention")
+    if isinstance(raw_receipt, dict) and raw_receipt.get("schema") == "buildout-raw-retention-v1":
+        normalized["buildoutRawRetention"] = {
+            k: v for k, v in raw_receipt.items() if k != "inventoryObservedAt"
+        }
+    return normalized
 
 
 def listing_fingerprints(artifact: dict[str, Any]) -> list[str]:
@@ -122,25 +150,43 @@ def validate_sources(sources: list[str], eligible: tuple[str, ...]) -> list[str]
 
 # --------------------------------------------------------------------------- host side
 class Sampler(threading.Thread):
-    def __init__(self, interval: float) -> None:
+    def __init__(self, interval: float, containers: dict[str, str]) -> None:
         super().__init__(daemon=True)
         self.interval, self.stop_event = interval, threading.Event()
+        self.containers = containers
         self.peaks: dict[str, int] = {}
+        self.peak_total_bytes = 0
         self.min_available: int | None = None
         self.errors = 0
+        self.samples = 0
+
+    def record(self, stats: str, available: int) -> None:
+        usage = {}
+        for line in stats.splitlines():
+            container, memory = line.split("\t", 1)
+            service = self.containers.get(container)
+            if service is None or service in usage:
+                raise ValueError("unexpected or duplicate trial container")
+            usage[service] = parse_mem_usage(memory)
+        if set(usage) != EXPECTED_SERVICES or any(value <= 0 for value in usage.values()):
+            raise ValueError("missing live memory values for trial services")
+        for service, value in usage.items():
+            self.peaks[service] = max(self.peaks.get(service, 0), value)
+        self.peak_total_bytes = max(self.peak_total_bytes, sum(usage.values()))
+        self.min_available = available if self.min_available is None else min(self.min_available, available)
+        self.samples += 1
 
     def run(self) -> None:
         while not self.stop_event.is_set():
             try:
                 out = subprocess.run(
-                    ["docker", "stats", "--no-stream", "--format", "{{.Name}}\t{{.MemUsage}}"],
+                    ["docker", "stats", "--no-stream", "--no-trunc", "--format",
+                     "{{.ID}}\t{{.MemUsage}}", *self.containers],
                     capture_output=True, text=True, timeout=30, check=True,
                 ).stdout
-                for line in out.splitlines():
-                    name, usage = line.split("\t", 1)
-                    self.peaks[name] = max(self.peaks.get(name, 0), parse_mem_usage(usage))
-                available = mem_available()
-                self.min_available = available if self.min_available is None else min(self.min_available, available)
+                if self.stop_event.is_set():
+                    break
+                self.record(out, mem_available())
             except (subprocess.SubprocessError, ValueError, OSError):
                 self.errors += 1
             self.stop_event.wait(self.interval)
@@ -153,18 +199,90 @@ def mem_available() -> int:
     raise OSError("MemAvailable missing")
 
 
-def compose(files: tuple[str, ...], *args: str) -> None:
-    argv = ["docker", "compose"]
+def compose_argv(files: tuple[str, ...]) -> list[str]:
+    argv = ["docker", "compose", "--project-name", "firecrawl"]
     for name in files:
         argv += ["-f", name]
-    subprocess.run([*argv, *args], cwd=REPO_ROOT, check=True, timeout=900)
+    return argv
+
+
+def compose(files: tuple[str, ...], *args: str) -> None:
+    subprocess.run([*compose_argv(files), *args], cwd=REPO_ROOT, check=True, timeout=900)
+
+
+def running_containers(files: tuple[str, ...]) -> dict[str, tuple[str, str, str]]:
+    ids = subprocess.check_output(
+        [*compose_argv(files), "ps", "--quiet", "--status", "running", *sorted(EXPECTED_SERVICES)],
+        cwd=REPO_ROOT, text=True, timeout=30,
+    ).splitlines()
+    if len(ids) != len(EXPECTED_SERVICES) or len(set(ids)) != len(ids):
+        raise ValueError("trial requires one running container for each of its five services")
+    output = subprocess.check_output(
+        ["docker", "inspect", "--format",
+         ('{{.Id}}\t{{index .Config.Labels "com.docker.compose.service"}}\t'
+          '{{.State.StartedAt}}\t{{.RestartCount}}\t{{.State.OOMKilled}}'), *ids],
+        text=True, timeout=30,
+    )
+    containers = {}
+    for line in output.splitlines():
+        container, service, started, restarts, oom = line.split("\t")
+        if oom != "false" or container in containers:
+            raise ValueError("trial container failed or appeared more than once")
+        containers[container] = (service, started, restarts)
+    if set(containers) != set(ids) or {value[0] for value in containers.values()} != EXPECTED_SERVICES:
+        raise ValueError("running containers do not match the five expected Compose services")
+    return containers
+
+
+def ensure_idle() -> None:
+    units = subprocess.check_output(
+        ["systemctl", "list-units", "--all", "--plain", "--no-legend", "--no-pager",
+         "cre-series-*.service", "cre-series-*.timer"], text=True, timeout=15,
+    )
+    if any(line.split()[2] not in {"inactive", "failed"} for line in units.splitlines() if line.strip()):
+        raise SystemExit("stop the CRE series and its timers before restarting the trial stack")
+    timers = subprocess.check_output(
+        ["systemctl", "list-unit-files", "--no-legend", "--no-pager", "--state=enabled,enabled-runtime",
+         "cre-series-*.timer"], text=True, timeout=15,
+    )
+    if timers.strip():
+        raise SystemExit("disable the CRE series timers before restarting the trial stack")
+    processes = subprocess.check_output(["ps", "-eo", "args="], text=True, timeout=15)
+    if re.search(r"(?:^|[/\s])(?:cre_series_launcher\.py|cre_checkpoint_(?:series|refresh)\.py|"
+                 r"cre_daily_update\.sh|cre_ingest\.py|collect\.ts)(?:\s|$)",
+                 processes, re.MULTILINE):
+        raise SystemExit("an active CRE launcher or collector owns the trial stack")
+    authority = COLLECTOR_DIR / "out/daily/.cre.lock.authority"
+    if observe_writer_lock(authority) not in {"absent", "neutral"}:
+        raise SystemExit("CRE writer lock is held or its settlement is uncertain")
+
+
+def replace_stack(files: tuple[str, ...]) -> None:
+    ensure_idle()
+    # Compose reconciles the changed API environment. Keep the other four
+    # services up and avoid a redundant restart after the final baseline.
+    compose(files, "up", "-d", "--no-build", "api")
+
+
+def prepare_out_dir(path: Path) -> Path:
+    """Create evidence under directories whose path the service user cannot replace."""
+    path = path.absolute()
+    if ".." in path.parts:
+        raise SystemExit("trial evidence path cannot contain parent-directory traversal")
+    for directory in [*reversed(path.parents), path]:
+        directory.mkdir(mode=0o700, exist_ok=True)
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise SystemExit(f"trial evidence path must be administrator-owned: {directory}")
+    return path
 
 
 def wait_for_api(timeout: float = 240.0) -> None:
     deadline = time.monotonic() + timeout
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     while time.monotonic() < deadline:
         try:
-            with urllib.request.urlopen(API_URL + "/", timeout=5):
+            with opener.open(API_URL + "/", timeout=5):
                 return
         except OSError:
             time.sleep(3)
@@ -173,28 +291,41 @@ def wait_for_api(timeout: float = 240.0) -> None:
 
 def collect(source: str, out: Path, user: str, max_items: int) -> dict[str, Any]:
     started = time.monotonic()
-    cmd = (
-        f"cd {COLLECTOR_DIR} && FIRECRAWL_API_URL={API_URL} timeout 1800 npx tsx collect.ts "
-        f"--source={source} --transaction=sale --max-items={max_items} --out={out}"
-    )
-    result = subprocess.run(["runuser", "-u", user, "--", "bash", "-c", cmd],
-                            capture_output=True, text=True, check=False)
-    (out.parent / f"{source}.log").write_text(result.stdout + result.stderr)
+    as_user = ["runuser", "-u", user, "--"]
+    with tempfile.TemporaryDirectory(prefix="cre-lean-", dir="/tmp") as staging:
+        os.chown(staging, *_ids(user))
+        staged = Path(staging) / "artifact.json"
+        with out.with_suffix(".log").open("xb") as log:
+            result = subprocess.run(
+                [*as_user, "env", "-i", "PATH=/opt/node/bin:/usr/local/bin:/usr/bin:/bin",
+                 f"FIRECRAWL_API_URL={API_URL}", "timeout", "1800", "node", "--import", "tsx", "collect.ts",
+                 f"--source={source}", "--transaction=sale", f"--max-items={max_items}", f"--out={staged}"],
+                cwd=COLLECTOR_DIR, stdout=log, stderr=subprocess.STDOUT, check=False,
+            )
+        if result.returncode == 0:
+            # Read the handoff with the collector's privileges and a bounded byte budget.
+            copied = subprocess.run(
+                [*as_user, "/usr/bin/timeout", "10", "/usr/bin/python3", "-I", "-c", READ_STAGED_ARTIFACT,
+                 staging, str(MAX_SAMPLE_BYTES)],
+                capture_output=True, check=False,
+            )
+            if copied.returncode == 0 and len(copied.stdout) <= MAX_SAMPLE_BYTES:
+                out.write_bytes(copied.stdout)
     return {"rc": result.returncode, "seconds": round(time.monotonic() - started, 1)}
 
 
 def run_profile(name: str, files: tuple[str, ...], sources: list[str], out_dir: Path,
                 user: str, max_items: int, interval: float) -> dict[str, Any]:
-    compose((*BASE_FILES, LEAN_FILE), "stop")
-    compose(files, "up", "-d", "--no-build", "api")
+    replace_stack(files)
     wait_for_api()
+    container_state = running_containers(files)
+    containers = {container: state[0] for container, state in container_state.items()}
     profile_dir = out_dir / name
-    profile_dir.mkdir(parents=True, exist_ok=True)
-    os.chown(profile_dir, *_ids(user))
+    profile_dir.mkdir(mode=0o700)
     runs, peaks, available_samples = {}, {}, []
     errors = 0
     for source in sources:
-        sampler = Sampler(interval)
+        sampler = Sampler(interval, containers)
         sampler.start()
         try:
             run = collect(source, profile_dir / f"{source}.json", user, max_items)
@@ -202,15 +333,18 @@ def run_profile(name: str, files: tuple[str, ...], sources: list[str], out_dir: 
             sampler.stop_event.set()
             sampler.join()
         run.update(peak_bytes=sampler.peaks, min_host_available_bytes=sampler.min_available,
-                   sample_errors=sampler.errors)
+                   sample_errors=sampler.errors, samples=sampler.samples, peak_total_bytes=sampler.peak_total_bytes)
         runs[source] = run
         for container, peak in sampler.peaks.items():
             peaks[container] = max(peaks.get(container, 0), peak)
         if sampler.min_available is not None:
             available_samples.append(sampler.min_available)
         errors += sampler.errors
+    if running_containers(files) != container_state:
+        errors += 1
     return {"compose_files": list(files), "runs": runs, "peak_bytes": peaks,
-            "peak_total_bytes": sum(peaks.values()),
+            "peak_total_bytes": max(run["peak_total_bytes"] for run in runs.values()),
+            "samples": sum(run["samples"] for run in runs.values()),
             "min_host_available_bytes": min(available_samples) if available_samples else None,
             "sample_errors": errors}
 
@@ -293,17 +427,40 @@ def trial_exit_code(results: dict[str, str], profiles: dict[str, Any]) -> int:
             return 1
     if not results or any(value not in ("same", "inconclusive") for value in results.values()):
         return 1
-    return 3 if "inconclusive" in results.values() else 0
+    if "inconclusive" in results.values():
+        return 3
+    return 0 if memory_comparison(profiles)["verdict"] == "lower" else 1
 
 
 def memory_evidence_valid(profile: dict[str, Any]) -> bool:
     available, peaks = profile.get("min_host_available_bytes"), profile.get("peak_bytes")
+    samples, total = profile.get("samples"), profile.get("peak_total_bytes")
     return (
         type(available) is int and available >= 4 * 2**30
-        and isinstance(peaks, dict) and bool(peaks)
+        and isinstance(peaks, dict) and set(peaks) == EXPECTED_SERVICES
         and all(type(value) is int and value > 0 for value in peaks.values())
+        and type(samples) is int and samples >= MIN_MEMORY_SAMPLES
+        and type(total) is int and max(peaks.values()) <= total <= sum(peaks.values())
         and type(profile.get("sample_errors")) is int and profile["sample_errors"] == 0
     )
+
+
+def memory_comparison(profiles: dict[str, Any]) -> dict[str, Any]:
+    for name, _ in PROFILES:
+        profile = profiles.get(name, {})
+        runs = profile.get("runs", {})
+        if not runs or not all(memory_evidence_valid(item) for item in [profile, *runs.values()]):
+            return {"verdict": "invalid"}
+    baseline = profiles["baseline"]["peak_total_bytes"]
+    repeat = profiles["baseline-repeat"]["peak_total_bytes"]
+    lean = profiles["lean"]["peak_total_bytes"]
+    minimum_savings = min(baseline, repeat) - lean
+    baseline_spread = abs(baseline - repeat)
+    return {
+        "verdict": "lower" if minimum_savings > baseline_spread else "savings_not_demonstrated",
+        "minimum_observed_savings_bytes": minimum_savings,
+        "baseline_spread_bytes": baseline_spread,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -311,7 +468,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sources", default=",".join(DEFAULT_SOURCES))
     parser.add_argument("--max-items", type=int, default=10)
     parser.add_argument("--user", default="cre")
-    parser.add_argument("--out-dir", type=Path, default=Path("/srv/cre/lean-ab"))
+    parser.add_argument("--out-dir", type=Path, default=Path("/var/lib/cre-lean-trial"))
     parser.add_argument("--interval", type=float, default=2.0)
     parser.add_argument("--run", action="store_true", help="execute (default prints the plan)")
     args = parser.parse_args(argv)
@@ -331,18 +488,20 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if os.geteuid() != 0:
         raise SystemExit("run as root (it restarts the stack)")
+    if _ids(args.user)[0] == 0:
+        raise SystemExit("the test collector needs an unprivileged service user")
+    ensure_idle()
 
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    out_dir = args.out_dir / stamp
-    out_dir.mkdir(parents=True)
+    out_dir = prepare_out_dir(args.out_dir) / stamp
+    out_dir.mkdir(mode=0o700)
     report: dict[str, Any] = {"sources": sources, "max_items": args.max_items, "profiles": {}}
     try:
         for name, files in PROFILES:
             report["profiles"][name] = run_profile(name, files, sources, out_dir, args.user,
                                                    args.max_items, args.interval)
     finally:
-        compose(BASE_FILES + (LEAN_FILE,), "stop")
-        compose(BASE_FILES, "up", "-d", "--no-build", "api")
+        replace_stack(BASE_FILES)
 
     results = {}
     for source in sources:
@@ -351,13 +510,15 @@ def main(argv: list[str] | None = None) -> int:
         results[source] = "invalid" if any(sample is None for sample in samples) else verdict(*samples)
     report["exit_code"] = trial_exit_code(results, report["profiles"])
     report["output"] = results
+    report["memory_comparison"] = memory_comparison(report["profiles"])
     (out_dir / "report.json").write_text(json.dumps(report, indent=2))
     for name, _ in PROFILES:
         prof = report["profiles"][name]
-        print(f"{name}: peak total {prof['peak_total_bytes'] / 2**30:.2f} GiB, "
+        print(f"{name}: peak simultaneous total {prof['peak_total_bytes'] / 2**30:.2f} GiB, "
               f"min host available {(prof['min_host_available_bytes'] or 0) / 2**30:.2f} GiB")
     for source, outcome in results.items():
         print(f"  {source}: {outcome}")
+    print(f"memory: {report['memory_comparison']['verdict']}")
     print(f"report: {out_dir / 'report.json'}")
     return report["exit_code"]
 

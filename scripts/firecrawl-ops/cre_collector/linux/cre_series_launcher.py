@@ -40,6 +40,7 @@ if str(COLLECTOR_DIR) not in sys.path:
     sys.path.insert(0, str(COLLECTOR_DIR))
 
 from cre_linux_telemetry import (
+    LinuxMemorySampler,
     LinuxTelemetryError,
     cpu_percent,
     read_cpu_ticks,
@@ -497,43 +498,33 @@ def wait_local_api(
     }
 
 
-def read_available_memory_bytes(proc: Path | None = None) -> int:
-    path = (proc or PROC_ROOT) / "meminfo"
-    try:
-        with path.open("r", encoding="ascii") as handle:
-            text = handle.read(65537)
-    except (OSError, UnicodeError) as exc:
-        raise LinuxTelemetryError("Linux memory telemetry unavailable") from exc
-    if len(text) > 65536:
-        raise LinuxTelemetryError("Linux memory telemetry exceeds size bound")
-    values = {}
-    for line in text.splitlines():
-        name, _, remainder = line.partition(":")
-        if name in {"MemTotal", "MemAvailable"}:
-            fields = remainder.split()
-            if len(fields) != 2 or fields[1] != "kB" or not fields[0].isdigit():
-                raise LinuxTelemetryError("Linux memory telemetry invalid")
-            values[name] = int(fields[0]) * 1024
-    if set(values) != {"MemTotal", "MemAvailable"} or not values["MemTotal"] or (
-        values["MemAvailable"] > values["MemTotal"]
-    ):
-        raise LinuxTelemetryError("Linux memory telemetry invalid")
-    return values["MemAvailable"]
-
-
 def sample_host_admission(min_available_gib: float, *, cpu_sample_seconds: float = CPU_DIAGNOSTIC_SAMPLE_SECONDS) -> dict:
-    """Start-time memory admission; CPU is recorded as a diagnostic only."""
-    available = read_available_memory_bytes()
+    """Use the runner's Linux evidence, including every visible cgroup limit."""
+    sampler = LinuxMemorySampler(proc=PROC_ROOT)
+    sampler()
+    sample = sampler.last_sample
+    if sample is None:
+        raise LinuxTelemetryError("Linux memory sample missing")
+    available = sample["host"]["memory_available_bytes"]
+    headroom = min(
+        [available]
+        + [
+            max(0, group["limit_bytes"] - group["current_bytes"])
+            for group in sample["cgroups"]
+            if group["limit_bytes"] is not None
+        ]
+    )
     cpu = None
     if cpu_sample_seconds > 0:
         first = read_cpu_ticks(PROC_ROOT / "stat")
         time.sleep(cpu_sample_seconds)
         cpu = round(cpu_percent(first, read_cpu_ticks(PROC_ROOT / "stat")), 1)
-    admitted = available >= min_available_gib * 1024**3
+    admitted = headroom >= min_available_gib * 1024**3
     return {
         "observedAt": _utc_now(),
         "scope": "linux_host_start_time_only",
         "availablePhysicalGiB": round(available / 1024**3, 2),
+        "effectiveAvailableGiB": round(headroom / 1024**3, 2),
         "minAvailablePhysicalGiB": min_available_gib,
         "cpuPercentDiagnostic": cpu,
         "cpuPolicy": "diagnostic_only_runner_enforces_max_host_cpu_percent",
@@ -687,7 +678,7 @@ def _check_only(invocation: Invocation) -> int:
     try:
         admission = sample_host_admission(invocation.min_available_memory_gib)
     except LinuxTelemetryError:
-        print("cre-linux-launcher: host telemetry failed", file=sys.stderr)
+        print("cre-linux-launcher: host telemetry failed (check Linux PSI and cgroup v2)", file=sys.stderr)
         return EXIT_REFUSED
     print(json.dumps(admission, indent=2, sort_keys=True))
     return 0 if admission["admitted"] else EXIT_RESOURCE_CHECK_ONLY

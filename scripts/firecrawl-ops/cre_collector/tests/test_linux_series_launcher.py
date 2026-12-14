@@ -321,6 +321,14 @@ def collector(tmp_path, monkeypatch):
     (root / "cre_checkpoint_series.py").write_text(WORKER, encoding="utf-8")
     proc = tmp_path / "proc"
     proc.mkdir()
+    (proc / "pressure").mkdir()
+    (proc / "pressure/memory").write_text(
+        "some avg10=0 avg60=0 avg300=0 total=0\nfull avg10=0 avg60=0 avg300=0 total=0\n"
+    )
+    (proc / "self").mkdir()
+    (proc / "self/cgroup").write_text("0::/\n")
+    (proc / "self/mountinfo").write_text(f"30 20 0:26 / {proc} rw - cgroup2 cgroup rw\n")
+    (proc / "cgroup.controllers").write_text("memory cpu\n")
     env_file = tmp_path / "equire.env"
     env_file.write_text("POSTGRES_URL_NON_POOLING=synthetic-secret-value\n", encoding="utf-8")
     env_file.chmod(0o600)
@@ -334,7 +342,8 @@ def collector(tmp_path, monkeypatch):
 
     def set_memory(available_gib: float, total_gib: float = 32):
         (proc / "meminfo").write_text(
-            f"MemTotal: {int(total_gib * GIB_KB)} kB\nMemAvailable: {int(available_gib * GIB_KB)} kB\n",
+            f"MemTotal: {int(total_gib * GIB_KB)} kB\nMemAvailable: {int(available_gib * GIB_KB)} kB\n"
+            "SwapTotal: 0 kB\nSwapFree: 0 kB\n",
             encoding="ascii",
         )
 
@@ -457,6 +466,30 @@ def test_check_only_samples_host_without_api_or_audit(collector, monkeypatch, ca
     assert launcher.main(["--check-only"]) == code
     report = json.loads(capsys.readouterr().out)
     assert report["cpuPercentDiagnostic"] == 60.0 and report["admitted"] is (code == 0)
+    assert not collector.audit_dir.exists()
+
+
+def test_parent_cgroup_limit_can_refuse_admission(collector):
+    proc = launcher.PROC_ROOT
+    (proc / "self/cgroup").write_text("0::/slice/user\n")
+    for key, limit in (("slice", str(5 * 1024**3)), ("slice/user", "max")):
+        group = proc / key
+        group.mkdir()
+        (group / "memory.max").write_text(limit)
+        (group / "memory.current").write_text(str(2 * 1024**3))
+        (group / "memory.events").write_text("high 0\nmax 0\noom 0\noom_kill 0\n")
+        (group / "memory.pressure").write_bytes((proc / "pressure/memory").read_bytes())
+    (proc / "stat").write_text("cpu 1 2 3 4 5 6 7 8 9 10\n")
+    result = launcher.sample_host_admission(4, cpu_sample_seconds=0)
+    assert result["availablePhysicalGiB"] == 16
+    assert result["effectiveAvailableGiB"] == 3
+    assert not result["admitted"]
+
+
+def test_missing_psi_prevents_false_ready(collector, capsys):
+    (launcher.PROC_ROOT / "pressure/memory").unlink()
+    assert launcher.main(["--check-only"]) == 1
+    assert "PSI" in capsys.readouterr().err
     assert not collector.audit_dir.exists()
 
 

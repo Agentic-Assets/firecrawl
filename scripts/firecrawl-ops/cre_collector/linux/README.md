@@ -33,7 +33,7 @@ keeps every guard it already owns.
 |---|---|
 | Startup budget | One 90-second budget for API readiness and host admission. Direct scopes skip the API wait; mixed scopes defer source readiness to the child. |
 | Readiness | Anonymous `GET http://127.0.0.1:3002/`, 2-second request limit, 1-second retry, no redirect, proxy, cookie or credential. Failure records `local_api_not_ready_no_dispatch`. Docker is never started or restarted |
-| Resource admission | Start-time `MemAvailable` floor (default 4 GiB, `--min-available-memory-gib` 1 to 64); CPU is sampled as a diagnostic only. The runner enforces `--max-host-cpu-percent 90` and memory pressure for the whole run |
+| Resource admission | Start-time floor on the smaller of host `MemAvailable` and all visible finite cgroup v2 memory headrooms (default 4 GiB, `--min-available-memory-gib` 1 to 64); CPU is sampled as a diagnostic only. The runner enforces `--max-host-cpu-percent 90` and memory pressure for the whole run |
 | Runner guards | Same pins as Windows: `--nice 15`, no resource recoveries, CPU 90% over 30 s sampled every 2 s, memory sustain 20 s sampled every 2 s |
 | Per-source environment | Same pins as Windows (`FIRECRAWL_API_URL`, JLL, Cushman, Colliers and NAI pacing). `POSTGRES_URL*`, `CRE_ENV_FILE` and any inherited `FIRECRAWL_API_URL` are removed from the runner environment |
 | Checkout identity | `--expected-sha` is required; the runner refuses a dirty checkout, a different HEAD or a SHA that is not an `origin` tip |
@@ -52,8 +52,9 @@ requires the matching shared runner release and does not establish scheduled Lin
 acceptance or activate a host.
 
 `--check-only` takes one memory and CPU sample with no API request, audit or
-dispatch, and exits 75 when the floor is not met. The launcher refuses to run
-the collector as root.
+dispatch. Check it as the service user after the stack has warmed up. It exits
+75 below the floor and refuses admission if the runner's Linux pressure (PSI)
+or cgroup v2 evidence is unavailable. The launcher refuses root.
 
 ## Source eligibility on a cloud host
 
@@ -77,83 +78,56 @@ plugin is an owner decision recorded on the live refresh issue.
 
 ## Automated provisioning
 
-`provision_host.sh` performs the bootstrap below on a fresh Ubuntu 24.04 x86_64
-server (8 GB memory, 40 GB free disk or more) and stops short of activation:
+Use a fresh Ubuntu 24.04 x86_64 VM with systemd, Linux PSI, cgroup v2 and at
+least 40 GiB free on the root disk. Allow 12 to 16 GB of RAM for the first
+trial. The 8 GB minimum may leave less than the 4 GiB startup floor after the
+stack starts. Keep the baseline until the comparison below passes.
+
+Copy the reviewed script to the administrator account. Use the complete SHA
+of a reviewed branch tip. The plan makes no changes.
 
 ```bash
-# Copy linux/provision_host.sh to the server first, then as root:
-sudo bash provision_host.sh --sha <full-reviewed-sha>            # GitHub (read-only deploy key)
-sudo bash provision_host.sh --sha <sha> --bundle /root/firecrawl.bundle   # or a git bundle
-sudo bash linux/verify_host.sh --sha <sha>                       # from /srv/cre/firecrawl/scripts/firecrawl-ops/cre_collector
+bash provision_host.sh --sha "$SHA" --plan
+# On the approved fresh trial host only
+sudo bash provision_host.sh --sha "$SHA"
+cd /srv/cre/firecrawl/scripts/firecrawl-ops/cre_collector
+sudo bash linux/verify_host.sh --sha "$SHA"
 ```
 
-It installs Docker from Docker's signed apt repository (key fingerprint
-checked), Node 24 from nodejs.org (SHA-256 checked), a swap file and ufw;
-creates the `cre` user; checks out the reviewed SHA; runs `cre_setup.sh
---no-smoke`; builds the Firecrawl stack and starts it through
-`cre-firecrawl-stack.service` (loopback only, starts at boot); creates an
-empty 0600 `equire.env`; and renders the series units into
-`/srv/cre/units-review/daily` without installing them. On the GitHub path the
-first run prints a public key and exits 3: add it as a read-only deploy key and
-rerun. GitHub's host key is pinned, not scanned. Every step is idempotent, and
-`--plan` lists the steps without changing anything. It never writes a database
-credential, installs or enables a series timer, or runs a collection that
-writes to the database.
+The public fork uses HTTPS without a GitHub credential. An offline copy can
+use `--bundle /root/firecrawl.bundle` with the reviewed branch tip. For a
+private fork, pass an explicit GitHub SSH URL via `--repo-url`. On exit 3,
+register only the printed public key for read-only repository access and
+rerun. The administrator controls the deployment files in `/etc/cre-provision`.
 
-`verify_host.sh` is read-only. It checks the host, the clean checkout at the
-SHA, the credential file's mode and owner (never its contents), that the units
-are rendered and not installed, the launcher's `--check-only` admission, the
-stack unit, the loopback-only API, the ingress check, and a no-database probe:
-three `interra-realty` listings collected through the local API and passed to
-`cre_ingest.py --dry-run`, which builds the SQL without connecting. It exits 0
-only when every check passes.
+Provisioning installs packages, Docker Engine, Compose and Node 24. It enables
+security updates, prepares swap, enables ufw for SSH and starts the five-service
+Firecrawl stack at boot with the API bound to loopback. Confirm SSH access and
+provider firewall rules first. Never expose the API on the public network.
 
-## Ubuntu 24.04 bootstrap
+The administrator owns `/srv/cre`, its Git configuration and the clean
+`/srv/cre/firecrawl` checkout. The unprivileged `cre` account has no sudo or
+Docker access. It can write the npm cache, collector `node_modules` and `out`,
+the unit review directory and its private configuration. Provisioning creates
+an empty mode-0600 `/srv/cre/.config/cre/equire.env` if absent. It only renders
+collector units to `/srv/cre/units-review/daily`. Inspect these as untrusted
+review copies and regenerate from the reviewed checkout for any approved install.
 
-These are the manual steps `provision_host.sh` automates. Run them as the
-administrator account. They pull public packages only; never
-copy production Firecrawl configuration onto the host.
-
-1. Base packages: `sudo apt-get update && sudo apt-get install -y ca-certificates curl git python3 postgresql-client ufw`.
-2. Docker Engine and the compose plugin from Docker's apt repository
-   (docs.docker.com/engine/install/ubuntu): install `docker-ce docker-ce-cli
-   containerd.io docker-buildx-plugin docker-compose-plugin`, then confirm
-   `docker compose version` is 2.24.4 or newer (the loopback override needs it).
-   The packaged `docker.service` starts the daemon at boot; the launcher only
-   waits for the API.
-3. Node 24 from the official Node.js distribution or NodeSource, because the
-   collector runs `collect.ts` through `npx tsx`. Pass node's directory to the
-   unit with `--path` if it is not under `/usr/bin`.
-4. Firewall: `sudo ufw default deny incoming`, `sudo ufw default allow outgoing`,
-   `sudo ufw allow OpenSSH`, `sudo ufw enable`. Docker-published ports bypass
-   ufw, so the loopback binding below is the control that keeps port 3002
-   private.
-5. Firecrawl stack from the operational checkout, bound to loopback:
-   `docker compose -f docker-compose.yaml -f docker-compose.loopback.yaml config`
-   to check, then the same files with `up -d api`. Confirm with
-   `ss -ltnp | grep 3002` (only `127.0.0.1:3002`) and
-   `python3 scripts/firecrawl-ops/firecrawl_ingress_check.py --api-url http://127.0.0.1:3002`.
-6. Service user without sudo and outside the `docker` group (that group is
-   root-equivalent and the series never calls Docker):
-   `sudo adduser --system --group --home /srv/cre --shell /bin/bash cre`.
-7. As `cre`, clone the repository into `/srv/cre/firecrawl`, check out the
-   reviewed SHA on `main`, keep the tree clean, and run the collector setup from
-   [SETUP.md](../SETUP.md#cre_setupsh-run-this-first).
-8. Credentials as `cre`: `install -d -m 0700 ~/.config/cre` and
-   `install -m 0600 /dev/null ~/.config/cre/equire.env`, then provision the
-   value through the approved credential channel. The file holds one key; this
-   template shows the name only:
-
-   ```dotenv
-   # ~/.config/cre/equire.env  (mode 0600, owner cre, never committed or printed)
-   POSTGRES_URL_NON_POOLING=
-   ```
+Verification checks the running API build against the checkout, loopback
+ingress, resources and absence of installed collector schedules. It tests a real
+`/v2/scrape` separately from the direct Interra sample and its
+`cre_ingest.py --dry-run`. Neither needs database access. Treat `--skip-stack`
+during provisioning and `--no-probe` during verification as partial checks.
 
 ## Manual use
 
 The review units and lean comparison default to the four proposed pilot feeds.
 Keep this list explicit in manual commands too. Without it the launcher selects
-every eligible feed. Use a disposable database for the supervised trial.
+every eligible feed. Hold any feed that denies access, including Marcus &
+Millichap while access is unresolved. Record the gap and the actual scope.
+The write example below requires a separately approved supervised trial with
+a disposable database. Supply `POSTGRES_URL_NON_POOLING` through the approved
+credential channel only after that decision.
 The lean comparison samples sales only. Check leases separately where supported.
 Neither the plan nor a passing comparison authorizes a production run.
 
@@ -185,8 +159,8 @@ python3 linux/install_systemd.py --name daily --user cre --on-calendar '*-*-* 07
 
 The installer validates the launcher arguments with the launcher's own parser,
 writes create-only (an existing unit with different content is refused) and
-derives the checkout path from its own location, so run it from the service
-user's checkout. Rendered units are `Type=oneshot` with `Restart=no`,
+derives the checkout path from its own location, so run it from the administrator-owned
+checkout. Rendered units are `Type=oneshot` with `Restart=no`,
 `TimeoutStartSec` equal to the work deadline plus a settle margin (default 900
 seconds, 60 to 3600), `KillMode=mixed` and `TimeoutStopSec=120`. A stop sends
 SIGTERM to the launcher, which forwards it once to the runner for cooperative
@@ -257,34 +231,32 @@ host and are not by themselves a failed series refresh.
 
 ## Lean profile (opt-in, trial only)
 
-The collector calls only synchronous `POST /v2/scrape`, which runs inside the
-api process with `skipNuq`. `docker-compose.lean.yaml` therefore drops the five
-NuQ queue workers, lowers browser pages from 4 to 3, shrinks the unused 8G `/dev/shm`
-and swaps the RabbitMQ management image for the core one. `provision_host.sh`
-does not use it. Adopt it only after this passes on the trial server:
+On a dedicated synchronous scrape stack, test only one change at a time.
+`docker-compose.lean.yaml` sets `NUQ_WORKER_COUNT=0`. The collector uses
+synchronous `/v2/scrape`. Keep browser capacity, the other workers and all five
+services unchanged. Never use this profile on a shared API with queued jobs.
+Provisioning always uses the baseline.
 
 ```bash
-sudo python3 linux/lean_ab_trial.py            # prints the plan only
-sudo python3 linux/lean_ab_trial.py --run      # baseline, lean, baseline again
+python3 linux/lean_ab_trial.py                         # plan only
+python3 linux/lean_ab_trial.py --sources cushman-wakefield,interra-realty
 ```
 
-It records peak memory per container and the host's lowest MemAvailable for
-each run, and compares normalized listings. Exit 0 requires every selected
-source to match, successful collection exits, valid source-bound artifacts and
-error-free memory observations with at least 4 GiB host MemAvailable in every
-profile and for each source. The check compares referenced broker fields and
-rejects failed details, duplicate listing URLs, and empty or short partial
-samples. An intentional max-items cap is allowed. Baseline drift makes the
-trial inconclusive (exit 3) even if other sources match. Invalid evidence or
-mismatches return 1. This compares only the selected bounded sale samples.
-It restarts the stack, so run it before any
-series timer is enabled. The stack unit already starts only `api` and its four
-dependencies; the experimental FoundationDB services stay down. The queue,
-extract, prefetch and reconciler processes in the api container also go unused
-by this collector, but the harness always starts them; removing them needs a
-harness change and is not attempted here. Because the service user has no
-Docker access, a refresh's resource and observability evidence records Docker
-gaps instead of container figures; those calls never fail the run.
+Add `--run` as administrator only on a supervised, idle trial host. The tool
+checks for active collectors, scheduled services and writer locks before
+changing the stack. It runs baseline, lean and baseline again, collecting
+bounded sales as the service user without database credentials. It attempts
+to restore the baseline while idle. Check the active profile after interruption.
+Evidence defaults to `/var/lib/cre-lean-trial` under an administrator-owned path.
+
+A pass requires matching listings and broker fields, no failed details or
+short samples, complete memory samples for all five services, no restarts
+and at least 4 GiB of host memory available throughout sampling. The peak
+of simultaneous service totals must fall below both baselines by more than
+their spread. The report preserves source data and ignores collector clocks
+only in comparisons. Baseline drift is inconclusive (exit 3). Invalid evidence,
+mismatches or insufficient savings fail (exit 1). A bounded comparison covers
+only the selected sales. Check leases, coverage and host capacity separately.
 
 ## Not ported
 

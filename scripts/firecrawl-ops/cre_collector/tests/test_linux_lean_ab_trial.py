@@ -33,14 +33,17 @@ def test_parse_mem_usage_rejects_garbage() -> None:
 
 
 def test_normalize_drops_only_run_specific_keys() -> None:
-    row = {"address": "1 Main St", "price": 100, "scrapedAt": "x", "detail": {"fetchedAt": "y", "sqft": 5},
-           "generationId": "g", "photos": [{"url": "u", "capturedTime": 1}]}
-    assert ab.normalize(row) == {"address": "1 Main St", "detail": {"sqft": 5}, "photos": [{"url": "u"}], "price": 100}
+    row = {"address": "1 Main St", "price": 100, "inventoryObservedAt": "x", "detailObservedAt": "y",
+           "freshnessProvenance": {"generationId": "g", "validatedAt": "z", "observedAt": "y",
+                                   "cacheDisposition": "live"},
+           "rawProvider": {"updatedAt": "source date", "observedAt": "property date", "leaseDuration": 5}}
+    assert ab.normalize(row) == {"address": "1 Main St", "price": 100,
+        "freshnessProvenance": {"cacheDisposition": "live"}, "rawProvider": row["rawProvider"]}
 
 
 def test_fingerprints_ignore_order_and_run_metadata() -> None:
-    a = {"runMeta": {"startedAt": "1"}, "listings": [{"id": 1, "seenAt": "a"}, {"id": 2}]}
-    b = {"runMeta": {"startedAt": "2"}, "listings": [{"id": 2}, {"id": 1, "seenAt": "b"}]}
+    a = {"runMeta": {"startedAt": "1"}, "listings": [{"id": 1, "inventoryObservedAt": "a"}, {"id": 2}]}
+    b = {"runMeta": {"startedAt": "2"}, "listings": [{"id": 2}, {"id": 1, "inventoryObservedAt": "b"}]}
     assert ab.listing_fingerprints(a) == ab.listing_fingerprints(b)
     assert ab.listing_fingerprints(a) != ab.listing_fingerprints({"listings": [{"id": 1}, {"id": 3}]})
 
@@ -81,19 +84,14 @@ def test_plan_only_touches_nothing(monkeypatch, capsys) -> None:
 def test_lean_overlay_keeps_to_reviewed_settings() -> None:
     text = (LINUX_DIR / "docker-compose.lean.yaml").read_text(encoding="utf-8")
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
-    assert "NUQ_WORKER_COUNT" in code and "MAX_CONCURRENT_PAGES" in code
-    # colliers-main is the only source that calls the browser directly; the lean
-    # page count assumes it never runs on the cloud host.
-    assert "colliers-main" in ab.launcher.CLOUD_BLOCKED_SOURCE_KEYS
-    assert "CRE_LEAN_PLAYWRIGHT_PAGES:-3}" in code
-    assert "proxy" not in code.lower() and "ports" not in code
-    assert "foundationdb" not in code
+    assert code.split() == ["services:", "api:", "environment:", "NUQ_WORKER_COUNT:", '"0"']
     assert "docker-compose.lean" not in (LINUX_DIR / "provision_host.sh").read_text(encoding="utf-8")
 
 
 def test_trial_script_never_touches_database_or_units() -> None:
     text = (LINUX_DIR / "lean_ab_trial.py").read_text(encoding="utf-8")
-    for forbidden in ("POSTGRES", "install_systemd", "cre_ingest", "systemctl", "credentials"):
+    for forbidden in ("POSTGRES", "install_systemd", '"cre_ingest.py"', '"systemctl", "enable"',
+                      '"systemctl", "start"', '"systemctl", "stop"', "credentials"):
         assert forbidden not in text.split('"""', 2)[2]
 
 
@@ -160,9 +158,11 @@ def test_load_rejects_unsuccessful_exit_even_with_matching_output(tmp_path, rc):
 
 
 def profiles_with_memory(sources=("svn",)):
-    def observation():
-        return {"min_host_available_bytes": 4 * 2**30, "peak_bytes": {"api": 100}, "sample_errors": 0}
-    return {name: {**observation(), "runs": {source: observation() for source in sources}}
+    def observation(name):
+        peak = {"baseline": 100, "lean": 60, "baseline-repeat": 110}[name]
+        return {"min_host_available_bytes": 4 * 2**30, "peak_bytes": dict.fromkeys(ab.EXPECTED_SERVICES, peak),
+                "peak_total_bytes": 5 * peak, "sample_errors": 0, "samples": 2}
+    return {name: {**observation(name), "runs": {source: observation(name) for source in sources}}
             for name, _ in ab.PROFILES}
 
 
@@ -175,6 +175,7 @@ def test_one_match_and_five_inconclusive_cannot_pass():
 @pytest.mark.parametrize("change", [
     {"min_host_available_bytes": None}, {"min_host_available_bytes": 4 * 2**30 - 1},
     {"min_host_available_bytes": float("nan")}, {"peak_bytes": {}},
+    {"peak_bytes": {"api": 10, "unrelated": 10}}, {"samples": 1}, {"peak_total_bytes": 301},
     {"peak_bytes": {"api": None}}, {"peak_bytes": {"api": 0}}, {"sample_errors": 1}, {"sample_errors": None},
 ])
 def test_missing_or_invalid_memory_cannot_pass(change):
@@ -192,6 +193,124 @@ def test_each_selected_source_requires_telemetry():
     profiles = profiles_with_memory()
     profiles["lean"]["runs"]["svn"]["peak_bytes"] = {}
     assert ab.trial_exit_code({"svn": "same"}, profiles) == 1
+
+
+def test_savings_must_exceed_baseline_run_to_run_spread():
+    profiles = profiles_with_memory()
+    assert ab.memory_comparison(profiles) == {
+        "verdict": "lower", "minimum_observed_savings_bytes": 200, "baseline_spread_bytes": 50,
+    }
+    profiles["lean"]["peak_total_bytes"] = 460
+    profiles["lean"]["peak_bytes"] = dict.fromkeys(ab.EXPECTED_SERVICES, 100)
+    assert ab.trial_exit_code({"svn": "same"}, profiles) == 1
+    assert ab.memory_comparison(profiles)["verdict"] == "savings_not_demonstrated"
+
+
+def test_sampler_peaks_use_simultaneous_container_usage_only():
+    containers = {f"test-{name}": name for name in ab.EXPECTED_SERVICES}
+    sampler = ab.Sampler(2, containers)
+
+    def sample(busy):
+        return "\n".join(f"{id_}\t{200 if name == busy else 100}B / 1GiB" for id_, name in containers.items())
+
+    sampler.record(sample("api"), 10)
+    sampler.record(sample("playwright-service"), 20)
+    assert sum(sampler.peaks.values()) == 700
+    assert sampler.peak_total_bytes == 600
+    assert sampler.min_available == 10
+    assert sampler.samples == 2
+    for invalid in ["test-api\t900B", sample("api") + "\nunrelated\t900B",
+                    sample("api") + "\ntest-api\t900B"]:
+        with pytest.raises(ValueError):
+            sampler.record(invalid, 1)
+        assert sampler.samples == 2
+        assert sampler.peak_total_bytes == 600
+
+
+def test_container_inventory_reconciles_running_labels(monkeypatch):
+    names = sorted(ab.EXPECTED_SERVICES)
+    ids = [f"{i:064x}" for i in range(1, 6)]
+    inspected = [f"{container}\t{name}\tstarted\t0\tfalse" for container, name in zip(ids, names, strict=True)]
+    outputs = iter(["\n".join(ids), "\n".join(inspected), "\n".join(ids[:-1])])
+    commands = []
+
+    def command(argv, **kwargs):
+        commands.append(argv)
+        return next(outputs)
+
+    monkeypatch.setattr(subprocess, "check_output", command)
+    assert ab.running_containers(ab.BASE_FILES) == dict(zip(ids, ((name, "started", "0") for name in names), strict=True))
+    assert commands[0][-5:] == names
+    assert commands[1][-5:] == ids
+    with pytest.raises(ValueError, match="five services"):
+        ab.running_containers(ab.BASE_FILES)
+
+
+def test_collection_uses_unprivileged_argv_and_private_handoff(monkeypatch, tmp_path):
+    commands = []
+    monkeypatch.setattr(ab, "_ids", lambda user: (123, 123))
+    monkeypatch.setattr(ab.os, "chown", lambda *a: None)
+    output = tmp_path / "path with spaces" / "sample.json"
+    output.parent.mkdir()
+
+    def command(argv, **kwargs):
+        commands.append(argv)
+        if "collect.ts" in argv:
+            staged = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--out="))
+            assert Path(staged).parent != output.parent
+            assert kwargs["stdout"].name == str(output.with_suffix(".log"))
+            return subprocess.CompletedProcess(argv, 0)
+        return subprocess.CompletedProcess(argv, 0, stdout=b'{"listings":[]}')
+
+    monkeypatch.setattr(subprocess, "run", command)
+    assert ab.collect("svn", output, "cre", 10)["rc"] == 0
+    assert all(argv[:4] == ["runuser", "-u", "cre", "--"] and "bash" not in argv for argv in commands)
+    assert output.read_bytes() == b'{"listings":[]}'
+
+
+@pytest.mark.parametrize("shape", ["regular", "symlink", "hardlink", "fifo", "directory-link", "oversize"])
+def test_staged_artifact_reader_binds_directory_and_readable_regular_file(tmp_path, shape):
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    artifact = staging / "artifact.json"
+    original = tmp_path / "outside.json"
+    original.write_bytes(b"fixture")
+    if shape == "symlink":
+        artifact.symlink_to(original)
+    elif shape == "hardlink":
+        ab.os.link(original, artifact)
+    elif shape == "fifo":
+        ab.os.mkfifo(artifact)
+    else:
+        artifact.write_bytes(b"fixture")
+    if shape == "directory-link":
+        alias = tmp_path / "alias"
+        alias.symlink_to(staging, target_is_directory=True)
+        staging = alias
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", ab.READ_STAGED_ARTIFACT, str(staging), "1" if shape == "oversize" else "64"],
+        capture_output=True, timeout=3, check=False,
+    )
+    if shape == "regular":
+        assert (result.returncode, result.stdout) == (0, b"fixture")
+    else:
+        assert result.returncode != 0 and result.stdout == b""
+
+
+@pytest.mark.parametrize("unsafe", ["active", "enabled", "process", "locked"])
+def test_refuses_stack_transition_before_compose(monkeypatch, unsafe):
+    responses = [
+        "cre-series-pilot.service loaded active running\n" if unsafe == "active" else "",
+        "cre-series-pilot.timer enabled enabled\n" if unsafe == "enabled" else "",
+        "python3 /srv/cre/firecrawl/cre_checkpoint_series.py --sources svn\n" if unsafe == "process" else "",
+    ]
+    commands = []
+    monkeypatch.setattr(ab.subprocess, "check_output", lambda *a, **kw: responses.pop(0))
+    monkeypatch.setattr(ab, "observe_writer_lock", lambda path: "armed-visible" if unsafe == "locked" else "absent")
+    monkeypatch.setattr(ab, "compose", lambda *a: commands.append(a))
+    with pytest.raises(SystemExit):
+        ab.replace_stack(ab.BASE_FILES)
+    assert not commands
 
 
 def test_short_partial_sample_rejected(tmp_path):
@@ -238,11 +357,13 @@ def test_broker_table_order_is_immaterial_but_lost_phone_is_visible():
 def test_simulated_trial_records_decision_and_restores_stack(monkeypatch, tmp_path, fault, expected):
     commands = []
     monkeypatch.setattr(ab.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(ab, "_ids", lambda user: (123, 123))
+    monkeypatch.setattr(ab, "ensure_idle", lambda: None)
+    monkeypatch.setattr(ab, "prepare_out_dir", lambda path: path)
     monkeypatch.setattr(ab, "compose", lambda *args: commands.append(args))
 
     def simulate(name, files, sources, out_dir, user, max_items, interval):
         profile = profiles_with_memory(sources)[name]
-        profile["peak_total_bytes"] = 100
         folder = out_dir / name
         folder.mkdir()
         for source in sources:
@@ -267,4 +388,5 @@ def test_simulated_trial_records_decision_and_restores_stack(monkeypatch, tmp_pa
     report = json.loads(next(tmp_path.glob("*/report.json")).read_text())
     assert report["exit_code"] == expected
     assert set(report["output"]) == set(ab.DEFAULT_SOURCES)
+    assert report["memory_comparison"]["verdict"] == ("invalid" if fault == "memory" else "lower")
     assert commands[-1] == (ab.BASE_FILES, "up", "-d", "--no-build", "api")
