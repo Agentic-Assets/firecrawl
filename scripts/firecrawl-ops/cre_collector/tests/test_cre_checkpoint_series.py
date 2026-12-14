@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,10 +12,10 @@ import cre_checkpoint_refresh as refresh
 import cre_checkpoint_series as series
 
 
-def config(sources=("cbre", "jll"), *, page_cap=400):
+def config(sources=("cbre", "jll")):
     return series.series_config(
         sources=sources,
-        page_cap=page_cap,
+        page_cap=400,
         concurrency=3,
         attempts_per_source=3,
         max_resume_age_hours=24.0,
@@ -34,45 +36,186 @@ def test_parse_all_uses_current_complete_registry():
     assert tuple(key for key in parsed if key != "mcgraw-commercial")[-1] == "nai-dominion"
 
 
-def test_weekly_full_series_repins_jll_cache_and_collects_unlimited(tmp_path):
-    # The weekly invocation is a fresh --sources all --page-cap 0 series.
-    sources = series.parse_sources("all")
-    argv = series.build_checkpoint_argv(
-        "jll",
-        child_out_root=tmp_path,
-        env_file=None,
-        config=config(sources, page_cap=0),
+@pytest.mark.parametrize(
+    "stale_readback", [False, True], ids=["current", "prior-generation"]
+)
+def test_fresh_full_series_dispatches_uncapped_jll_and_requires_current_readback(
+    tmp_path, monkeypatch, stale_readback
+):
+    from tests.test_cre_checkpoint_refresh import (
+        ATTEMPT,
+        freshness_generation_row,
+        strict_artifact,
     )
-    for flag, value in (
-        ("--sources", "jll"),
-        ("--page-cap", "0"),
-        ("--transactions", "both"),
-    ):
-        assert argv[argv.index(flag) + 1] == value
-    assert "--resume" not in argv
-    assert "--mark-missing" not in argv
+    from tests.test_cre_preflight_validation_profile import (
+        configure_checkpoint,
+        declared_full,
+        reduced,
+    )
 
-    previous_run = tmp_path / "2026-07-22T120000Z"
-    previous_env, _ = refresh.fresh_source_env(
-        "jll",
-        previous_run,
-        {},
-        generation_started_at="2026-07-22T12:00:00Z",
+    prepare = refresh.prepare_sources_cohort
+    validate = refresh.run_final_validation
+    before = reduced()
+    configure_checkpoint(monkeypatch, tmp_path, before)
+    monkeypatch.setattr(refresh, "prepare_sources_cohort", prepare)
+    monkeypatch.setattr(refresh, "run_final_validation", validate)
+    monkeypatch.setattr(refresh, "artifact_compute_enabled", lambda: False)
+
+    # Run the actual child CLI, source artifact admission and exact readback.
+    # Stub provider access and database work.
+    def gate(_run_dir, manifest, source, *_args):
+        manifest["sources"][source]["gate"] = {"verdict": "ok"}
+
+    monkeypatch.setattr(refresh, "gate_source", gate)
+    monkeypatch.setattr(refresh, "dry_run_source", lambda *_a: True)
+    monkeypatch.setattr(refresh, "utc_now", lambda: ATTEMPT)
+    monkeypatch.setattr(series, "git_identity", refresh.git_identity)
+    monkeypatch.setattr(
+        series, "database_target_fingerprint", refresh.database_target_fingerprint
     )
-    weekly_run = tmp_path / "2026-07-29T120000Z"
-    weekly_start = "2026-07-29T12:00:00Z"
-    current_env, _ = refresh.fresh_source_env(
-        "jll",
-        weekly_run,
-        previous_env,
-        generation_started_at=weekly_start,
+    prior_id = "2026-07-22T120000Z-0123456789ab"
+    monkeypatch.setenv("CRE_REFRESH_GENERATION", prior_id)
+    monkeypatch.setenv("JLL_DETAIL_CACHE_DIR", str(tmp_path / prior_id / "cache"))
+    monkeypatch.setenv("JLL_DETAIL_CACHE_MIN_CACHED_AT", "2026-07-22T12:00:00+00:00")
+
+    def option(argv, name):
+        return argv[argv.index(name) + 1]
+
+    def command(argv, _log_path, *, env):
+        if argv[0] == "bash":
+            assert Path(argv[1]).name == "firecrawl_healthcheck.sh"
+            return 0
+        if argv[0] == "npx":
+            assert {
+                "--source=jll",
+                "--transaction=both",
+                "--page-cap=0",
+                "--max-items=0",
+            } <= set(argv)
+            output = Path(
+                next(
+                    arg.removeprefix("--out=")
+                    for arg in argv
+                    if arg.startswith("--out=")
+                )
+            )
+            run_dir = output.parent.parent
+            assert env["CRE_REFRESH_GENERATION"] == run_dir.name != prior_id
+            assert env["CRE_REQUIRE_FRESH_DETAILS"] == "1"
+            assert env["JLL_DETAIL_CACHE_DIR"] == str(run_dir / "cache" / "jll-detail")
+            assert (
+                env["JLL_DETAIL_CACHE_MIN_CACHED_AT"]
+                == env["CRE_REFRESH_STARTED_AT"]
+                == ATTEMPT
+            )
+            report = strict_artifact(
+                "jll",
+                "detail_page",
+                generation=run_dir.name,
+                generation_started_at=ATTEMPT,
+            )
+        else:
+            assert argv[1] == "cre_validate.py"
+            assert option(argv, "--expected-db-target-sha256") == "b" * 64
+            output = Path(option(argv, "--out"))
+            if "--profile" in argv:
+                report = before
+            else:
+                report = declared_full()
+                report["queries"]["freshness_generations"] = [
+                    freshness_generation_row(
+                        source="jll",
+                        generation_id=prior_id
+                        if stale_readback
+                        else output.parent.name,
+                    )
+                ]
+                report["queries"]["inventory_generation_fingerprints"] = [
+                    {
+                        "source_key": source,
+                        "row_count": "2" if source == "jll" else "0",
+                        "active_row_count": "2",
+                        "classified_row_count": "2",
+                        "unclassified_row_count": "0",
+                        "max_row_updated_at": "2026-07-29T12:01:00+00:00",
+                        "max_observation_at": ATTEMPT,
+                    }
+                    for source in series.SOURCE_KEYS
+                ]
+        output.write_text(json.dumps(report), encoding="utf-8")
+        return 0
+
+    def exited(rc):
+        return SimpleNamespace(pid=4321, returncode=rc, wait=lambda: rc)
+
+    dispatched = []
+
+    def spawn(argv, **_kwargs):
+        assert "--resume" not in argv
+        assert option(argv, "--page-cap") == "0"
+        assert option(argv, "--transactions") == "both"
+        source = option(argv, "--sources")
+        dispatched.append(source)
+        run_id = option(argv, "--run-id")
+        assert run_id != prior_id
+        child_root = Path(option(argv, "--out-root"))
+        if source == "jll":
+            assert Path(argv[4]).name == "cre_checkpoint_refresh.py"
+            try:
+                return exited(refresh.main(argv[5:]))
+            except refresh.GlobalStageError as exc:
+                assert stale_readback and "per-source freshness readback failed" in str(
+                    exc
+                )
+                return exited(1)
+
+        # The series still hands off all 52 registered sources on success.
+        # Other children's terminal fixtures keep this test scoped to JLL.
+        child = child_root / run_id
+        child.mkdir()
+        parent = json.loads((child_root.parent / "manifest.json").read_text())
+        (child / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "status": series.SUCCESS_STATUS,
+                    "run_id": run_id,
+                    "collector_git_sha": parent["collector_git_sha"],
+                    "config": series._expected_child_config(source, parent["config"]),
+                }
+            )
+        )
+
+        return exited(0)
+
+    monkeypatch.setattr(refresh, "run_command", command)
+    monkeypatch.setattr(series.subprocess, "Popen", spawn)
+    rc = series.main(
+        ["--sources", "all", "--page-cap", "0", "--out-root", str(tmp_path)]
     )
-    assert current_env["CRE_REFRESH_GENERATION"] == weekly_run.name
-    assert current_env["CRE_REQUIRE_FRESH_DETAILS"] == "1"
-    assert current_env["JLL_DETAIL_CACHE_DIR"] == str(
-        weekly_run / "cache" / "jll-detail"
-    )
-    assert current_env["JLL_DETAIL_CACHE_MIN_CACHED_AT"] == weekly_start
+    (parent_path,) = tmp_path.glob("*/manifest.json")
+    parent = json.loads(parent_path.read_text())
+    checkpoint = parent["sources"]["jll"]
+    child_path = parent_path.parent / checkpoint["checkpoint_run"] / "manifest.json"
+    child = json.loads(child_path.read_text())
+    readback = child["sources"]["jll"]["readback"]
+    assert child["validation"]["readback_ok"] is not stale_readback
+    assert readback["ok"] is not stale_readback
+
+    if stale_readback:
+        assert (
+            readback["reason"]
+            == "generation must have exactly one persisted evidence row"
+        )
+        assert rc == 1
+        assert parent["status"] == "failed"
+        assert checkpoint["state"] == "failed_global"
+        assert dispatched[-1] == "jll"
+    else:
+        assert rc == 0
+        assert parent["status"] == "complete"
+        assert checkpoint["state"] == "complete"
+        assert readback["generation_id"] == child["run_id"]
+        assert dispatched == list(series.SOURCE_KEYS)
 
 
 def test_historical_non_daum_readback_survives_admission_registry_drift(tmp_path):
