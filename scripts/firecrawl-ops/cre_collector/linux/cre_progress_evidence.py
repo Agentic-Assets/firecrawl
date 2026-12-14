@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 import cre_run_result as report
 
@@ -75,7 +76,69 @@ def _running(manifest, audit):
     )
 
 
-def _pipeline_counts(path: Path, parent, audit):
+class Progress(NamedTuple):
+    total: int
+    complete: int
+    partial: int
+    failed: int
+    latest: tuple[str, bool] | None = None
+    active: tuple[tuple[str, str], ...] = ()
+
+
+def _progress(manifest, verified, failed, members=()):
+    """Use only this manifest. Never infer completion order from JSON key order."""
+    pipeline = manifest.get("pipeline") or {}
+    started = proof.timestamp(manifest["started_at"])
+    now = time.time()
+    times = {}
+    active = []
+    for key in manifest["config"]["sources"]:
+        row = manifest["sources"][key]
+        attempts = row.get("attempts") or []
+        last = attempts[-1] if attempts else {}
+        stage = row.get("pipeline_stage") or row["state"]
+        if key in verified:
+            try:
+                stamp = (
+                    pipeline["source_timings"][key]["verified_at"]
+                    if pipeline
+                    else last["finished_at"]
+                )
+                when = proof.timestamp(stamp)
+                if started <= when <= now:
+                    times[key] = when
+            except _UNAVAILABLE:
+                pass
+        elif stage in ("collecting", "fetching", "running"):
+            try:
+                if (
+                    last["finished_at"] is None
+                    and last["rc"] is None
+                    and started <= proof.timestamp(last["started_at"]) <= now
+                ):
+                    active.append((key, "Collecting" if pipeline else "Running"))
+            except _UNAVAILABLE:
+                pass
+        elif key in members and stage in ("validating", "committing"):
+            active.append((key, "Saving" if stage == "committing" else "Checking"))
+
+    latest = None
+    if times and len(times) == len(verified):
+        key = max(times, key=times.get)
+        if list(times.values()).count(times[key]) == 1:
+            latest = (key, verified[key])
+    partial = sum(verified.values())
+    return Progress(
+        len(manifest["sources"]),
+        len(verified) - partial,
+        partial,
+        failed,
+        latest,
+        tuple(active),
+    )
+
+
+def _pipeline_progress(path: Path, parent, audit):
     # The series parent stays "running" for every feed until the child exits.
     # The child publishes source_results only after retries or unit readback.
     (relative,) = {row["checkpoint_run"] for row in parent["sources"].values()}
@@ -119,7 +182,13 @@ def _pipeline_counts(path: Path, parent, audit):
     )
     units = {unit["unit_id"]: unit for unit in pipeline["units"]}
     require(len(units) == len(pipeline["units"]))
-    full = partial = failed = 0
+    current = units.get(pipeline.get("active_unit"), {})
+    members = current.get(
+        "candidate_sources" if current.get("state") == "preparing" else "sources", []
+    )
+    require(isinstance(members, list))
+    verified = {}
+    failed = 0
     for key, result in results.items():
         row = child["sources"][key]
         if result["state"] == "failed":
@@ -132,6 +201,7 @@ def _pipeline_counts(path: Path, parent, audit):
         # A prior window's verified result can survive into the next window.
         if row.get("partial_windows") and (
             row["state"] != "ingested"
+            or key in members
             or result["unit_id"] == pipeline.get("active_unit")
         ):
             continue
@@ -145,15 +215,12 @@ def _pipeline_counts(path: Path, parent, audit):
             and row["state"] == "ingested"
             and row["readback"]["ok"] is result["readback_ok"] is True
         )
-        if report._partial(result):
-            partial += 1
-        else:
-            full += 1
-    return full, partial, failed
+        verified[key] = bool(report._partial(result))
+    return _progress(child, verified, failed, members)
 
 
-def snapshot(invocation_id: str) -> tuple[int, int, int, int] | None:
-    """Return selected, verified, partial, failed feed counts or no live evidence."""
+def snapshot(invocation_id: str) -> Progress | None:
+    """Return settled feed counts and current activity or no live evidence."""
     try:
         audit = report.audit_for_invocation(invocation_id)
         sources = audit["sources"]
@@ -169,13 +236,16 @@ def snapshot(invocation_id: str) -> tuple[int, int, int, int] | None:
         path, parent = _live_series(audit)
         _running(parent, audit)
         if audit["pipeline"]:
-            return len(sources), *_pipeline_counts(path, parent, audit)
-        states = [row["state"] for row in parent["sources"].values()]
-        complete = states.count("complete")
-        partial = states.count("qualified_partial_subset")
-        if parent["config"].get("admit_baseline_hold_additively"):
-            partial += complete
-            complete = 0
-        return len(sources), complete, partial, states.count("failed_source")
+            return _pipeline_progress(path, parent, audit)
+        baseline = parent["config"].get("admit_baseline_hold_additively")
+        verified = {
+            key: bool(baseline or row["state"] == "qualified_partial_subset")
+            for key, row in parent["sources"].items()
+            if row["state"] in ("complete", "qualified_partial_subset")
+        }
+        failed = sum(
+            row["state"] == "failed_source" for row in parent["sources"].values()
+        )
+        return _progress(parent, verified, failed)
     except _UNAVAILABLE:
         return None

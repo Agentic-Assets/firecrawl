@@ -93,8 +93,9 @@ CRE_CHART_UPLOAD_SECONDS = 12
 CRE_CHART_UPLOAD_URL_MAX_CHARS = 4096
 CRE_CHART_INDEX_RETRY_SECONDS = (2, 4)
 
-# Read local CRE progress at most once a minute. Only changed outcomes or a
+# Read local CRE progress at most once a minute. Only changed activity or a
 # 15-minute check-in warrant an edit to the existing Slack start message.
+CRE_PROGRESS_VISIBLE_FEEDS = 2
 CRE_PROGRESS_POLL_SECONDS = 60
 CRE_PROGRESS_CHECKIN_SECONDS = 15 * 60
 CRE_PROGRESS_UNIT_QUERY_SECONDS = 2
