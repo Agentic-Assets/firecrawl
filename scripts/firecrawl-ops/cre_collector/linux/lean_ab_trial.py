@@ -53,8 +53,14 @@ sys.path.insert(0, str(LINUX_DIR))
 
 import cre_series_launcher as launcher
 import scrape_probe
-from checkpoint.artifact_io import atomic_write_json
 from limits_and_budgets import CRE_TRIAL_MIN_MEMORY_SAMPLES, CRE_TRIAL_SAMPLE_SECONDS
+
+from checkpoint.artifact_io import atomic_write_json
+from cre_checkpoint_refresh import (
+    BUILDOUT_SOURCE_KEYS,
+    PROVIDER_CLEANUP_UNKNOWN_EXIT,
+    SETTLED_PROVIDER_STOP_EXIT,
+)
 from scheduling.lock_status import observe as observe_writer_lock
 
 API_URL = "http://127.0.0.1:3002"
@@ -451,7 +457,8 @@ def collect(source: str, out: Path, user: str, max_items: int, sampler: Sampler)
             ) as result,
         ):
             sampler.measure(result)
-        if result.returncode == 0:
+        rejected_saved = False
+        if result.returncode in (0, SETTLED_PROVIDER_STOP_EXIT, PROVIDER_CLEANUP_UNKNOWN_EXIT):
             # Read the handoff with the collector's privileges and a bounded byte budget.
             copied = subprocess.run(
                 [*as_user, "/usr/bin/timeout", "10", "/usr/bin/python3", "-I", "-c", READ_STAGED_ARTIFACT,
@@ -459,13 +466,24 @@ def collect(source: str, out: Path, user: str, max_items: int, sampler: Sampler)
                 capture_output=True, check=False, start_new_session=True,
             )
             if copied.returncode == 0 and len(copied.stdout) <= MAX_SAMPLE_BYTES:
-                out.write_bytes(copied.stdout)
-    return {"rc": result.returncode, "generation": generation, "seconds": round(time.monotonic() - started, 1)}
+                if result.returncode == 0:
+                    out.write_bytes(copied.stdout)
+                else:
+                    # A failed evidence copy must not erase the provider stop.
+                    try:
+                        out.with_suffix(".rejected.json").write_bytes(copied.stdout)
+                        rejected_saved = True
+                    except OSError:
+                        print(f"{source}: could not retain rejected evidence")
+    run = {"rc": result.returncode, "generation": generation, "seconds": round(time.monotonic() - started, 1)}
+    if result.returncode in (SETTLED_PROVIDER_STOP_EXIT, PROVIDER_CLEANUP_UNKNOWN_EXIT):
+        run["rejected_saved"] = rejected_saved
+    return run
 
 
 def run_profile(name: str, files: tuple[str, ...], sources: list[str], out_dir: Path,
                 user: str, max_items: int, interval: float, api_hash: str,
-                check_stop: Callable[[], None]) -> dict[str, Any]:
+                check_stop: Callable[[], None], holds: dict[str, str]) -> dict[str, Any]:
     check_stop()
     wait_for_api()
     check_stop()
@@ -478,9 +496,24 @@ def run_profile(name: str, files: tuple[str, ...], sources: list[str], out_dir: 
     runs, peaks, available_samples = {}, {}, []
     errors = 0
     for source in sources:
-        sampler = Sampler(interval, counters)
         check_stop()
+        if source in holds:
+            runs[source] = {"held_by": holds[source]}
+            continue
+        sampler = Sampler(interval, counters)
         run = collect(source, profile_dir / f"{source}.json", user, max_items, sampler)
+        if run["rc"] != 0:
+            # Later profiles cannot qualify a failed triplet. A shared transport
+            # stop also rules out other feeds on that endpoint in this trial.
+            affected = {source}
+            if run["rc"] == PROVIDER_CLEANUP_UNKNOWN_EXIT:
+                print(f"{name} / {source}: provider cleanup unknown, stopping trial collections")
+                affected.update(sources)
+            elif source in BUILDOUT_SOURCE_KEYS and run["rc"] == SETTLED_PROVIDER_STOP_EXIT:
+                affected.update(BUILDOUT_SOURCE_KEYS.intersection(sources))
+            for key in affected:
+                holds.setdefault(key, source)
+            print(f"{name} / {source}: collector exit {run['rc']}, holding affected feeds for this trial")
         run.update(peak_bytes=sampler.peaks, min_host_available_bytes=sampler.min_available,
                    sample_errors=sampler.errors, samples=sampler.samples, peak_total_bytes=sampler.peak_total_bytes)
         runs[source] = run
@@ -494,8 +527,8 @@ def run_profile(name: str, files: tuple[str, ...], sources: list[str], out_dir: 
         errors += 1
     return {"compose_files": list(files), "containers": container_state, "scrape_ok": scrape_ok,
             "runs": runs, "peak_bytes": peaks,
-            "peak_total_bytes": max(run["peak_total_bytes"] for run in runs.values()),
-            "samples": sum(run["samples"] for run in runs.values()),
+            "peak_total_bytes": max(run.get("peak_total_bytes", 0) for run in runs.values()),
+            "samples": sum(run.get("samples", 0) for run in runs.values()),
             "min_host_available_bytes": min(available_samples) if available_samples else None,
             "sample_errors": errors}
 
@@ -729,11 +762,14 @@ def main(argv: list[str] | None = None) -> int:
         for signum in STOP_SIGNALS:
             signal.signal(signum, interrupt)
         try:
+            holds: dict[str, str] = {}
             for name, files in PROFILES:
                 check_stop()
+                if len(holds) == len(sources):
+                    break
                 replace_stack(files, begin_change)
                 report["profiles"][name] = run_profile(name, files, sources, out_dir, args.user,
-                                                       args.max_items, args.interval, hashes[files], check_stop)
+                                                       args.max_items, args.interval, hashes[files], check_stop, holds)
         except TrialInterrupted:
             pass
         except ComposeUnsettled:
@@ -766,18 +802,24 @@ def main(argv: list[str] | None = None) -> int:
     for source in sources:
         samples = []
         for name, _ in PROFILES:
+            if name not in report["profiles"]:
+                break
             run = report["profiles"][name]["runs"][source]
+            if "held_by" in run or run["rc"] != 0:
+                break
             samples.append(load(out_dir / name / f"{source}.json", source, args.max_items,
                                 run["rc"], run["generation"]))
-        results[source] = "invalid" if any(sample is None for sample in samples) else verdict(*samples)
+        results[source] = (
+            verdict(*samples) if len(samples) == len(PROFILES) and None not in samples else "invalid"
+        )
     report["exit_code"] = trial_exit_code(results, report["profiles"])
     report["missing_pilot_sources"] = missing
     report["pilot_qualified"] = report["exit_code"] == 0
     report["output"] = results
+    report["held_by"] = holds
     report["memory_comparison"] = memory_comparison(report["profiles"], results)
     atomic_write_json(out_dir / "report.json", report)
-    for name, _ in PROFILES:
-        prof = report["profiles"][name]
+    for name, prof in report["profiles"].items():
         print(f"{name}: scrape {prof['scrape_ok']}, peak simultaneous total {prof['peak_total_bytes'] / 2**30:.2f} GiB, "
               f"min host available {(prof['min_host_available_bytes'] or 0) / 2**30:.2f} GiB")
     for source, outcome in results.items():

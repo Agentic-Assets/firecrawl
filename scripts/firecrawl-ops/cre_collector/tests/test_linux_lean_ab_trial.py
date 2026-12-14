@@ -460,7 +460,8 @@ def test_trial_rejects_api_without_exact_local_tcp_publication(monkeypatch, cont
         ab.running_containers(ab.BASE_FILES, pinned)
 
 
-def test_collection_uses_unprivileged_argv_and_private_handoff(monkeypatch, tmp_path):
+@pytest.mark.parametrize("rc", [0, 104, 105])
+def test_collection_uses_unprivileged_argv_and_private_handoff(monkeypatch, tmp_path, rc):
     from unittest.mock import MagicMock
 
     commands = []
@@ -479,7 +480,7 @@ def test_collection_uses_unprivileged_argv_and_private_handoff(monkeypatch, tmp_
             return subprocess.CompletedProcess(argv, 0)
         return subprocess.CompletedProcess(argv, 0, stdout=b'{"listings":[]}')
 
-    worker = MagicMock(returncode=0)
+    worker = MagicMock(returncode=rc)
     worker.__enter__.return_value = worker
 
     def start(argv, **kwargs):
@@ -493,12 +494,15 @@ def test_collection_uses_unprivileged_argv_and_private_handoff(monkeypatch, tmp_
     run = ab.collect("svn", output, "cre", 10, sampler)
     sampler.measure.assert_called_once_with(worker)
     assert commands.pop(1) == "measured"
-    assert run["rc"] == 0
+    assert run["rc"] == rc
     assert f"CRE_REFRESH_GENERATION={run['generation']}" in commands[0]
     assert f"BUILDOUT_CACHE_DIR=/tmp/{run['generation']}/cache" in commands[0]
     assert "CRE_REQUIRE_FRESH_DETAILS=1" in commands[0]
     assert all(argv[:4] == ["runuser", "-u", "cre", "--"] and "bash" not in argv for argv in commands)
-    assert output.read_bytes() == b'{"listings":[]}'
+    saved = output if not rc else output.with_suffix(".rejected.json")
+    assert bool(run.get("rejected_saved")) == (rc != 0)
+    assert output.exists() == (rc == 0)
+    assert saved.read_bytes() == b'{"listings":[]}'
 
 
 @pytest.mark.parametrize("shape", ["regular", "symlink", "hardlink", "fifo", "directory-link", "oversize"])
@@ -646,7 +650,7 @@ def test_every_profile_checks_fresh_scrape_even_for_direct_subset(monkeypatch, t
     monkeypatch.setattr(ab.scrape_probe, "check", lambda: next(probes))
     monkeypatch.setattr(ab, "memory_files", lambda containers: {})
     monkeypatch.setattr(ab, "collect", lambda *args: {"rc": 0})
-    profiles = [ab.run_profile(name, files, ["svn"], tmp_path, "cre", 2, 1, "a" * 64, lambda: None)
+    profiles = [ab.run_profile(name, files, ["svn"], tmp_path, "cre", 2, 1, "a" * 64, lambda: None, {})
                 for name, files in ab.PROFILES]
     assert [p["scrape_ok"] for p in profiles] == [True, False, True]
     assert [p["containers"] for p in profiles] == containers
@@ -684,7 +688,7 @@ def simulated_trial_host(monkeypatch, trial_host):
 def test_simulated_trial_records_decision_and_restores_stack(
     monkeypatch, tmp_path, simulated_trial_host, fault, expected_exit, expected_memory,
 ):
-    def simulate(name, files, sources, out_dir, user, max_items, interval, api_hash, check_stop):
+    def simulate(name, files, sources, out_dir, user, max_items, interval, api_hash, check_stop, holds):
         profile = profiles_with_memory(sources)[name]
         if name == "lean" and fault == "probe":
             profile["scrape_ok"] = False
@@ -727,6 +731,45 @@ def test_simulated_trial_records_decision_and_restores_stack(
         "containers": {key: list(state) for key, state in profile_containers("baseline-repeat").items()},
         "compared_to_initial_baseline": True,
     }
+
+
+@pytest.mark.parametrize(("rc", "shared"), [(104, True), (1, False)])
+def test_trial_holds_failed_sources_without_repeating_refused_provider(
+    monkeypatch, tmp_path, simulated_trial_host, rc, shared,
+):
+    calls = []
+
+    def collect(source, out, user, max_items, sampler):
+        calls.append((out.parent.name, source))
+        return {"rc": rc if source == "svn" else 0, "generation": "fixture"}
+
+    monkeypatch.setattr(ab, "collect", collect)
+    monkeypatch.setattr(ab, "memory_files", lambda containers: {})
+    monkeypatch.setattr(ab.scrape_probe, "check", lambda: True)
+    assert ab.main(["--run", "--out-dir", str(tmp_path), "--sources",
+                    "svn,lee-associates,cushman-wakefield"]) == 1
+    report = json.loads(next(tmp_path.glob("*/report.json")).read_text())
+    assert [name for name, key in calls if key == "svn"] == ["baseline"]
+    assert [key for _, key in calls].count("lee-associates") == (0 if shared else 3)
+    assert [key for _, key in calls].count("cushman-wakefield") == 3
+    assert report["output"]["svn"] == "invalid" and not report["pilot_qualified"]
+    assert report["profiles"]["lean"]["runs"]["svn"]["held_by"] == "svn"
+    assert simulated_trial_host[-1][0] == ab.BASE_FILES
+
+
+@pytest.mark.parametrize(("rc", "peer"), [(104, "lee-associates"), (105, "cushman-wakefield")])
+def test_no_eligible_feeds_left_skips_profile_changes_and_restores(
+    monkeypatch, tmp_path, simulated_trial_host, rc, peer,
+):
+    monkeypatch.setattr(ab, "collect", lambda *args: {"rc": rc})
+    monkeypatch.setattr(ab, "memory_files", lambda containers: {})
+    monkeypatch.setattr(ab.scrape_probe, "check", lambda: True)
+    assert ab.main(["--run", "--out-dir", str(tmp_path), "--sources", f"svn,{peer}"]) == 1
+    report = json.loads(next(tmp_path.glob("*/report.json")).read_text())
+    assert report["held_by"] == {"svn": "svn", peer: "svn"}
+    assert report["profiles"]["baseline"]["runs"][peer] == {"held_by": "svn"}
+    assert report["memory_comparison"] == {"verdict": "invalid"}
+    assert [c[0] for c in simulated_trial_host] == [ab.BASE_FILES, ab.BASE_FILES]
 
 
 @pytest.mark.parametrize("when", ["lean", "restoring"])

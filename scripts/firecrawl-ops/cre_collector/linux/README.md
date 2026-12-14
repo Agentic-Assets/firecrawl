@@ -353,7 +353,17 @@ even if a site exhausts its inventory. Smaller scopes are diagnostic only.
 Each pilot sample has its own generation and private Buildout cache.
 The comparison checks unique IDs and observation times within that sample.
 Lee and SVN fetch the paginated inventory before the output cap applies.
-Their direct requests can bypass Firecrawl. Service totals cover the five
+For a quick first-page check use `python3 cre_sample.py lee-associates svn`
+instead. The full comparison does not retry a failed collector in later
+profiles. A settled Buildout stop (104) holds the shared Buildout feeds
+for the rest of that trial. Independent feeds continue. Unknown provider
+cleanup (105) stops all further trial collections.
+Check `held_by` in `report.json` for the triggering source and its run for the
+exit code. Either provider exit can leave a private `.rejected.json`
+artifact, never used for comparison. If every feed is held, the trial skips
+the remaining profile changes and restores baseline. A held trial cannot pass.
+
+Direct requests can bypass Firecrawl. Service totals cover the five
 containers, while host memory also reflects the collector. Cushman requests uncached
 search and rendered detail, so switching to inventory only cannot pass.
 A pass also requires matching listings and broker fields, no failed details,
