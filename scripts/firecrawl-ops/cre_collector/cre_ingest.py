@@ -48,6 +48,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional  # used in the "Optional[str]" string return annotations
 from urllib.parse import parse_qsl, quote, unquote_to_bytes, urlsplit, urlunsplit
 
+import cre_avison_lease_facts as avison_leases
+import cre_avison_price_visibility as avison_prices
+import cre_geo
+
 # Phase-2 data-lift: the shared text parsers live in cre_parse.py (the Python
 # mirror of lib/parse.ts), so the ingest, the monitor, and the WS2 backfill all
 # share ONE implementation proven identical to TS via the golden test vectors.
@@ -55,11 +59,14 @@ from urllib.parse import parse_qsl, quote, unquote_to_bytes, urlsplit, urlunspli
 # below (parse_lease_rates, parse_money, parse_size_text, is_sale_psf_text)
 # delegate to it without changing their observable to_row()-level behavior.
 import cre_parse
-import cre_geo
-import cre_avison_price_visibility as avison_prices
-import cre_avison_lease_facts as avison_leases
-from cre_document_boilerplate import document_boilerplate_sql
 from cre_artifact_scope import require_canonical_artifact
+from cre_document_boilerplate import document_boilerplate_sql
+from cre_pg_input import (
+    has_invalid_json_text,
+    has_invalid_text,
+    project_stage_display_fields,
+    replace_invalid_text,
+)
 from source_fields import rcm as rcm_fields
 from source_fields.sql import RESERVED_KEY, build_field_updates
 
@@ -3826,25 +3833,6 @@ def validate_duplicate_identity_before_merge(a, b):
 # ---------------------------------------------------------------------------
 
 
-# PostgreSQL text and jsonb cannot hold U+0000: a NUL in a text field cuts the
-# psql input line, and the jsonb escape \u0000 is rejected. Either aborts the
-# whole ingest transaction, so every staged string (jsonb keys and values
-# included) carries U+FFFD in its place. Replacing rather than deleting keeps
-# two otherwise-equal identities distinct.
-NUL_REPLACEMENT = "\ufffd"
-
-
-def _replace_nul(value):
-    """Return a JSON value with U+0000 replaced in every string and key."""
-    if isinstance(value, str):
-        return value.replace("\x00", NUL_REPLACEMENT)
-    if isinstance(value, dict):
-        return {_replace_nul(key): _replace_nul(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_replace_nul(item) for item in value]
-    return value
-
-
 def copy_field(v):
     """Encode one value for PostgreSQL COPY text format."""
     if v is None:
@@ -3855,10 +3843,12 @@ def copy_field(v):
         v = int(v)
     if isinstance(v, (dict, list)):
         encoded = json.dumps(v, ensure_ascii=False, separators=(",", ":"))
-        if "\\u0000" in encoded:
-            encoded = json.dumps(_replace_nul(v), ensure_ascii=False, separators=(",", ":"))
+        if "\\u0000" in encoded and has_invalid_json_text(v):
+            raise ValueError("unrepresentable PostgreSQL JSON text in staged input")
         v = encoded
-    s = str(v).replace("\x00", NUL_REPLACEMENT)
+    s = str(v)
+    if has_invalid_text(s):
+        raise ValueError("unrepresentable PostgreSQL text in staged input")
     return (
         s.replace("\\", "\\\\")
         .replace("\t", "\\t")
@@ -4773,8 +4763,17 @@ CREATE TEMP TABLE _stage (
     county text, cbsa_code text, cbsa_name text, geo_source text
 ) ON COMMIT DROP;""")
     w(f"COPY _stage ({', '.join(STAGE_COLS)}) FROM stdin;")
-    for r in rows:
-        w("\t".join(copy_field(r[c]) for c in STAGE_COLS))
+    projected_fields = {}
+    for row in rows:
+        projected = project_stage_display_fields(row)
+        for column in STAGE_COLS:
+            if projected[column] is not row[column]:
+                projected_fields[column] = projected_fields.get(column, 0) + 1
+        w("\t".join(copy_field(projected[c]) for c in STAGE_COLS))
+    if projected_fields:
+        fields = ", ".join(f"{field}={count}" for field, count in sorted(projected_fields.items()))
+        print(f"warning: projected optional PostgreSQL text; source artifact retains originals ({fields})",
+              file=sys.stderr)
     w("\\.")
 
     w("""
@@ -4820,7 +4819,7 @@ CREATE TEMP TABLE _jobmeta (
                     jm["discovered"],
                     jm["saved"],
                     jm["errors"],
-                    jm["notes"],
+                    replace_invalid_text(jm["notes"]) if isinstance(jm["notes"], str) else jm["notes"],
                     jm["job_id"],
                     jm["artifact_run_key"],
                     started_at,

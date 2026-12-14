@@ -3,9 +3,13 @@
 import uuid
 from collections import defaultdict
 
-from cre_ingest import lifecycle_transaction_lock_sql, sql_lit
-
 from avison.partition import _owned_url, _urls, encode, stage
+from cre_ingest import lifecycle_transaction_lock_sql, sql_lit
+from cre_pg_input import (
+    has_invalid_json_text,
+    project_raw_display_fields,
+    project_stage_display_fields,
+)
 
 # Columns mapped by the ordinary production normalizer. Identity, lifecycle,
 # source clocks and coordinates are guarded separately.
@@ -31,11 +35,13 @@ def _payload(data, generation, digest, attempt):
         observed[item["id"]].append(item)
     result = []
     for row in stage(data):
+        row = project_stage_display_fields(row)
         identity = row["external_id"]
         aliases = {key for item in observed[identity] for key in _urls(item["rawSharpLaunch"])}
         aliases.update((_owned_url(row["source_url"]), _owned_url(row["canonical_url"])))
         evidence = {"generationId": generation, "artifactSha256": digest, "ingestAttempt": attempt,
-                    "sourceArtifactSha256": data["sourceArtifactSha256"], "listings": observed[identity]}
+                    "sourceArtifactSha256": data["sourceArtifactSha256"],
+                    "listings": [project_raw_display_fields(item) for item in observed[identity]]}
         if not aliases or None in aliases:
             raise ValueError("Avison candidate alias missing")
         result.append({
@@ -89,6 +95,8 @@ def build_sql(data, binding, attempt_id):
     job_id = str(uuid.UUID(attempt_id))
     generation = binding["generation_id"]
     payload = _payload(data, generation, binding["artifact_sha256"], attempt_id)
+    if has_invalid_json_text(payload):
+        raise ValueError("unrepresentable PostgreSQL text in Avison staged input")
     serialized = sql_lit(encode(payload).decode("ascii"))
     coordinates = (_same_geography("target", "incoming")
                    + " AND target.lat IS NULL AND target.lng IS NULL AND incoming.lat IS NOT NULL AND incoming.lng IS NOT NULL")
@@ -101,6 +109,7 @@ def build_sql(data, binding, attempt_id):
 BEGIN;
 SET LOCAL TIME ZONE 'UTC';
 SET LOCAL extra_float_digits=3;
+SET LOCAL standard_conforming_strings=on;
 {lifecycle_transaction_lock_sql()}
 CREATE TEMP TABLE _avison_resolved ON COMMIT DROP AS
 SELECT b.id AS firm, (jsonb_populate_record(NULL::credeals.cre_listings,p.value->'row')).*,
