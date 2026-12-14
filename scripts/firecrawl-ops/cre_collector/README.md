@@ -20,7 +20,8 @@ and follows later runs on the same board. Leave it open between runs. In a
 noninteractive shell, or with `--once`, it prints a single snapshot.
 
 If the agent runs the [sampler](cre_sample.py) in a separate clone or uses
-`--board`, use the exact **Watch with** command it prints. To keep using an
+`--board`, run its **Watch with** command from your permanent checkout's
+repository root. Only the board path is absolute. To keep using an
 already open viewer, have that sampler publish to the same board using its
 absolute path. A timestamped run directory pins the view to that single run.
 The dashboard does not start a collection or monitor production. For a

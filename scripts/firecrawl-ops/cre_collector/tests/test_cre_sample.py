@@ -19,7 +19,7 @@ def artifact(key):
 
 
 def test_rerun_replaces_selected_feeds_and_preserves_earlier_results(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, capsys
 ):
     def fake_feed(key, folder, cap):
         assert cap == 6
@@ -33,6 +33,14 @@ def test_rerun_replaces_selected_feeds_and_preserves_earlier_results(
     args = ["--board", str(tmp_path), "--out"]
     assert sample.main([*args, str(first), "jll", "cbre"]) == 1
     assert sample.main([*args, str(second), "cbre", "cbre"]) == 0
+    watch = (
+        capsys.readouterr()
+        .out.split("Watch with (from repository root): ")[-1]
+        .splitlines()[0]
+    )
+    assert str(tmp_path.resolve()) in watch
+    assert str(sample.ROOT) not in watch
+    assert "cre-watch.command" in watch or "fleet_watch.py" in watch
     board = read_summary(tmp_path)
     assert [(r.key, r.earlier) for r in board] == [("cbre", False), ("jll", True)]
     lines = "\n".join(line for line, _ in render(board, 100)[0])

@@ -414,15 +414,20 @@ def main(argv: list[str] | None = None) -> int:
 
     snapshot()
     print(f"Local results in {out}", flush=True)
-    launcher = ROOT.parent / "cre-watch.command"
+    # A sample may run in a disposable clone. Keep the viewer relative to
+    # the user's checkout and only pin the shared board to its absolute path.
     watch = (
         subprocess.list2cmdline(
-            ["python", str(ROOT / "reporting/fleet_watch.py"), str(board)]
+            [
+                "python",
+                "scripts/firecrawl-ops/cre_collector/reporting/fleet_watch.py",
+                str(board),
+            ]
         )
         if os.name == "nt"
-        else shlex.join([str(launcher), str(board)])
+        else shlex.join(["./scripts/firecrawl-ops/cre-watch.command", str(board)])
     )
-    print(f"Watch with {watch}", flush=True)
+    print(f"Watch with (from repository root): {watch}", flush=True)
     # Group sister feeds before scheduling so a busy site never ties up
     # another worker waiting on a provider lock. Buildout owns one paced lane.
     groups: dict[str, list[str]] = {}
