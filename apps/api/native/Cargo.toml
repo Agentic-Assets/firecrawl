@@ -16,7 +16,7 @@ lol_html = "2.6.0"
 pdf-inspector = "1.21.0"
 napi = { version = "3.0.0", features = ["serde-json", "tokio_rt"] }
 napi-derive = "3.0.0"
-nodesig = { git = "https://github.com/firecrawl/nodesig" }
+nodesig = { git = "https://github.com/firecrawl/nodesig", rev = "b8ebc4a710810dbc36e189d9a0df87b877702b3c" }
 psl = "2.1.140"
 regex = "1.11.2"
 roxmltree = "0.20.0"
