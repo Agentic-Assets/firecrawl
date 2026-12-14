@@ -12,6 +12,9 @@ from pathlib import Path
 COLLECTOR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(COLLECTOR))
 
+from cre_run_metrics import metric_lines
+from cre_run_notes import broker_note, performance_lines
+
 import cre_notification_summary as proof
 import cre_stop_guarded_tier as safe
 from reporting.fleet_watch import FEED_KEY, Feed
@@ -102,12 +105,17 @@ def verify(audit):
     (path,) = matches
     binding = {"linux_owner": owner, "linux_dispatch_ms": start}
     if audit["pipeline"] is True:
-        return proof.verified_pipeline_summary(
+        result = proof.verified_pipeline_summary(
             path, sources, audit["expectedSha"], None, **binding
         )
+        result["metrics"] = metric_lines(path, result)
+        return result
     (source,) = sources
     row = proof.verified_summary(path, source, audit["expectedSha"], None, **binding)
     return {
+        "series_id": row["series_id"],
+        "run_id": row["run_id"],
+        "metrics": metric_lines(path, row),
         "per_source_summaries": [dict(row, source_key=source)],
         "complete": not row.get("partial"),
         "pending_source_keys": [],
@@ -120,10 +128,41 @@ def _label(key):
     return Feed(key, "", None, None, "").name
 
 
-def listing_line(key, count, *, partial=False):
-    noun = "listing" if count == 1 else "listings"
-    suffix = " (partial inventory)" if partial else ""
-    return f"• {_label(key)}  ·  {count:,} {noun}{suffix}"
+def _types(row):
+    """The verifier's sale and lease counts each include dual listings."""
+    total = row["verified_listings"]
+    proof.require(type(total) is int and total >= 0)
+    data = row.get("transaction_breakdown")
+    status = row.get("transaction_breakdown_status")
+    if (
+        isinstance(data, dict)
+        and isinstance(status, dict)
+        and status.get("status") == "verified"
+    ):
+        sale, lease, both = (data.get(k) for k in ("sale", "lease", "both"))
+        if all(type(n) is int and 0 <= n <= total for n in (sale, lease, both)):
+            unknown = total - sale - lease + both
+            if both <= min(sale, lease) and unknown >= 0:
+                return sale - both, lease - both, both, unknown
+    return 0, 0, 0, total
+
+
+def _split(counts, *, summary=False):
+    return "  ·  ".join(
+        f"{number:,} {label}"
+        for number, label in zip(
+            counts, ("sale only", "lease only", "both", "unknown"), strict=True
+        )
+        if number or (summary and label != "unknown" and not counts[3])
+    )
+
+
+def _broker_line(row, counts, limited):
+    fields = [_label(row["source_key"]), f"{row['verified_listings']:,} total"]
+    fields.extend(
+        [_split(counts), "partial inventory" if limited else "", broker_note(row)]
+    )
+    return "• " + "  ·  ".join(field for field in fields if field)
 
 
 def _sections(lines):
@@ -152,46 +191,80 @@ def payload(title, lines, context):
     }
 
 
-def _result(audit, result, failed, context):
+def _result(audit, result, failed, context, *, threaded=False):
     rows = result["per_source_summaries"]
     full, partial = [], []
+    totals = [0, 0, 0, 0]
     for row in rows:
         limited = (
             row.get("partial")
             or row.get("whole_source_coverage") is False
             or row.get("baseline_hold_retained")
         )
-        item = listing_line(
-            row["source_key"], row["verified_listings"], partial=limited
-        )
-        (partial if limited else full).append(item)
-    missing = [_label(k) for k in result["failed_source_keys"]]
-    pending = [_label(k) for k in result["pending_source_keys"]]
+        counts = _types(row)
+        for i, count in enumerate(counts):
+            totals[i] += count
+        (partial if limited else full).append(_broker_line(row, counts, limited))
+
+    missing = result["failed_source_keys"]
+    pending = result["pending_source_keys"]
+    scope = len(audit["sources"])
     done = (
         result["complete"]
-        and len(full) == len(audit["sources"])
+        and len(full) == scope
         and not (partial or missing or pending or failed)
     )
     title = "✅ CRE listings | Complete" if done else "⚠️ CRE listings | Needs attention"
-    lines = [
-        f"{len(rows)} of {len(audit['sources'])} feeds with verified database results"
+    lines = [f"{len(rows)} of {scope} feeds with verified database results"]
+    if rows:
+        lines.insert(0, f"{sum(totals):,} verified brokerage listings")
+        if sum(totals):
+            lines.insert(1, _split(totals, summary=True))
+    states = [
+        (len(full), "complete"),
+        (len(partial), "partial"),
+        (len(missing), "unverified"),
+        (len(pending), "pending"),
     ]
+    if not done:
+        lines.append("  ·  ".join(f"{n} {label}" for n, label in states if n))
     if failed:
         lines.append(
             EXITS.get(audit["wrapperExitCode"], "The run ended with an error.")
         )
-    lines.extend(f"• {name}  ·  Unverified" for name in missing)
-    lines.extend(f"• {name}  ·  Pending" for name in pending)
-    lines.extend(partial)
-    lines.extend(full)
+    problems = [f"• {_label(k)}  ·  Unverified" for k in missing]
+    problems.extend(f"• {_label(k)}  ·  Pending" for k in pending)
+    problems.extend(partial)
     if not done:
-        lines.append(
-            "Review the series report before retrying. Counts cover verified rows only."
+        problems.append(
+            "Check the series report before retrying. Counts cover verified rows only."
         )
-    return payload(title, lines, context)
+    if not threaded:
+        return payload(title, [*lines, *problems, *full], context)
+
+    cards = [payload(title, lines, context)]
+    if problems:
+        cards.append(payload("Needs attention", problems, context))
+    if full:
+        cards.append(payload("Brokerage results", full, context))
+    diagnostics = performance_lines(audit)
+    if result.get("metrics"):
+        diagnostics.extend(result["metrics"])
+    if diagnostics:
+        cards.append(payload("Run diagnostics", diagnostics, context))
+    return cards
 
 
-def message(unit, filename=None, now=None):
+def start_message(unit):
+    stamp = datetime.now(timezone.utc).strftime("%b %d %H:%M UTC")
+    return payload(
+        "☁️ CRE listings | Starting",
+        ["Cloud startup checks are beginning."],
+        f"{stamp}  ·  {unit}",
+    )
+
+
+def message(unit, filename=None, now=None, *, threaded=False):
     stamp = (
         (now or datetime.now(timezone.utc))
         .astimezone(timezone.utc)
@@ -251,7 +324,7 @@ def message(unit, filename=None, now=None):
                 f"{reason} Serial runs with multiple feeds require individual readback."
             ]
             raise proof.SummaryUnavailable()
-        return _result(audit, verify(audit), failed, context)
+        return _result(audit, verify(audit), failed, context, threaded=threaded)
     except (
         OSError,
         ValueError,

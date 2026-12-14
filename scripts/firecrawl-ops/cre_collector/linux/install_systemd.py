@@ -6,7 +6,7 @@ files for review. ``--install`` copies them create-only into the systemd
 directory and reloads systemd; it still enables and starts nothing.
 ``--enable`` (only with ``--install``) runs ``systemctl enable --now`` on the
 timer. Activation needs the approvals in linux/README.md.
-``--notify-env-file`` (optional) reports series outcomes and data-age failures.
+``--notify-env-file`` (optional) reports series starts, outcomes and data-age failures.
 Both services gain OnFailure and only the series gains OnSuccess. The
 notification template is installed, never enabled.
 
@@ -18,6 +18,7 @@ Units:
   cre-data-age-<name>.timer   its schedule
   cre-notify@.service         optional failure notice
   cre-result@.service         optional terminal series result
+  cre-start@.service          optional series start message
 """
 
 from __future__ import annotations
@@ -46,6 +47,7 @@ DATA_AGE_CHECK = LINUX_DIR / "cre_data_age_check.py"
 FAILURE_NOTIFY = LINUX_DIR / "cre_failure_notify.py"
 NOTIFY_TEMPLATE = "cre-notify@"
 RESULT_TEMPLATE = "cre-result@"
+START_TEMPLATE = "cre-start@"
 SYSTEMCTL = "systemctl"
 SYSTEMD_ANALYZE = "systemd-analyze"
 DEFAULT_SYSTEMD_DIR = Path("/etc/systemd/system")
@@ -158,6 +160,9 @@ def _service(
     if plan.notify_env_file:
         hooks.append(f"OnFailure={NOTIFY_TEMPLATE}%n.service")
         if notify_success:
+            # A separate weak dependency keeps Slack out of the collector's
+            # environment and startup critical path.
+            hooks.append(f"Wants={START_TEMPLATE}%n.service")
             hooks.append(f"OnSuccess={RESULT_TEMPLATE}%n.service")
     lines = [
         "[Unit]",
@@ -191,7 +196,7 @@ def _service(
     return "\n".join(lines)
 
 
-def _notify_template(plan: UnitPlan) -> str:
+def _notify_template(plan: UnitPlan, *, starting: bool = False) -> str:
     # Started by the service hooks; it has no [Install] section, so nothing
     # can enable it. EnvironmentFile= has no "-" prefix: a missing webhook file
     # fails this unit loudly instead of skipping the alert.
@@ -199,6 +204,7 @@ def _notify_template(plan: UnitPlan) -> str:
     lines = [
         "[Unit]",
         "Description=CRE collector notification for %i",
+        *([] if starting else [f"After={START_TEMPLATE}%i.service"]),
         "",
         "[Service]",
         "Type=oneshot",
@@ -209,7 +215,7 @@ def _notify_template(plan: UnitPlan) -> str:
         "Environment=PYTHONUNBUFFERED=1",
         # "%i" is the one word not passed through systemd_quote: the specifier
         # must expand to the triggering unit's name.
-        f'ExecStart={command} "%i"',
+        f'ExecStart={command} "%i"' + (" --starting" if starting else ""),
         f"TimeoutStartSec={NOTIFY_TIMEOUT_SECONDS}",
         "Restart=no",
         "NoNewPrivileges=yes",
@@ -255,6 +261,7 @@ def render_units(plan: UnitPlan) -> dict[str, str]:
         template = _notify_template(plan)
         units[f"{NOTIFY_TEMPLATE}.service"] = template
         units[f"{RESULT_TEMPLATE}.service"] = template
+        units[f"{START_TEMPLATE}.service"] = _notify_template(plan, starting=True)
     return units
 
 
@@ -288,7 +295,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data-age-max-hours", type=int, default=cre_data_age_check.DEFAULT_MAX_AGE_HOURS)
     parser.add_argument("--notify-env-file",
                         help="absolute path of a root-readable file holding SLACK_WEBHOOK_URL; "
-                             "reports series results and data-age failures to Slack")
+                             "reports series starts, results and data-age failures to Slack")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--output-dir", type=Path, help="write rendered files here for review")
     mode.add_argument("--install", action="store_true",

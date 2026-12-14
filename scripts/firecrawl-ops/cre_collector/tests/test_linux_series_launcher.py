@@ -288,7 +288,7 @@ WORKER = textwrap.dedent(
               "env": {k: v for k, v in os.environ.items()
               if k.endswith(("_CONCURRENCY", "_MS", "_ENABLE")) or k in
               ("FIRECRAWL_API_URL", "FIRECRAWL_HEALTHCHECK_DOCKER", "POSTGRES_URL", "POSTGRES_URL_NON_POOLING",
-               "CRE_ENV_FILE", "SLACK_WEBHOOK_URL")}}
+               "CRE_ENV_FILE", "SLACK_BOT_TOKEN", "SLACK_WEBHOOK_URL")}}
     path = os.environ["SYNTHETIC_RECORD"]
     with open(path, "w") as handle:
         json.dump(record, handle)
@@ -378,6 +378,7 @@ def test_admitted_series_dispatches_pinned_runner_and_propagates_exit(api, colle
     _point_at(monkeypatch, api("healthy"))
     monkeypatch.setenv("SYNTHETIC_EXIT", str(code))
     monkeypatch.setenv("INVOCATION_ID", "a" * 32)
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "private-notifier")
     monkeypatch.setenv("SLACK_WEBHOOK_URL", "inherited-secret-notifier")
     monkeypatch.setattr(safe, "_process_identity", lambda pid: {"pid": pid, "start_ticks": 123})
     argv = _series_argv(str(collector.env_file), "--sources", "svn,srs", "--pipeline", "--concurrency", "4")
@@ -389,7 +390,7 @@ def test_admitted_series_dispatches_pinned_runner_and_propagates_exit(api, colle
     assert {k: worker["env"][k] for k in launcher.pinned_series_environment(4)} == {
         **launcher.pinned_series_environment(4), "FIRECRAWL_API_URL": launcher.LOCAL_API_URL.rstrip("/"),
     }
-    assert not {"POSTGRES_URL", "POSTGRES_URL_NON_POOLING", "CRE_ENV_FILE", "SLACK_WEBHOOK_URL"} & set(worker["env"])
+    assert not {"POSTGRES_URL", "POSTGRES_URL_NON_POOLING", "CRE_ENV_FILE", "SLACK_BOT_TOKEN", "SLACK_WEBHOOK_URL"} & set(worker["env"])
     # The service user has no Docker access, so the per-child healthcheck runs
     # with its Docker diagnostics skipped (API root and scrape smoke still gate).
     assert worker["env"]["FIRECRAWL_HEALTHCHECK_DOCKER"] == "skip"

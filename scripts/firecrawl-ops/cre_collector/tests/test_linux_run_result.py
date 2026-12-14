@@ -147,5 +147,62 @@ def test_full_fleet_has_one_bullet_per_feed_in_blocks_and_fallback():
         assert all(line.count("•") == 1 for line in bullets)
         assert len({line.split("  ·  ")[0] for line in bullets}) == 52
         assert bullets[0].endswith("Unverified") and bullets[1].endswith("Pending")
-        assert bullets[2].endswith("1 listing (partial inventory)")
-        assert bullets[3].endswith("0 listings")
+        assert bullets[2].endswith("1 total  ·  1 unknown  ·  partial inventory")
+        assert bullets[3].endswith("0 total")
+
+
+def test_thread_splits_once_and_preserves_notes_only_where_available():
+    audit = {
+        "sources": ["cbre", "jll", "savills", "srs"],
+        "startupAdmission": {"elapsedMilliseconds": 2450},
+    }
+    result = {
+        "per_source_summaries": [
+            {
+                "source_key": "cbre",
+                "verified_listings": 20,
+                "transaction_breakdown": {"sale": 16, "lease": 7, "both": 3},
+                "transaction_breakdown_status": {"status": "verified"},
+            },
+            {
+                "source_key": "savills",
+                "verified_listings": 5,
+                "partial": True,
+                "held_count": 2,
+                "receipt_warnings": ["private data"],
+            },
+        ],
+        "failed_source_keys": ["jll"],
+        "pending_source_keys": ["srs"],
+        "complete": False,
+    }
+    cards = report._result(audit, result, False, "Cloud", threaded=True)
+    parent, issues, healthy, metrics = (card["text"] for card in cards)
+    assert "25 verified brokerage listings" in parent and "CBRE" not in parent
+    assert "13 sale only  ·  4 lease only  ·  3 both  ·  5 unknown" in parent
+    assert issues.count("• ") == 3 and "2 held for review" in issues
+    assert "CBRE  ·  20 total  ·  13 sale only  ·  4 lease only  ·  3 both" in healthy
+    assert "Startup checks" in metrics and "private data" not in str(cards)
+
+
+@pytest.mark.parametrize(
+    "values,expected",
+    [
+        ((2, 4, 1), (1, 3, 1, 1)),
+        ((9, 1, 1), (0, 0, 0, 6)),
+        ((4, 4, 1), (0, 0, 0, 6)),
+        ((True, 4, 1), (0, 0, 0, 6)),
+        ((6, 6, 6), (0, 0, 6, 0)),
+    ],
+)
+def test_transaction_partition(values, expected):
+    row = {
+        "verified_listings": 6,
+        "transaction_breakdown_status": {"status": "verified"},
+        "transaction_breakdown": dict(
+            zip(("sale", "lease", "both"), values, strict=True)
+        ),
+    }
+    assert report._types(row) == expected
+    row["transaction_breakdown_status"]["status"] = "unavailable"
+    assert report._types(row) == (0, 0, 0, 6)

@@ -20,7 +20,7 @@ steps before Windows resumes.
 | `cre_series_launcher.py` | Admits one foreground series and dispatches `cre_checkpoint_series.py` |
 | `install_systemd.py` | Renders the oneshot service and timer; installs or enables only on request |
 | `cre_data_age_check.py` | Read-only age of the newest successful series result per source |
-| `cre_failure_notify.py` | Optional Slack summary after a series ends or the freshness check fails |
+| `cre_failure_notify.py` | Sends an optional start post, terminal report or freshness alert |
 | `provision_host.sh` | Prepares a fresh Ubuntu 24.04 server; stops short of activation |
 | `verify_host.sh` | Read-only readiness check of a provisioned server |
 
@@ -180,15 +180,18 @@ the journal (`journalctl -u cre-series-<name>`):
 
 ## Slack results
 
-For `#cre-pipeline`, include `--notify-env-file /srv/cre/.config/cre/notify.env`
+For `#cre-pipeline`, include `--notify-env-file /srv/cre/.config/cre/notify-bot.env`
 before the installer's `--` separator. Use `--pipeline` after the separator for
 multiple feeds. See [Slack setup](../slack-setup.md#linux-cloud-results).
-The rendered series service calls a separate notifier on success or failure.
+The series unit starts a separate Slack service in parallel with preflight.
+Its start post means startup checks are beginning. It does not guarantee
+collection or a database write. The terminal service posts a summary with
+replies for exceptions, brokerages and measured diagnostics when available.
 List every brokerage on its own bullet with its count or status. Show
 unverified, pending and partial feeds first. Never combine multiple brokerages
 on a line or omit a feed to shorten a long summary.
-The data-age service reports failures only. No start messages, individual
-listings, raw errors or webhook URLs go to the channel. Notification failure
+The data-age service reports failures only. Keep raw errors, secrets and
+individual listing data out of the channel. Notification failure
 leaves the collector exit unchanged. Without this option no Slack message is sent.
 
 The notifier matches the triggering systemd invocation to the launcher audit
@@ -204,13 +207,14 @@ the basename from `out/linux-launcher/` and never select a file by recency.
 The preview needs no credential. Manual reviews are labeled separately.
 
 ```bash
-python3 linux/cre_failure_notify.py --unit cre-series-daily.service --audit "$AUDIT_NAME" --dry-run
+python3 linux/cre_failure_notify.py --unit cre-series-daily.service --starting --dry-run
+python3 linux/cre_failure_notify.py --unit cre-series-daily.service --audit "$AUDIT_NAME" --thread-preview
 ```
 
-For a missing post inspect the collector journal and both hook logs with
-`journalctl -u cre-result@cre-series-daily.service.service -u cre-notify@cre-series-daily.service.service`.
+For a missing post inspect the collector and notification journals with
+`journalctl -u cre-start@cre-series-daily.service.service -u cre-result@cre-series-daily.service.service -u cre-notify@cre-series-daily.service.service`.
 The repeated suffix comes from passing the full service name as the instance.
-Keep the two templates distinct. On systemd 255 a shared target for both
+Keep the success and failure templates distinct. On systemd 255 a shared target for both
 outcomes lost the triggering invocation ID in the host test. A missing credential causes a notifier
 failure. Check the intended channel after transport acceptance. A machine
 that never starts cannot alert on its own outage.

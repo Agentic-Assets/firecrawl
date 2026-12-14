@@ -149,6 +149,7 @@ def test_install_reloads_and_enables_only_on_request(no_host_systemd, tmp_path, 
 NOTIFY_ENV = "/home/cre/.config/cre/notify.env"
 ON_FAILURE = "OnFailure=cre-notify@%n.service"
 ON_SUCCESS = "OnSuccess=cre-result@%n.service"
+ON_START = "Wants=cre-start@%n.service"
 
 
 def _section(text: str, name: str) -> list[str]:
@@ -166,13 +167,20 @@ def test_notify_flag_reports_series_results_and_only_failed_age_checks():
     alerted = _units("--notify-env-file", NOTIFY_ENV)
     assert "cre-notify@.service" not in plain
     assert not any("OnFailure" in text or "OnSuccess" in text for text in plain.values())
-    assert set(alerted) == set(plain) | {"cre-notify@.service", "cre-result@.service"}
+    assert set(alerted) == set(plain) | {"cre-notify@.service", "cre-result@.service", "cre-start@.service"}
     assert alerted["cre-notify@.service"] == alerted["cre-result@.service"]
     for unit in ("cre-series-daily.service", "cre-data-age-daily.service"):
         headers = _section(alerted[unit], "Unit")
         assert headers.count(ON_FAILURE) == 1
         assert headers.count(ON_SUCCESS) == (1 if unit == "cre-series-daily.service" else 0)
-        assert alerted[unit].replace(ON_FAILURE + "\n", "").replace(ON_SUCCESS + "\n", "") == plain[unit]
+        assert headers.count(ON_START) == (1 if unit == "cre-series-daily.service" else 0)
+        stripped = alerted[unit]
+        for hook in (ON_START, ON_FAILURE, ON_SUCCESS):
+            stripped = stripped.replace(hook + "\n", "")
+        assert stripped == plain[unit]
+    assert '"%i" --starting' in alerted["cre-start@.service"]
+    assert "After=cre-start@%i.service" in alerted["cre-result@.service"]
+    assert "After=cre-start@" not in alerted["cre-series-daily.service"]
     for unit in ("cre-series-daily.timer", "cre-data-age-daily.timer"):
         assert alerted[unit] == plain[unit]
 

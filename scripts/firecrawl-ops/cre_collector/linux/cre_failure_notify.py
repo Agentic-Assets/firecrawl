@@ -16,7 +16,8 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
-from cre_run_result import AUDIT_NAME, message
+from cre_run_result import AUDIT_NAME, message, start_message
+from cre_slack_bot import BotError, send_thread
 
 # Notifier policy.
 WEBHOOK_ENV = "SLACK_WEBHOOK_URL"
@@ -100,6 +101,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--audit", help="exact launcher audit filename for a supervised run"
     )
+    parser.add_argument(
+        "--thread-preview", action="store_true", help="preview all replies offline"
+    )
+    parser.add_argument(
+        "--starting", action="store_true", help="announce startup checks"
+    )
     args = parser.parse_args(argv)
     if not UNIT_PATTERN.fullmatch(args.unit):
         print(
@@ -110,13 +117,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.audit is not None and not AUDIT_NAME.fullmatch(args.audit):
         print("cre_failure_notify: expected an audit filename", file=sys.stderr)
         return 2
-    payload = message(args.unit, args.audit)
-    if args.dry_run:
+    use_bot = "SLACK_BOT_TOKEN" in os.environ
+    if args.starting and (args.audit or not args.unit.startswith("cre-series-")):
+        return 2
+    payload = (
+        start_message(args.unit)
+        if args.starting
+        else message(args.unit, args.audit, threaded=use_bot or args.thread_preview)
+    )
+    if args.dry_run or args.thread_preview:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     try:
+        if use_bot:
+            cards = payload if isinstance(payload, list) else [payload]
+            receipt = send_thread(os.environ["SLACK_BOT_TOKEN"], cards)
+            print(
+                f"cre_failure_notify: Slack accepted {len(cards)} messages for {args.unit} ({receipt})"
+            )
+            return 0
         status = send(validate_webhook(os.environ.get(WEBHOOK_ENV)), payload)
-    except NotifyError as exc:
+    except (BotError, NotifyError) as exc:
         print(f"cre_failure_notify: {exc}", file=sys.stderr)
         return 1
     if status == 200:

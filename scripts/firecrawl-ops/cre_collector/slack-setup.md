@@ -15,14 +15,46 @@ one line. Keep unknown counts distinct from a verified zero.
 
 ## Linux cloud results
 
-See the [Linux runbook](linux/README.md#slack-results) for service hooks,
-preview commands and the evidence required for counts. Use a separate file
-outside the checkout at `/srv/cre/.config/cre/notify.env`, mode `0600`,
-owned by root or the service account. Its only line is
-`SLACK_WEBHOOK_URL=<incoming webhook for the intended channel>`.
-Only the notifier loads it. Keep it separate from database credentials,
-the Docker environment and the URL-only files below. Check the exact
-channel for a distinct, labeled delivery test before relying on the route.
+The Linux notifier in `linux/cre_failure_notify.py` supports a separate
+startup post and one results thread per cloud series. The scheduler must
+invoke it separately from the collector. Merging the notifier does not
+enable any service or grant authority to write to the database.
+
+Use the **Agentic Assets Alerts** bot with `chat:write` and membership in
+`#cre-pipeline`. Put only `SLACK_BOT_TOKEN=<bot user OAuth token>` in
+`/srv/cre/.config/cre/notify-bot.env`, mode `0600`, owned by root or the
+service account. Pass the file to the notifier service via `EnvironmentFile`.
+Never load it into the collector, Docker, shell history or repository.
+The sender checks the workspace, pins the channel and uses the parent
+timestamp returned by [chat.postMessage](https://docs.slack.dev/reference/methods/chat.postMessage/)
+for each reply. Never use a personal Slack token.
+
+For legacy single-message delivery, use a different file containing only
+`SLACK_WEBHOOK_URL=<incoming webhook for the intended channel>`. The bot
+takes priority when configured. A bot error never triggers a webhook repost.
+Check the target channel and replies for partial delivery before retrying.
+Keep the Windows and Mac URL-only setup below separate.
+
+The summary counts verified brokerage listings. A property represented
+by multiple firms may occur more than once. Sale only, lease only, both
+and unknown are disjoint. Type information that cannot be verified stays
+unknown. Partial feeds retain qualified counts. Missing readback is never
+reported as zero. Put actionable issues first in the thread, then one
+bullet per remaining brokerage and optional sampled metrics. Attach
+short notes only from verified fields. Memory covers the sampled collector
+processes, not the whole Docker stack.
+
+Preview without a Slack connection from the collector directory.
+
+```bash
+python3 linux/cre_failure_notify.py --unit cre-series-daily.service --starting --dry-run
+python3 linux/cre_failure_notify.py --unit cre-series-daily.service --audit "$AUDIT_NAME" --thread-preview
+```
+
+Use the exact private launcher audit filename within five minutes of
+settlement. A manual review does not confirm a production update. Missing
+or mismatched receipts produce an unverified alert. Never run a database
+refresh solely to test a notification.
 
 ## Private credential file
 

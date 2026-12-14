@@ -53,6 +53,7 @@ class RecordingHttps(urllib.request.BaseHandler):
 def wire(monkeypatch):
     for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("SLACK_BOT_TOKEN", raising=False)
     monkeypatch.delenv("MONITOR_INVOCATION_ID", raising=False)
     real_build = notify._build_opener
 
@@ -167,3 +168,26 @@ def test_dry_run_prints_the_alert_and_sends_nothing(monkeypatch, capsys, wire):
 def test_message_time_is_utc():
     moment = datetime(2026, 11, 28, 7, 30, 5, 123, tzinfo=timezone.utc)
     assert "Nov 28 07:30 UTC" in notify.message(UNIT, now=moment)["text"]
+
+
+def test_bot_start_is_one_message_and_never_reads_audit(monkeypatch, capsys, wire):
+    handler = wire()
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "synthetic")
+    calls = []
+    monkeypatch.setattr(notify, "send_thread", lambda token, cards: calls.append(cards))
+    monkeypatch.setattr(notify, "message", lambda *args, **kwargs: pytest.fail("read evidence"))
+    code, _ = _run(monkeypatch, capsys, ["--unit", UNIT, "--starting"])
+    assert code == 0 and len(calls) == 1 and len(calls[0]) == 1
+    assert "Starting" in calls[0][0]["text"] and not handler.requests
+
+
+def test_no_fallback_after_bot_error(monkeypatch, capsys, wire):
+    handler = wire()
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "synthetic")
+
+    def fail(*args):
+        raise notify.BotError("unconfirmed")
+
+    monkeypatch.setattr(notify, "send_thread", fail)
+    code, captured = _run(monkeypatch, capsys, ["--unit", UNIT])
+    assert code == 1 and "unconfirmed" in captured.err and not handler.requests
