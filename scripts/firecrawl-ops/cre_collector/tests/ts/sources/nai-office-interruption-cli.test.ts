@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,10 +10,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const sourceModule = new URL("../../../sources/nai-global.ts", import.meta.url).href;
 
-function collect(t: TestContext, failure: "connection" | "http", options: {
-  output?: boolean; both?: boolean; parallel?: boolean; mixed?: boolean;
+function collect(t: TestContext, outcome: "connection" | "http" | "complete" | "oversized", options: {
+  output?: boolean; both?: boolean; parallel?: boolean; mixed?: boolean; capped?: boolean;
 } = {}) {
-  const { output = true, both = false, parallel = false, mixed = false } = options;
+  const { output = true, both = false, parallel = false, mixed = false, capped = false } = options;
   const fixture = mkdtempSync(join(tmpdir(), "nai-rejected-office-"));
   t.after(() => rmSync(fixture, { recursive: true, force: true }));
   const loader = join(fixture, "fixture.mjs");
@@ -24,14 +25,16 @@ import { NAI_WIDGET_URL, NAI_SOURCE_IDS, NAI_PUBLIC_POST_URL } from ${JSON.strin
 const config = new URL("/_next/static/chunks/synthetic.js", NAI_WIDGET_URL).href;
 const attempts = [];
 process.on("exit", () => writeFileSync(${JSON.stringify(attempted)}, JSON.stringify(attempts)));
-const mode = ${JSON.stringify(failure)};
+const mode = ${JSON.stringify(outcome)};
 const parallel = ${JSON.stringify(parallel)};
 const mixed = ${JSON.stringify(mixed)};
 let finishFirstBatch;
 const sale = (title, id = 8001) => ({
-  id, title, listingStatus: "FOR_SALE_ON_MARKET", contentType: { id: 4 }, source: { name: "Synthetic office" }
+  id, title, listingStatus: "FOR_SALE_ON_MARKET", contentType: { id: 4 },
+  source: { name: "Synthetic office", id: 1200 }
 });
 const lease = { ...sale("Synthetic lease sibling", 8002), contentType: { id: 10 } };
+const aliased = (title, id, slug) => ({ ...sale(title, id), urlOriginal: "https://office.example/" + slug });
 const completePage = [
   sale("Synthetic second source witness"),
   ...Array.from({length: 99}, (_, index) => ({ ...sale("Not on market", 10000 + index), listingStatus: "OFF_MARKET" })),
@@ -60,9 +63,33 @@ globalThis.fetch = async (input, init) => {
   if (String(input) !== NAI_PUBLIC_POST_URL) throw new Error("unexpected fixture operation");
   const { operationName, variables } = JSON.parse(init.body);
   if (operationName !== "GET_LISTINGS_PUBLIC_POSTS") throw new Error("unexpected fixture operation name");
-  const { offset, filter } = variables;
+  const { offset, filter, limit } = variables;
   const batch = NAI_SOURCE_IDS.indexOf(filter.sourcesIds[0]) / 40 + 1;
   attempts.push([batch, offset]);
+  if (mode === "complete") {
+    if (batch === 1) return Response.json({ data: { publicPosts: [
+      lease, aliased("Synthetic first source witness", 8001, "initial?tracking=private")
+    ] } });
+    if (batch === 2) return Response.json({ data: { publicPosts: [
+      {
+        ...aliased("Synthetic second source witness", 8001, offset === 0 ? "competing" : "replayed"),
+        listingStatus: offset === 0 ? "FOR_SALE_ON_MARKET" : "OFF_MARKET",
+      },
+      aliased("Synthetic distinct post", 8003, "competing"),
+      ...Array.from({length: limit - 2}, (_, index) => ({
+        ...sale("Not on market", 10000 + index), listingStatus: "OFF_MARKET"
+      })),
+    ] } });
+    if (batch === 3) return Response.json({ data: { publicPosts: [] } });
+    throw new Error("unexpected office request");
+  }
+  if (mode === "oversized") {
+    const publicPosts = batch === 1 && offset < 10200 ? [
+      ...Array.from({length: limit - 1}, (_, index) => sale("Synthetic repeated post", index + 1)),
+      { ...sale("Not on market", 10000 + offset), listingStatus: "OFF_MARKET" },
+    ] : [];
+    return Response.json({ data: { publicPosts } });
+  }
   if (batch === 1 && offset === 0) {
     const reply = () => Response.json({ data: { publicPosts: [sale("Synthetic first source witness"), lease] } });
     if (parallel) return new Promise(resolve => { finishFirstBatch = () => resolve(reply()); });
@@ -83,7 +110,7 @@ globalThis.fetch = async (input, init) => {
 };
 `);
   const argv = ["--import", "tsx", "--import", pathToFileURL(loader).href, "collect.ts", "--source",
-    mixed ? "nai-global,savills" : "nai-global", "--transaction", both ? "both" : "sale", "--max-items", "0"];
+    mixed ? "nai-global,savills" : "nai-global", "--transaction", both ? "both" : "sale", "--max-items", capped ? "1" : "0"];
   if (mixed) writeFileSync(artifact, "existing caller output");
   if (output) argv.push("--out", artifact);
   const child = spawnSync(process.execPath, argv, {
@@ -175,4 +202,79 @@ test("NAI's ordinary mixed-source failure preserves a healthy brokerage and call
   const [nai] = output.sources;
   assert.match(nai.error, /TypeError: fetch failed/);
   assert.equal(nai.retainedObservations, undefined);
+});
+
+
+test("NAI private checkpoint retains bounded occurrence witnesses before deduplication", t => {
+  const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
+  const { child, artifact, operations } = collect(t, "complete", { both: true });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(operations, [[1, 0], [2, 0], [2, 100], [3, 0]]);
+  if (process.platform !== "win32") assert.equal(statSync(artifact).mode & 0o777, 0o600);
+  const output = JSON.parse(readFileSync(artifact, "utf8"));
+  assert.deepEqual(output.listings.map(({ id, transactionMode, feedRow }: any) =>
+    [id, transactionMode, feedRow.urlOriginal]), [
+    ["infabode:8001", "sale", "https://office.example/initial?tracking=private"],
+    ["infabode:8003", "sale", "https://office.example/competing"],
+    ["infabode:8002", "lease", undefined],
+  ]);
+  const [sale, lease] = output.sources;
+  assert.equal(sale.truncated, true);
+  assert.equal(sale.listingsCollected, 2);
+  assert.equal(output.runMeta.evidenceOnly, undefined);
+  const [receipt] = sale.retainedObservations;
+  assert.equal(receipt.schema, "nai-global-post-occurrences-v1");
+  assert.equal(receipt.generationId, "nai-interruption-fixture");
+  assert.equal(receipt.requestedTransaction, "sale");
+  assert.equal(receipt.officeBatchCount, 3);
+  assert.equal(receipt.officeBatchSize, 40);
+  assert.equal(receipt.pageSize, 100);
+  assert.equal(receipt.observedCount, 5);
+  assert.equal(receipt.omittedCount, 0);
+  assert.deepEqual(receipt.occurrences
+    .map(({ nativeId, officeBatch, offset, position, repeatedPage, eligibleForTransaction, urlOriginalSha256 }: any) =>
+      [nativeId, officeBatch, offset, position, repeatedPage, eligibleForTransaction, urlOriginalSha256]), [
+    ["8001", 1, 0, 1, false, true, sha256("https://office.example/initial?tracking=private")],
+    ["8001", 2, 0, 0, false, true, sha256("https://office.example/competing")],
+    ["8003", 2, 0, 1, false, true, sha256("https://office.example/competing")],
+    ["8001", 2, 100, 0, true, false, sha256("https://office.example/replayed")],
+    ["8003", 2, 100, 1, true, true, sha256("https://office.example/competing")],
+  ]);
+  assert.equal(new Set(receipt.occurrences
+    .filter(({ nativeId }: any) => nativeId === "8001")
+    .map(({ postSha256 }: any) => postSha256)).size, 3);
+  for (const item of receipt.occurrences) {
+    assert.equal(item.providerOfficeId, "1200");
+    assert.ok(Date.parse(item.observedAt));
+  }
+  assert.doesNotMatch(JSON.stringify(receipt), /tracking=private|Synthetic first source witness|OFF_MARKET/);
+  assert.equal(lease.retainedObservations[0].requestedTransaction, "lease");
+  assert.deepEqual(lease.retainedObservations[0].occurrences.map(({ nativeId }: any) => nativeId), ["8002"]);
+});
+
+test("bounded NAI probes do not claim checkpoint occurrence retention", t => {
+  const { child, artifact } = collect(t, "complete", { capped: true });
+  assert.equal(child.status, 0, child.stderr);
+  const output = JSON.parse(readFileSync(artifact, "utf8"));
+  assert.equal(output.sources[0].retainedObservations, undefined);
+  assert.equal(output.listings.length, 1);
+});
+
+
+test("NAI successful-artifact witness cap reports omitted occurrences without dropping listings", t => {
+  const { child, artifact } = collect(t, "oversized");
+  assert.equal(child.status, 0, child.stderr);
+  const output = JSON.parse(readFileSync(artifact, "utf8"));
+  const [source] = output.sources;
+  const [receipt] = source.retainedObservations;
+  assert.equal(source.truncated, true);
+  assert.equal(output.listings.length, 99);
+  assert.equal(receipt.observedCount, 10098);
+  assert.equal(source.retainedObservations.flatMap((item: any) => item.occurrences).length, 10000);
+  assert.deepEqual(source.retainedObservations.map((item: any) => item.part), [1, 2, 3, 4, 5]);
+  for (const item of source.retainedObservations) {
+    assert.equal(item.parts, 5);
+    assert.ok(Buffer.byteLength(JSON.stringify(item)) < 3.5 * 1024 * 1024);
+  }
+  assert.equal(receipt.omittedCount, 98);
 });

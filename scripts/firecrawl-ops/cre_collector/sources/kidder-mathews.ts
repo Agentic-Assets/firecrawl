@@ -48,12 +48,29 @@ let kidderCache: KidderInventoryResult | null = null;
 let strictInventoryRequest: { key: string; promise: Promise<KidderInventoryResult> } | null = null;
 export const KIDDER_INVENTORY_TERMINAL_EXIT = { 401: 92, 403: 93, 429: 94 } as const;
 export const KIDDER_CLEANUP_UNKNOWN_EXIT = 95;
-export class KidderSettledInventoryDenial extends Error {
+class KidderInventoryStop extends Error {
+  retainedObservations?: unknown[];
+  nativeCaptureFailed = false;
+}
+export class KidderSettledInventoryDenial extends KidderInventoryStop {
   constructor(message: string, readonly status: keyof typeof KIDDER_INVENTORY_TERMINAL_EXIT) {
     super(message);
   }
 }
-export class KidderInventoryCleanupUnknown extends Error {}
+export class KidderInventoryCleanupUnknown extends KidderInventoryStop {}
+type KidderDeniedStatus = keyof typeof KIDDER_INVENTORY_TERMINAL_EXIT;
+type KidderDenial = KidderSettledInventoryDenial | KidderInventoryCleanupUnknown;
+
+function kidderDeniedStatus(status: number): status is KidderDeniedStatus {
+  return status === 401 || status === 403 || status === 429;
+}
+
+async function settleKidderDenial(response: Response, status: KidderDeniedStatus, message: string): Promise<KidderDenial> {
+  return await cancelResponseBody(response.body, 1000)
+    ? new KidderSettledInventoryDenial(message, status)
+    : new KidderInventoryCleanupUnknown(message + "; response cleanup was not confirmed");
+}
+
 const kidderCacheDisposition = new WeakMap<object, CacheDisposition>();
 function kidderDisposition(row: any): CacheDisposition {
   return kidderCacheDisposition.get(row) ?? "live";
@@ -186,12 +203,7 @@ export async function kidderFetchCompleteInventory(
     if (!response.ok) {
       const { status } = response;
       const message = "Kidder complete inventory HTTP " + status;
-      if (status === 401 || status === 403 || status === 429) {
-        if (!await cancelResponseBody(response.body, 1000)) {
-          throw new KidderInventoryCleanupUnknown(message + "; response cleanup was not confirmed");
-        }
-        throw new KidderSettledInventoryDenial(message, status);
-      }
+      if (kidderDeniedStatus(status)) throw await settleKidderDenial(response, status, message);
       throw new Error(message);
     }
     if (Number(response.headers.get("content-length")) > maxBytes) {
@@ -234,22 +246,31 @@ function strictGeneration(strict: boolean): string | null {
   return generationId;
 }
 
-async function kidderPost(startIndex: number, strict = requireFreshDetails()): Promise<any> {
+async function kidderPost(startIndex: number, denials: Promise<KidderDenial>[]): Promise<any> {
   const body = JSON.stringify({ startIndex, numResults: KIDDER_PAGE_SIZE, includeAggregations: false });
   for (let attempt = 1; attempt <= 3; attempt++) {
+    if (denials.length) throw await denials[0];
     try {
       const res = await fetch(KIDDER_API, {
         method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(KIDDER_INVENTORY_TIMEOUT_MS),
         headers: {
           "Content-Type": "application/json;charset=UTF-8",
           "User-Agent": "Mozilla/5.0",
           Origin: "https://www.kidder.com",
-          ...(strict ? { "Cache-Control": "no-cache" } : {}),
         },
         body,
-        ...(strict ? { cache: "no-store" as const } : {}),
       });
-      if (!res.ok) throw new Error(`Kidder API HTTP ${res.status}`);
+      if (!res.ok) {
+        const message = `Kidder API HTTP ${res.status}`;
+        if (kidderDeniedStatus(res.status)) {
+          const outcome = settleKidderDenial(res, res.status, message);
+          denials.push(outcome);
+          throw await outcome;
+        }
+        throw new Error(message);
+      }
       let data: any;
       if (nativeJsonFeedCaptureEnabled()) {
         const text = await res.text();
@@ -260,7 +281,9 @@ async function kidderPost(startIndex: number, strict = requireFreshDetails()): P
       if (data && Array.isArray(data.results)) return data;
       throw new Error("Kidder API response missing results[]");
     } catch (err) {
-      if (err instanceof NativeJsonFeedCaptureError) throw err;
+      if (err instanceof NativeJsonFeedCaptureError || err instanceof KidderSettledInventoryDenial
+          || err instanceof KidderInventoryCleanupUnknown) throw err;
+      if (denials.length) throw await denials[0];
       if (attempt === 3) throw err;
       await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
     }
@@ -318,29 +341,55 @@ export async function kidderFetchAll(max: number): Promise<KidderInventoryResult
       throw error;
     }
   }
-  const first = await kidderPost(0, strict);
+  const denials: Promise<KidderDenial>[] = [];
+  const first = await kidderPost(0, denials);
   const firstPage = assertKidderInventoryPage(first, 0, null, strict);
-  const total: number = strict ? firstPage.total : first.totalResultCount ?? 0;
+  const total = firstPage.total;
+  let captureFailed = false;
+  const observed = new Map([[0, { at: observationNow(), rows: first.results as unknown[] }]]);
   const items: any[] = [...(first.results ?? [])];
   const allPages = Math.ceil(total / KIDDER_PAGE_SIZE);
-  const wantPages = strict
-    ? allPages
-    : Number.isFinite(max)
-      ? Math.min(allPages, Math.ceil((max * 4) / KIDDER_PAGE_SIZE) + 1)
-      : allPages;
+  const wantPages = Number.isFinite(max)
+    ? Math.min(allPages, Math.ceil((max * 4) / KIDDER_PAGE_SIZE) + 1)
+    : allPages;
   let failed = 0;
   const pageNums = Array.from({ length: Math.max(0, wantPages - 1) }, (_, index) => index + 1);
   const chunks = await pmap(pageNums, CONCURRENCY, async (page) => {
     try {
-      const data = await kidderPost(page * KIDDER_PAGE_SIZE, strict);
+      const data = await kidderPost(page * KIDDER_PAGE_SIZE, denials);
       assertKidderInventoryPage(data, page, firstPage, strict);
-      return data.results ?? [];
+      observed.set(page, { at: observationNow(), rows: data.results });
+      return data.results;
     } catch (err) {
-      if (strict || err instanceof NativeJsonFeedCaptureError) throw err;
+      if (err instanceof NativeJsonFeedCaptureError) captureFailed = true;
+      if (err instanceof NativeJsonFeedCaptureError || err instanceof KidderInventoryStop) throw err;
       failed++;
       console.error(`  kidder: page ${page} failed: ${err}`);
       return [];
     }
+  }).catch(async (error: unknown) => {
+    // pmap drains started workers. An unsettled body from any of them must
+    // retain the global fence, even when another worker settled its denial first.
+    const outcomes = await Promise.all(denials);
+    const stop = outcomes.find(outcome => outcome instanceof KidderInventoryCleanupUnknown) ?? outcomes[0] ?? error;
+    if (stop instanceof KidderInventoryStop) {
+      stop.nativeCaptureFailed = captureFailed;
+      // Keep completed pages in offset order, including peers that finished while draining.
+      let remaining = KIDDER_MAX_RESPONSE_BYTES;
+      stop.retainedObservations = [...observed].sort(([a], [b]) => a - b).map(([page, { at, rows }]) => {
+        let omitted = 0;
+        const heldOccurrences = rows.flatMap((row, position) => {
+          const { raw, marker } = captureKidderRaw(row, null, null, at, "live");
+          const size = marker.status === "complete" ? Buffer.byteLength(JSON.stringify(raw)) : Infinity;
+          if (size > remaining) { omitted++; return []; }
+          remaining -= size;
+          return [{ position, raw }];
+        });
+        return { schema: "kidder-interrupted-page-v1", coverage: "partial_unknown", observedAt: at,
+          startIndex: page * KIDDER_PAGE_SIZE, reportedTotal: total, heldOccurrences, omitted };
+      });
+    }
+    throw stop;
   });
   for (const chunk of chunks) items.push(...chunk);
   assertKidderInventoryReconciled(items, total, strict);

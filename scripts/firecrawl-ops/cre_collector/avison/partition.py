@@ -28,8 +28,13 @@ def _id(value):
 def _owned_url(value):
     if not isinstance(value, str) or not value.startswith("https://") or any(ord(c) < 33 for c in value):
         return None
-    parsed = urlsplit(value)
-    if parsed.username is not None or parsed.password is not None or parsed.port is not None:
+    try:
+        parsed = urlsplit(value)
+        if parsed.username is not None or parsed.password is not None or parsed.port is not None:
+            return None
+    except ValueError:
+        # A malformed URL cannot establish ownership. Other aliases and the
+        # row's native ID still participate, and the held evidence stays intact.
         return None
     host = parsed.hostname or ""
     path = parsed.path.rstrip("/")

@@ -11,6 +11,19 @@ source metadata and evidence of missingness, follow the
 [listing fidelity standard](../../../../docs/firecrawl-ops/references/cre-brokerage-completion-playbook.md#comprehensive-listing-fidelity).
 An empty consumer field is not proof of source absence.
 
+Use the [offline review index](../reporting/review-index.md) to find retained
+evidence in private artifacts after collection. Reviewers can propose a field
+correction separately. An observation grants no write or lifecycle authority.
+
+Buildout direct requests, Essex and Foundry honor bounded provider waits within
+the affected feed. A settled refusal or a wait that cannot fit ends that feed
+for this generation (exit 104 for a single source). Preserve the private
+artifact and continue eligible feeds. Retry in the next eligible generation.
+If a response cannot be confirmed closed, exit 105 takes precedence after all
+in-flight requests settle and the checkpoint coordinator enters recovery.
+Never turn uncertain cleanup into a routine retry. Cover every shared
+transport caller in both CLI and checkpoint tests.
+
 Source adapters should isolate a settled record-local failure, retain its
 available observations and continue eligible peers through an implemented,
 tested partial path. Investigate redirects and changed URLs with source evidence;
@@ -195,7 +208,19 @@ the closed archive reconciles coverage but never inflates current counts. With
 an archive/sitemap mismatch, a current/closed overlap, or drift between complete
 passes, the source fails and carries every completed pass's decoded response text,
 parsed archive rows, sitemap URLs, discrepancy sets, observation clocks and
-response-text hashes as private unqualified evidence.
+response-text hashes as private unqualified evidence. For a set mismatch or
+overlap, it retains detail evidence for current archive cards corroborated by
+the sitemap and outside the overlap. If the second pass has the discrepancy,
+the card's lifecycle must also agree with the first pass. The adapter records
+a contradictory detail with the WordPress page ID, both observed lifecycle
+values, clock, and body hash. Settled record-local failures allow later detail
+requests. Access denial and terminal custody errors stop them. A settled 429,
+or a 503 with `Retry-After`, can retry the same GET up to twice within its
+existing request deadline and crawl spacing. If a response cannot be retried
+within those bounds, hold the source. Failed response bodies must settle before
+another request begins.
+Verified peers remain private candidates with no canonical listing output.
+Drift between otherwise reconciled passes does not select detail candidates.
 If a pass fails normally before completion, each successfully fetched decoded
 response and its endpoint, observation clock and text hash are retained. A prior
 completed pass is retained too; the failed response itself is not captured.
@@ -205,7 +230,7 @@ existing 32 MiB transport limit; two passes can contain six such responses and
 JSON output can exceed 192 MiB after decoding and serialization. Decoded text is not original response bytes;
 the separate source-evidence publication path has its own 16 MiB limit, so a
 private collector artifact is not proof of publication through that path.
-detail records are not collected and no listing or complete coverage is admitted.
+No listing or complete coverage is admitted from this private evidence.
 Without `--out`, the collector saves the full artifact privately and reports its
 path. It emits an evidence-only stdout projection when no other private source
 evidence prevents sanitization; otherwise it refuses stdout.
@@ -221,6 +246,20 @@ waiving baseline-backed holds. Prewrite checks refuse contradictory literal
 URL/path/known native-ID associations across all historical parents. These
 implemented checks do not establish fresh production acceptance or authorize
 closed/missing lifecycle changes.
+
+Berger Commercial's public `/property-search/` page publishes an IntellCRE
+renderer, with separate public index identifiers and rendered cards.
+`collect.ts --observe-input` can retain them for the exact owned search or
+detail link. The renderer's public `?pg=N` links bind the requested page
+number and publisher page size to the corresponding UUID slice. The
+projection keeps corroborated cards and records whether their order and count
+match the slice. Evidence carries the broker site's canonical path, the
+IntellCRE UUID, index and card occurrences, and separate search and detail labels. Berger page observations retain this projection and a numeric
+HTTP status when available. They omit the scraped document and page context
+because the public renderer embeds bootstrap credentials. The observation
+leaves the writer on its governed legacy contract. An index-page or detail observation grants no inventory coverage,
+legacy mapping, status changes, or staging. [AGENTIC-4285](https://linear.app/agenticassets/issue/AGENTIC-4285)
+owns the provider transition and unresolved historical identity bridge.
 
 Lyon-Stahl property sitemaps may include the exact owned listing archive
 `https://lyonstahl.com/properties/`. Exclude only that URL from detail enumeration;
@@ -317,6 +356,15 @@ agree and no property note contradicts the title. A following `in City, ST`
 suffix must agree with the city and state parsed from the same listing address.
 Record the title as the tenure source. Resolve the exact property identity
 before applying this rule.
+
+For an otherwise unresolved explicitly available detail, the CLI can also
+use the official Properties Sale/Lease Options filter. The four filtered
+FacetWP maps must resolve to the same inventory size. Require a unique option
+for the detail's WordPress ID, matching body ID, canonical URL, listing and
+heading. Keep the option, URL, evidence hash and time. Missing pins, conflicting
+options, unavailable filters and other statuses cannot establish tenure.
+Even fully leased properties appear on this map. Never use it for activation,
+disappearance, identity changes or complete coverage.
 
 Foundry emits one JSON stderr `foundry_held_observation` event (schema
 `foundry-held-observation-v1`) per completed held parse, before later source
@@ -1359,11 +1407,13 @@ total, returned count and unique `listing_key` set must agree within the
 8000-row ceiling. A provider cap, duplicate identity, malformed body or larger
 inventory fails closed. The transport disables redirects and bounds the whole
 request/body read to 30 seconds and decoded content to 32 MiB. Generation-bound
-caching preserves the actual observation clock, and non-strict pagination is
-unchanged. Strict transaction passes share the exact complete-inventory request
-in flight. A settled 401, 403 or 429 stops that source's remaining attempts in
+caching preserves the actual observation clock. Strict transaction passes share
+the exact complete-inventory request in flight. A settled 401, 403 or 429 stops that source's remaining attempts in
 the same checkpoint; unconfirmed response cleanup retains the global recovery
-fence. Other failures remain retryable. A later separately scheduled run does
+fence. Ordinary paginated requests also stop on these statuses, drain started
+workers, and preserve the cleanup fence across concurrent page outcomes.
+A later denial retains previously completed pages as private, bounded observations
+with offsets and omission counts. Other failures remain retryable. A later separately scheduled run does
 not inherit the terminal response. Provider evidence and the guarded live acceptance are tracked by
 [AGENTIC-4269](https://linear.app/agenticassets/issue/AGENTIC-4269); transport
 success alone does not prove source-gate or database acceptance.

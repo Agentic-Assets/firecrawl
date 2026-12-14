@@ -536,7 +536,7 @@ async function fetchDaumSnapshotPass(
 
 export async function fetchDaumSnapshot(
   transport: DaumSearchTransport = new DaumPoliteTransport(),
-  maxPasses = 3,
+  maxPasses?: number,
   rejectedInventory?: DaumRejectedInventoryContext
 ): Promise<{
   total: number;
@@ -546,7 +546,8 @@ export async function fetchDaumSnapshot(
   reportedTotals: number[];
   passes: DaumInventoryPass[];
 }> {
-  if (!Number.isInteger(maxPasses) || maxPasses < 2 || maxPasses > 5) {
+  const initialPassLimit = maxPasses ?? 3;
+  if (!Number.isInteger(initialPassLimit) || initialPassLimit < 2 || initialPassLimit > 5) {
     throw new Error(`DAUM convergence passes must be an integer from 2 to 5`);
   }
   let previous:
@@ -560,13 +561,25 @@ export async function fetchDaumSnapshot(
     | null = null;
   const failures: string[] = [];
   const retained: unknown[] = [];
-  for (let pass = 1; pass <= maxPasses; pass++) {
+  let passLimit = initialPassLimit;
+  let attemptedPasses = 0;
+  let onlyDuplicateFailures = true;
+  while (attemptedPasses < passLimit) {
+    const pass = ++attemptedPasses;
     let current;
     try {
       current = await fetchDaumSnapshotPass(transport, pass, rejectedInventory);
     } catch (error) {
       failures.push(`pass ${pass}: ${String(error)}`);
       if (rejectedInventory && error instanceof RetainedSourceError) retained.push(...error.retainedObservations);
+      // After a failed recovery pass there is no room for another clean pair.
+      if (pass > initialPassLimit) break;
+      const cause = error instanceof RetainedSourceError ? error.cause : error;
+      onlyDuplicateFailures &&= cause instanceof DaumDuplicateInventoryUrl;
+      if (maxPasses === undefined && pass === initialPassLimit && previous && onlyDuplicateFailures) {
+        passLimit = 5;
+        console.error(`  daum-commercial: pass ${pass} repeated a URL after a clean pass; allowing two new convergence passes`);
+      }
       previous = null;
       continue;
     }
@@ -593,7 +606,7 @@ export async function fetchDaumSnapshot(
     previous = current;
   }
   const failure = new Error(
-    `DAUM inventory did not converge across ${maxPasses} cache-bypassed full passes` +
+    `DAUM inventory did not converge across ${attemptedPasses} cache-bypassed full-pass attempts` +
       (failures.length ? ` (${failures.join("; ")})` : "")
   );
   throw retained.length ? new RetainedSourceError(failure, retained) : failure;

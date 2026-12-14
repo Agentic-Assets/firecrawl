@@ -36,7 +36,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, NoReturn, Self
 
 # Script and module consumers must share lock and exception class identity.
 if __name__ == "__main__":
@@ -156,6 +156,9 @@ class ProcessCleanupUnknown(RefreshError):
 # Only the internal worker's known-settled return paths emit these codes.
 MATTHEWS_REDIRECT_CLEANUP_UNKNOWN_EXIT = 71
 COHORT_MATTHEWS_REDIRECT_CLEANUP_UNKNOWN_EXIT = 103
+SETTLED_PROVIDER_STOP_EXIT = 104
+PROVIDER_CLEANUP_UNKNOWN_EXIT = 105
+SETTLED_PROVIDER_STOP_CODE = "SETTLED_PROVIDER_STOP"
 COHORT_SETTLED_FAILURE_EXIT = 80
 COHORT_SETTLED_INTERRUPT_EXIT = 81
 COHORT_SETTLED_AVISON_TERMINAL_404_EXIT = 82
@@ -197,6 +200,12 @@ COHORT_SETTLED_EXIT_CODES = frozenset(
 )
 
 
+def _supports_provider_pacing_exit(source: str) -> bool:
+    # Every caller of the shared transport can emit these signals, including
+    # the three custom Buildout dispatch paths outside current-inventory admission.
+    return source in BUILDOUT_SOURCE_KEYS or source in {"foundry-commercial", "essex-realty"}
+
+
 def cohort_exit_proves_settlement(source: str, rc: int | None) -> bool:
     """Require source ownership for source-specific settlement receipts."""
     if rc in AVISON_YOUNG_BLOCKED_CODES:
@@ -207,6 +216,8 @@ def cohort_exit_proves_settlement(source: str, rc: int | None) -> bool:
         return source == "colliers-main"
     if rc == COHORT_SETTLED_JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT:
         return source == "jll"
+    if rc == SETTLED_PROVIDER_STOP_EXIT:
+        return _supports_provider_pacing_exit(source)
     return rc in COHORT_SETTLED_EXIT_CODES
 
 
@@ -4648,7 +4659,11 @@ def _finalize_cohort_collection(
         item.owned_group = OwnedProcessGroup.from_spawn(item.process)
     if not getattr(item.owned_group, "gone", False):
         _require_completed_group_settlement(item.owned_group)
-    if not cohort_exit_proves_settlement(item.source, rc):
+    provider_cleanup_unknown = (
+        (rc == PROVIDER_CLEANUP_UNKNOWN_EXIT and _supports_provider_pacing_exit(item.source))
+        or (item.source == "kidder-mathews" and rc == COHORT_KIDDER_CLEANUP_UNKNOWN_EXIT)
+    )
+    if not provider_cleanup_unknown and not cohort_exit_proves_settlement(item.source, rc):
         raise ProcessCleanupUnknown(
             f"cohort worker exit {rc} does not prove nested command settlement"
         )
@@ -4673,6 +4688,10 @@ def _finalize_cohort_collection(
             f"{item.source} attempt {item.attempt.get('number')}"
         )
     finished_at = utc_now()
+    if provider_cleanup_unknown:
+        item.log_handle.close()
+        item.attempt.update(rc=rc, finished_at=finished_at)
+        _refuse_unsettled_provider_collection(run_dir, manifest, item.source, item.attempt, item.tmp_artifact)
     if (manifest["config"].get("pipeline") is True
             and parse_iso8601(finished_at, field="attempt finish") < parse_iso8601(item.attempt_started_at, field="attempt start")):
         if not clock_expired:
@@ -4725,7 +4744,9 @@ def _finalize_cohort_collection(
             return True
         checkpoint["state"] = "collect_failed"
         terminal = None
-        if item.source == "kidder-mathews":
+        if rc == SETTLED_PROVIDER_STOP_EXIT:
+            terminal = {"code": SETTLED_PROVIDER_STOP_CODE, "source_key": item.source}
+        elif item.source == "kidder-mathews":
             for status, exit_code in COHORT_SETTLED_KIDDER_EXITS.items():
                 if rc == exit_code:
                     terminal = {"code": KIDDER_TERMINAL_CODE, "http_status": status}
@@ -4751,7 +4772,9 @@ def _finalize_cohort_collection(
             item.attempt["terminal_failure"] = terminal
             checkpoint["terminal_collection_failure"] = terminal
             item.attempt["error"] = (
-                "typed terminal Kidder inventory response; see private attempt log"
+                f"typed terminal {SETTLED_PROVIDER_STOP_CODE}; see private attempt log"
+                if rc == SETTLED_PROVIDER_STOP_EXIT
+                else "typed terminal Kidder inventory response; see private attempt log"
                 if item.source == "kidder-mathews"
                 else f"typed terminal {terminal['code']}; see private attempt log"
                 if item.source == "avison-young"
@@ -5605,6 +5628,25 @@ def _archive_rejected(
     return _relative_to_run(rejected, run_dir), artifact_sha256
 
 
+def _refuse_unsettled_provider_collection(
+    run_dir: Path, manifest: dict[str, Any], source: str, attempt: dict[str, Any], tmp_artifact: Path
+) -> NoReturn:
+    """Keep rejected bytes private without recording provider settlement."""
+    error = ProcessCleanupUnknown(f"{source} provider response cleanup unknown")
+    attempt["error"] = str(error)
+    manifest["sources"][source]["state"] = "collect_infrastructure_failed"
+    try:
+        try:
+            attempt["rejected_artifact"], attempt["rejected_artifact_sha256"] = _archive_rejected(
+                tmp_artifact, run_dir, source, attempt["number"]
+            )
+        finally:
+            save_manifest(run_dir, manifest)
+    except (OSError, RefreshError) as exc:
+        raise error from exc
+    raise error
+
+
 def _checkpoint_artifact_valid(
     run_dir: Path,
     checkpoint: Mapping[str, Any],
@@ -5798,6 +5840,20 @@ def collect_colliers_main_chunks(
 
 def has_terminal_collection_failure(source: str, checkpoint: Mapping[str, Any]) -> bool:
     terminal = checkpoint.get("terminal_collection_failure")
+    if isinstance(terminal, Mapping) and terminal.get("code") == SETTLED_PROVIDER_STOP_CODE:
+        attempts = checkpoint.get("attempts")
+        latest = attempts[-1] if isinstance(attempts, list) and attempts else None
+        return (
+            terminal.get("source_key") == source
+            and _supports_provider_pacing_exit(source)
+            and isinstance(latest, Mapping)
+            and latest.get("rc") == SETTLED_PROVIDER_STOP_EXIT
+            and bool(latest.get("finished_at"))
+            and latest.get("terminal_failure") == terminal
+            and type(terminal.get("attempt_number")) is int
+            and terminal["attempt_number"] >= 1
+            and terminal["attempt_number"] == latest.get("number")
+        )
     return isinstance(terminal, Mapping) and (
         (source == "kidder-mathews" and terminal.get("code") == KIDDER_TERMINAL_CODE
          and type(terminal.get("http_status")) is int and terminal["http_status"] in (401, 403, 429))
@@ -5936,11 +5992,11 @@ def collect_source(
             )
         attempt["rc"] = rc
         attempt["finished_at"] = utc_now()
-        if source == "kidder-mathews" and rc == KIDDER_CLEANUP_UNKNOWN_EXIT:
-            attempt["error"] = "Kidder inventory response cleanup unknown"
-            checkpoint["state"] = "collect_infrastructure_failed"
-            save_manifest(run_dir, manifest)
-            raise ProcessCleanupUnknown("Kidder inventory response cleanup unknown")
+        if (
+            (rc == PROVIDER_CLEANUP_UNKNOWN_EXIT and _supports_provider_pacing_exit(source))
+            or (source == "kidder-mathews" and rc == KIDDER_CLEANUP_UNKNOWN_EXIT)
+        ):
+            _refuse_unsettled_provider_collection(run_dir, manifest, source, attempt, tmp_artifact)
         if source == "matthews" and rc == MATTHEWS_REDIRECT_CLEANUP_UNKNOWN_EXIT:
             attempt["error"] = "Matthews redirect cleanup unknown"
             checkpoint["state"] = "collect_infrastructure_failed"
@@ -5976,7 +6032,9 @@ def collect_source(
                     return partial
             checkpoint["state"] = "collect_failed"
             terminal = None
-            if source == "kidder-mathews":
+            if rc == SETTLED_PROVIDER_STOP_EXIT and _supports_provider_pacing_exit(source):
+                terminal = {"code": SETTLED_PROVIDER_STOP_CODE, "source_key": source}
+            elif source == "kidder-mathews":
                 for status, exit_code in KIDDER_TERMINAL_EXITS.items():
                     if rc == exit_code:
                         terminal = {"code": KIDDER_TERMINAL_CODE, "http_status": status}
@@ -6002,7 +6060,9 @@ def collect_source(
                 attempt["terminal_failure"] = terminal
                 checkpoint["terminal_collection_failure"] = terminal
                 attempt["error"] = (
-                    "typed terminal Kidder inventory response; see private attempt log"
+                    f"typed terminal {SETTLED_PROVIDER_STOP_CODE}; see private attempt log"
+                    if rc == SETTLED_PROVIDER_STOP_EXIT
+                    else "typed terminal Kidder inventory response; see private attempt log"
                     if source == "kidder-mathews"
                     else f"typed terminal {terminal['code']}; see private attempt log"
                     if source == "avison-young"
@@ -9987,6 +10047,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 daum_verified_subset=args.admit_daum_verified_subset,
                 daum_subset_policy=args.daum_subset_policy,
             )
+            if (worker_rc in (SETTLED_PROVIDER_STOP_EXIT, PROVIDER_CLEANUP_UNKNOWN_EXIT)
+                    and _supports_provider_pacing_exit(args._cohort_collect_source)):
+                return worker_rc
             if (args._cohort_collect_source == "matthews"
                     and worker_rc == COHORT_MATTHEWS_REDIRECT_CLEANUP_UNKNOWN_EXIT):
                 return worker_rc
