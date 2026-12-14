@@ -82,6 +82,8 @@ cd scripts/firecrawl-ops/cre_collector
 python3 -m pytest tests/ -q --maxfail=1
 python3 -m pytest tests/test_enum_key_invariant.py -q
 python3 -m pytest tests/test_norm_status_canonical_and_guards.py -q   # portable CI signal (no out/)
+python3 tests/replay_detail_refresh.py cbre /private/earlier.json /private/later.json
+python3 tests/run_selective_refresh_postgres.py --execute-disposable-fixture
 bash tests/run_om_facts_postgres_contract.sh  # opt-in disposable PostgreSQL 17 contract
 bash tests/run_listing_lifecycle_postgres_contract.sh  # opt-in local PostgreSQL 14+ contract
 bash tests/run_cre_validate_timing_postgres_contract.sh  # opt-in native psql timing contract
@@ -94,6 +96,19 @@ python3 tests/run_transwestern_image_transition_postgres_contract.py \
 python3 tests/source_fields/run_newmark_public_facts_postgres.py \
   --execute-disposable-fixture --proof-dir "$(mktemp -d)/proof"  # owned socket-only PG17; no application DB URL
 ```
+
+For [AGENTIC-6961](https://linear.app/agenticassets/issue/AGENTIC-6961), replay
+consecutive private artifacts in order for `cbre`, `colliers-main` or `matthews`.
+Keep only aggregate output. A page cap and reconciled provider totals can
+coexist. Only an uncapped inventory can mark a simulated absence. A null
+comparison means no comparable evidence. Only CBRE's full live inventory can
+reuse an identical projection, including broker details, with a daily expiry and
+rotating audit. This saves no GETs. The synthetic socket-only PostgreSQL 17
+runner compares generated writes on paired databases with low and high churn,
+tests first sightings and retries, and checks that JLL withholding preserves
+safe children. Compare WAL, elapsed time and row mutations together. Neither
+experiment authorizes skipping a real listing, changing schedules or deploying
+a different writer.
 
 Requires `pytest` on the host (not pinned in `package.json`). The suite includes
 the finite restoration suites `test_cre_code_handoff_restoration.py`,
