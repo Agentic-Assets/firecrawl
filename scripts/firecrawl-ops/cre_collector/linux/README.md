@@ -302,6 +302,12 @@ Each profile must return the IANA reference in a fresh loopback `/v2/scrape`
 request, even when testing direct feeds only. The lean comparison requires all
 three eligible pilot feeds and exactly the requested sample size per feed,
 even if a site exhausts its inventory. Smaller scopes are diagnostic only.
+Each pilot sample has its own generation and private Buildout cache.
+The comparison checks unique IDs and observation times within that sample.
+Lee and SVN fetch the paginated inventory before the output cap applies.
+Their direct requests can bypass Firecrawl. Service totals cover the five
+containers, while host memory also reflects the collector. Cushman requests uncached
+search and rendered detail, so switching to inventory only cannot pass.
 A pass also requires matching listings and broker fields, no failed details,
 complete memory samples for all five services, no restarts
 and at least 4 GiB of host memory available throughout sampling. The peak

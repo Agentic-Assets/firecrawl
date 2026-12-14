@@ -38,6 +38,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+from datetime import datetime
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
@@ -305,9 +306,18 @@ def collect(source: str, out: Path, user: str, max_items: int) -> dict[str, Any]
     with tempfile.TemporaryDirectory(prefix="cre-lean-", dir="/tmp") as staging:
         os.chown(staging, *_ids(user))
         staged = Path(staging) / "artifact.json"
+        generation = staged.parent.name
+        # Strict Cushman uses only the inventory API. Exercise rendered detail
+        # in this comparison, but bypass Firecrawl response caching.
+        flags = []
+        if source == "cushman-wakefield":
+            flags.append("CRE_REQUIRE_FRESH_PROPERTY_DETAILS=1")
+        elif source in DEFAULT_SOURCES:
+            flags.append("CRE_REQUIRE_FRESH_DETAILS=1")
         with out.with_suffix(".log").open("xb") as log:
             result = subprocess.run(
                 [*as_user, "env", "-i", "PATH=/opt/node/bin:/usr/local/bin:/usr/bin:/bin",
+                 f"CRE_REFRESH_GENERATION={generation}", f"BUILDOUT_CACHE_DIR={staging}/cache", *flags,
                  f"FIRECRAWL_API_URL={API_URL}", "timeout", "1800", "node", "--import", "tsx", "collect.ts",
                  f"--source={source}", "--transaction=sale", f"--max-items={max_items}", f"--out={staged}"],
                 cwd=COLLECTOR_DIR, stdout=log, stderr=subprocess.STDOUT, check=False,
@@ -321,7 +331,7 @@ def collect(source: str, out: Path, user: str, max_items: int) -> dict[str, Any]
             )
             if copied.returncode == 0 and len(copied.stdout) <= MAX_SAMPLE_BYTES:
                 out.write_bytes(copied.stdout)
-    return {"rc": result.returncode, "seconds": round(time.monotonic() - started, 1)}
+    return {"rc": result.returncode, "generation": generation, "seconds": round(time.monotonic() - started, 1)}
 
 
 def run_profile(name: str, files: tuple[str, ...], sources: list[str], out_dir: Path,
@@ -379,6 +389,14 @@ def valid_source(record: Any, source: str, count: int, max_items: int) -> bool:
     if type(record.get("listingsCollected")) is not int or record["listingsCollected"] != count:
         return False
     freshness = record.get("freshness")
+    if source in DEFAULT_SOURCES:
+        rendered = source == "cushman-wakefield"
+        expected = {"inventoryObserved": count, "detailObserved": count if rendered else 0,
+                    "authoritativeInventoryFeed": 0 if rendered else count}
+        if not isinstance(freshness, dict) or any(
+            type(freshness.get(k)) is not int or freshness[k] != v for k, v in expected.items()
+        ):
+            return False
     return (
         isinstance(freshness, dict)
         and type(freshness.get("listings")) is int and freshness["listings"] == count
@@ -387,21 +405,56 @@ def valid_source(record: Any, source: str, count: int, max_items: int) -> bool:
     )
 
 
-def valid_rows(rows: list[Any], source: str) -> bool:
+def _instant(value: Any) -> datetime:
+    if not isinstance(value, str) or not value:
+        raise ValueError("missing observation time")
+    stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if stamp.tzinfo is None:
+        raise ValueError("observation time missing timezone")
+    return stamp
+
+
+def valid_rows(rows: list[Any], source: str, meta: dict, generation: str) -> bool:
     urls: set[str] = set()
+    ids: set[str] = set()
+    pilot = source in DEFAULT_SOURCES
+    if pilot:
+        started, finished = _instant(meta.get("startedAt")), _instant(meta.get("finishedAt"))
+        fresh = meta.get("freshness")
+        rendered = source == "cushman-wakefield"
+        flag = "requireFreshPropertyDetails" if rendered else "requireFreshDetails"
+        if (not generation or not isinstance(fresh, dict) or fresh.get("generationId") != generation
+                or fresh.get(flag) is not True):
+            return False
     for row in rows:
         if not isinstance(row, dict) or row.get("sourceKey") != source or row.get("transactionMode") != "sale":
             return False
         if row.get("detailError") or row.get("inventoryOnly") is not None:
             return False
+        if pilot:
+            identity = row.get("id")
+            key = str(identity).strip() if type(identity) in (str, int) else ""
+            if not key or key in ids:
+                return False
+            ids.add(key)
+            provenance = row.get("freshnessProvenance")
+            if (not isinstance(provenance, dict) or provenance.get("generationId") != generation
+                    or provenance.get("cacheDisposition") != "live"
+                    or provenance.get("detailScope") != ("detail_page" if rendered else "authoritative_inventory_feed")):
+                return False
+            inventory = _instant(row.get("inventoryObservedAt"))
+            if not started <= inventory <= finished:
+                return False
+            if rendered and not inventory <= _instant(row.get("detailObservedAt")) <= finished:
+                return False
         url = row.get("url")
-        if not isinstance(url, str) or not url.strip() or url in urls:
+        if not isinstance(url, str) or not url.strip() or url.strip() in urls:
             return False
-        urls.add(url)
+        urls.add(url.strip())
     return True
 
 
-def load(path: Path, source: str, max_items: int, rc: int) -> list[str] | None:
+def load(path: Path, source: str, max_items: int, rc: int, generation: str) -> list[str] | None:
     """Admit only successful, source-bound full-mode bounded samples."""
     if type(rc) is not int or rc != 0:
         return None
@@ -421,7 +474,7 @@ def load(path: Path, source: str, max_items: int, rc: int) -> list[str] | None:
             return None
         if type(artifact.get("totalListings")) is not int or artifact["totalListings"] != len(rows):
             return None
-        return listing_fingerprints(artifact) if valid_rows(rows, source) else None
+        return listing_fingerprints(artifact) if valid_rows(rows, source, meta, generation) else None
     except (OSError, ValueError):
         return None
 
@@ -521,8 +574,11 @@ def main(argv: list[str] | None = None) -> int:
 
     results = {}
     for source in sources:
-        samples = [load(out_dir / name / f"{source}.json", source, args.max_items,
-                        report["profiles"][name]["runs"][source]["rc"]) for name, _ in PROFILES]
+        samples = []
+        for name, _ in PROFILES:
+            run = report["profiles"][name]["runs"][source]
+            samples.append(load(out_dir / name / f"{source}.json", source, args.max_items,
+                                run["rc"], run["generation"]))
         results[source] = "invalid" if any(sample is None for sample in samples) else verdict(*samples)
     report["exit_code"] = trial_exit_code(results, report["profiles"])
     report["missing_pilot_sources"] = missing

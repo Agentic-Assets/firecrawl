@@ -95,14 +95,25 @@ def test_trial_script_never_touches_database_or_units() -> None:
         assert forbidden not in text.split('"""', 2)[2]
 
 
-def valid_sample():
+def valid_sample(source="svn", generation="test"):
+    rendered = source == "cushman-wakefield"
+    stamp = "2026-12-01T10:00:00Z"
     return {
-        "runMeta": {"mode": "full", "transactions": ["sale"], "maxItemsPerSource": 2},
-        "sources": [{"sourceKey": "svn", "transaction": "sale", "supported": True,
+        "runMeta": {"mode": "full", "transactions": ["sale"], "maxItemsPerSource": 2,
+                    "startedAt": stamp, "finishedAt": "2026-12-01T10:01:00Z",
+                    "freshness": {"generationId": generation, "requireFreshDetails": not rendered,
+                                  "requireFreshPropertyDetails": rendered}},
+        "sources": [{"sourceKey": source, "transaction": "sale", "supported": True,
                      "listingsCollected": 2, "truncated": True,
                      "freshness": {"listings": 2, "detailErrors": 0, "staleInventoryObservations": 0,
-                                   "staleDetailObservations": 0}}],
-        "listings": [{"sourceKey": "svn", "transactionMode": "sale", "id": n, "url": f"https://example.org/{n}"} for n in range(2)],
+                                   "staleDetailObservations": 0, "inventoryObserved": 2,
+                                   "detailObserved": 2 if rendered else 0,
+                                   "authoritativeInventoryFeed": 0 if rendered else 2}}],
+        "listings": [{"sourceKey": source, "transactionMode": "sale", "id": n, "url": f"https://example.org/{n}",
+                      "inventoryObservedAt": stamp, "detailObservedAt": stamp if rendered else None,
+                      "freshnessProvenance": {"generationId": generation, "cacheDisposition": "live",
+                          "detailScope": "detail_page" if rendered else "authoritative_inventory_feed"}}
+                     for n in range(2)],
         "totalListings": 2,
     }
 
@@ -110,11 +121,18 @@ def valid_sample():
 def test_load_accepts_intentional_bounded_sample(tmp_path):
     path = tmp_path / "sample.json"
     path.write_text(json.dumps(valid_sample()))
-    assert len(ab.load(path, "svn", 2, 0)) == 2
+    assert len(ab.load(path, "svn", 2, 0, "test")) == 2
 
 
 @pytest.mark.parametrize("mutation", [
     lambda a: a.update(listings=[]),
+    lambda a: a["listings"][0].update(id=" 1 "),
+    lambda a: a["listings"][0].update(id=False),
+    lambda a: a["listings"][0].pop("inventoryObservedAt"),
+    lambda a: a["listings"][0].update(inventoryObservedAt="2026-12-01T09:59:59Z"),
+    lambda a: a["listings"][0]["freshnessProvenance"].update(generationId="prior"),
+    lambda a: a["listings"][0]["freshnessProvenance"].update(cacheDisposition="generation_cache"),
+    lambda a: a["sources"][0]["freshness"].update(inventoryObserved=1),
     lambda a: a["listings"][0].update(brokerIds=[0]),
     lambda a: a["listings"][0].update(inventoryOnly=True),
     lambda a: a["sources"][0]["freshness"].update(detailErrors=1),
@@ -140,21 +158,21 @@ def test_load_rejects_invalid_or_partial_artifacts(tmp_path, mutation):
     mutation(sample)
     path = tmp_path / "sample.json"
     path.write_text(json.dumps(sample))
-    assert ab.load(path, "svn", 2, 0) is None
+    assert ab.load(path, "svn", 2, 0, "test") is None
 
 
 @pytest.mark.parametrize("payload", ["{}", "[]", "null", "{invalid"])
 def test_load_rejects_malformed_payload(tmp_path, payload):
     path = tmp_path / "sample.json"
     path.write_text(payload)
-    assert ab.load(path, "svn", 2, 0) is None
+    assert ab.load(path, "svn", 2, 0, "test") is None
 
 
 @pytest.mark.parametrize("rc", [1, -9, None, False])
 def test_load_rejects_unsuccessful_exit_even_with_matching_output(tmp_path, rc):
     path = tmp_path / "sample.json"
     path.write_text(json.dumps(valid_sample()))
-    assert ab.load(path, "svn", 2, rc) is None
+    assert ab.load(path, "svn", 2, rc, "test") is None
 
 
 def profiles_with_memory(sources=("svn",)):
@@ -271,7 +289,11 @@ def test_collection_uses_unprivileged_argv_and_private_handoff(monkeypatch, tmp_
         return subprocess.CompletedProcess(argv, 0, stdout=b'{"listings":[]}')
 
     monkeypatch.setattr(subprocess, "run", command)
-    assert ab.collect("svn", output, "cre", 10)["rc"] == 0
+    run = ab.collect("svn", output, "cre", 10)
+    assert run["rc"] == 0
+    assert f"CRE_REFRESH_GENERATION={run['generation']}" in commands[0]
+    assert f"BUILDOUT_CACHE_DIR=/tmp/{run['generation']}/cache" in commands[0]
+    assert "CRE_REQUIRE_FRESH_DETAILS=1" in commands[0]
     assert all(argv[:4] == ["runuser", "-u", "cre", "--"] and "bash" not in argv for argv in commands)
     assert output.read_bytes() == b'{"listings":[]}'
 
@@ -380,7 +402,7 @@ def test_short_sample_rejected(tmp_path, truncated):
     sample["totalListings"] = 1
     path = tmp_path / "sample.json"
     path.write_text(json.dumps(sample))
-    assert ab.load(path, "svn", 2, 0) is None
+    assert ab.load(path, "svn", 2, 0, "test") is None
 
 
 def test_pilot_plan_is_pinned_and_repeated_sources_are_refused():
@@ -397,7 +419,7 @@ def test_failed_marcus_detail_is_invalid_even_when_the_collector_exits_zero(tmp_
     sample["listings"][0].update(name="Example", detailError="detail failed")
     path = tmp_path / "sample.json"
     path.write_text(json.dumps(sample))
-    assert ab.load(path, "marcus-millichap", 2, 0) is None
+    assert ab.load(path, "marcus-millichap", 2, 0, "test") is None
 
 
 def test_broker_table_order_is_immaterial_but_lost_phone_is_visible():
@@ -424,7 +446,7 @@ def test_every_profile_checks_fresh_scrape_even_for_direct_subset(monkeypatch, t
     assert [p["scrape_ok"] for p in profiles] == [True, False, True]
 
 
-@pytest.mark.parametrize(("fault", "expected"), [(None, 0), ("drift", 3), ("rc", 1), ("memory", 1), ("direct", 3)])
+@pytest.mark.parametrize(("fault", "expected"), [(None, 0), ("drift", 3), ("stale", 1), ("rc", 1), ("memory", 1), ("direct", 3)])
 def test_simulated_trial_records_decision_and_restores_stack(monkeypatch, tmp_path, fault, expected):
     commands = []
     monkeypatch.setattr(ab.os, "geteuid", lambda: 0)
@@ -440,10 +462,10 @@ def test_simulated_trial_records_decision_and_restores_stack(monkeypatch, tmp_pa
         for source in sources:
             run = profile["runs"][source]
             run["rc"] = 0
-            sample = valid_sample()
-            sample["sources"][0]["sourceKey"] = source
-            for row in sample["listings"]:
-                row["sourceKey"] = source
+            run["generation"] = name
+            sample = valid_sample(source, name)
+            if source == "cushman-wakefield" and name == "lean" and fault == "stale":
+                sample["listings"][0]["detailObservedAt"] = "2026-11-30T10:00:00Z"
             if source == "svn":
                 if fault == "drift" and name == "baseline-repeat":
                     sample["listings"][0]["price"] = 500
