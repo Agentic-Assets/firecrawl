@@ -19,7 +19,7 @@ def artifact(key):
 
 
 def test_rerun_replaces_selected_feeds_and_preserves_earlier_results(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, capsys
 ):
     def fake_feed(key, folder, cap):
         assert cap == 6
@@ -33,6 +33,14 @@ def test_rerun_replaces_selected_feeds_and_preserves_earlier_results(
     args = ["--board", str(tmp_path), "--out"]
     assert sample.main([*args, str(first), "jll", "cbre"]) == 1
     assert sample.main([*args, str(second), "cbre", "cbre"]) == 0
+    watch = (
+        capsys.readouterr()
+        .out.split("Watch with (from repository root): ")[-1]
+        .splitlines()[0]
+    )
+    assert str(tmp_path.resolve()) in watch
+    assert str(sample.ROOT) not in watch
+    assert "cre-watch.command" in watch or "fleet_watch.py" in watch
     board = read_summary(tmp_path)
     assert [(r.key, r.earlier) for r in board] == [("cbre", False), ("jll", True)]
     lines = "\n".join(line for line, _ in render(board, 100)[0])
@@ -260,3 +268,25 @@ def test_lyon_detail_observations_count_once_and_do_not_prove_offers(tmp_path):
     state, count, note = sample.classify("lyon-stahl", path, 0, path)
     assert (state, count) == ("Review", 1)
     assert "0 verified offers" in note
+
+
+def test_public_candidates_require_explicit_opt_in(tmp_path, monkeypatch):
+    def fake_feed(key, folder, cap):
+        cmd, output = sample.command(key, folder, cap)
+        assert "sources/first-page-sample.ts" in cmd
+        assert output.name == "sample.json"
+        return Feed(key, "Sample", 6, 1, "Candidate")
+
+    monkeypatch.setattr(sample, "run_feed", fake_feed)
+    args = ["--board", str(tmp_path), "tok-commercial"]
+    with pytest.raises(SystemExit):
+        sample.main(args)
+    with pytest.raises(SystemExit):
+        sample.main(["--candidates", "--inventory", *args])
+    assert not list(tmp_path.iterdir())
+    assert sample.main(["--candidates", *args]) == 0
+    assert sample.CANDIDATES.isdisjoint(sample.SOURCES)
+    assert [row.key for row in read_summary(tmp_path)] == ["tok-commercial"]
+    with pytest.raises(SystemExit, match="2"):
+        sample.main(["--board", str(tmp_path), "svn"])
+    assert [row.key for row in read_summary(tmp_path)] == ["tok-commercial"]

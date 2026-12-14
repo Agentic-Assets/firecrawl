@@ -1,3 +1,4 @@
+import { reviewRents } from "./rent-review.js";
 import { type DecisionTask, createJev, modelId, offerReview, pageKind, projectState, rentLanguage } from "./index.js";
 import { maxInputBytes } from "./limits.generated.js";
 
@@ -8,8 +9,8 @@ const tasks = new Map<string, DecisionTask>([
 const task = tasks.get(name);
 
 async function main() {
-  if (!task || (mode !== undefined && mode !== "--live") || extra.length) {
-    return { ok: false, reason: "usage", usage: "node dist/cli.js <offer-review|page-kind|rent-language> [--live] < input.json" };
+  if ((!task && name !== "rent-review") || (mode !== undefined && mode !== "--live") || extra.length) {
+    return { ok: false, reason: "usage", usage: "node dist/cli.js <offer-review|page-kind|rent-language|rent-review> [--live] < input.json" };
   }
   const chunks: Buffer[] = [];
   let bytes = 0;
@@ -21,6 +22,7 @@ async function main() {
       chunks.push(chunk);
     }
     input = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
+    if (!task) return reviewRents(input, mode ? createJev() : undefined);
     if (!mode) {
       const fields = Object.keys(projectState(task, input));
       return { ok: true, dryRun: true, model: modelId, fields, questions: Object.keys(task.questions) };

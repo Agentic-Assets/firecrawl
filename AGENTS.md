@@ -124,6 +124,8 @@ or child version. Implement and verify these goals under
 [AGENTIC-5255](https://linear.app/agenticassets/issue/AGENTIC-5255); do not
 describe them as already achieved.
 
+Before starting CRE feed samples, share the [terminal dashboard command](scripts/firecrawl-ops/cre_collector/AGENTS.md#show-the-terminal-dashboard-when-checking-feeds) for the board you will update.
+
 For failed, stale or incomplete brokerage feeds, use the
 [`cre-source-investigation`](.agents/skills/cre-source-investigation/SKILL.md)
 skill. Check current official navigation and source URLs as well as the adapter;

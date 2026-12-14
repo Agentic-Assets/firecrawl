@@ -23,6 +23,7 @@ import {
   srcDaumCommercial,
 } from "../../../sources/daum-commercial.js";
 import { resetBrokerStateForTests } from "../../../lib/broker.js";
+import { providerOutcome, ProviderCleanupUnknown, ProviderDeferred } from "../../../lib/provider-outcome.js";
 import { RetainedSourceError } from "../../../lib/source-observations.js";
 import type { DaumInventoryPass } from "../../../types.js";
 
@@ -602,6 +603,75 @@ test("DAUM failed inventory pages emit no completed or detail progress", async (
   assert.deepEqual(progress, []);
 });
 
+test("DAUM keeps only the response hash for a first page that cannot be parsed", async () => {
+  const html = "<title>Invalid private fixture</title>";
+  const rejected = { generationId: "first-page-failure", generationStartedAt: "2026-12-14T00:00:00Z" };
+  await assert.rejects(fetchDaumSnapshot({ post: async () => html }, 2, rejected), error => {
+    assert.ok(error instanceof RetainedSourceError);
+    assert.deepEqual(error.retainedObservations, [1, 2].map(pass => ({
+      schema: "daum-unreconciled-inventory-pass-v1", sourceKey: "daum-commercial",
+      ...rejected, pass, wholeSourceCoverage: false, reason: "page_failed", failedPage: 1,
+      failedResponseTextSha256: createHash("sha256").update(html).digest("hex"), pages: [],
+    })));
+    return true;
+  });
+});
+
+test("DAUM stops the initial convergence sequence on provider refusals and retains any parsed prefix", async (t) => {
+  const rows = Array.from({ length: DAUM_PAGE_SIZE }, (_, index) => ({
+    url: `https://daumcommercial.com/property/provider-stop-${index + 1}/`, tenure: "Lease",
+  }));
+  const pageOne = searchPageHtml(rows, rows.length + 1);
+  for (const [status, retryAfter] of [[403, false], [429, false], [503, true], [200, true]] as const) {
+    for (const laterPage of [false, true]) {
+      await t.test(`HTTP ${status} ${laterPage ? "on page 2" : "on page 1"}`, async () => {
+        const requests: string[] = [];
+        const transport = new DaumPoliteTransport(async (url) => {
+          requests.push(String(url));
+          if (laterPage && requests.length === 1) return new Response(pageOne);
+          const headers = retryAfter ? { "Retry-After": "60" } : undefined;
+          return new Response("Provider stop", { status, headers });
+        }, 0);
+        await assert.rejects(fetchDaumSnapshot(transport, undefined, {
+          generationId: "daum-provider-stop", generationStartedAt: "2026-12-14T00:00:00.000Z",
+        }), (error: Error) => {
+          assert.ok(providerOutcome(error) instanceof ProviderDeferred);
+          assert.match(error.message, new RegExp(`HTTP ${status}${retryAfter ? " with Retry-After" : ""}`));
+          assert.match(error.message, /across 1 cache-bypassed/);
+          if (laterPage) {
+            assert.ok(error instanceof RetainedSourceError);
+            const [receipt] = error.retainedObservations as Array<{
+              failedPage: number; wholeSourceCoverage: boolean; pages: Array<{ inventory: DaumInventoryRow[] }>;
+            }>;
+            assert.equal(receipt.failedPage, 2);
+            assert.equal(receipt.wholeSourceCoverage, false);
+            assert.deepEqual(receipt.pages[0].inventory, parseDaumSearchPage(pageOne).rows);
+          } else {
+            assert.ok(!(error instanceof RetainedSourceError));
+          }
+          return true;
+        });
+        assert.deepEqual(requests, laterPage ? [daumPageUrl(1), daumPageUrl(2)] : [daumPageUrl(1)]);
+      });
+    }
+  }
+});
+
+test("DAUM refuses further convergence when a provider response cannot be settled", async () => {
+  let calls = 0;
+  const transport = new DaumPoliteTransport(async () => {
+    calls++;
+    return new Response(new ReadableStream({ cancel() { throw new Error("Unsettled fixture"); } }), {
+      status: 429, headers: { "Retry-After": "60" },
+    });
+  }, 0);
+  await assert.rejects(fetchDaumSnapshot(transport), error => {
+    assert.ok(providerOutcome(error) instanceof ProviderCleanupUnknown);
+    return true;
+  });
+  assert.equal(calls, 1);
+});
+
 function searchPageHtml(items: Array<{ url: string; tenure: string }>, total = items.length): string {
   const data = items.map(({ url }) => ({
     title: "100 Main Street", address: "100 Main Street, Phoenix, AZ, 85001",
@@ -663,7 +733,20 @@ for (const scenario of [
         assert.ok(error instanceof RetainedSourceError);
         assert.match(error.message, /did not converge/);
         if (scenario.tail === "limited") assert.match(error.message, /HTTP 429/);
-        assert.equal(error.retainedObservations.length, "malformedFirst" in scenario ? 1 : 2);
+        const receipts = error.retainedObservations as Array<{
+          pass: number; reason?: string; wholeSourceCoverage: boolean; failedPage?: number;
+          failedResponseTextSha256?: string; pages: Array<{ inventory: DaumInventoryRow[] }>;
+        }>;
+        assert.deepEqual(receipts.map(receipt => receipt.pass), scenario.tail === "changed" ? [1, 2, 3, 4, 5] : [1, 2, 3]);
+        assert.ok(receipts.every(receipt => receipt.wholeSourceCoverage === false));
+        assert.deepEqual(receipts[1].pages[1].inventory, parseDaumSearchPage(cleanPage).rows);
+        assert.equal(receipts[1].reason, "no_matching_pass");
+        if ("malformedFirst" in scenario) {
+          assert.equal(receipts[0].reason, "page_failed");
+          assert.equal(receipts[0].failedPage, 2);
+          assert.deepEqual(receipts[0].pages[0].inventory, parseDaumSearchPage(pageOne).rows);
+          assert.equal(receipts[0].failedResponseTextSha256, createHash("sha256").update(firstTail).digest("hex"));
+        }
         return true;
       });
     }

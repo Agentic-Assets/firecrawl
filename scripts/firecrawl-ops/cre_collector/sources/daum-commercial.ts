@@ -8,6 +8,7 @@ import { dedupeStrings, stripHtmlText, titleFromFilename } from "../lib/html.js"
 import { SourceResult, Tx, type DaumInventoryPass, type DaumInventoryRow, type DaumDetail, type DaumEmptyTitleObservation } from "../types.js";
 import { daumProof } from "./pure/daum-proof.js";
 import { parseMoney } from "../lib/parse.js";
+import { providerOutcome } from "../lib/provider-outcome.js";
 import { RetainedSourceError } from "../lib/source-observations.js";
 import { clean, prune } from "../lib/util.js";
 import { canonicalDaumPropertyUrl, daumAbsoluteUrl, daumListingId, DAUM_HOST, DAUM_SEARCH_URL, daumPageUrl, daumTenure, resolveDaumTenure, type DaumTenure } from "./pure/daum-identity.js";
@@ -507,29 +508,59 @@ export function daumRejectedPages(
   });
 }
 
+function daumUnreconciledPass(
+  context: DaumRejectedInventoryContext, pass: number,
+  receipts: DaumInventoryPass["pages"], pages: DaumPage[],
+  failure: {
+    reason: "page_failed" | "invalid_inventory" | "no_matching_pass";
+    failedPage?: number;
+    failedResponseTextSha256?: string;
+  },
+) {
+  return {
+    schema: "daum-unreconciled-inventory-pass-v1", sourceKey: "daum-commercial",
+    ...context, pass, wholeSourceCoverage: false, ...failure,
+    pages: daumRejectedPages(receipts, pages),
+  };
+}
+
 async function fetchDaumSnapshotPass(
   transport: DaumSearchTransport, index: number, rejectedInventory?: DaumRejectedInventoryContext
 ): Promise<{
   total: number; rows: DaumInventoryRow[]; reportedTotals: number[];
-  signature: string; proof: DaumInventoryPass;
+  signature: string; proof: DaumInventoryPass; parsedPages: DaumPage[];
 }> {
   const receipts: DaumInventoryPass["pages"] = [];
+  const pages: DaumPage[] = [];
+  let failedResponseTextSha256: string | undefined;
   async function load(pageNumber: number): Promise<DaumPage> {
+    failedResponseTextSha256 = undefined;
     const endpoint = daumPageUrl(pageNumber);
     const html = await transport.post(endpoint);
     const observedAt = observationNow();
+    failedResponseTextSha256 = textSha256(html);
     const page = parseDaumSearchPage(html);
     receipts.push({
-      endpoint, method: "POST", observedAt, responseTextSha256: textSha256(html),
+      endpoint, method: "POST", observedAt, responseTextSha256: failedResponseTextSha256,
       reportedTotal: page.reportedTotal, reportedPages: page.reportedPages,
       members: page.rows.map(row => [row.url, row.tenure, row.tenureText]),
     });
     return page;
   }
   // Empty-form POST retains the public query-free route and existing pacing.
-  const first = await load(1);
-  const pages = [first];
-  for (let page = 2; page <= first.reportedPages; page++) pages.push(await load(page));
+  try {
+    pages.push(await load(1));
+    for (let page = 2; page <= pages[0].reportedPages; page++) pages.push(await load(page));
+  } catch (error) {
+    if (rejectedInventory && (pages.length || failedResponseTextSha256) && error instanceof Error) {
+      throw new RetainedSourceError(error, [daumUnreconciledPass(rejectedInventory, index, receipts, pages, {
+        reason: "page_failed", failedPage: pages.length + 1,
+        ...(failedResponseTextSha256 ? { failedResponseTextSha256 } : {}),
+      })]);
+    }
+    throw error;
+  }
+  const first = pages[0];
   let rows: DaumInventoryRow[];
   try {
     rows = assertDaumSnapshot(pages);
@@ -543,6 +574,11 @@ async function fetchDaumSnapshotPass(
         pages: daumRejectedPages(receipts, pages),
       }]);
     }
+    if (rejectedInventory && error instanceof Error) {
+      throw new RetainedSourceError(error, [daumUnreconciledPass(rejectedInventory, index, receipts, pages, {
+        reason: "invalid_inventory",
+      })]);
+    }
     throw error;
   }
   console.error(`  daum-commercial: inventory pass ${index} completed; pages=${pages.length}; members=${rows.length}`);
@@ -550,7 +586,7 @@ async function fetchDaumSnapshotPass(
     total: first.reportedTotal, rows,
     reportedTotals: pages.map(page => page.reportedTotal),
     signature: daumSnapshotIdentitySignature(rows),
-    proof: { index, total: first.reportedTotal, pages: receipts },
+    proof: { index, total: first.reportedTotal, pages: receipts }, parsedPages: pages,
   };
 }
 
@@ -570,20 +606,20 @@ export async function fetchDaumSnapshot(
   if (!Number.isInteger(initialPassLimit) || initialPassLimit < 2 || initialPassLimit > 5) {
     throw new Error(`DAUM convergence passes must be an integer from 2 to 5`);
   }
-  let previous:
-    | {
-        total: number;
-        rows: DaumInventoryRow[];
-        reportedTotals: number[];
-        signature: string;
-        proof: DaumInventoryPass;
-      }
-    | null = null;
+  type Pass = Awaited<ReturnType<typeof fetchDaumSnapshotPass>>;
+  let previous: Pass | null = null;
   const failures: string[] = [];
   const retained: unknown[] = [];
+  function retainUnmatchedPass(pass: Pass | null) {
+    if (rejectedInventory && pass) {
+      retained.push(daumUnreconciledPass(rejectedInventory, pass.proof.index,
+        pass.proof.pages, pass.parsedPages, { reason: "no_matching_pass" }));
+    }
+  }
   let passLimit = initialPassLimit;
   let attemptedPasses = 0;
   let onlyDuplicateFailures = true;
+  let stopped: ReturnType<typeof providerOutcome> = null;
   while (attemptedPasses < passLimit) {
     const pass = ++attemptedPasses;
     let current;
@@ -591,16 +627,19 @@ export async function fetchDaumSnapshot(
       current = await fetchDaumSnapshotPass(transport, pass, rejectedInventory);
     } catch (error) {
       failures.push(`pass ${pass}: ${String(error)}`);
-      if (rejectedInventory && error instanceof RetainedSourceError) retained.push(...error.retainedObservations);
-      // After a failed recovery pass there is no room for another clean pair.
-      if (pass > initialPassLimit) break;
+      retainUnmatchedPass(previous);
+      const hadPrevious = previous !== null;
+      previous = null;
+      if (error instanceof RetainedSourceError) retained.push(...error.retainedObservations);
       const cause = error instanceof RetainedSourceError ? error.cause : error;
+      stopped = providerOutcome(cause);
+      // After a failed recovery pass there is no room for another clean pair.
+      if (stopped || pass > initialPassLimit) break;
       onlyDuplicateFailures &&= cause instanceof DaumDuplicateInventoryUrl;
-      if (maxPasses === undefined && pass === initialPassLimit && previous && onlyDuplicateFailures) {
+      if (maxPasses === undefined && pass === initialPassLimit && hadPrevious && onlyDuplicateFailures) {
         passLimit = 5;
         console.error(`  daum-commercial: pass ${pass} repeated a URL after a clean pass; allowing two new convergence passes`);
       }
-      previous = null;
       continue;
     }
     if (
@@ -618,6 +657,7 @@ export async function fetchDaumSnapshot(
       };
     }
     if (previous) {
+      retainUnmatchedPass(previous);
       failures.push(
         `pass ${pass}: identity inventory changed ` +
           `(${previous.total}/${previous.rows.length} -> ${current.total}/${current.rows.length})`
@@ -625,9 +665,11 @@ export async function fetchDaumSnapshot(
     }
     previous = current;
   }
+  retainUnmatchedPass(previous);
   const failure = new Error(
     `DAUM inventory did not converge across ${attemptedPasses} cache-bypassed full-pass attempts` +
-      (failures.length ? ` (${failures.join("; ")})` : "")
+      (failures.length ? ` (${failures.join("; ")})` : ""),
+    stopped ? { cause: stopped } : undefined,
   );
   throw retained.length ? new RetainedSourceError(failure, retained) : failure;
 }

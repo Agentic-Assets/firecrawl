@@ -1211,3 +1211,32 @@ for (const [status, headers] of [
     ]);
   });
 }
+
+test("Lyon limits requests without discarding unvisited or repeated card evidence", async t => {
+  const { sampleFirstPage } = await import("../../../sources/first-page-sample.js");
+  const first = "https://lyonstahl.com/properties/first/";
+  const next = "https://lyonstahl.com/properties/next/";
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    calls.push(url);
+    if (url === LYON_SEARCH_URLS.sale) return Response.json([
+      { permalink: first }, { permalink: next, sale_price: "$100", secret: "omit-me" },
+      { permalink: next, sale_price: "$200" }, { permalink: "bad", title: "Orphan" },
+    ]);
+    if (url === LYON_SEARCH_URLS.lease) return Response.json([]);
+    return new Response(null, { status: 404 });
+  });
+  const result = await withLyonClock(t, () => sampleFirstPage("lyon-stahl", 1));
+  assert.deepEqual(calls, [LYON_SEARCH_URLS.sale, LYON_SEARCH_URLS.lease, first]);
+  const page = result.sources[0].retainedObservations[0];
+  const card = page.passes[0].filterEvidence!.cardEvidence[1];
+  assert.deepEqual(card.cardIndexes, [1, 2]);
+  assert.equal(card.fields.sale_price, "$100");
+  assert.deepEqual(card.repeatedFields, [{ sale_price: "$200" }]);
+  assert.equal(card.detailIdentity, null);
+  assert.deepEqual(page.heldOccurrences[0], {
+    transaction: "sale", cardIndex: 3, reason: "invalid_permalink", fields: { title: "Orphan" },
+  });
+  assert.doesNotMatch(JSON.stringify(result), /omit-me/);
+  assert.deepEqual(page.samples, []);
+});

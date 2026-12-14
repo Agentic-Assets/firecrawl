@@ -2,6 +2,11 @@ READ ~/AGENTS.md FIRST (skip if missing).
 
 # AGENTS.md - scripts/firecrawl-ops/
 
+## CRE run visibility
+
+Before starting feed checks, share the matching [terminal dashboard command](cre_collector/AGENTS.md#show-the-terminal-dashboard-when-checking-feeds)
+with the user. Keep reruns on the same board so the viewer stays useful.
+
 ## Operating priority
 
 Keep the Windows CRE pipeline running when its current target is healthy and no

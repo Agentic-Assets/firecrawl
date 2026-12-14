@@ -40,3 +40,19 @@ test("rent analysis requires a separate public excerpt and never echoes it", () 
     assert.equal(run(args, JSON.stringify({ approvedExcerpt })).reason, "invalid_input");
   }
 });
+
+test("post-collection review keeps fields local and rejects unsafe batch shapes", () => {
+  const args = ["rent-review"];
+  const records = [{ leaseRateText: "$8 - $12 SF/year (NNN)" }, { approvedExcerpt: "tenant pays $500" }];
+  const dry = run(args, JSON.stringify(records));
+  assert.equal(dry.dryRun, true);
+  assert.equal(dry.uniqueExcerpts, 1);
+  assert.equal(dry.results[0].explicitPeriod, true);
+  assert.doesNotMatch(JSON.stringify(dry), /tenant|NNN|500/);
+  const live = run([...args, "--live"], JSON.stringify(records));
+  assert.equal(live.results[1].reason, "unconfigured");
+  assert.equal(live.results[0].review, "numeric_quote");
+  for (const invalid of [[], { listings: records }, null]) {
+    assert.equal(run(args, JSON.stringify(invalid)).reason, "invalid_batch");
+  }
+});

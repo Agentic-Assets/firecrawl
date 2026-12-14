@@ -44,3 +44,5 @@ JEV_MAX_RETRIES = 0
 JEV_MAX_INPUT_BYTES = 512 * 1024
 # Keep an explicitly reviewed excerpt to a short passage, never a full document.
 JEV_REVIEW_EXCERPT_MAX_CHARS = 2_000
+# Bound unique paid decisions and the size of the local per-item report.
+JEV_REVIEW_BATCH_MAX_ROWS = 256

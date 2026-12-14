@@ -845,6 +845,21 @@ export function newmarkNimMeasurementFields(property: any): {
   };
 }
 
+function newmarkNimLeaseQuote(text: string, properties: unknown[]) {
+  // A card can summarize several spaces or round their amounts. Preserve
+  // its native quote without annualizing or updating canonical lease terms.
+  const quote = text.match(/^\$((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?:\s*-\s*\$?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?))?\s+SF\/(year|month)(?:\s+\((NNN|Full Service|Modified Gross|Gross|Net)\))?$/i);
+  if (!quote || !properties.length || !properties.every(property => newmarkNimPropertyRegion(property) === "us")) {
+    return { text };
+  }
+  const min = Number(quote[1].replace(/,/g, ""));
+  const max = quote[2] ? Number(quote[2].replace(/,/g, "")) : null;
+  if (!Number.isFinite(min) || min <= 0 || (max !== null && (!Number.isFinite(max) || max < min))) {
+    return { text };
+  }
+  return { text, displayedUsdPerSf: { min, max, period: quote[3].toLowerCase(), basis: quote[4] ?? null } };
+}
+
 export function mapNewmarkNimListing(
   record: any,
   tx: Tx,
@@ -927,6 +942,7 @@ export function mapNewmarkNimListing(
     longitude: num(property?.longitude),
     salePriceUsd: rejectSalePrice || ambiguousPrice ? null : candidateSalePrice,
     salePriceText: tx === "sale" ? priceText : null,
+    ...(tx === "lease" && priceText ? { newmarkNimLeaseQuote: newmarkNimLeaseQuote(priceText, properties) } : {}),
     buildingSizeSqft: measurements.buildingSizeSqft,
     lotSizeAcres: measurements.lotSizeAcres,
     units: measurements.units,

@@ -645,6 +645,33 @@ test("Newmark NIM geography admits a blank-country US state and ZIP but fails am
   );
 });
 
+test("Newmark NIM keeps the public lease quote and retains explicit US SF units without annualizing", () => {
+  const property = { countryCode: "US", address: "100 Main Street" };
+  const listing = (priceSummary: string, properties = [property], tx: "sale" | "lease" = "lease") =>
+    mapNewmarkNimListing({ id: "test-id", slug: "test-property", priceSummary, properties },
+      tx, "2026-12-14T00:00:00Z", true);
+
+  for (const [quote, min, max, period, basis] of [
+    ["$8 SF/year (NNN)", 8, null, "year", "NNN"],
+    ["$2 SF/month (Full Service)", 2, null, "month", "Full Service"],
+    ["$5 - 7 SF/year (Modified Gross)", 5, 7, "year", "Modified Gross"],
+  ] as const) {
+    const row = listing(quote);
+    assert.deepEqual(row.newmarkNimLeaseQuote, { text: quote, displayedUsdPerSf: { min, max, period, basis } });
+    assert.deepEqual([row.leaseRateText, row.leaseRateMin, row.leaseRateMax, row.leaseRateType],
+      [undefined, undefined, undefined, undefined]);
+  }
+  for (const quote of ["Negotiable", "$1,250 (Gross)", "$12 m²/month (Full Service)",
+    "$9 SF/year (Modified Gross, Net)", "$10 - $2 SF/year (Gross)", "$2,,3 SF/year", "$0 SF/month"]) {
+    const row = listing(quote);
+    assert.deepEqual(row.newmarkNimLeaseQuote, { text: quote });
+    assert.equal(row.leaseRateMin, undefined);
+    assert.equal(row.leaseRateText, undefined);
+  }
+  assert.deepEqual(listing("$10 SF/year", [property, { ...property, countryCode: "CA" }]).newmarkNimLeaseQuote, { text: "$10 SF/year" });
+  assert.equal(listing("$100,000", [property], "sale").newmarkNimLeaseQuote, undefined);
+});
+
 test("Newmark NIM source reconciles complete global pagination before US filtering", async () => {
   const oldFetch = globalThis.fetch;
   const oldStrict = process.env.CRE_REQUIRE_FRESH_DETAILS;

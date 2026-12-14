@@ -4,13 +4,36 @@ This directory contains the active collector and ingestor for the shared CRE lis
 
 ## Watch local feed checks
 
-From this directory, leave this command open in a terminal.
+From the repository root, open a **Codex terminal** and leave one of these
+commands running. Use a shell prompt, not a browser address bar.
+
+```sh
+./scripts/firecrawl-ops/cre-watch.command
+./scripts/firecrawl-ops/cre-watch.command --candidates
+```
+
+The first command follows registered feed samples. The second follows
+candidate brokerages in a separate terminal. The [launcher](../cre-watch.command)
+runs the [Python dashboard](reporting/fleet_watch.py). Both are tracked in Git.
+The dashboard only needs Python 3. It reads the local summary once a second
+and follows later runs on the same board. Leave it open between runs. In a
+noninteractive shell, or with `--once`, it prints a single snapshot.
+
+If the agent runs the [sampler](cre_sample.py) in a separate clone or uses
+`--board`, run its **Watch with** command from your permanent checkout's
+repository root. Only the board path is absolute. To keep using an
+already open viewer, have that sampler publish to the same board using its
+absolute path. A timestamped run directory pins the view to that single run.
+The dashboard does not start a collection or monitor production. For a
+checkpoint series use [the series watcher](START_HERE.md) instead.
+
+From the collector directory, the equivalent registered-feed command is
 
 ```sh
 python3 -m reporting.fleet_watch
 ```
 
-The display follows new local sample runs in this checkout. It waits when idle.
+The display waits for the first summary, then shows the latest update time.
 Use **n** and **p** for pages, **q** to leave, or add `--once` for a snapshot.
 The progress bar and counts cover only the latest run. “Returned rows” includes
 flagged samples with data. Earlier results marked with `*` are listed separately.
@@ -26,11 +49,20 @@ python3 cre_sample.py --max-items 6 lyon-stahl
 python3 cre_sample.py --inventory berger-commercial franklin-street daum-commercial newmark
 ```
 
+To sample the additional brokerages without changing the registered feed
+dashboard, use the separate candidate board. These commands keep first-page
+evidence for review. They do not register sources or ingest listings.
+
+```sh
+python3 cre_sample.py --candidates tok-commercial blanca-commercial bwe dahlem
+python3 -m reporting.fleet_watch --candidates
+```
+
 The default is six rows per transaction where supported. Use `--max-items 1`
 through `10`. Buildout reads one shared page per brokerage, DAUM, Pyramid and
 JLL Investor check details from the first page, and Lyon Stahl checks up to six
 details per public sale and lease filter with ten seconds between starts.
-The Lyon check separates identity-matched page observations, visible terms
+The Lyon check keeps returned cards beyond the detail cap and separates identity-matched page observations, visible terms
 and structured offers. A lease filter can include a sale investment.
 Franklin checks public cards and Berger
 observes one whole public page. Other adapters run the capped collector and may still
@@ -43,6 +75,9 @@ requests. Run one sampler at a time per dashboard.
 
 Use `--inventory` separately from `--max-items` for deeper local diagnosis.
 Berger and Franklin Street use the published IntellCRE inventory request.
+Berger compares up to three ACTIVE and three CLOSED cards against their
+detail pages, ten seconds apart. A matched ID connects only the two IntellCRE
+observations. Each original label stays separate from the detail deal stage.
 Only selected public fields are retained. Filter labels and numeric sort
 values do not establish market status, pricing units, or historical identity.
 DAUM retains at most 12 pages per pass. When page boundaries repeat listings

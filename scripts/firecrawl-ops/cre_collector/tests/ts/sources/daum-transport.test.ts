@@ -1,4 +1,5 @@
 import test from "node:test";
+import { ProviderDeferred } from "../../../lib/provider-outcome.js";
 import assert from "node:assert/strict";
 import {
   DAUM_MAX_RESPONSE_BYTES,
@@ -39,7 +40,9 @@ test("DAUM refuses definitive HTTP responses and Retry-After without retrying", 
     { name: "401", status: 401 },
     { name: "403", status: 403 },
     { name: "404", status: 404 },
+    { name: "429 without Retry-After", status: 429 },
     { name: "manual redirect", status: 302, headers: { location: "https://example.com/" } },
+    { name: "200 with Retry-After", status: 200, headers: { "retry-after": "120" } },
     { name: "503 with Retry-After", status: 503, headers: { "retry-after": "120" } },
   ];
 
@@ -63,7 +66,7 @@ test("DAUM refuses definitive HTTP responses and Retry-After without retrying", 
 });
 
 test("DAUM retries only the bounded transient HTTP status set without Retry-After", async (t) => {
-  for (const status of [429, 500, 502, 503, 504]) {
+  for (const status of [500, 502, 503, 504]) {
     await t.test(String(status), async () => {
       let calls = 0;
       let cancellations = 0;
@@ -272,12 +275,12 @@ test("a settled definitive HTTP response is not retried when cleanup outlasts th
   assert.equal(cancellations, 1);
 });
 
-test("DAUM settled refusal leaves queue usable, uncertain cleanup poisons it", async (t) => {
-  await t.test("resolved cancellation permits the next queued request", async () => {
+test("DAUM distinguishes missing details from provider stops and uncertain cleanup", async (t) => {
+  await t.test("settled missing detail permits the next queued request", async () => {
     let calls = 0;
     const transport = new DaumPoliteTransport(async () => {
       calls++;
-      if (calls === 1) return unreadResponse(403);
+      if (calls === 1) return unreadResponse(404);
       return new Response("later request");
     }, 0);
 
@@ -375,4 +378,25 @@ test("DAUM streaming size overflow cancels its body before failing the response"
   await assert.rejects(transport.get(PROPERTY_URL), /exceeds 4 bytes/);
   assert.equal(cancellations, 1);
   assert.equal(calls, 1);
+});
+
+test("DAUM defers queued peers after an access wall, including a successful HTTP response", async () => {
+  for (const response of [
+    new Response(null, { status: 401 }),
+    new Response(null, { status: 403 }),
+    new Response(null, { status: 429 }),
+    new Response("<title>Just a moment...</title>"),
+    new Response("<h1>Access Denied</h1>"),
+    new Response('<h1 class="alert">CAPTCHA</h1>'),
+    new Response("hold", { headers: { "cf-mitigated": "challenge" } }),
+    new Response("hold", { headers: { "Retry-After": "90" } }),
+  ]) {
+    let calls = 0;
+    const transport = new DaumPoliteTransport(async () => { calls++; return response; }, 0);
+    await Promise.all([
+      assert.rejects(transport.get(PROPERTY_URL), ProviderDeferred),
+      assert.rejects(transport.get(PROPERTY_URL), ProviderDeferred),
+    ]);
+    assert.equal(calls, 1);
+  }
 });

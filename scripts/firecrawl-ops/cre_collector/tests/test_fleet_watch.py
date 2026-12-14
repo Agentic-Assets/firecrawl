@@ -154,3 +154,36 @@ def test_review_without_rows_does_not_count_as_returned(tmp_path):
     lines = [text for text, _ in render(read_summary(tmp_path), 80)[0]]
     assert "1/2 checked   0 returned rows" in lines[1]
     assert "1 review" in lines[2] and "1 running" in lines[2]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell launcher")
+def test_tracked_launcher_works_from_another_directory(tmp_path):
+    launcher = Path(__file__).resolve().parents[2] / "cre-watch.command"
+    folder = tmp_path / "board with spaces"
+    folder.mkdir()
+    _publish(folder, [_feed("tok-commercial", "Sample", rows=9)])
+    run = subprocess.run(
+        [str(launcher), str(folder), "--once"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "TOK Commercial" in run.stdout
+    assert "1/1 checked" in run.stdout
+
+
+def test_candidate_board_is_separate_and_cannot_override_a_pinned_run(
+    tmp_path, monkeypatch, capsys
+):
+    from reporting import fleet_watch
+
+    monkeypatch.setattr(fleet_watch, "DEFAULT_BOARD", tmp_path / "empty")
+    monkeypatch.setattr(fleet_watch, "CANDIDATE_BOARD", tmp_path)
+    _publish(tmp_path, [_feed("bwe", "Sample", rows=9)])
+    assert fleet_watch.main(["--once"]) == 0
+    assert "Waiting" in capsys.readouterr().out
+    assert fleet_watch.main(["--candidates", "--once"]) == 0
+    assert "BWE" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        fleet_watch.main(["--candidates", str(tmp_path)])

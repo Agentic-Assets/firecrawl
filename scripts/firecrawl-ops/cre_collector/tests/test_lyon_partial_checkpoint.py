@@ -173,15 +173,21 @@ class LyonCheckpointTests(unittest.TestCase):
                 fake_psql.chmod(0o700)
                 real_query = cre_validate._run_psql_script
                 def bounded_query(psql, url, query, timeout):
-                    return real_query(psql, url, query, timeout=0.25 if timeout == 60 else timeout)
+                    # Allow the fixture interpreter to start under load. Only
+                    # shorten the deliberately sleeping query, never health or SQL errors.
+                    if timeout == 60 and mode_path.read_text() == "timeout":
+                        timeout = 1
+                    return real_query(psql, url, query, timeout=timeout)
                 with patch.object(ingest, "load_db_url", return_value=("postgresql://synthetic@localhost/test", None)), \
                      patch.object(ingest, "database_target_fingerprint_from_url", return_value={"value": "b" * 64}), \
                      patch.object(ingest, "find_psql", return_value=str(fake_psql)), \
                      patch.object(cre_validate, "_run_psql_script", side_effect=bounded_query):
-                    for mode in ("error", "timeout"):
+                    for mode, cause in (("error", RuntimeError), ("timeout", subprocess.TimeoutExpired)):
+                        pid_path.unlink(missing_ok=True)
                         mode_path.write_text(mode)
-                        with self.assertRaises(LyonSourceProbeRefusal):
+                        with self.assertRaises(LyonSourceProbeRefusal) as refusal:
                             run_identity_probe(path, manifest, None)
+                        self.assertIsInstance(refusal.exception.__cause__, cause)
                         pid = int(pid_path.read_text())
                         with self.assertRaises(ProcessLookupError):
                             os.kill(pid, 0)

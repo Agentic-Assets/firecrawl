@@ -19,7 +19,7 @@ function observedCardFields(row: Record<string, unknown>) {
     ["title", "address", "status", "sale_price", "rent", "closing_date"].flatMap(key => {
       const value = row[key];
       return value === null || typeof value === "number" || typeof value === "string"
-        ? [[key, typeof value === "string" ? value.slice(0, 1000) : value]] : [];
+        ? [[key, value]] : [];
     })
   );
 }
@@ -141,12 +141,21 @@ export async function sampleLyonStahl(max: number) {
     const cards: Array<Record<string, unknown>> = JSON.parse(responseText);
     const [{ endpoint, observedAt, responseTextSha256 }] = projected.snapshots;
     const selected = projected.candidates.slice(0, detailLimit);
-    const cardEvidence = selected.map(({ url, sourceIdentity, occurrences }) => ({
+    // The detail cap limits requests. Preserve all identifiable cards already
+    // returned, including disagreements between repeated card occurrences.
+    const cardEvidence = projected.candidates.map(({ url, sourceIdentity, identityConflict, occurrences }) => ({
+      identityConflict,
       url, sourceIdentity, cardIndexes: occurrences.map(({ index }) => index),
       fields: observedCardFields(cards[occurrences[0].index]),
+      ...(occurrences.length > 1 && {
+        repeatedFields: occurrences.slice(1).map(({ index }) => observedCardFields(cards[index])),
+      }),
       detailIdentity: null as { lyonStahlPostId: string; detailObservedAt: string } | null,
     }));
-    held.push(...projected.held.map(({ index, reason }) => ({ transaction: tx, cardIndex: index, reason })));
+    held.push(...projected.held.map(({ index, reason }) => ({
+      transaction: tx, cardIndex: index, reason,
+      ...(reason === "invalid_permalink" && { fields: observedCardFields(cards[index]) }),
+    })));
 
     const listings: SourceResult["listings"] = [];
     const detailObservations: NonNullable<ReturnType<typeof observeVisibleDetail>>[] = [];

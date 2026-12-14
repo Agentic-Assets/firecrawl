@@ -216,3 +216,32 @@ test("Berger keeps bounded public location fields without copying the renderer p
   assert.deepEqual(capture({ ...location, lat: 91, address: "https://example.org/?token=fixture" }), baseline);
   assert.deepEqual(capture({ ...location, lng: null, address: { text: "unexpected" } }), baseline);
 });
+
+test("Berger inventory matches the native detail, retains a different deal stage and stops on a provider pause", async t => {
+  const { inventorySample } = await import("../../../sources/inventory-sample.js");
+  const third = { ...second, url: path + "/lot", listingId: "4d560fb4-4f87-45af-8537-7704c013c3d2" };
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    calls.push(url);
+    if (calls.length === 1) return Response.json({ html: page(path, [first, second, third], [firstId, secondId, third.listingId]).rawHtml });
+    const doc = page(first.url, [{ ...first, dealStatus: "LEAD" }]);
+    const response = new Response(doc.rawHtml, {
+      status: calls.length === 3 ? 404 : 200,
+      headers: { "content-type": "text/html", ...(calls.length === 3 && { "retry-after": "120" }) },
+    });
+    Object.defineProperty(response, "url", { value: url });
+    return response;
+  });
+  const artifact = await inventorySample("berger-commercial", async delay => { assert.equal(delay, 10_000); });
+  const [inventory] = artifact.sources[0].retainedObservations;
+  assert.ok("detailChecks" in inventory);
+  const checks = inventory.detailChecks;
+  assert.deepEqual(calls.slice(1), [origin + first.url, origin + second.url]);
+  assert.deepEqual(checks.map(check => check.reason), [undefined, "detail_request_failed", "not_attempted"]);
+  assert.ok("detail" in checks[0]);
+  assert.equal(checks[0].detail?.renderedCards[0].detailDealStatus, "LEAD");
+  assert.equal(inventory.records[0].rendererFilterStatus, "ACTIVE");
+  assert.equal(inventory.wholeSourceCoverage, false);
+  assert.deepEqual(artifact.listings, []);
+  assert.doesNotMatch(JSON.stringify(artifact), /credential/);
+});

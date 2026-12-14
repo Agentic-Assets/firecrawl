@@ -9,6 +9,7 @@ limits = run_path(str(ROOT.parent / "limits_and_budgets.py"))
     f"export const timeoutMs = {limits['JEV_TIMEOUT_MS']};\n"
     f"export const maxRetries = {limits['JEV_MAX_RETRIES']};\n"
     f"export const maxInputBytes = {limits['JEV_MAX_INPUT_BYTES']};\n"
-    f"export const maxExcerptChars = {limits['JEV_REVIEW_EXCERPT_MAX_CHARS']};\n",
+    f"export const maxExcerptChars = {limits['JEV_REVIEW_EXCERPT_MAX_CHARS']};\n"
+    f"export const maxReviewRows = {limits['JEV_REVIEW_BATCH_MAX_ROWS']};\n",
     encoding="utf-8",
 )
