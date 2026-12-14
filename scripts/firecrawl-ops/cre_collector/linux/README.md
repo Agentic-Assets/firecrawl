@@ -58,11 +58,12 @@ or cgroup v2 evidence is unavailable. The launcher refuses root.
 
 ## Source eligibility on a cloud host
 
-`CLOUD_BLOCKED_SOURCE_KEYS` in `cre_series_launcher.py` is the one list of
-sources that block cloud IP ranges: `cbre`, `colliers`, `colliers-main`,
-`daum-commercial`, `jll`, `jll-investor`, `kidder-mathews`, `newmark`. Omitting
-`--sources` selects every other registry key in registry order; `--sources all`
-is refused. Selecting a blocked key requires `--allow-cloud-blocked-source KEY`
+`CLOUD_BLOCKED_SOURCE_KEYS` in `cre_series_launcher.py` excludes eight feeds
+by IP policy (`cbre`, `colliers`, `colliers-main`, `daum-commercial`, `jll`,
+`jll-investor`, `kidder-mathews`, `newmark`) and `marcus-millichap` pending
+publisher authorization. An IP exception cannot lift the publisher hold.
+Omitting `--sources` selects the remaining registry keys in registry order.
+The launcher rejects `--sources all`. An IP exception requires `--allow-cloud-blocked-source KEY`
 for that key and a one-line `--cloud-blocked-override-reason`, both recorded in
 the audit. Never add proxies, stealth tooling, header spoofing or any other way
 around a site's bot check: a blocked source stays excluded on the cloud host.
@@ -120,10 +121,10 @@ during provisioning and `--no-probe` during verification as partial checks.
 
 ## Manual use
 
-The review units and lean comparison default to the four proposed pilot feeds.
-Keep this list explicit in manual commands too. Without it the launcher selects
-every eligible feed. Hold any feed that denies access, including Marcus &
-Millichap while access is unresolved. Record the gap and the actual scope.
+The review units and lean comparison pin the three eligible pilot feeds.
+Keep the list explicit in manual commands too. Without it the launcher selects
+every eligible feed. Record Marcus & Millichap as held against the four-feed
+pilot and hold any other feed that denies access.
 The write example below requires a separately approved supervised trial with
 a disposable database. Supply `POSTGRES_URL_NON_POOLING` through the approved
 credential channel only after that decision.

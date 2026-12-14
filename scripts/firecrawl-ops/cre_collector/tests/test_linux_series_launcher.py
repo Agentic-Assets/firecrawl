@@ -57,7 +57,7 @@ def test_blocked_keys_are_registry_keys_and_default_selection_excludes_them():
     # Reviewed policy pin: changing the cloud-blocked set must change this test.
     assert launcher.CLOUD_BLOCKED_SOURCE_KEYS == {
         "cbre", "colliers", "colliers-main", "daum-commercial",
-        "jll", "jll-investor", "kidder-mathews", "newmark",
+        "jll", "jll-investor", "kidder-mathews", "marcus-millichap", "newmark",
     }
     assert launcher.CLOUD_BLOCKED_SOURCE_KEYS <= set(registry)
     invocation = launcher.parse_invocation(_series_argv())
@@ -74,6 +74,9 @@ REASON = "supervised residential-IP comparison approved for this one run"
     [
         (("--sources", "svn,jll"), "without an override"),
         (("--sources", "all"), "cloud-eligible"),
+        (("--sources", "svn,marcus-millichap"), "publisher"),
+        (("--sources", "marcus-millichap", "--allow-cloud-blocked-source", "marcus-millichap",
+          "--cloud-blocked-override-reason", REASON), "publisher"),
         (("--sources", "jll", "--allow-cloud-blocked-source", "jll"), "single-line reason"),
         (("--sources", "jll", "--allow-cloud-blocked-source", "jll",
           "--cloud-blocked-override-reason", "too short"), "single-line reason"),

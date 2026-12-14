@@ -47,7 +47,7 @@ def test_plan_lists_every_step_and_changes_nothing(tmp_path: Path) -> None:
     assert result.stdout.startswith("Plan (nothing changed):")
     steps = re.findall(r"^\s*(\d+)\. ", result.stdout, flags=re.MULTILINE)
     assert steps == [str(n) for n in range(1, 13)]
-    assert "cushman-wakefield,lee-associates,marcus-millichap,svn" in result.stdout
+    assert "cushman-wakefield,lee-associates,svn" in result.stdout
     assert "https://github.com/Agentic-Assets/firecrawl.git" in result.stdout
     assert "(SKIPPED)" in result.stdout
     assert "not installed or enabled" in result.stdout

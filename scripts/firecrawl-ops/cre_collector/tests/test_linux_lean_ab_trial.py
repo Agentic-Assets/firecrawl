@@ -169,6 +169,7 @@ def profiles_with_memory(sources=("svn",)):
 def test_one_match_and_five_inconclusive_cannot_pass():
     results = {"svn": "same", **{f"other-{n}": "inconclusive" for n in range(5)}}
     assert ab.trial_exit_code(results, profiles_with_memory(results)) == 3
+    assert ab.trial_exit_code({"svn": "inconclusive"}, profiles_with_memory()) == 3
     assert ab.trial_exit_code({"svn": "same"}, profiles_with_memory()) == 0
 
 
@@ -184,7 +185,7 @@ def test_missing_or_invalid_memory_cannot_pass(change):
     assert ab.trial_exit_code({"svn": "same"}, profiles) == 1
 
 
-@pytest.mark.parametrize("results", [{}, {"svn": "different"}, {"svn": "invalid"}])
+@pytest.mark.parametrize("results", [{}, {"svn": "different"}, {"svn": "invalid"}, {"svn": "missing"}])
 def test_failed_results_cannot_pass(results):
     assert ab.trial_exit_code(results, profiles_with_memory()) == 1
 
@@ -325,10 +326,13 @@ def test_idle_check_allows_no_matching_units_or_disabled_series_timer(monkeypatc
     assert commands == [(ab.BASE_FILES, "up", "-d", "--no-build", "api")]
 
 
-@pytest.mark.parametrize("unsafe", ["active", "active-timer", "enabled", "enabled-runtime", "process", "locked"])
+@pytest.mark.parametrize("unsafe", [
+    "active", "draining", "active-timer", "enabled", "enabled-runtime", "process", "locked", "uncertain",
+])
 def test_refuses_stack_transition_before_compose(monkeypatch, unsafe):
     units = {
         "active": "cre-series-pilot.service loaded active running\n",
+        "draining": "cre-series-pilot.service loaded deactivating stop-sigterm\n",
         "active-timer": "cre-series-pilot.timer loaded active waiting\n",
     }
     timer = f"cre-series-pilot.timer {unsafe} enabled\n" if unsafe in {"enabled", "enabled-runtime"} else ""
@@ -336,7 +340,8 @@ def test_refuses_stack_transition_before_compose(monkeypatch, unsafe):
     responses = [units.get(unsafe, ""), timer, process]
     commands = []
     monkeypatch.setattr(ab.subprocess, "check_output", lambda *a, **kw: responses.pop(0))
-    monkeypatch.setattr(ab, "observe_writer_lock", lambda path: "armed-visible" if unsafe == "locked" else "absent")
+    authority = {"locked": "armed-visible", "uncertain": "unsafe"}.get(unsafe, "absent")
+    monkeypatch.setattr(ab, "observe_writer_lock", lambda path: authority)
     monkeypatch.setattr(ab, "compose", lambda *a: commands.append(a))
     with pytest.raises(SystemExit):
         ab.replace_stack(ab.BASE_FILES)
@@ -370,7 +375,7 @@ def test_short_partial_sample_rejected(tmp_path):
 
 
 def test_pilot_plan_is_pinned_and_repeated_sources_are_refused():
-    assert ab.DEFAULT_SOURCES == ("cushman-wakefield", "lee-associates", "marcus-millichap", "svn")
+    assert ab.DEFAULT_SOURCES == ("cushman-wakefield", "lee-associates", "svn")
     with pytest.raises(SystemExit, match="duplicate"):
         ab.main(["--sources", "svn,svn"])
 

@@ -56,16 +56,18 @@ PROC_ROOT = Path("/proc")
 # ---------------------------------------------------------------------------
 # Cloud source eligibility (platform policy).
 #
-# These sites block cloud and datacenter IP ranges with bot protection, so a
+# Most of these sites block cloud and datacenter IP ranges, so a
 # cloud host excludes them by default. Never route around such a block with
 # proxies, stealth or anti-detection tooling, header spoofing or any other
 # evasion: a blocked source stays excluded and keeps running from a host the
 # site does not block. Selecting one here requires --allow-cloud-blocked-source
 # for that exact key plus a written --cloud-blocked-override-reason, which the
-# launcher records in its audit. Every other key in the source registry
+# launcher records in its audit. An IP exception cannot lift a publisher
+# restriction. Every other key in the source registry
 # (cre_ingest.SOURCE_TO_BROKERAGE, mirrored by data/cre-source-policy.json) is
 # eligible.
 # ---------------------------------------------------------------------------
+PUBLISHER_HOLD = "marcus-millichap"
 CLOUD_BLOCKED_SOURCE_KEYS = frozenset(
     {
         "cbre",
@@ -75,6 +77,7 @@ CLOUD_BLOCKED_SOURCE_KEYS = frozenset(
         "jll",
         "jll-investor",
         "kidder-mathews",
+        PUBLISHER_HOLD,
         "newmark",
     }
 )
@@ -355,6 +358,8 @@ def parse_invocation(argv: list[str] | None, collector_dir: Path | None = None) 
         if unknown:
             raise LauncherUsageError("unknown source key(s): " + ", ".join(unknown))
 
+    if PUBLISHER_HOLD in sources:
+        raise LauncherUsageError(f"{PUBLISHER_HOLD} requires publisher authorization")
     overrides = tuple(args.allow_cloud_blocked_source)
     if len(set(overrides)) != len(overrides):
         raise LauncherUsageError("duplicate --allow-cloud-blocked-source keys")

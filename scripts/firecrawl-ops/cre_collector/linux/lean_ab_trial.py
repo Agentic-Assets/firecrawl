@@ -47,6 +47,7 @@ REPO_ROOT = COLLECTOR_DIR.parents[2]
 sys.path.insert(0, str(LINUX_DIR))
 
 import cre_series_launcher as launcher
+
 from scheduling.lock_status import observe as observe_writer_lock
 
 API_URL = "http://127.0.0.1:3002"
@@ -57,7 +58,7 @@ PROFILES = (
     ("lean", (*BASE_FILES, LEAN_FILE)),
     ("baseline-repeat", BASE_FILES),
 )
-DEFAULT_SOURCES = ("cushman-wakefield", "lee-associates", "marcus-millichap", "svn")
+DEFAULT_SOURCES = ("cushman-wakefield", "lee-associates", "svn")
 EXPECTED_SERVICES = frozenset({"api", "playwright-service", "rabbitmq", "redis", "nuq-postgres"})
 MIN_MEMORY_SAMPLES = 2
 MAX_SAMPLE_BYTES = 64 * 2**20
