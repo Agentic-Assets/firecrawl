@@ -28,7 +28,6 @@ LINUX_DIR = COLLECTOR_DIR / "linux"
 sys.path.insert(0, str(LINUX_DIR))
 
 import cre_series_launcher as launcher
-
 import cre_stop_guarded_tier as safe
 from cre_ingest import SOURCE_TO_BROKERAGE
 
@@ -118,6 +117,7 @@ def test_reasoned_override_admits_only_the_named_blocked_key():
         _series_argv("/x", "--attempts-per-source", "0"),
         _series_argv("/x", "--source-workers", "2"),
         _series_argv("/x", "--pipeline", "--source-workers", "5"),
+        _series_argv("/x", "--pipeline", "--duration-priority", "--resume"),
         _series_argv("/x", "--sources", "svn,svn"),
         _series_argv("/x", "--sources", "not-a-source"),
         _series_argv("/x", "--sources", "svn", "--admit-current-inventory-source", "srs"),
@@ -127,11 +127,23 @@ def test_reasoned_override_admits_only_the_named_blocked_key():
         _series_argv("/x", "--sources", "savills", "--pipeline", "--admit-baseline-hold-additively"),
         ["--check-only", "--sources", "svn"],
         ["--check-only", "--min-available-memory-gib", "0.5"],
+        ["--check-only", "--duration-priority"],
     ],
 )
 def test_invalid_invocations_refuse_before_any_side_effect(argv):
     with pytest.raises(launcher.LauncherUsageError):
         launcher.parse_invocation(argv)
+
+
+@pytest.mark.parametrize("extra", [
+    (),
+    ("--pipeline", "--page-cap", "1"),
+    ("--pipeline", "--source-workers", "1"),
+    ("--pipeline", "--source-workers", "3"),
+])
+def test_duration_priority_requires_an_uncapped_two_worker_pipeline(extra):
+    with pytest.raises(launcher.LauncherUsageError, match="fresh uncapped two-worker pipeline"):
+        launcher.parse_invocation(_series_argv("/x", "--duration-priority", *extra))
 
 
 def test_dispatch_pins_match_the_windows_series_launcher():
@@ -376,8 +388,10 @@ def _point_at(monkeypatch, fixture: _Fixture | None, budget: float = 0.4):
 
 
 @NON_ROOT
-@pytest.mark.parametrize("code", [0, 1, 124])
-def test_admitted_series_dispatches_pinned_runner_and_propagates_exit(api, collector, monkeypatch, code):
+@pytest.mark.parametrize("code,duration_priority", [(0, False), (0, True), (1, False), (124, False)])
+def test_admitted_series_dispatches_pinned_runner_and_propagates_exit(
+    api, collector, monkeypatch, code, duration_priority,
+):
     _point_at(monkeypatch, api("healthy"))
     monkeypatch.setenv("SYNTHETIC_EXIT", str(code))
     monkeypatch.setenv("INVOCATION_ID", "a" * 32)
@@ -385,11 +399,14 @@ def test_admitted_series_dispatches_pinned_runner_and_propagates_exit(api, colle
     monkeypatch.setenv("SLACK_WEBHOOK_URL", "inherited-secret-notifier")
     monkeypatch.setattr(safe, "_process_identity", lambda pid: {"pid": pid, "start_ticks": 123})
     argv = _series_argv(str(collector.env_file), "--sources", "svn,srs", "--pipeline", "--concurrency", "4")
+    if duration_priority:
+        argv.append("--duration-priority")
     assert launcher.main(argv) == code
     worker = json.loads(collector.record.read_text())
     invocation = launcher.parse_invocation(argv)
     assert worker["argv"] == invocation.series_command(sys.executable, collector.root)[2:]
     assert "--windows-admission-unix-ms" not in worker["argv"]
+    assert ("--duration-priority" in worker["argv"]) is duration_priority
     assert {k: worker["env"][k] for k in launcher.pinned_series_environment(4)} == {
         **launcher.pinned_series_environment(4), "FIRECRAWL_API_URL": launcher.LOCAL_API_URL.rstrip("/"),
     }
@@ -400,6 +417,7 @@ def test_admitted_series_dispatches_pinned_runner_and_propagates_exit(api, colle
     assert "FIRECRAWL_HEALTHCHECK_DOCKER" not in launcher.pinned_series_environment(4)
     [audit] = collector.audits()
     assert (audit["status"], audit["nativeExitCode"], audit["wrapperExitCode"]) == ("returned", code, code)
+    assert audit["durationPriority"] is duration_priority
     assert audit["systemdInvocationId"] == "a" * 32
     assert audit["runnerOwner"] == {"pid": worker["pid"], "start_ticks": 123}
     assert 0 < audit["dispatchUnixMs"] <= worker["started"]

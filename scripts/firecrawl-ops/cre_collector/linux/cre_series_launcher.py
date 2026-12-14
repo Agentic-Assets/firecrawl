@@ -203,6 +203,7 @@ class Invocation:
     min_available_memory_gib: float
     check_only: bool = False
     sources_defaulted: bool = field(default=False)
+    duration_priority: bool = False
 
     def series_command(self, python: str, collector_dir: Path) -> list[str]:
         command = [
@@ -219,6 +220,8 @@ class Invocation:
         ]
         if self.pipeline:
             command += ["--pipeline", "--source-workers", str(self.source_workers)]
+        if self.duration_priority:
+            command.append("--duration-priority")
         if self.admit_baseline_hold_additively:
             command.append("--admit-baseline-hold-additively")
         for key in self.admissions:
@@ -231,6 +234,7 @@ class Invocation:
             "sourcesDefaultedToCloudEligible": self.sources_defaulted,
             "pipeline": self.pipeline,
             "sourceWorkers": self.source_workers,
+            "durationPriority": self.duration_priority,
             "concurrency": self.concurrency,
             "pageCap": self.page_cap,
             "attemptsPerSource": self.attempts_per_source,
@@ -271,6 +275,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--attempts-per-source", type=int)
     parser.add_argument("--pipeline", action="store_true")
     parser.add_argument("--source-workers", type=int)
+    parser.add_argument("--duration-priority", action="store_true",
+                        help="use prior collection times to order a fresh uncapped two-worker pipeline")
     parser.add_argument("--admit-current-inventory-source", action="append", default=[])
     parser.add_argument("--admit-baseline-hold-additively", action="store_true")
     parser.add_argument("--allow-cloud-blocked-source", action="append", default=[])
@@ -306,6 +312,7 @@ def parse_invocation(argv: list[str] | None, collector_dir: Path | None = None) 
         if (
             any(value is not None for value in execution_only)
             or args.acknowledge_database_writes or args.pipeline or args.page_cap
+            or args.duration_priority
             or args.admit_current_inventory_source or args.admit_baseline_hold_additively
             or args.allow_cloud_blocked_source
         ):
@@ -339,6 +346,8 @@ def parse_invocation(argv: list[str] | None, collector_dir: Path | None = None) 
             DEFAULT_PIPELINE_SOURCE_WORKERS if args.source_workers is None else args.source_workers
         )
         _bounded("source-workers", workers, SOURCE_WORKER_BOUNDS)
+    if args.duration_priority and (not args.pipeline or args.page_cap or workers != 2):
+        raise LauncherUsageError("--duration-priority requires a fresh uncapped two-worker pipeline")
 
     registry = registry_source_keys(collector_dir)
     defaulted = args.sources is None
@@ -418,6 +427,7 @@ def parse_invocation(argv: list[str] | None, collector_dir: Path | None = None) 
         cloud_blocked_override_reason=reason,
         min_available_memory_gib=memory_floor,
         sources_defaulted=defaulted,
+        duration_priority=args.duration_priority,
     )
 
 

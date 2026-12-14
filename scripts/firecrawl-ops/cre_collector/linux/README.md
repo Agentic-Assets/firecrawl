@@ -155,6 +155,14 @@ Pipeline options match Windows: `--pipeline`, `--source-workers 1-4` (default
 (default 3), repeatable `--admit-current-inventory-source KEY` and the
 Savills-only `--admit-baseline-hold-additively`.
 
+For a supervised dispatch comparison on the approved disposable target, add
+`--duration-priority` to a fresh `--pipeline` run with two workers and no page
+cap. The launcher records the choice as `durationPriority` in its audit. The
+runner uses matching settled history when available. Deadline recovery still
+takes precedence, and provider pacing, host guards, source admission and
+serial writes with exact readback still apply. Omit the flag on the next run
+to restore the usual dispatch policy.
+
 ## systemd units
 
 ```bash
