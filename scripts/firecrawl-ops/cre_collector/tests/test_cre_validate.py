@@ -361,12 +361,14 @@ def test_source_counts_frozen_query_changes_only_decoded_alias_and_mcgraw():
 
 def test_inventory_generation_fingerprint_matches_consumer_readback_tuple():
     sql = QUERIES["inventory_generation_fingerprints"]
-    assert "count(live_inventory.source_id)" in sql
+    assert "count(*) AS row_count" in sql
+    assert "coalesce(by_source.row_count, 0)::text" in sql
+    assert "LEFT JOIN by_source USING (source_id)" in sql
     assert "inventory_coverage.active_row_count" in sql
     assert "inventory_coverage.classified_row_count" in sql
     assert "inventory_coverage.unclassified_row_count" in sql
-    assert "max(live_inventory.row_updated_at)" in sql
-    assert "max(live_inventory.observation_at)" in sql
+    assert "max(row_updated_at)" in sql
+    assert "max(observation_at)" in sql
     assert SOURCE_KEY_SQL in sql
     assert "JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id" in sql
     assert (
