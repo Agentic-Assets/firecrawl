@@ -93,7 +93,12 @@ def snapshot_container(inspect):
     stable_config.pop("Image", None)
     if stable_config.get("Hostname") in {inspect.get("Id"), str(inspect.get("Id", ""))[:12]}:
         stable_config.pop("Hostname", None)
-    stable = {"config": stable_config, "host": host,
+    # Docker can change unset DNS settings from empty arrays to null on recreate.
+    stable_host = dict(host)
+    for key in ("Dns", "DnsOptions", "DnsSearch"):
+        if key in stable_host and stable_host[key] is None:
+            stable_host[key] = []
+    stable = {"config": stable_config, "host": stable_host,
               "mounts": sorted(({key: m[key] for key in mount_fields} for m in mounts),
                                key=lambda row: (row["Destination"], row["Source"])),
               "networks": stable_networks}

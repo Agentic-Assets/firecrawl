@@ -127,7 +127,7 @@ test("unrecognized sort and invalid or future source clocks refuse", async (t) =
   assert.deepEqual(await readdir(directory), []);
 });
 
-test("58 feed and cache variants retain exact registry scope across all Buildout bindings", async (t) => {
+test("live and cached captures retain the exact scope of every registered Buildout feed", async (t) => {
   const first = await mkdtemp(join(tmpdir(), "buildout-all-feeds-"));
   configure(first, t);
   let captures = 0;
@@ -155,7 +155,7 @@ test("58 feed and cache variants retain exact registry scope across all Buildout
         .inventory[0].unknown, [false, null, ""]);
     }
   }
-  assert.equal(captures, 58);
+  assert.equal(captures, 2 * allBuildoutFeeds.length);
 });
 
 test("Franklin feed variant cannot be relabeled with the other plugin scope", async (t) => {

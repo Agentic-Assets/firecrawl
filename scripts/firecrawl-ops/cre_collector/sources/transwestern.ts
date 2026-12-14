@@ -15,7 +15,7 @@ import { parseLeaseRate, normBuildingClass, acresToSf } from "../lib/parse.js";
 import { canonicalTranswesternUrl, TRANSWESTERN_HOST, transwesternDetailUrl } from "./pure/transwestern-identity.js";
 import { requireUniqueTranswesternPlaceholderIdentity, transwesternIdentityTuple, transwesternPrimaryIdentityMatches } from "./pure/transwestern-published-identity.js";
 import { proveTranswesternPublishedIdentity, requireCurrentTranswesternPublishedProof, TranswesternPublishedIdentityProof } from "./transwestern-published-identity.js";
-import { filterTranswesternImages } from "./pure/transwestern-images.js";
+import { filterTranswesternImages, transwesternPropertyImage } from "./pure/transwestern-images.js";
 import { transwesternFieldObservations } from "./pure/transwestern-field-observations.js";
 import { transwesternBuildingFacts } from "./pure/transwestern-building-facts.js";
 import { transwesternDocumentMediaObservations } from "./pure/transwestern-document-media-observations.js";
@@ -202,6 +202,20 @@ function extractTranswesternPhotos($: cheerio.CheerioAPI, feedImage: string | nu
   // Keep image candidates until the final source-role filter can record why a
   // template resource is excluded, including when doc.images is present/empty.
   return dedupeStrings(candidates).filter((url) => !/\.pdf(?:\?|$)/i.test(url));
+}
+
+function transwesternDetailCover($: cheerio.CheerioAPI, feedImage: string | null, gallery: readonly string[]) {
+  const feed = transwesternPropertyImage(feedImage);
+  if (feed?.size !== "s") return null;
+  const banner = $("section.property-dtl-bnr");
+  const style = banner.length === 1 ? banner.attr("style") : undefined;
+  const background = /^\s*background-image:\s*url\(\s*(?:"([^"]+)"|'([^']+)'|([^'"\s)]+))\s*\)\s*;?\s*$/.exec(style ?? "");
+  const bannerUrl = background?.[1] ?? background?.[2] ?? background?.[3];
+  for (const url of bannerUrl ? [bannerUrl, ...gallery] : gallery) {
+    const candidate = transwesternPropertyImage(url);
+    if (candidate?.asset === feed.asset && candidate.size === "t") return { url, asset: feed.asset };
+  }
+  return null;
 }
 
 // Lift structured fields out of the Transwestern property-facts label/value map
@@ -651,32 +665,37 @@ export async function enrichTranswesternListing(
     // so the same PDF is not inserted twice.
     const nativeDocs = extractTranswesternDocuments(doc, $);
     const nativePhotos = extractTranswesternPhotos($, feedImage);
+    const gallery = $('.photos-list a.chocolat-image[href]').toArray()
+      .map((node) => canonicalTranswesternUrl($(node).attr("href") ?? null));
+    const galleryImages = gallery.filter((url): url is string => url !== null);
+    const detailCover = transwesternDetailCover($, feedImage, galleryImages);
     const harvested = harvestDetail(doc, {
       baseUrl: detailUrl,
       extraDocs: nativeDocs.map((d: any) => clean(d?.url)).filter((u): u is string => !!u),
-      extraImages: nativePhotos,
+      extraImages: detailCover ? [...nativePhotos, detailCover.url] : nativePhotos,
     });
-    const galleryImages = $('.photos-list a.chocolat-image[href]').toArray()
-      .map((node) => canonicalTranswesternUrl($(node).attr('href') ?? null))
-      .filter((url): url is string => url !== null);
     const filteredImages = filterTranswesternImages(harvested.images, {
-      nativePropertyUrls: [...(feedImage ? [feedImage] : []), ...galleryImages],
+      nativePropertyUrls: [
+        ...(feedImage ? [feedImage] : []),
+        ...galleryImages,
+        ...(detailCover ? [detailCover.url] : []),
+      ],
       brokerAvatarUrls: contactsDetailed
         .filter((contact) => contact.name || contact.profileUrl || contact.email || contact.phone)
         .map((contact) => contact.avatarUrl)
         .filter((url): url is string => typeof url === "string" && url.length > 0),
     });
+    const detailPrimary = detailCover && filteredImages.images.includes(detailCover.url) ? detailCover : null;
     const feedPrimary = feedImage && filteredImages.images.includes(feedImage) ? feedImage : null;
-    const firstGalleryImage = canonicalTranswesternUrl(
-      $('.photos-list a.chocolat-image[href]').first().attr('href') ?? null
-    );
+    const firstGalleryImage = gallery[0];
     const galleryPrimary =
       !feedPrimary && firstGalleryImage && filteredImages.images.includes(firstGalleryImage)
         ? firstGalleryImage
         : null;
-    const primaryPhoto = feedPrimary ?? galleryPrimary;
+    const primaryPhoto = detailPrimary?.url ?? feedPrimary ?? galleryPrimary;
     const photos = primaryPhoto
-      ? [primaryPhoto, ...filteredImages.images.filter((image) => image !== primaryPhoto)]
+      ? [primaryPhoto, ...filteredImages.images.filter((image) =>
+        image !== primaryPhoto && (!detailPrimary || transwesternPropertyImage(image)?.asset !== detailPrimary.asset))]
       : filteredImages.images;
     const structured = transwesternStructured(facts);
     const scalars = liftTranswesternScalars(facts, availability, detailUrl);
@@ -702,7 +721,7 @@ export async function enrichTranswesternListing(
         ? {
             transwesternPrimaryPhotoEvidence: {
               url: primaryPhoto,
-              basis: feedPrimary ? 'provider_feed' : 'property_gallery',
+              basis: detailPrimary ? "property_detail_rendition" : feedPrimary ? "provider_feed" : "property_gallery",
             },
           }
         : {}),

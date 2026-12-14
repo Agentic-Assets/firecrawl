@@ -1,7 +1,4 @@
-"""Shared owner for newly introduced Firecrawl ops limits and budgets.
-
-These benchmark-only constants do not alter the collector's existing limits.
-"""
+"""Shared owner for newly introduced Firecrawl ops limits and budgets."""
 # Fixed cohort size for this paired experiment, including failed and unrun cells.
 DOCUMENT_BENCH_MAX_DOCUMENTS = 30
 # Configurable native-PDF trials may use larger explicitly selected corpora.
@@ -33,3 +30,8 @@ DOCUMENT_BENCH_MAX_ERROR_BYTES = 64 * 1024
 DOCUMENT_BENCH_MAX_METADATA_BYTES = 1024 * 1024
 # Filesystem-safe abstract identifiers, independent of source property names.
 DOCUMENT_BENCH_MAX_ID_CHARS = 80
+
+# One settled broad-pipeline child can exceed 1 MiB with source and unit evidence.
+# Use the same 4 MiB ceiling as the series status reader; smaller receipts keep
+# their own existing read bounds.
+CRE_NOTIFICATION_PIPELINE_CHILD_MANIFEST_MAX_BYTES = 4 * 1024 * 1024

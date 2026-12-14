@@ -27,6 +27,96 @@ def run(*args, **kwargs):
     return result.stdout.strip()
 
 
+def assert_complete_capture_partition(sql, schema):
+    import copy
+
+    import pytest
+    from cre_checkpoint_refresh import subset_claims_key
+    from cre_jll_partial import ingest_subset_context, stage_members
+    from tests.test_jll_partial_members import (
+        complete_capture_case,
+        test_complete_capture_source_gate_and_claims,
+    )
+
+    database = "jll_complete_e2e"
+    sql(f"CREATE DATABASE {database};")
+    sql(schema, database)
+    with tempfile.TemporaryDirectory(prefix="jll-complete-e2e-") as directory:
+        case = complete_capture_case.__wrapped__(Path(directory))
+        source, path, data, manifest, _ = case
+        patch = pytest.MonkeyPatch()
+        try:
+            test_complete_capture_source_gate_and_claims(case, patch, "held")
+        finally:
+            patch.undo()
+        entry = manifest["sources"][source]
+        envelope = json.loads(Path(entry[subset_claims_key(manifest, source)]["path"]).read_text())
+        claims = ingest_subset_context(path, envelope, current_code_sha="a"*40, current_git_dirty=False,
+                                       expected_database_target_sha256="b"*64, attempt_id="c"*32)
+        staged = stage_members(data, "run", complete_capture=True)
+        rows = [ingest.to_row(item, {}, data["runMeta"]["finishedAt"]) for item in data["listings"]]
+        job = [{"slug": "jll", "discovered": 2, "saved": 2, "errors": 0, "notes": "fixture"}]
+        ids = tuple(member["external_id"] for member in staged)
+        rival = dict(data["listings"][0], id="006" + "c"*15, name="Existing rival",
+                     photos=["https://example.test/original.jpg"],
+                     contactsDetailed=[{"name": "Existing Broker", "email": "broker@example.test"}])
+        before_date = "2026-11-04T00:00:00Z"
+        rival_row = ingest.to_row(rival, {}, before_date)
+        sql(ingest.build_sql([rival_row], job, before_date, set()), database)
+        rival_id = rival_row["external_id"]
+        sql("UPDATE credeals.cre_listings SET status='inactive' WHERE external_id="
+            + ingest.sql_lit(rival_id) + ";", database)
+        before = sql("SELECT row_to_json(l)::text FROM credeals.cre_listings l;", database)
+        before_index = sql("SELECT row_to_json(i)::text FROM credeals.cre_source_index i;", database)
+        assert sql(identity_probe_sql(staged, complete_capture=True), database) == (
+            "2|2|" + json.dumps(claims["held"]))
+        try:
+            sql(ingest.build_sql(rows, job, data["runMeta"]["finishedAt"], set()), database)
+        except RuntimeError as exc:
+            assert "JLL Investor URL collision growth" in str(exc)
+        else:
+            raise AssertionError("full writer accepted a new collision")
+        assert sql("SELECT row_to_json(l)::text FROM credeals.cre_listings l;", database) == before
+        # Exercise the ordinary guarded ingest CLI with the aggregate claims
+        # produced above and use its generated transaction against this DB.
+        dry = path.parent / "dryrun-complete"
+        driver = ("import runpy,sys,cre_checkpoint_refresh as checkpoint;"
+                  "checkpoint.git_identity=lambda:('a'*40,False);"
+                  "sys.argv=['cre_ingest.py']+sys.argv[1:];"
+                  "runpy.run_module('cre_ingest',run_name='__main__')")
+        run(sys.executable, "-c", driver, "--in", str(path), "--dry-run", "--keep-artifacts", str(dry),
+            "--require-strict-freshness", "--jll-partial-claims",
+            entry[subset_claims_key(manifest, source)]["path"], "--checkpoint-ingest-attempt", "c"*32,
+            "--expected-db-target-sha256", "b"*64, cwd=HERE.parent)
+        sql((dry / "ingest.sql").read_text(), database)
+        resident = " FROM credeals.cre_listings l WHERE external_id=" + ingest.sql_lit(rival_id) + ";"
+        assert sql("SELECT row_to_json(l)::text" + resident, database) == before
+        assert sql("SELECT row_to_json(i)::text FROM credeals.cre_source_index i;", database) == before_index
+        assert sql("SELECT count(*) FROM credeals.cre_listing_images;", database) == "1"
+        assert sql("SELECT count(*) FROM credeals.cre_listing_contacts;", database) == "1"
+        assert sql("SELECT count(*) FROM credeals.cre_listings WHERE status IS NULL;", database) == "1"
+        assert sql(readback_sql(staged, claims["held"], "run", {r["external_id"]: r["raw_data"] for r in rows}),
+                   database) == "1|[]"
+
+        # A staged counterpart that would move is harmless on a complete write.
+        # If that move is held, the distinct ID targeting its old URL is held too.
+        move_rival = dict(staged[1], external_id=rival_id)
+        healthy_move = [staged[0], dict(move_rival, source_url=staged[1]["source_url"] + "-free")]
+        assert sql(identity_probe_sql(healthy_move, complete_capture=True), database) == "2|2|[]"
+        chained = [staged[0], move_rival]
+        assert sql(identity_probe_sql(chained, complete_capture=True), database) == (
+            "2|2|" + json.dumps(sorted([ids[0], rival_id])))
+        forged = copy.deepcopy(claims)
+        forged["held"] = list(ids)
+        try:
+            sql(ingest.build_sql(rows, job, data["runMeta"]["finishedAt"], set(),
+                                 jll_partial_ids=ids, jll_partial_claims=forged), database)
+        except RuntimeError as exc:
+            assert "JLL partial identity partition changed" in str(exc)
+        else:
+            raise AssertionError("changed complete-capture partition was accepted")
+
+
 def main():
     name = "jll-partial-proof-" + uuid.uuid4().hex[:12]
     def sql(statement, database="postgres"):
@@ -54,6 +144,7 @@ def main():
             "\\set CRE_LISTING_LIFECYCLE_CONFIRM 'APPLY 016_cre_listing_lifecycle'",
             (directory / "016_cre_listing_lifecycle.sql").read_text()])
         sql(schema)
+        assert_complete_capture_partition(sql, schema)
         # Synthetic producer -> artifact worker -> both real admission gates ->
         # guarded CLI-generated SQL -> actual PostgreSQL transaction and
         # exact source-payload readback, on an otherwise empty database.

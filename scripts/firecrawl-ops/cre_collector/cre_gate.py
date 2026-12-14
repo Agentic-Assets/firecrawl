@@ -46,6 +46,7 @@ from pathlib import Path
 from cre_artifact_scope import require_canonical_artifact
 
 from cre_ingest import (
+    colliers_main_retains_observations,
     SOURCE_KEYS_BY_SLUG,
     SOURCE_TO_BROKERAGE,
     assert_expected_database_target,
@@ -289,8 +290,10 @@ def rolling_median(old_median, last_active, current):
 
 
 def _compact_floor_evidence(data):
-    """Retain only raw evidence consumed by the reviewed Savills floor policy."""
+    """Retain only evidence consumed by source-specific coverage policies."""
     evidence = {"sources": [], "listings": []}
+    if colliers_main_retains_observations(data.get("sources") or []):
+        evidence["colliers_main_retains_observations"] = True
     if "runMeta" in data:
         meta = data["runMeta"]
         evidence["runMeta"] = (
@@ -354,7 +357,7 @@ def count_artifacts(inputs, quiet, *, coverage_evidence=None):
     for path in inputs:
         with open(path, encoding="utf-8" if coverage_evidence is not None else None) as f:
             data = json.load(f)
-        require_canonical_artifact(data)
+        require_canonical_artifact(data, allow_matthews_partial_gate=True)
         run_meta = data.get("runMeta") or {}
         scraped_at = scraped_at or run_meta.get("finishedAt") or run_meta.get("startedAt")
         sa = run_meta.get("finishedAt") or datetime.now(timezone.utc).isoformat()
@@ -573,6 +576,8 @@ def select_baseline_updates(per_source, source_error, baseline):
     updates = []
     for sk in sorted(per_source):
         info = per_source[sk]
+        if info.get("baseline_update_safe") is False:
+            continue
         verdict = info["verdict"]
         current = info["current_active"]
         if verdict == "ok":
@@ -690,6 +695,9 @@ def main():
         _eprint(quiet, "dry-run: no DB connection; baseline treated as empty (every source first_seen)")
 
     # Per-source verdicts.
+    colliers_main_retained = any(
+        artifact.get("colliers_main_retains_observations") for artifact in artifact_payloads
+    )
     per_source = {}
     for sk in sorted(observed):
         current = current_active.get(sk, 0)
@@ -716,6 +724,8 @@ def main():
             "reason": reason,
             "mark_missing_safe": mm_safe,
         }
+        if sk == "colliers-main" and colliers_main_retained:
+            per_source[sk].update(mark_missing_safe=False, baseline_update_safe=False)
 
     # Per-brokerage rollup (coverage-aware; see rollup_brokerages).
     per_brokerage = rollup_brokerages(per_source)

@@ -56,21 +56,23 @@ rendered as Markdown with links resolved against the accepted detail URL; it
 does not establish computed visibility or completeness.
 
 Photo order is part of fidelity: canonical ingest uses `photos[0]` as the
-primary image. For Transwestern, prefer the canonical feed `PropertyImage`
-only when it survives the shared image filter; otherwise consider only the
-first `.photos-list a.chocolat-image[href]` from that property's detail DOM,
-again requiring a retained URL. Move the witnessed image first while preserving
-every other retained image's relative order. Record the selected URL and
-`provider_feed` or `property_gallery` basis in
-`transwesternPrimaryPhotoEvidence`. With no retained witness, leave order alone
+primary image. When the accepted Transwestern property banner or scoped gallery
+publishes the full-size rendition of the feed `PropertyImage` thumbnail, put
+that exact URL first and emit one copy of the matching provider asset. The raw
+feed retains the thumbnail URL, and existing persisted-image protection applies.
+Otherwise prefer the retained feed URL, then the first scoped gallery anchor
+when its URL was retained. Preserve the order of remaining images. Record the
+selected URL and `property_detail_rendition`, `provider_feed` or `property_gallery`
+basis in `transwesternPrimaryPhotoEvidence`. With no witness, leave order alone
 and omit that evidence. A generic scraped image, avatar, filename or unrelated
 gallery cannot establish a property-primary role. This source contract does
 not grant another adapter the same selector or authorize persisted-image loss.
 
 Transwestern's final photo-role filter lives in `pure/transwestern-images.ts`.
-It excludes only the four observed owned template resources (`tw_gl.png`,
-`connect-image.png`, `transwestern-mapmarker.png`, `mail-3.png`) at their exact
-asset paths, and exact avatars from contacts with a parsed identity signal.
+It excludes observed owned template resources at their exact paths (`tw_gl.png`,
+`connect-image.png`, `transwestern-mapmarker.png`, `mail-3.png`,
+`comment-icon-1.png`, `comment-icon-green.png`) and exact avatars from contacts
+with a parsed identity signal.
 A retained feed or scoped property-gallery reference wins over either role.
 Unknown URLs remain in their existing order; filenames or CDN folders alone do
 not identify a portrait. Apply the filter after all harvest inputs, including
@@ -308,6 +310,13 @@ provenance. Native IDs and output keys must each be unique within an emitted
 source pass; changed paths never authorize aliases or rekeys. These recipes do
 not establish current availability, change strict detail/lifecycle checks or
 admit absent-baseline writes. Foundry's missing explicit status remains held.
+For a Foundry detail explicitly marked `Available`, a single `For Sale`,
+`For Lease`, or `For Sublease` phrase at the end of the property title can
+supply tenure when the only H1 and unique same-URL `RealEstateListing` name
+agree and no property note contradicts the title. A following `in City, ST`
+suffix must agree with the city and state parsed from the same listing address.
+Record the title as the tenure source. Resolve the exact property identity
+before applying this rule.
 
 Foundry emits one JSON stderr `foundry_held_observation` event (schema
 `foundry-held-observation-v1`) per completed held parse, before later source
@@ -335,13 +344,50 @@ unchanged. These are retention limits, not evidence of complete page coverage.
 The draft shared `lib/source-page-context` helper owns that bounded extraction;
 Foundry retains its source schema through a thin wrapper. Lyon-Stahl captures
 held/rejected non-shell page context at its existing detail-fetch boundary.
+In strict Matthews collection, an observed detail HTTP 307 is held as an
+unverified temporary redirect while eligible peers continue under existing
+pacing and the run deadline only after response cancellation and owned dispatcher
+destruction are acknowledged. Unknown cleanup stops dispatch and retains the
+checkpoint recovery fence. The collector retains the raw
+status, requested URL, transaction and observation clocks, not an inferred
+destination or disappearance. The collector reports a partial source failure
+and retains private observations; the draft checkpoint path below may admit
+individually qualified existing-parent peers. Strict collector invocations also append these outcomes to the shared private attempt
+spool as each completes; direct invocations without a checkpoint use a private
+temporary spool and report its path. Spool initialization, write or sealing
+failures are reported without stopping eligible source collection; no missing
+evidence is claimed retained. When both a direct no-output spool and its private
+fallback artifact fail, stderr reports the loss and stdout contains an
+unverified evidence-only status projection. Allowlisted non-Matthews name,
+location and transaction fields and referenced broker names/companies appear only
+when private-evidence checks pass; IDs, URLs and all other fields are explicitly omitted. Otherwise
+no rows appear and the loss is reported. Matthews observations never
+appear in this projection. Interrupted spools remain unverified;
+synchronous writes survive ordinary process termination, while fsync and a
+bound receipt are produced only on normal sealing, so no OS-crash durability
+or ingestion authority is claimed. Other
+transport and access failures keep their existing stop behavior. This does not
+prove sitemap coverage, tenure, source freshness or lifecycle authority.
+
 Matthews captures accessible non-shell pages that fail parsing or identity
-validation. If strict Matthews collection fails, its typed error also carries
+validation. Settled detail parse and identity failures are held while other
+selected details continue; the transaction still fails as partial and does not
+admit these records for ingest. Challenge shells retain outcome metadata without
+page context. Transport failures and unknown cleanup retain their existing stop
+and recovery-fence behavior. If strict Matthews collection fails, its typed error also carries
 the already completed parses after the shared mapper settles active workers.
 Their accepted mapper, source counts, redirect/404 exclusions, status, tenure
 and lifecycle gates remain authoritative for canonical output. Private captures
 require no native ID or address and do not turn those failures into acceptance.
-These integrations require separate production acceptance and are not deployed. Targeted enrichment paths are unchanged.
+A draft checkpoint path can promote a settled, attempt-bound partial candidate
+through existing source and aggregate gates into a shared-owner existing-parent
+null-field fill. It preserves populated values, status, raw data and children;
+new, stale and conflicting identities remain held. The exact partial job and
+parent/child readback never establishes full coverage. Transaction-dependent
+pricing, new children and other fields are not yet saved by this path; the
+private spool is not a durable history store. Interrupted or unsettled writers
+retain the existing recovery fence. This draft requires separate review and
+production acceptance and is not deployed. Targeted enrichment paths are unchanged.
 
 On a strict identity failure, the intended `RetainedSourceError` preserves the
 original failure while carrying held context and otherwise accepted conflicting
@@ -655,8 +701,12 @@ Colliers-main treats only the non-OK browser sidecar's typed numeric
 singleton collector exits 79 with no artifact, and the cohort wrapper carries
 settled marker 83; source-bound terminal evidence prevents another automatic
 whole-source attempt in the same generation. Monitor/mixed-CLI behavior stays
-scoped to its existing paths. Untyped 502, bootstrap 503 and 429 retain their
-bounded retries; no denial is source success or inventory removal (AGENTIC-4522).
+scoped to its existing paths (AGENTIC-4522). A numeric bootstrap 429 in the
+same envelope, direct HTTP 429, or a numeric 429 in an accounted browser batch
+ends acquisition immediately. An isolated collector exits 88 before another
+transaction or artifact. Untyped 502, bootstrap 503, and transient transport
+failures retain bounded retries. A denial or rate limit proves no source
+coverage or absence.
 
 Savills baseline/coverage comparisons use the registered U.S. commercial
 sale+lease scope. See [AGENTIC-4364](https://linear.app/agenticassets/issue/AGENTIC-4364)
@@ -1310,7 +1360,11 @@ total, returned count and unique `listing_key` set must agree within the
 inventory fails closed. The transport disables redirects and bounds the whole
 request/body read to 30 seconds and decoded content to 32 MiB. Generation-bound
 caching preserves the actual observation clock, and non-strict pagination is
-unchanged. Provider evidence and the guarded live acceptance are tracked by
+unchanged. Strict transaction passes share the exact complete-inventory request
+in flight. A settled 401, 403 or 429 stops that source's remaining attempts in
+the same checkpoint; unconfirmed response cleanup retains the global recovery
+fence. Other failures remain retryable. A later separately scheduled run does
+not inherit the terminal response. Provider evidence and the guarded live acceptance are tracked by
 [AGENTIC-4269](https://linear.app/agenticassets/issue/AGENTIC-4269); transport
 success alone does not prove source-gate or database acceptance.
 

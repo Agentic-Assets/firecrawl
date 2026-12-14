@@ -119,7 +119,7 @@ def stage_post(listing, generation, *, exact_observation=None):
 
     # Reuse existing source mapper only after checking source identity. Values
     # absent or ambiguous there remain NULL; the unmodified source remains raw.
-    from cre_ingest import to_row
+    from cre_ingest import stage_json_value, to_row
 
     row = to_row(listing, {}, None)
     if not row or row.get("slug") != SOURCE or row.get("external_id") != native:
@@ -212,11 +212,14 @@ def stage_post(listing, generation, *, exact_observation=None):
                                    and not any(0xD800 <= ord(character) <= 0xDFFF for character in value)]
     else:
         projected["highlights"] = None
-    year = projected["year_built"]
-    if type(year) not in {int, float} or not math.isfinite(year) or int(year) != year or not -(2**31) <= year < 2**31:
-        projected["year_built"] = None
-    else:
-        projected["year_built"] = int(year)
+    # year_built feeds the `(r->>'year_built')::integer` cast in the guarded
+    # transaction, so it takes the shared STAGE_VALUE_DOMAINS check. It runs
+    # here, before partition_posts hashes this output into partition_sha256,
+    # so admission and the transaction see the same value. year_built is
+    # withheld above, so today it is always None: nothing is cleared, the
+    # digest is unchanged and no warning is due. If that policy is lifted,
+    # report cleared values with the main() warning format.
+    projected["year_built"] = stage_json_value("year_built", projected["year_built"])
     lat, lng = row.get("lat"), row.get("lng")
     locations = title_record.get("locations") if isinstance(title_record, dict) else None
     geometry = locations[0].get("geometry") if isinstance(locations, list) and locations and isinstance(locations[0], dict) else None

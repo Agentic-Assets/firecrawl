@@ -7,6 +7,7 @@ import { dedupeStrings, stripHtmlText, titleFromFilename } from "../lib/html.js"
 import { SourceResult, Tx, type DaumInventoryPass, type DaumInventoryRow, type DaumDetail, type DaumEmptyTitleObservation } from "../types.js";
 import { daumProof } from "./pure/daum-proof.js";
 import { parseMoney } from "../lib/parse.js";
+import { RetainedSourceError } from "../lib/source-observations.js";
 import { clean, prune } from "../lib/util.js";
 import { canonicalDaumPropertyUrl, daumAbsoluteUrl, daumListingId, DAUM_HOST, DAUM_SEARCH_URL, daumPageUrl, daumTenure, resolveDaumTenure, type DaumTenure } from "./pure/daum-identity.js";
 import { DaumPoliteTransport } from "./daum-transport.js";
@@ -173,6 +174,14 @@ export function parseDaumSearchPage(html: string): DaumPage {
   return { reportedTotal, reportedPages, rows };
 }
 
+type DaumPagePosition = { page: number; row: number };
+
+class DaumDuplicateInventoryUrl extends Error {
+  constructor(readonly url: string, readonly first: DaumPagePosition, readonly repeat: DaumPagePosition) {
+    super(`DAUM snapshot contains duplicate URL ${url}`);
+  }
+}
+
 export function assertDaumSnapshot(pages: DaumPage[]): DaumInventoryRow[] {
   if (!pages.length) throw new Error("DAUM snapshot has no pages");
   const total = pages[0].reportedTotal;
@@ -181,7 +190,7 @@ export function assertDaumSnapshot(pages: DaumPage[]): DaumInventoryRow[] {
     throw new Error(`DAUM snapshot incomplete: collected ${pages.length}/${expectedPages} pages`);
   }
   const rows: DaumInventoryRow[] = [];
-  const urls = new Set<string>();
+  const urls = new Map<string, DaumPagePosition>();
   for (let index = 0; index < pages.length; index++) {
     const page = pages[index];
     const pageNumber = index + 1;
@@ -196,9 +205,11 @@ export function assertDaumSnapshot(pages: DaumPage[]): DaumInventoryRow[] {
           `collected ${page.rows.length}/${expectedRows}`
       );
     }
-    for (const row of page.rows) {
-      if (urls.has(row.url)) throw new Error(`DAUM snapshot contains duplicate URL ${row.url}`);
-      urls.add(row.url);
+    for (const [rowIndex, row] of page.rows.entries()) {
+      const position = { page: pageNumber, row: rowIndex + 1 };
+      const first = urls.get(row.url);
+      if (first) throw new DaumDuplicateInventoryUrl(row.url, first, position);
+      urls.set(row.url, position);
       rows.push(row);
     }
   }
@@ -474,9 +485,10 @@ export function assertDaumUniqueProviderIds(listings: Array<{ id?: unknown; daum
 }
 
 type DaumSearchTransport = Pick<DaumPoliteTransport, "post">;
+type DaumRejectedInventoryContext = { generationId: string; generationStartedAt: string };
 
 async function fetchDaumSnapshotPass(
-  transport: DaumSearchTransport, index: number
+  transport: DaumSearchTransport, index: number, rejectedInventory?: DaumRejectedInventoryContext
 ): Promise<{
   total: number; rows: DaumInventoryRow[]; reportedTotals: number[];
   signature: string; proof: DaumInventoryPass;
@@ -498,7 +510,21 @@ async function fetchDaumSnapshotPass(
   const first = await load(1);
   const pages = [first];
   for (let page = 2; page <= first.reportedPages; page++) pages.push(await load(page));
-  const rows = assertDaumSnapshot(pages);
+  let rows: DaumInventoryRow[];
+  try {
+    rows = assertDaumSnapshot(pages);
+  } catch (error) {
+    if (rejectedInventory && error instanceof DaumDuplicateInventoryUrl) {
+      const { url, first: firstPosition, repeat } = error;
+      throw new RetainedSourceError(error, [{
+        schema: "daum-rejected-duplicate-inventory-pass-v1", sourceKey: "daum-commercial",
+        ...rejectedInventory, pass: index, wholeSourceCoverage: false,
+        duplicate: { url, first: firstPosition, repeat },
+        pages: [firstPosition.page, repeat.page].map(page => ({ page, ...receipts[page - 1] })),
+      }]);
+    }
+    throw error;
+  }
   console.error(`  daum-commercial: inventory pass ${index} completed; pages=${pages.length}; members=${rows.length}`);
   return {
     total: first.reportedTotal, rows,
@@ -510,7 +536,8 @@ async function fetchDaumSnapshotPass(
 
 export async function fetchDaumSnapshot(
   transport: DaumSearchTransport = new DaumPoliteTransport(),
-  maxPasses = 3
+  maxPasses = 3,
+  rejectedInventory?: DaumRejectedInventoryContext
 ): Promise<{
   total: number;
   observedAt: string;
@@ -532,12 +559,14 @@ export async function fetchDaumSnapshot(
       }
     | null = null;
   const failures: string[] = [];
+  const retained: unknown[] = [];
   for (let pass = 1; pass <= maxPasses; pass++) {
     let current;
     try {
-      current = await fetchDaumSnapshotPass(transport, pass);
+      current = await fetchDaumSnapshotPass(transport, pass, rejectedInventory);
     } catch (error) {
       failures.push(`pass ${pass}: ${String(error)}`);
+      if (rejectedInventory && error instanceof RetainedSourceError) retained.push(...error.retainedObservations);
       previous = null;
       continue;
     }
@@ -563,10 +592,11 @@ export async function fetchDaumSnapshot(
     }
     previous = current;
   }
-  throw new Error(
+  const failure = new Error(
     `DAUM inventory did not converge across ${maxPasses} cache-bypassed full passes` +
       (failures.length ? ` (${failures.join("; ")})` : "")
   );
+  throw retained.length ? new RetainedSourceError(failure, retained) : failure;
 }
 
 export function daumBelongsToTx(tenure: DaumTenure, tx: Tx): boolean {
@@ -735,18 +765,22 @@ export type DaumCompleteCohort = {
 type DaumProofMode = "complete" | "verified_subset" | "verified_subset_empty_title";
 const daumCohortAcquisitions: Partial<Record<DaumProofMode, { key: string; promise: Promise<DaumCompleteCohort> }>> = {};
 
-async function completeDaumCohort(key: string, transport: DaumPoliteTransport, mode: DaumProofMode): Promise<DaumCompleteCohort> {
+async function completeDaumCohort(
+  key: string, transport: DaumPoliteTransport, mode: DaumProofMode, rejectedInventory?: DaumRejectedInventoryContext
+): Promise<DaumCompleteCohort> {
   let acquisition = daumCohortAcquisitions[mode];
   if (acquisition?.key !== key) {
     // Both transactions share even a rejection; each mode retains its own episode.
-    acquisition = { key, promise: Promise.resolve().then(() => fetchCompleteDaumCohort(transport, mode)) };
+    acquisition = { key, promise: Promise.resolve().then(() => fetchCompleteDaumCohort(transport, mode, rejectedInventory)) };
     daumCohortAcquisitions[mode] = acquisition;
   }
   return structuredClone(await acquisition.promise);
 }
 
-async function fetchCompleteDaumCohort(transport: DaumPoliteTransport, mode: DaumProofMode): Promise<DaumCompleteCohort> {
-  const snapshot = await fetchDaumSnapshot(transport);
+async function fetchCompleteDaumCohort(
+  transport: DaumPoliteTransport, mode: DaumProofMode, rejectedInventory?: DaumRejectedInventoryContext
+): Promise<DaumCompleteCohort> {
+  const snapshot = await fetchDaumSnapshot(transport, undefined, rejectedInventory);
   console.error(`  daum-commercial: inventory matched; starting detail acquisition; members=${snapshot.rows.length}`);
   const work = snapshot.rows.map((inventory, index) => ({ inventory, index }))
     .sort((a, b) => Number(b.inventory.tenure === "unknown") - Number(a.inventory.tenure === "unknown"));
@@ -788,7 +822,8 @@ async function fetchCompleteDaumCohort(transport: DaumPoliteTransport, mode: Dau
 export async function srcDaumCommercial(
   tx: Tx,
   max: number,
-  _monitor: boolean
+  _monitor: boolean,
+  retainRejectedInventory = false
 ): Promise<SourceResult> {
   const subsetPolicy = process.env.DAUM_SUBSET_POLICY ?? "tenure-only-v1";
   if (!["tenure-only-v1", "tenure-and-empty-title-v2"].includes(subsetPolicy)
@@ -798,7 +833,9 @@ export async function srcDaumCommercial(
   const generationStartedAt = refreshStartedAt();
   if (requireFreshDetails() && !_monitor && !Number.isFinite(max) && generationId && generationStartedAt) {
     const mode: DaumProofMode = process.env.DAUM_VERIFIED_SUBSET === "1" ? subsetPolicy === "tenure-and-empty-title-v2" ? "verified_subset_empty_title" : "verified_subset" : "complete";
-    const cohort = await completeDaumCohort(JSON.stringify([mode, generationId, generationStartedAt, subsetPolicy]), transport, mode);
+    const rejectedInventory = retainRejectedInventory ? { generationId, generationStartedAt } : undefined;
+    const key = JSON.stringify([mode, generationId, generationStartedAt, subsetPolicy, retainRejectedInventory]);
+    const cohort = await completeDaumCohort(key, transport, mode, rejectedInventory);
     const proof = daumProof(cohort, tx, generationId, generationStartedAt, mode);
     const held = new Set(proof.schema === "daum-strict-detail-v1" ? [] : proof.held.map(row => row[0]));
     const retainedUnknown = new Set(proof.schema !== "daum-strict-detail-v1" ? proof.retainedUnknownTenure : []);

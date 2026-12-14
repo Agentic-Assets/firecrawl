@@ -31,11 +31,15 @@ def test_reusable_reporting_module_has_one_way_dependencies():
             imports.append(node.module or "")
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             assert node.func.id not in {"open", "__import__", "eval", "exec"}
-    assert set(imports) <= {"json", "re", "collections.abc", "typing"}
+    assert set(imports) <= {
+        "json", "re", "collections.abc", "typing", "source_fields.buildout_partition_policy",
+    }
+    policy = ast.parse((ROOT / "source_fields" / "buildout_partition_policy.py").read_text())
+    assert not any(isinstance(node, (ast.Import, ast.ImportFrom)) for node in ast.walk(policy))
 
 
 def test_reporting_consumers_use_shared_source_checks_not_series_internals():
-    expected = {"franklin_partial_child", "lyon_partial_child", "colliers_partial_child"}
+    expected = {"franklin_partial_child", "lyon_partial_child", "colliers_partial_child", "matthews_partial_child"}
     for name in ("reporting/source_health.py", "cre_notification_summary.py"):
         tree = ast.parse((ROOT / name).read_text())
         shared = set()
@@ -45,6 +49,7 @@ def test_reporting_consumers_use_shared_source_checks_not_series_internals():
             if isinstance(node, ast.ImportFrom) and node.module == "cre_checkpoint_series":
                 assert not expected.intersection(alias.name for alias in node.names)
         assert expected | {"partial_member_report_matches"} <= shared
+    assert series.matthews_partial_child is partial.matthews_partial_child
     assert series.franklin_partial_child is partial.franklin_partial_child
     assert series.lyon_partial_child is partial.lyon_partial_child
     assert series.colliers_partial_child is partial.colliers_partial_child

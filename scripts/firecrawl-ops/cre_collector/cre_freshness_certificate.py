@@ -503,7 +503,10 @@ def build_freshness_certificate(
     missing = sorted(expected - observed)
     extra = sorted(observed - expected)
     if missing or extra:
-        _failure(failures, "source_union", f"certificate requires exact 51-source union; missing={missing} extra={extra}")
+        _failure(
+            failures, "source_union",
+            f"certificate requires exact {len(SOURCE_KEYS)}-source union; missing={missing} extra={extra}",
+        )
     sources = [source_records[key] for key in SOURCE_KEYS if key in source_records]
     return {
         "certificate_version": CERTIFICATE_VERSION,

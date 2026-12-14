@@ -33,6 +33,11 @@ function deferred<T>() {
 type PageFaults = {
   newPage?: () => Promise<never>;
   closePage?: () => Promise<never>;
+  evaluate?: () => Promise<{
+    status: number;
+    contentType: string;
+    body: string;
+  }>;
 };
 
 class FakeContext {
@@ -49,11 +54,11 @@ class FakeContext {
       goto: async () => ({ status: () => 200 }),
       url: () => "https://property.example/start",
       waitForTimeout: async () => {},
-      evaluate: async () => ({
+      evaluate: this.faults.evaluate ?? (async () => ({
         status: 200,
         contentType: "application/json",
         body: "{}",
-      }),
+      })),
       close: this.faults.closePage ?? (async () => {}),
     };
   }
@@ -114,7 +119,10 @@ async function withApp(
   }
 }
 
-const postBatch = async (baseUrl: string) => {
+const postBatch = async (
+  baseUrl: string,
+  overrides: Record<string, unknown> = {},
+) => {
   const response = await fetch(`${baseUrl}/browser-batch-fetch`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -128,6 +136,7 @@ const postBatch = async (baseUrl: string) => {
           body: "{}",
         },
       ],
+      ...overrides,
     }),
   });
   return { status: response.status, body: await response.json() };
@@ -142,6 +151,58 @@ const getHealth = async (baseUrl: string) => {
 const budgetSpender = (jumps: number[]) => async () => {
   clockOffsetMs += jumps.shift() ?? 0;
 };
+
+test("an opted-in batch stops after the first inner 429; default accounting stays complete", async () => {
+  const browsers = scriptedBrowsers();
+  const statuses = [200, 429, 200, 200];
+  const requests = statuses.map((_, index) => ({
+    url: `https://property.example/api/${index}`,
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: "{}",
+  }));
+  const run = async (baseUrl: string, stopOnRateLimit?: true) => {
+    const observed: number[] = [];
+    browsers.next.push(async () => new FakeContext(browsers.live, {
+      evaluate: async () => {
+        const status = statuses[observed.length];
+        observed.push(status);
+        return { status, contentType: "application/json", body: "private provider body" };
+      },
+    }));
+    const output = await postBatch(baseUrl, { requests, stopOnRateLimit });
+    return { output, observed };
+  };
+
+  await withApp(
+    {
+      maxConcurrentPages: 2,
+      browsers: browsers.pool,
+      pageSemaphore: new Semaphore(2),
+      assertSafeTargetUrl: async () => {},
+    },
+    async (baseUrl) => {
+      const stopped = await run(baseUrl, true);
+      assert.deepEqual(stopped.observed, [200, 429]);
+      assert.deepEqual(stopped.output, {
+        status: 200,
+        body: { bootstrapStatus: 200, terminal: { status: 429, requestIndex: 1 } },
+      });
+
+      const ordinary = await run(baseUrl);
+      assert.deepEqual(ordinary.observed, statuses);
+      assert.deepEqual(ordinary.output, {
+        status: 200,
+        body: {
+          bootstrapStatus: 200,
+          responses: statuses.map((status) => ({
+            status, contentType: "application/json", body: "private provider body",
+          })),
+        },
+      });
+    },
+  );
+});
 
 test("bug 1 (batch): a createContext leak keeps the page permit and frees the batch slot", async () => {
   const browsers = scriptedBrowsers();

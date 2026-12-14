@@ -80,14 +80,17 @@ from cre_resource_recovery import (
 )
 from cre_series_control import SeriesControlError, SeriesWorkStopped
 from reporting.partial_qualification import (
+    _exact_json_equal,
     buildout_observation_held_count,
     buildout_partial_child,
     buildout_partition_matches,
-    _exact_json_equal,
+    colliers_main_held_candidate,
+    colliers_main_held_summary,
     colliers_partial_child,
-    interra_partial_child,
     franklin_partial_child,
+    interra_partial_child,
     lyon_partial_child,
+    matthews_partial_child,
     partial_member_report_matches,
 )
 
@@ -307,6 +310,8 @@ def jll_partial_child(child: Mapping[str, Any]) -> bool:
                 and binding.get("collector_git_sha") == child.get("collector_git_sha")
                 and binding.get("database_target_sha256") == child["preflight"]["database_target"]["value"]
                 and type(binding.get("held_count")) is int and binding["held_count"] >= 0
+                and ((binding.get("complete_capture") is True) == (artifact.get("jll_db_identity_holds") is True))
+                and (binding.get("complete_capture") is not True or binding["held_count"] > 0)
                 and isinstance(binding.get("held"), list)
                 and len(binding["held"]) == binding["held_count"]
                 and type(binding.get("emitted_count")) is int and binding["emitted_count"] > 0
@@ -314,6 +319,20 @@ def jll_partial_child(child: Mapping[str, Any]) -> bool:
                 and artifact["staged_unique"] == binding["emitted_count"] + binding["held_count"])
     except (KeyError, TypeError, ValueError):
         return False
+
+
+def foundry_active_peers_child(child: Mapping[str, Any]) -> bool:
+    from foundry.reporting import foundry_active_peers_summary
+
+    checkpoint = (child.get("sources") or {}).get("foundry-commercial") or {}
+    return foundry_active_peers_summary(checkpoint, child.get("run_id")) is not None
+
+
+def avison_positive_child(child: Mapping[str, Any]) -> bool:
+    from avison.reporting import avison_positive_summary
+
+    checkpoint = (child.get("sources") or {}).get("avison-young") or {}
+    return avison_positive_summary(checkpoint, child.get("run_id")) is not None
 
 
 def nai_post_partial_child(child: Mapping[str, Any]) -> bool:
@@ -1236,12 +1255,30 @@ def _child_succeeded(
                 child_manifest.get("config"), _expected_child_config("interra-realty", config)
             )
         )
+    if foundry_active_peers_child(child_manifest):
+        scope = child_manifest.get("scope")
+        return (child_manifest.get("status") == "qualified_partial_subset"
+                and isinstance(scope, Mapping) and scope.get("kind") == "collector_registry_verified_subset"
+                and scope.get("whole_source_coverage") is False
+                and _exact_json_equal(child_manifest.get("config"), _expected_child_config("foundry-commercial", config)))
+    if avison_positive_child(child_manifest):
+        scope = child_manifest.get("scope")
+        return (child_manifest.get("status") == "qualified_partial_subset"
+                and isinstance(scope, Mapping) and scope.get("kind") == "collector_registry_verified_subset"
+                and scope.get("whole_source_coverage") is False
+                and _exact_json_equal(child_manifest.get("config"), _expected_child_config("avison-young", config)))
     if nai_post_partial_child(child_manifest):
         scope = child_manifest.get("scope")
         return (child_manifest.get("status") == "qualified_partial_subset"
                 and isinstance(scope, Mapping) and scope.get("kind") == "collector_registry_verified_subset"
                 and scope.get("whole_source_coverage") is False
                 and _exact_json_equal(child_manifest.get("config"), _expected_child_config("nai-global", config)))
+    if matthews_partial_child(child_manifest):
+        scope = child_manifest.get("scope")
+        return (child_manifest.get("status") == "qualified_partial_subset"
+                and isinstance(scope, Mapping) and scope.get("kind") == "collector_registry_verified_subset"
+                and scope.get("whole_source_coverage") is False
+                and _exact_json_equal(child_manifest.get("config"), _expected_child_config("matthews", config)))
     if franklin_partial_child(child_manifest):
         scope = child_manifest.get("scope")
         return (child_manifest.get("status") == "qualified_partial_subset"
@@ -1311,6 +1348,8 @@ def _reconciled_state(
             current_subset(config or {}) or pyramid_partial_child(child_manifest)
             or jll_partial_child(child_manifest) or franklin_partial_child(child_manifest)
             or nai_post_partial_child(child_manifest) or interra_partial_child(child_manifest)
+            or foundry_active_peers_child(child_manifest)
+            or avison_positive_child(child_manifest) or matthews_partial_child(child_manifest)
         )
         return "qualified_partial_subset" if partial else "complete"
     if status == RESOURCE_GUARD_STATUS:
@@ -1962,14 +2001,36 @@ def admit_series_invocation(
 
 
 def _verified_pipeline_source_state(child, source, config):
+    """Classify scope only after pipeline_source_qualified verifies the evidence."""
+    from cre_essex_identity import positive_child as essex_positive_child
+
+    # A stopped Colliers run may qualify through its archived windows while
+    # the current window still awaits readback.
+    colliers_subset = source == "colliers" and (
+        bool(child["sources"][source].get("partial_windows"))
+        or colliers_partial_child(child)
+    )
+    from cushman.partial import SOURCE as CUSHMAN, qualified_summary as cushman_summary
+    from source_fields.cbre_dealflow_checkpoint import qualified_summary as dealflow_summary
+
     partial = (
-        (source == "daum-commercial" and current_subset(config))
+        (source == "cbre-dealflow" and dealflow_summary(child["sources"][source], child["run_id"]) is not None)
+        or (source == "daum-commercial" and current_subset(config))
         or (source == "pyramid-brokerage" and pyramid_partial_child(child))
         or (source == "jll-investor" and jll_partial_child(child))
+        or (source == "essex-realty" and essex_positive_child(child))
         or (source == "franklin-street" and franklin_partial_child(child))
-        or (source == "colliers" and colliers_partial_child(child))
+        or (source == "matthews" and matthews_partial_child(child))
+        or colliers_subset
+        or (
+            source == "colliers-main"
+            and colliers_main_held_summary(child["sources"][source], child["run_id"])
+        )
         or (source == "lyon-stahl" and lyon_partial_child(child))
         or (source == "nai-global" and nai_post_partial_child(child))
+        or (source == CUSHMAN and cushman_summary(child["sources"][source], child["run_id"]) is not None)
+        or (source == "foundry-commercial" and foundry_active_peers_child(child))
+        or (source == "avison-young" and avison_positive_child(child))
         or buildout_partial_child(child, source)
     )
     return "qualified_partial_subset" if partial else "complete"
@@ -2236,6 +2297,22 @@ def _pipeline_member_report_matches(
     """Cross-bind saved exact readback fields to the hashed full query output."""
     artifact = checkpoint["artifact"]
     readback = checkpoint["readback"]
+    if source == "cbre-dealflow" and artifact.get("dealflow_shortfall") is True:
+        from source_fields.cbre_dealflow_checkpoint import REPORT_KEY, matches_observation
+
+        observed = report.get(REPORT_KEY)
+        return (readback.get("ok") is True and _exact_json_equal(observed, readback.get("observation"))
+                and matches_observation(checkpoint, run_id, observed))
+    if source == "foundry-commercial" and artifact.get("foundry_active_peers") is True:
+        from foundry.reporting import foundry_active_peers_summary
+
+        return (foundry_active_peers_summary(checkpoint, run_id) is not None
+                and _exact_json_equal(report.get("foundry_active_peers_readback"), readback.get("observation")))
+    if source == "avison-young" and artifact.get("avison_positive") is True:
+        from avison.reporting import avison_positive_summary
+
+        return (avison_positive_summary(checkpoint, run_id) is not None
+                and _exact_json_equal(report.get("avison_positive_readback"), readback.get("observation")))
     if source == "nai-global" and artifact.get("nai_post_partial") is True:
         binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
         observed = report.get("nai_post_partial_readback")
@@ -2258,6 +2335,15 @@ def _pipeline_member_report_matches(
     partial = partial_member_report_matches(report, checkpoint, source, run_id)
     if partial is not None:
         return partial
+    if source == "essex-realty" and artifact.get("essex_positive_partial") is True:
+        from cre_essex_identity import positive_readback_matches
+
+        observed = report.get("essex_positive_readback")
+        return (positive_readback_matches(checkpoint, run_id, observed)
+                and _exact_json_equal(observed, readback.get("observation"))
+                and readback.get("ok") is True and readback.get("kind") == "essex_positive_peers"
+                and readback.get("generation_id") == run_id and readback.get("whole_source_coverage") is False
+                and readback.get("expected_staged_unique") == observed["expected"])
     if source == "jll-investor" and artifact.get("jll_partial") is True:
         binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
         observed = report.get("jll_partial_readback")
@@ -2386,10 +2472,17 @@ def _pipeline_member_report_matches(
         if row.get("source_key") == source
     ]
     fingerprint = readback["inventory_fingerprint"]
+    from cushman.partial import SOURCE as CUSHMAN, qualified_summary as cushman_summary
+    cushman_partial = source == CUSHMAN and artifact.get("cushman_partial") is True
+    if cushman_partial and cushman_summary(checkpoint, run_id) is None:
+        return False
+    colliers_main_partial = source == "colliers-main" and colliers_main_held_candidate(checkpoint)
+    if colliers_main_partial and colliers_main_held_summary(checkpoint, run_id) is None:
+        return False
     if (
         len(fingerprint_rows) != 1
         or fingerprint["sourceId"] != source
-        or fingerprint["publicationStatus"] != ("partial" if partition is not None else "complete")
+        or fingerprint["publicationStatus"] != ("partial" if partition is not None or colliers_main_partial or cushman_partial else "complete")
         or type(fingerprint["rowCount"]) is not int
         or int(fingerprint_rows[0]["row_count"]) != fingerprint["rowCount"]
     ):
@@ -2670,13 +2763,43 @@ def pipeline_source_qualified(
             checkpoint = child["sources"][key]
             proof = results[key]
             binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
+            from cushman.partial import SCHEMA as CUSHMAN_SCHEMA, SOURCE as CUSHMAN, qualified_summary as cushman_summary
+            cushman_partial = key == CUSHMAN and (
+                (checkpoint.get("artifact") or {}).get("cushman_partial") is True
+                or binding.get("schema") == CUSHMAN_SCHEMA)
+            if cushman_partial and cushman_summary(checkpoint, run_id, result=proof) is None:
+                return False
             pyramid_partial = key == "pyramid-brokerage" and pyramid_partial_child(child)
+            from cre_essex_identity import (
+                POSITIVE_SCHEMA,
+                POSITIVE_SCOPE,
+                positive_child,
+            )
+
+            essex_partial = key == "essex-realty" and positive_child(child)
+            if ((checkpoint.get("artifact") or {}).get("essex_positive_partial") is True
+                    or binding.get("schema") == POSITIVE_SCHEMA or binding.get("scope") == POSITIVE_SCOPE) and not essex_partial:
+                return False
             jll_partial = key == "jll-investor" and jll_partial_child(child)
             franklin_partial = key == "franklin-street" and franklin_partial_child(child)
+            matthews_partial = key == "matthews" and matthews_partial_child(child)
             colliers_partial = key == "colliers" and colliers_partial_child(child)
             lyon_partial = key == "lyon-stahl" and lyon_partial_child(child)
             nai_partial = key == "nai-global" and nai_post_partial_child(child)
+            from foundry.reporting import foundry_active_peers_candidate, foundry_active_peers_summary
+
+            foundry_partial = key == "foundry-commercial" and foundry_active_peers_candidate(checkpoint)
+            if foundry_partial and foundry_active_peers_summary(checkpoint, run_id, result=proof) is None:
+                return False
+            from avison.reporting import avison_positive_candidate, avison_positive_summary
+
+            avison_partial = key == "avison-young" and avison_positive_candidate(checkpoint)
+            if avison_partial and avison_positive_summary(checkpoint, run_id, result=proof) is None:
+                return False
             buildout_partial = buildout_partial_child(child, key)
+            colliers_main_partial = key == "colliers-main" and colliers_main_held_candidate(checkpoint, proof)
+            if colliers_main_partial and colliers_main_held_summary(checkpoint, run_id, result=proof) is None:
+                return False
             if (checkpoint.get("ingest") or {}).get("buildout_partial_readback") is not None and not buildout_partial:
                 return False
             if ((checkpoint.get("artifact") or {}).get("nai_post_partial") is True
@@ -2686,6 +2809,10 @@ def pipeline_source_qualified(
             if ((checkpoint.get("artifact") or {}).get("lyon_partial") is True
                     or binding.get("schema") == "lyon-search-partial-v1"
                     or binding.get("scope") == "lyon_partial_search_v1") and not lyon_partial:
+                return False
+            if ((checkpoint.get("artifact") or {}).get("matthews_partial") is True
+                    or binding.get("schema") == "matthews-existing-parent-partial-v1"
+                    or binding.get("scope") == "matthews_existing_parent_partial_v1") and not matthews_partial:
                 return False
             if ((checkpoint.get("artifact") or {}).get("franklin_partial") is True
                     or binding.get("schema") == "franklin-site-partial-v1"
@@ -2702,9 +2829,15 @@ def pipeline_source_qualified(
                          or binding.get("scope") == "pyramid_incomplete_v2")
                     and not pyramid_partial):
                 return False
-            if ((current_subset(child.get("config") or {}) and key == "daum-commercial")
+            from source_fields.cbre_dealflow_checkpoint import SCOPE as DEALFLOW_SCOPE, qualified_summary as dealflow_summary
+            dealflow_partial = key == "cbre-dealflow" and (
+                (checkpoint.get("artifact") or {}).get("dealflow_shortfall") is True or binding.get("schema") == DEALFLOW_SCOPE)
+            if dealflow_partial and dealflow_summary(checkpoint, run_id, result=proof) is None:
+                return False
+            if ((key == "daum-commercial" and current_subset(child.get("config") or {}))
                     or any((pyramid_partial, jll_partial, franklin_partial, colliers_partial,
-                            lyon_partial, nai_partial, buildout_partial))):
+                            lyon_partial, nai_partial, buildout_partial, colliers_main_partial,
+                            cushman_partial, dealflow_partial, avison_partial, foundry_partial, essex_partial, matthews_partial))):
                 if (proof.get("qualification") != "qualified_partial_subset"
                     or proof.get("partial") is not True
                     or proof.get("whole_source_coverage") is not False
@@ -2715,9 +2848,19 @@ def pipeline_source_qualified(
                     for name in ("emitted_count", "held_count")
                 ):
                     return False
-                if (jll_partial or franklin_partial or colliers_partial or lyon_partial or nai_partial) and any(not _exact_json_equal(proof.get(name), binding.get(name))
+                if (jll_partial or franklin_partial or colliers_partial or lyon_partial or nai_partial or essex_partial) and any(not _exact_json_equal(proof.get(name), binding.get(name))
                                        for name in ("emitted_count", "held_count")):
                     return False
+                if matthews_partial:
+                    observed = (checkpoint.get("readback") or {}).get("observation") or {}
+                    if (proof.get("candidate_count") != binding.get("candidate_count")
+                            or proof.get("source_held_count") != binding.get("source_held_count")
+                            or not _exact_json_equal(proof.get("receipt_warnings", []), binding.get("receipt_warnings", []))
+                            or not isinstance(observed.get("held"), list) or not isinstance(observed.get("updated"), list)
+                            or proof.get("held_count") != len(observed["held"])
+                            or proof.get("emitted_count") != len(observed["updated"])
+                            or proof.get("unchanged_count") != binding.get("candidate_count") - len(observed["held"]) - len(observed["updated"])):
+                        return False
                 if franklin_partial and any(not _exact_json_equal(proof.get(name), binding.get(name))
                                             for name in ("buildout_pending", "held_observations", "identity_uncertainty")):
                     return False
@@ -2898,6 +3041,10 @@ def run_pipeline_series(
                 control.child_invocation_id,
             ]
         )
+        if "colliers" in sources and control.work_deadline_monotonic_ns is not None:
+            argv.extend(
+                ["--series-control-work-deadline-ns", str(control.work_deadline_monotonic_ns)]
+            )
         for key in sources:
             manifest["sources"][key]["attempts"][-1]["series_control_child_id"] = (
                 control.child_invocation_id
@@ -3346,6 +3493,11 @@ def run_series(
                         "emitted_count": proof["emitted_count"],
                         "held_count": len(proof["held_external_ids"]),
                     }
+                if matthews_partial_child(child_manifest):
+                    binding = child_manifest["sources"]["matthews"]["gate"]["current_inventory_proof"]
+                    checkpoint["partial_counts"] = {"source_held_count": binding["source_held_count"],
+                        "candidate_count": binding["candidate_count"],
+                        "receipt_warnings": binding.get("receipt_warnings", [])}
                 if nai_post_partial_child(child_manifest):
                     binding = child_manifest["sources"]["nai-global"]["gate"]["current_inventory_proof"]
                     checkpoint["partial_counts"] = {key: binding[key] for key in ("emitted_count", "held_count")}
@@ -3521,6 +3673,7 @@ def run_controlled_series(
             save_manifest(series_dir, manifest)
             # Locator only: the bounded native observer does not parse the JSON handshake.
             print(series_dir, flush=True)
+            control.work_deadline_monotonic_ns = time.monotonic_ns() + control.seconds * 1_000_000_000
             signal.setitimer(signal.ITIMER_REAL, control.seconds)
             rc = run_series(
                 series_dir,

@@ -19,13 +19,15 @@ from tests.test_lyon_search_replay import spool
 
 
 class LyonCheckpointTests(unittest.TestCase):
-    def case(self, root):
+    def case(self, root, *, observation_offset_ms=0, capture_finish_offset_ms=None, capture_generation=None,
+             capture_started_at=None):
         state = prepare(root, 1, "lyon-stahl")
         source_path = root / state["path"]
         row = {"permalink": "https://lyonstahl.com/properties/example/", "title": "Source value"}
         now = datetime.now(UTC)
         raw = spool([("all", json.dumps([row])), ("sale", "[]"), ("lease", "[]")])
-        raw = raw.replace(b"2026-11-05T00:00:00Z", now.isoformat().encode())
+        observation = now + timedelta(milliseconds=observation_offset_ms)
+        raw = raw.replace(b"2026-11-05T00:00:00Z", observation.isoformat().encode())
         # Fixture is generated for generation g; replace only its header binding.
         header, rest = raw.split(b"\n", 1)
         header = json.loads(header)
@@ -41,6 +43,14 @@ class LyonCheckpointTests(unittest.TestCase):
         artifact = {"runMeta": {"evidenceOnly": True}, "listings": [], "sources": [
             {"sourceKey": "lyon-stahl", "transaction": "sale", "error": "Error: Lyon search is partial and requires source-bound admission",
              "retainedObservations": [summary], "partialCapture": receipt}]}
+        generation_started_at = (now - timedelta(seconds=3)).isoformat()
+        if capture_finish_offset_ms is not None:
+            artifact["runMeta"].update(
+                startedAt=capture_started_at or (now - timedelta(seconds=1)).isoformat(),
+                finishedAt=(now + timedelta(milliseconds=capture_finish_offset_ms)).isoformat(),
+                freshness={"generationId": capture_generation or root.name,
+                           "generationStartedAt": generation_started_at},
+            )
         rejected = root / "rejected"
         rejected.mkdir(mode=0o700)
         main = rejected / "lyon-stahl-attempt-1.json"
@@ -50,7 +60,7 @@ class LyonCheckpointTests(unittest.TestCase):
                    "rc": 80, "lyon-stahl_partial": state, "rejected_artifact": str(main.relative_to(root)),
                    "rejected_artifact_sha256": hashlib.sha256(main.read_bytes()).hexdigest()}
         settle(root, attempt, main, "lyon-stahl")
-        manifest = {"run_id": root.name, "started_at": (now - timedelta(seconds=3)).isoformat(),
+        manifest = {"run_id": root.name, "started_at": generation_started_at,
                     "collector_git_sha": "a" * 40, "collector_git_dirty": False,
                     "preflight": {"database_target": {"algorithm": "sha256", "value": "b" * 64}},
                     "sources": {"lyon-stahl": {"attempts": [attempt]}}}
@@ -96,7 +106,7 @@ class LyonCheckpointTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            manifest, _, _ = self.case(root)
+            manifest, _, main = self.case(root, observation_offset_ms=42, capture_finish_offset_ms=53)
             manifest["config"] = {"additive": True, "mark_missing": False, "status_activation": False,
                                   "transactions": ["sale", "lease"], "max_items": 0, "sources": ["lyon-stahl"]}
             lock_path = root / "lock"
@@ -104,7 +114,12 @@ class LyonCheckpointTests(unittest.TestCase):
                 path = run_replay_worker(root, manifest, owner, lambda *_: None)
                 self.assertEqual(path.stat().st_mode & 0o077, 0)
                 self.assertEqual(manifest["sources"]["lyon-stahl"]["state"], "candidate")
-                self.assertEqual(json.loads(path.read_text())["totalListings"], 1)
+                candidate = json.loads(path.read_text())
+                self.assertEqual(candidate["totalListings"], 1)
+                producer_end = json.loads(main.read_text())["runMeta"]["finishedAt"]
+                coordinator_end = manifest["sources"]["lyon-stahl"]["attempts"][0]["finished_at"]
+                self.assertEqual(candidate["binding"]["captureFinishedAt"], producer_end)
+                self.assertEqual(candidate["binding"]["finishedAt"], coordinator_end)
                 stats = refresh._validate_source_artifact_local(path, "lyon-stahl", manifest["sources"]["lyon-stahl"]["attempts"][0]["started_at"],
                     expected_generation_id=root.name, expected_generation_started_at=manifest["started_at"])
                 self.assertIs(stats["lyon_partial"], True)
@@ -285,6 +300,22 @@ class LyonCheckpointTests(unittest.TestCase):
             attempt["finished_at"] = (datetime.now(UTC) + timedelta(seconds=11)).isoformat()
             with self.assertRaises(ValueError):
                 replay_settled_source(root, manifest, 1, "a" * 40, False)
+
+    def test_replay_requires_pages_inside_the_authenticated_capture_interval(self):
+        for fixture, reason in [
+            ({"observation_offset_ms": 42}, "outside its source capture"),
+            ({"observation_offset_ms": 42, "capture_finish_offset_ms": 40}, "outside its source capture"),
+            ({"observation_offset_ms": -1200, "capture_finish_offset_ms": 53}, "outside its source capture"),
+            ({"observation_offset_ms": -2100, "capture_finish_offset_ms": 53}, "outside its source capture"),
+            ({"capture_finish_offset_ms": 300001}, "clock discrepancy"),
+            ({"capture_finish_offset_ms": 53, "capture_generation": "different"}, "clock discrepancy"),
+            ({"capture_finish_offset_ms": 53, "capture_started_at": "0001-01-01T00:00:00+01:00"}, "clock invalid"),
+        ]:
+            with self.subTest(fixture=fixture), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                manifest, _, _ = self.case(root, **fixture)
+                with self.assertRaisesRegex(ValueError, reason):
+                    replay_settled_source(root, manifest, 1, "a" * 40, False)
 
     def test_changed_source_and_terminal_outcome_are_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

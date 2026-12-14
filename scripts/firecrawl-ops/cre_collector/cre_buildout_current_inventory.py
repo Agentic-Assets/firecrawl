@@ -33,7 +33,7 @@ def registry_path() -> Path:
 def definitions() -> dict:
     """Load the same public source coordinates consumed by the TS registry."""
     rows = json.loads(registry_path().read_text())
-    require(isinstance(rows, list) and len(rows) == 25)
+    require(isinstance(rows, list) and len(rows) == 26)
     result = {}
     for row in rows:
         require(isinstance(row, list) and len(row) == 5)

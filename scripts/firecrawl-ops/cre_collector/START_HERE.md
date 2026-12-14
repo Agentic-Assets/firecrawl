@@ -82,12 +82,14 @@ Exactly bound standard `hold` and `first_seen` refusals become terminal
 sources continue. Their artifact and gate evidence remain in the checkpoint,
 outside sealed membership. Malformed, foreign, changed or unknown evidence,
 failed admission proof, and any refusal after sealing still stop all lanes.
-For Essex, a positive, bound historical identity conflict is also a pre-seal
-source hold; the checkpoint's `identity_preseal` records the validated verdict,
-conflict count and report reference. The in-transaction identity guard remains
-in place for changes after the check. Query failures, malformed or changed
-evidence, and failures after sealing remain global failures. See
-[AGENTIC-5215](https://linear.app/agenticassets/issue/AGENTIC-5215).
+For Essex, an uncapped pipeline capture with matching archive and sitemap
+proof can refresh a verified subset around historical identity conflicts. The
+checkpoint binds the original source gate and the held parent, index and child
+footprints. The writer rechecks the partition under the lifecycle locks before
+writing its disjoint peers, and exact database readback qualifies those peers.
+A missing witness, overlap or all-held cohort stays held. The subset carries
+no baseline, lifecycle or absence authority. See
+[AGENTIC-5272](https://linear.app/agenticassets/issue/AGENTIC-5272).
 This adds a baseline read, artifact/report hashes and code identity checks per
 candidate. The monolithic `cre_daily_update.sh` is a legacy backstop, not the proof path for a
 source-fresh detail sweep or a new Windows schedule. For explicit-source,
@@ -630,11 +632,13 @@ its inner retries, so this refusal does not prohibit a separately admitted fresh
 Recorded experiments and rejected settings are summarized in
 [`cre-throughput-recovery-2026-09-13.md`](../../../docs/firecrawl-ops/references/cre-throughput-recovery-2026-09-13.md).
 
-A confirmed Colliers-main browser bootstrap denial is also source-local and
-terminal for that generation: collector exit79 / settled cohort marker83,
-`COLLIERS_MAIN_BOOTSTRAP_HTTP_403`, failed/no artifact. It does not authorize
-fallback access or count as empty inventory; pipeline peers continue under the
-existing coordinator. Untyped/transient browser failures retain bounded retries.
+Colliers Main holds its source for the current generation after a confirmed
+browser bootstrap HTTP 403 (`COLLIERS_MAIN_BOOTSTRAP_HTTP_403`, collector exit 79,
+settled cohort marker 83) or a confirmed HTTP 429 from the browser transport,
+Colliers bootstrap, or Coveo (`COLLIERS_MAIN_HTTP_429`, collector exit 88,
+settled cohort marker 89). These outcomes produce no inventory or artifact.
+The coordinator lets eligible peer sources continue. Untyped and transient
+browser failures retain bounded retries.
 
 Every manifest save updates `source-health-publication.json` with the attempted
 publication state. While a series is incomplete it records `not_advanced` and
@@ -802,6 +806,13 @@ child signal masks remain unchanged. No new source or recovery retry is dispatch
 after a delivered control interruption. A resumed invocation has a fresh explicit
 budget; this never extends a child generation's freshness or resume-age limits.
 
+In a controlled pipeline, a new SalesTracker partial window needs at least
+150 seconds before the Linux work deadline for ingest and exact readback.
+Verified units in the November 30 and December 1 runs took up to 111.343
+seconds. The reserve is checked before window preparation and again before
+ingest starts. Earlier verified windows remain available when admission closes.
+The hard deadline and owner settlement checks still apply to admitted work.
+
 The controlled CLI prints JSON containing the exact series directory and fresh
 32-character invocation ID before native work. Its private receipt lives at
 `.series-control/INVOCATION_ID.json` inside that series. Use those exact values;
@@ -929,8 +940,16 @@ enables its first-party Coveo bulk-detail path with
 The per-page renderer is the fallback when that path is not selected. Its
 detail concurrency, start interval and challenge cooldown do not tune the
 bulk-detail path. Confirm the selected transport before estimating run time.
-An enabled bulk-path error fails collection; it does not silently retry through
-the renderer. Targeted `--enrich-input` work still uses per-item rendered reads
+An enabled bulk-path error fails collection. A successful Coveo batch with an
+exact, bounded shortfall can proceed only when every missing sitemap ID also
+returns zero in its own current Coveo query and its exact official property
+URL returns a fresh final HTTP 404 property-not-found page. The collector
+retains those observations with the artifact. They carry no listing, retirement
+or baseline-update authority. When a unique exact Coveo native ID has two
+different first-party property paths, the collector retains both paths and the
+record digest and holds that listing. Valid peers retain their usual first-party
+evidence requirements. A complete sitemap census with held paths can qualify
+only as additive partial coverage. Targeted `--enrich-input` work still uses per-item rendered reads
 and global collection concurrency, so bulk-path admission and provider-specific
 detail knobs do not establish that incremental path's capacity.
 
@@ -1160,7 +1179,7 @@ evidence, or reconciliation mismatch retains the normal floor and cannot seed
 a baseline. This exception changes neither the no-schedule rule nor the
 separate whole-source freshness certificate requirements.
 
-Forty-eight of the 51 registered source keys satisfy the runner-owned strict
+Forty-nine of the 52 registered source keys satisfy the runner-owned strict
 contract. The three remaining supported sources have deliberately narrower
 claims:
 

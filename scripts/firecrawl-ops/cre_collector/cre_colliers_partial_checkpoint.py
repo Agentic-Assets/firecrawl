@@ -27,7 +27,7 @@ def revalidate_source_receipt(run_dir, manifest, attempt_number, current_code_sh
     from copy import deepcopy
     from pathlib import Path
 
-    from cre_partial_page_custody import expected_path, settle
+    from cre_partial_page_custody import capture_finished_at, expected_path, settle
 
     run_dir = Path(run_dir)
     if (not isinstance(manifest, dict) or manifest.get("run_id") != run_dir.name
@@ -92,20 +92,7 @@ def revalidate_source_receipt(run_dir, manifest, attempt_number, current_code_sh
         raise ValueError("partial source main artifact changed")
     main_data = json.loads(main_bytes)
     meta = main_data.get("runMeta") if isinstance(main_data, dict) else None
-    source_finish = attempt["finished_at"]
-    if isinstance(meta, dict) and meta.get("finishedAt") is not None:
-        child_finish = _time(meta["finishedAt"])
-        parent_finish = _time(attempt["finished_at"])
-        freshness = meta.get("freshness")
-        child_start = _time(meta.get("startedAt"))
-        if (not isinstance(freshness, dict)
-                or freshness.get("generationId") != run_dir.name
-                or _time(freshness.get("generationStartedAt")) != _time(manifest["started_at"])
-                or child_start < _time(attempt["started_at"]) or child_finish < child_start
-                or child_finish - parent_finish > timedelta(minutes=5)
-                or child_finish > datetime.now(UTC) + timedelta(minutes=5)):
-            raise ValueError("partial source clock discrepancy exceeds bound")
-        source_finish = meta["finishedAt"]
+    source_finish = capture_finished_at(meta, attempt, generation=run_dir.name, generation_started_at=manifest["started_at"])
     return {key: state[key] for key in keys} | {
         "generation": run_dir.name, "generation_started_at": manifest["started_at"], "attempt": attempt_number,
         "started_at": attempt["started_at"], "finished_at": source_finish,

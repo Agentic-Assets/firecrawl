@@ -13,8 +13,8 @@ const row = { id: 123, sale: true, closed: false, show_link: "https://example.te
     positions: [null, false, 0, "", {}, [], { nested: null }] } };
 
 test("all registered variants bind exact feed scope, never guessing mismatches", () => {
-  assert.equal(allBuildoutFeeds.length, 29);
-  assert.equal(new Set(allBuildoutFeeds.map(f => f.sourceKey)).size, 28);
+  assert.equal(allBuildoutFeeds.length, 30);
+  assert.equal(new Set(allBuildoutFeeds.map(f => f.sourceKey)).size, 29);
   for (const f of allBuildoutFeeds) {
     assert.deepEqual(buildoutRawScope(f.company, f.pluginKey, f.listingsPage, f.feedKey), {sourceKey:f.sourceKey,feedKey:f.feedKey});
     assert.equal(buildoutRawScope(f.company, f.pluginKey, f.listingsPage, `${f.feedKey}-other`), null);

@@ -2,7 +2,7 @@ Part of [AGENTIC-2895](https://linear.app/agenticassets/issue/AGENTIC-2895).
 
 # Buildout feed coordinates
 
-The existing 25 registered brokerage tuples and four core SVN, Lee and Franklin
+The 26 registered brokerage tuples and four core SVN, Lee and Franklin
 feed tuples form one read-only registry. Franklin's sale and lease feeds have
 distinct feed keys under the same source key. The helper validates tuple shapes,
 known source keys, clean HTTPS listing hosts and unique feed and plugin keys.

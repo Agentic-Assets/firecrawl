@@ -117,15 +117,16 @@ def closed_pipeline(tmp_path, monkeypatch, request):
             if mutations.get("identity_error"):
                 return 1
             rows = stage_essex_identity(json.loads(Path(argv[argv.index("--artifact") + 1]).read_bytes()))
+            conflicts = mutations.get("identity_conflicts", 2)
             report = {
-                "schema": "cre-essex-preseal-identity-v1", "source": "essex-realty",
+                "schema": "cre-essex-preseal-identity-v2", "source": "essex-realty",
                 "artifact_sha256": argv[argv.index("--artifact-sha256") + 1],
                 "generation_id": argv[argv.index("--generation") + 1],
                 "producer_sha": argv[argv.index("--producer") + 1],
                 "database_target_sha256": argv[argv.index("--target-sha256") + 1],
                 "staged_count": len(rows), "staged_sha256": projection_digest(rows),
-                "conflicts": mutations.get("identity_conflicts", 2),
-                "verdict": "hold" if mutations.get("identity_conflicts", 2) else "clear",
+                "conflicts": conflicts, "verdict": "hold" if conflicts else "clear",
+                "held_external_ids": [rows[0]["external_id"]] if conflicts else [],
             }
             Path(argv[argv.index("--out") + 1]).write_text(json.dumps(report))
             events.append(("identity", "essex-realty"))

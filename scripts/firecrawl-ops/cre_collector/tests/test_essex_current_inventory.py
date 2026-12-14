@@ -644,3 +644,121 @@ def test_wordpress_page_provenance_cannot_be_forged(tmp_path, produced, phase, f
     refresh(path, artifact, manifest)
     with pytest.raises((ValueError, KeyError, TypeError)):
         admit(path, manifest, report, phase)
+
+
+@pytest.mark.parametrize("witness_mode", ["exact", "overlap", "legacy"])
+def test_essex_positive_pipeline_admission(tmp_path, produced, monkeypatch, witness_mode):
+    import cre_essex_identity as identity
+    import cre_refresh_pipeline as pipeline
+    from cre_checkpoint_series import (
+        _pipeline_member_report_matches,
+        _verified_pipeline_source_state,
+    )
+    from cre_pipeline_artifact_worker import compute
+
+    root, path, payload, manifest, raw = setup(tmp_path, produced)
+    canonical = root / "sources" / f"{SOURCE}.json"
+    canonical.parent.mkdir()
+    path.rename(canonical)
+    checkpoint = manifest["sources"][SOURCE]
+    checkpoint["artifact"].update(path=str(canonical.relative_to(root)), staged_unique=2)
+    manifest["config"].update(pipeline=True, page_cap=0)
+    raw["generated_for_artifact"] = str(canonical)
+    rows = identity.stage_essex_identity(payload)
+    held, peer = rows[0], rows[1]
+    historic = peer if witness_mode == "overlap" else held
+    witnesses = [{"incoming_external_id": held["external_id"], "historical_id": "8"*8 + "-0000-0000-0000-" + "0"*12,
+                  "historical_external_id": historic["external_id"], "historical_url": historic["source_url"],
+                  "footprint_sha256": "a"*64}]
+    report = {"schema": identity.PRESEAL_PARTNER_SCHEMA, "source": SOURCE,
+              "artifact_sha256": checkpoint["artifact"]["sha256"], "generation_id": manifest["run_id"],
+              "producer_sha": manifest["collector_git_sha"], "database_target_sha256": "b"*64,
+              "staged_count": len(rows), "staged_sha256": identity.projection_digest(rows),
+              "conflicts": 1, "verdict": "hold", "held_external_ids": [held["external_id"]], "partner_witnesses": witnesses}
+    if witness_mode == "legacy":
+        report["schema"] = identity.PRESEAL_IDENTITY_SCHEMA
+        report.pop("partner_witnesses")
+
+    def fake_run(argv, log, **_kwargs):
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("synthetic\n")
+        if "--request" in argv:
+            request = json.loads(Path(argv[argv.index("--request") + 1]).read_text())
+            response = Path(argv[argv.index("--response") + 1])
+            result = compute(request["action"], request["arguments"], response)
+            cp.atomic_write_json(response, {"request_id": request["request_id"], "ok": True, "value": result})
+        elif any(arg.endswith("cre_essex_identity.py") for arg in argv):
+            cp.atomic_write_json(Path(argv[argv.index("--out") + 1]), report)
+        else:
+            cp.atomic_write_json(Path(argv[argv.index("--out") + 1]), raw)
+        return 0
+
+    monkeypatch.setattr(pipeline, "require_pipeline_owner", lambda *_: None)
+    monkeypatch.setattr(cp, "git_identity", lambda: (manifest["collector_git_sha"], False))
+    monkeypatch.setattr(cp, "database_target_fingerprint", lambda _: {"value": "b"*64})
+    monkeypatch.setattr(cp, "run_command", fake_run)
+    accepted = pipeline.preseal_source_gate(root, manifest, SOURCE, None)
+    assert accepted is (witness_mode == "exact")
+    if not accepted:
+        assert checkpoint["state"] == "gate_blocked" and not identity.positive_candidate(manifest, SOURCE)
+        return
+    assert cp.verified_subset_candidate(manifest, SOURCE)
+    binding = checkpoint["gate"]["current_inventory_proof"]
+    assert binding["staged_count"] == 2 and binding["held_count"] == binding["emitted_count"] == 1
+    assert binding["whole_source_coverage"] is False and checkpoint["gate"]["mark_missing_safe"] is False
+    assert json.loads(canonical.read_bytes()) == payload
+    cp._admit_current_inventory(root, manifest, copy.deepcopy(raw), canonical, "aggregate", source=SOURCE)
+    attempt = checkpoint["subset_ingest_attempt_id"]
+    _, claims_file, *_ = cp.subset_ingest_arguments(root, manifest, SOURCE)
+    envelope = json.loads(Path(claims_file).read_bytes())
+    claims = identity.ingest_positive_context(canonical, envelope, code_sha=manifest["collector_git_sha"], dirty=False,
+                                             target_sha256="b"*64, attempt_id=attempt)
+    assert claims["held"] == [held["external_id"]] and claims["attempt_id"] == attempt
+    lock = tmp_path / "isolated-cre.lock"
+    manifest["preflight"]["shared_lock"] = str(lock)
+    cp.save_manifest(root, manifest)
+    driver = ("import runpy,sys,cre_checkpoint_refresh as cp,cre_tier_dispatch as dispatch;"
+              "dispatch.verify_inherited_lock=lambda **kw:None;"
+              f"cp.git_identity=lambda:({manifest['collector_git_sha']!r},False);"
+              f"cp.canonical_shared_lock_dir=lambda:__import__('pathlib').Path({str(lock)!r});"
+              "sys.argv=['cre_ingest.py']+sys.argv[1:];runpy.run_module('cre_ingest',run_name='__main__')")
+    env = {**os.environ, "CRE_TIER_LOCK_AUTHORITY_FD": "0", "CRE_TIER_LOCK_SYNC_FD": "0"}
+    dry = root / "proof-dryrun"
+    argv = [sys.executable, "-c", driver, "--in", str(canonical), "--dry-run", "--require-strict-freshness",
+            "--keep-artifacts", str(dry), *cp.subset_ingest_arguments(root, manifest, SOURCE)]
+    built = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, text=True, timeout=20, check=False)
+    assert built.returncode == 0, built.stderr
+    assert "Essex positive partition changed before mutation" in (dry / "ingest.sql").read_text()
+    refused = subprocess.run([*argv, "--mark-missing"], cwd=ROOT, env=env, capture_output=True,
+                             text=True, timeout=20, check=False)
+    assert refused.returncode and "Essex positive claims lack isolated guarded write scope" in refused.stderr
+    observed = {"binding": binding, "attempt_id": attempt, "expected": 1, "invalid": [],
+                "protected_unchanged": True, "ok": True}
+    validation = {"queries": {"freshness_generations": [], "source_counts": [], "inventory_only_index": []},
+                  "essex_positive_readback": observed}
+    assert cp.verify_validation_readback(root, manifest, validation, persist_manifest=False)["ok"]
+    assert _pipeline_member_report_matches(validation, checkpoint, SOURCE, manifest["run_id"])
+    assert _verified_pipeline_source_state(manifest, SOURCE, manifest["config"]) == "qualified_partial_subset"
+    observed["protected_unchanged"] = False
+    assert not _pipeline_member_report_matches(validation, checkpoint, SOURCE, manifest["run_id"])
+    observed["protected_unchanged"] = True
+    checkpoint.update(state="ingesting", ingest={"rc": None, "attempt_id": attempt})
+    recovery = copy.deepcopy(manifest)
+    persisted = copy.deepcopy(validation)
+    persisted["queries"]["artifact_run_jobs"] = [{"matching_jobs": "1"}]
+
+    def recover_probe(argv, _log, **_kwargs):
+        cp.atomic_write_json(Path(argv[argv.index("--out") + 1]), persisted)
+        return 0
+
+    monkeypatch.setattr(cp, "run_command", recover_probe)
+    monkeypatch.setattr(cp, "require_full_validation_report", lambda _report: None)
+    monkeypatch.setattr(cp, "essex_positive_readback", lambda *_: dict(observed))
+    cp.recover_interrupted_ingest(root, recovery, SOURCE, None)
+    assert recovery["sources"][SOURCE]["state"] == "ingested"
+    assert recovery["sources"][SOURCE]["ingest_recovery"]["readback_ok"] is True
+
+    observed["protected_unchanged"] = False
+    with pytest.raises(cp.GlobalStageError, match="partial ingest outcome is not exact"):
+        cp.recover_interrupted_ingest(root, manifest, SOURCE, None)
+    assert checkpoint["state"] == "ingest_recovery_required"

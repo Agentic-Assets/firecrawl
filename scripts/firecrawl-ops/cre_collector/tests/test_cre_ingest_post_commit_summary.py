@@ -10,7 +10,7 @@ import cre_ingest as ci
 import pytest
 
 OBSERVED_AT = "2026-09-13T20:00:00+00:00"
-SUMMARY_SEPARATOR = "\n\n\\echo ''\n\\echo '=== credeals.cre_listings after ingest ==='"
+SUMMARY_SEPARATOR = "\n\\echo ''\n\\echo '=== credeals.cre_listings after ingest ==='"
 
 
 def _listing_row(source: str, index: int, transaction: str) -> dict:

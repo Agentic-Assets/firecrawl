@@ -28,7 +28,7 @@ param(
     [ValidateRange(30, 14400)][int]$DeadlineSeconds = 1800,
     [ValidateRange(30, 86400)][int]$WorkDeadlineSeconds,
     [switch]$AcknowledgeDatabaseWrites,
-    [ValidateSet('daum-commercial','essex-realty','pyramid-brokerage','interra-realty','faris-lee','fortis-net-lease','unique-properties','kiser-group','pinnacle-rea','cawley-chicago','bradford-allen','hudson-peters','gibson-commercial','leibsohn','nai-hiffman','nai-martens','bull-realty','tri-commercial','berger-commercial','nai-bergman','nai-isaac','trinity-partners','metro-commercial','33-realty','nai-hallmark','nai-plotkin','greysteel','nai-talcor','nai-dominion')][string]$AdmitCurrentInventorySource,
+    [ValidateSet('daum-commercial','essex-realty','pyramid-brokerage','interra-realty','faris-lee','fortis-net-lease','unique-properties','kiser-group','pinnacle-rea','cawley-chicago','bradford-allen','hudson-peters','gibson-commercial','leibsohn','nai-hiffman','nai-martens','bull-realty','tri-commercial','berger-commercial','nai-bergman','nai-isaac','trinity-partners','metro-commercial','33-realty','nai-hallmark','nai-plotkin','greysteel','nai-talcor','nai-dominion','mcgraw-commercial')][string]$AdmitCurrentInventorySource,
     [ValidatePattern('^[A-Za-z0-9_.-]+$')][string]$Distro = 'Ubuntu-24.04',
     [ValidatePattern('^[a-z_][a-z0-9_-]*$')][string]$LinuxUser = 'cayman',
     [ValidatePattern('^/[^\r\n]+$')][string]$LinuxRepo = '/home/cayman/code/firecrawl',
@@ -338,6 +338,7 @@ function Get-CreBrokerageName {
         'cushman-wakefield'='Cushman & Wakefield'; 'nai-global'='NAI Global'; 'srs'='SRS'
         'svn'='SVN'; 'lee-associates'='Lee & Associates'; 'pinnacle-rea'='Pinnacle Real Estate Advisors'
         'colliers'='Colliers'; 'lyon-stahl'='Lyon-Stahl'; 'franklin-street'='Franklin Street'
+        'mcgraw-commercial'='McGraw Commercial Properties'; 'avison-young'='Avison Young'
     }
     if ($Key -and $names.ContainsKey($Key)) { return $names[$Key] }
     if ($Key -match '^[a-z0-9][a-z0-9-]{0,79}$') {
@@ -345,6 +346,46 @@ function Get-CreBrokerageName {
         return $genericName -creplace '\bNai\b', 'NAI' -creplace '\bCbre\b', 'CBRE' -creplace '\bJll\b', 'JLL' -creplace '\bSrs\b', 'SRS'
     }
     return 'Commercial real estate'
+}
+
+function Test-CreMatthewsSubsetSummary {
+    param($Summary)
+    try {
+        if ($Summary.measurement -cne 'existing_parents_fields_filled' -or
+            $Summary.qualification -cne 'qualified_partial_subset' -or
+            $Summary.partial -isnot [bool] -or -not $Summary.partial -or
+            $Summary.whole_source_coverage -isnot [bool] -or $Summary.whole_source_coverage) { return $false }
+        foreach ($field in @('emitted_count','held_count','source_held_count','candidate_count','verified_listings')) {
+            if (-not ($Summary.$field -is [int] -or $Summary.$field -is [long]) -or $Summary.$field -lt 0) { return $false }
+        }
+        if ($Summary.candidate_count -le 0 -or $Summary.emitted_count -ne $Summary.verified_listings -or
+            ($Summary.emitted_count + $Summary.held_count) -gt $Summary.candidate_count) { return $false }
+        $property = $Summary.PSObject.Properties['receipt_warnings']
+        if ($null -eq $property -or $property.Value -isnot [array] -or $property.Value.Count -gt 2) { return $false }
+        $transactions = @()
+        foreach ($item in $property.Value) {
+            if (@('sale','lease') -cnotcontains $item.transaction -or $transactions -ccontains $item.transaction -or
+                $item.reason -cne 'held_receipt_counts_unverified' -or
+                $item.reported -isnot [array] -or $item.verified -isnot [array] -or
+                $item.reported.Count -ne 3 -or $item.verified.Count -ne 3) { return $false }
+            $transactions += $item.transaction
+            foreach ($number in @($item.reported) + @($item.verified)) {
+                if (-not ($number -is [int] -or $number -is [long]) -or $number -lt 0) { return $false }
+            }
+            if (($item.reported -join ',') -ceq ($item.verified -join ',') -or
+                ($item.verified[0] + $item.verified[1] + $item.verified[2]) -le 0) { return $false }
+        }
+        return $true
+    } catch { return $false }
+}
+
+function Get-CreMatthewsWarningLines {
+    param($Summary)
+    foreach ($item in @($Summary.receipt_warnings)) {
+        $reported = @($item.reported) -join '/'
+        $verified = @($item.verified) -join '/'
+        "    *Receipt warning ($($item.transaction)):* reported $reported; verified $verified (redirect / detail / HTTP)."
+    }
 }
 
 function Test-CreJllSubsetSummary {
@@ -366,7 +407,13 @@ function Test-CreJllSubsetSummary {
 
 function Test-CreBuildoutIdentitySource {
     param([string]$SourceKey)
-    return @('gibson-commercial','greysteel') -ccontains $SourceKey
+    return @(
+        '33-realty','berger-commercial','bradford-allen','bull-realty','cawley-chicago',
+        'faris-lee','fortis-net-lease','gibson-commercial','greysteel','hudson-peters',
+        'kiser-group','leibsohn','mcgraw-commercial','metro-commercial','nai-bergman','nai-dominion',
+        'nai-hallmark','nai-hiffman','nai-isaac','nai-martens','nai-plotkin',
+        'nai-talcor','pinnacle-rea','tri-commercial','trinity-partners','unique-properties'
+    ) -ccontains $SourceKey
 }
 
 function Test-CreSourceSubsetSummary {
@@ -385,7 +432,22 @@ function Test-CreSourceSubsetSummary {
             if (-not ($Summary.$field -is [int] -or $Summary.$field -is [long]) -or
                 $Summary.$field -lt 0 -or $Summary.$field -gt $limit) { return $false }
         }
-        if ($SourceKey -ceq 'interra-realty') {
+        if ($SourceKey -ceq 'cushman-wakefield' -and
+            ($Summary.held_count -le 0 -or $Summary.emitted_count -le 0)) { return $false }
+        if ($SourceKey -ceq 'colliers-main') {
+            foreach ($field in @('unavailable_count','identity_conflict_count')) {
+                if (-not ($Summary.$field -is [int] -or $Summary.$field -is [long]) -or
+                    $Summary.$field -lt 0 -or $Summary.$field -gt 500000) { return $false }
+            }
+            $unconfirmed = $Summary.PSObject.Properties['unconfirmed_count']
+            if ($null -ne $unconfirmed -and
+                (-not ($unconfirmed.Value -is [int] -or $unconfirmed.Value -is [long]) -or
+                 $unconfirmed.Value -le 16 -or $unconfirmed.Value -gt 500000 -or $Summary.unavailable_count -ne 0)) { return $false }
+            $unconfirmedCount = if ($null -eq $unconfirmed) { 0 } else { $unconfirmed.Value }
+            if ($Summary.held_count -le 0 -or $Summary.emitted_count -le 0 -or
+                $Summary.held_count -ne ($Summary.unavailable_count + $Summary.identity_conflict_count + $unconfirmedCount)) { return $false }
+        }
+        if (@('interra-realty','essex-realty') -ccontains $SourceKey) {
             if (-not ($Summary.inventory_count -is [int] -or $Summary.inventory_count -is [long]) -or
                 $Summary.inventory_count -gt 500000 -or $Summary.emitted_count -le 0 -or $Summary.held_count -le 0 -or
                 $Summary.inventory_count -ne ($Summary.emitted_count + $Summary.held_count) -or
@@ -409,6 +471,32 @@ function Test-CreSourceSubsetSummary {
                 if ($null -ne $Summary.PSObject.Properties[$field]) { return $false }
             }
         }
+        if ($SourceKey -ceq 'cbre-dealflow') {
+            if (-not ($Summary.inventory_count -is [int] -or $Summary.inventory_count -is [long]) -or
+                $Summary.inventory_count -gt 500000 -or $Summary.emitted_count -le 0 -or
+                $Summary.inventory_count -ne ($Summary.emitted_count + $Summary.held_count)) { return $false }
+            $breakdown = $Summary.transaction_breakdown
+            if ($null -eq $breakdown -or $breakdown.measurement -cne 'current_staged_inventory_transaction_types') { return $false }
+            foreach ($field in @('sale','lease','both')) {
+                if (-not ($breakdown.$field -is [int] -or $breakdown.$field -is [long]) -or
+                    $breakdown.$field -lt 0 -or $breakdown.$field -gt 500000) { return $false }
+            }
+            if ($breakdown.both -gt $breakdown.sale -or $breakdown.both -gt $breakdown.lease -or
+                $breakdown.sale + $breakdown.lease - $breakdown.both -ne $Summary.emitted_count) { return $false }
+        }
+        if (@('avison-young','foundry-commercial') -ccontains $SourceKey) {
+            $breakdown = $Summary.transaction_breakdown
+            if ($Summary.held_count -le 0 -or $breakdown.measurement -cne 'database_readback_transaction_types' -or
+                -not ($Summary.database_held_count -is [int] -or $Summary.database_held_count -is [long]) -or
+                $Summary.database_held_count -lt 0 -or $Summary.database_held_count -gt 500000 -or
+                ($Summary.emitted_count -eq 0 -and $Summary.database_held_count -eq 0)) { return $false }
+            foreach ($field in @('sale','lease','both')) {
+                if (-not ($breakdown.$field -is [int] -or $breakdown.$field -is [long]) -or
+                    $breakdown.$field -lt 0 -or $breakdown.$field -gt $Summary.emitted_count) { return $false }
+            }
+            if ($breakdown.both -gt [Math]::Min($breakdown.sale,$breakdown.lease) -or
+                $breakdown.sale + $breakdown.lease - $breakdown.both -ne $Summary.emitted_count) { return $false }
+        }
         if ($SourceKey -ceq 'franklin-street') {
             foreach ($field in @('buildout_pending','held_observations')) {
                 if (-not ($Summary.$field -is [int] -or $Summary.$field -is [long]) -or
@@ -418,6 +506,11 @@ function Test-CreSourceSubsetSummary {
         }
         return $Summary.emitted_count -eq $Summary.verified_listings
     } catch { return $false }
+}
+
+function Get-CrePyramidEvidenceFields {
+    param($Summary)
+    @('incomplete_count','transition_count','missing_field_counts') | Where-Object { $null -ne $Summary.PSObject.Properties[$_] }
 }
 
 function Test-CreDaumSubsetSummary {
@@ -443,7 +536,29 @@ function Test-CreDaumSubsetSummary {
                 -not ($unknown -is [int] -or $unknown -is [long]) -or
                 $unknown -lt 0 -or $unknown -gt $Summary.emitted_count) { return $false }
         }
-        $leaseCoverage = if ($Summary.held_count -gt 0 -or $unknown -gt 0) { 'unknown' } else { 'proved' }
+        $presentPyramidFields = @(Get-CrePyramidEvidenceFields $Summary)
+        $pyramidCoverageIncomplete = $false
+        if ($presentPyramidFields.Count -gt 0) {
+            if ($SourceKey -cne 'pyramid-brokerage' -or $presentPyramidFields.Count -ne 3) { return $false }
+            foreach ($field in @('incomplete_count','transition_count')) {
+                if (-not ($Summary.$field -is [int] -or $Summary.$field -is [long]) -or
+                    $Summary.$field -lt 0 -or $Summary.$field -gt $Summary.emitted_count) { return $false }
+            }
+            if ($Summary.incomplete_count + $Summary.transition_count + $Summary.held_count -le 0) { return $false }
+            $missing = $Summary.missing_field_counts
+            $fieldNames = @('state','city','assetType')
+            if ($missing -isnot [pscustomobject] -or @($missing.PSObject.Properties).Count -ne $fieldNames.Count) { return $false }
+            $missingTotal = 0
+            foreach ($field in $fieldNames) {
+                if (@($missing.PSObject.Properties.Name) -cnotcontains $field -or
+                    -not ($missing.$field -is [int] -or ($missing.$field -is [long])) -or
+                    $missing.$field -lt 0 -or $missing.$field -gt $Summary.incomplete_count) { return $false }
+                $missingTotal += $missing.$field
+            }
+            if ($missingTotal -lt $Summary.incomplete_count) { return $false }
+            $pyramidCoverageIncomplete = $Summary.incomplete_count -gt 0 -or $Summary.transition_count -gt 0
+        }
+        $leaseCoverage = if ($Summary.held_count -gt 0 -or $unknown -gt 0 -or $pyramidCoverageIncomplete) { 'unknown' } else { 'proved' }
         if ($Summary.whole_lease_coverage -cne $leaseCoverage) { return $false }
         $breakdown = $Summary.transaction_breakdown
         if ($breakdown.measurement -isnot [string] -or $breakdown.measurement -cne 'current_staged_inventory_transaction_types') { return $false }
@@ -506,16 +621,25 @@ function Get-CreVerifiedSummary {
             $verifiedKeys = @()
             $subsetKeys = @()
             foreach ($entry in @($summary.per_source_summaries)) {
+                $pyramidMarked = @(Get-CrePyramidEvidenceFields $entry).Count -gt 0
+                if ($pyramidMarked -and $entry.source_key -cne 'pyramid-brokerage') { return $null }
                 if ($null -ne $entry.PSObject.Properties['terminal_stop'] -and $entry.source_key -cne 'colliers') { return $null }
                 if ($selectedSourceKeys -cnotcontains $entry.source_key -or
                     -not ($entry.verified_listings -is [int] -or $entry.verified_listings -is [long]) -or
-                    $entry.verified_listings -lt 0 -or $entry.verified_listings -gt 500000) { return $null }
-                $subsetMarked = $null -ne $entry.PSObject.Properties['partial'] -or
+                    $entry.verified_listings -lt 0 -or ($entry.source_key -cne 'matthews' -and $entry.verified_listings -gt 500000)) { return $null }
+                if ($entry.source_key -cne 'colliers-main' -and
+                    ($null -ne $entry.PSObject.Properties['unavailable_count'] -or
+                     $null -ne $entry.PSObject.Properties['identity_conflict_count'] -or
+                     $null -ne $entry.PSObject.Properties['unconfirmed_count'])) { return $null }
+                $subsetMarked = $pyramidMarked -or $null -ne $entry.PSObject.Properties['unavailable_count'] -or
+                    $null -ne $entry.PSObject.Properties['identity_conflict_count'] -or
+                    $null -ne $entry.PSObject.Properties['unconfirmed_count'] -or
+                    $null -ne $entry.PSObject.Properties['partial'] -or
                     $null -ne $entry.PSObject.Properties['held_count'] -or $null -ne $entry.PSObject.Properties['emitted_count'] -or
                     $null -ne $entry.PSObject.Properties['qualification'] -or
                     ($null -ne $entry.PSObject.Properties['measurement'] -and $entry.measurement -ceq 'generation_exact_verified_subset')
                 $buildoutSubset = $subsetMarked -and (Test-CreBuildoutIdentitySource $entry.source_key)
-                $sourceBoundSubset = $buildoutSubset -or @('colliers','lyon-stahl','franklin-street','nai-global') -ccontains $entry.source_key
+                $sourceBoundSubset = $buildoutSubset -or @('colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield','cbre-dealflow','avison-young','foundry-commercial','essex-realty','matthews') -ccontains $entry.source_key
                 $expectsSubset = ($subsetRequested -and $entry.source_key -ceq 'daum-commercial') -or
                     ($subsetMarked -and $entry.source_key -ceq 'pyramid-brokerage' -and $pyramidAdmitted) -or
                     ($subsetMarked -and $entry.source_key -ceq 'jll-investor') -or
@@ -523,7 +647,9 @@ function Get-CreVerifiedSummary {
                 if ($subsetMarked -ne $expectsSubset) { return $null }
                 if ($null -ne $entry.PSObject.Properties['terminal_stop'] -and -not $expectsSubset) { return $null }
                 if ($expectsSubset) {
-                    if ($entry.source_key -ceq 'jll-investor') {
+                    if ($entry.source_key -ceq 'matthews') {
+                        if (-not (Test-CreMatthewsSubsetSummary $entry)) { return $null }
+                    } elseif ($entry.source_key -ceq 'jll-investor') {
                         if (-not (Test-CreJllSubsetSummary $entry)) { return $null }
                     } elseif ($sourceBoundSubset) {
                         if (-not (Test-CreSourceSubsetSummary $entry $entry.source_key)) { return $null }
@@ -538,10 +664,13 @@ function Get-CreVerifiedSummary {
                 if ($buildoutSubset -and $null -eq $breakdownProperty) { return $null }
                 if ($null -ne $breakdownProperty) {
                     $breakdown = $breakdownProperty.Value
+                    $breakdownMeasurement = if ((@('avison-young','foundry-commercial') -ccontains $entry.source_key) -and $expectsSubset) {
+                        'database_readback_transaction_types'
+                    } else { 'current_staged_inventory_transaction_types' }
                     try {
                         $validBreakdown = $null -ne $breakdown -and
                             $breakdown.measurement -is [string] -and
-                            $breakdown.measurement -ceq 'current_staged_inventory_transaction_types' -and
+                            $breakdown.measurement -ceq $breakdownMeasurement -and
                             (($breakdown.sale -is [long]) -or ($breakdown.sale -is [int])) -and
                             (($breakdown.lease -is [long]) -or ($breakdown.lease -is [int])) -and
                             (($breakdown.both -is [long]) -or ($breakdown.both -is [int])) -and
@@ -569,7 +698,7 @@ function Get-CreVerifiedSummary {
                 $unverifiableKeys = @($summary.unverifiable_source_keys)
                 if (@($unverifiableKeys | Sort-Object -Unique).Count -ne $unverifiableKeys.Count) { return $null }
                 foreach ($key in $unverifiableKeys) {
-                    if ((@('jll-investor','colliers','lyon-stahl','franklin-street','nai-global') -cnotcontains $key -and
+                    if ((@('jll-investor','colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield','cbre-dealflow','avison-young','foundry-commercial','essex-realty','matthews') -cnotcontains $key -and
                          -not (Test-CreBuildoutIdentitySource $key)) -or
                         @($summary.failed_source_keys) -cnotcontains $key) { return $null }
                 }
@@ -585,20 +714,25 @@ function Get-CreVerifiedSummary {
     foreach ($field in @('source','measurement','collector_git_sha','series_id','invocation_id','run_id','local_settlement')) {
         if ($summary.$field -isnot [string]) { return $null }
     }
-    $subsetMarked = $null -ne $summary.PSObject.Properties['partial'] -or
+    $pyramidMarked = @(Get-CrePyramidEvidenceFields $summary).Count -gt 0
+    if ($pyramidMarked -and $notificationSource -cne 'pyramid-brokerage') { return $null }
+    $subsetMarked = $pyramidMarked -or $null -ne $summary.PSObject.Properties['partial'] -or
         $null -ne $summary.PSObject.Properties['held_count'] -or $null -ne $summary.PSObject.Properties['emitted_count'] -or
         $null -ne $summary.PSObject.Properties['qualification'] -or $summary.measurement -ceq 'generation_exact_verified_subset'
     $pyramidSubset = $subsetMarked -and $notificationSource -ceq 'pyramid-brokerage' -and $pyramidAdmitted
     $jllSubset = $subsetMarked -and $notificationSource -ceq 'jll-investor'
+    $matthewsSubset = $subsetMarked -and $notificationSource -ceq 'matthews'
     $interraAdmission = Get-Variable -Name AdmitCurrentInventorySource -ValueOnly -ErrorAction SilentlyContinue
     $interraSubset = $subsetMarked -and $notificationSource -ceq 'interra-realty' -and $interraAdmission -ceq 'interra-realty'
-    $expectsSubset = $subsetRequested -or $pyramidSubset -or $jllSubset -or $interraSubset
+    $activePeerSubset = $subsetMarked -and (@('avison-young','foundry-commercial') -ccontains $notificationSource)
+    $expectsSubset = $subsetRequested -or $pyramidSubset -or $jllSubset -or $interraSubset -or $activePeerSubset -or $matthewsSubset
     if ($subsetMarked -ne $expectsSubset) { return $null }
-    if ($expectsSubset -and (($jllSubset -and -not (Test-CreJllSubsetSummary $summary)) -or
-        ($interraSubset -and -not (Test-CreSourceSubsetSummary $summary $notificationSource)) -or
-        (-not $jllSubset -and -not $interraSubset -and -not (Test-CreDaumSubsetSummary $summary $notificationSource)) -or
+    if ($expectsSubset -and (($matthewsSubset -and -not (Test-CreMatthewsSubsetSummary $summary)) -or
+        ($jllSubset -and -not (Test-CreJllSubsetSummary $summary)) -or
+        (($interraSubset -or $activePeerSubset) -and -not (Test-CreSourceSubsetSummary $summary $notificationSource)) -or
+        (-not $jllSubset -and -not $interraSubset -and -not $activePeerSubset -and -not $matthewsSubset -and -not (Test-CreDaumSubsetSummary $summary $notificationSource)) -or
         ($subsetRequested -and $notificationSource -cne 'daum-commercial'))) { return $null }
-    $expectedMeasurement = if ($expectsSubset) { 'generation_exact_verified_subset' } else { 'generation_exact_current_inventory' }
+    $expectedMeasurement = if ($matthewsSubset) { 'existing_parents_fields_filled' } elseif ($expectsSubset) { 'generation_exact_verified_subset' } else { 'generation_exact_current_inventory' }
     if (-not ($summary.schema_version -is [int] -or $summary.schema_version -is [long]) -or
         $summary.schema_version -ne 1 -or $summary.verified -isnot [bool] -or -not $summary.verified -or
         $summary.source -cne $notificationSource -or $summary.measurement -cne $expectedMeasurement -or
@@ -607,7 +741,8 @@ function Get-CreVerifiedSummary {
         $summary.run_id -cnotmatch '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z-[0-9a-f]{12}$' -or
         $summary.local_settlement -cne 'confirmed' -or $summary.quality_no_regression -isnot [bool] -or -not $summary.quality_no_regression -or
         -not ($summary.verified_listings -is [long] -or $summary.verified_listings -is [int]) -or
-        $summary.verified_listings -le 0 -or $summary.verified_listings -gt 500000 -or
+        $summary.verified_listings -lt 0 -or (-not $activePeerSubset -and -not $matthewsSubset -and $summary.verified_listings -eq 0) -or
+        (-not $matthewsSubset -and $summary.verified_listings -gt 500000) -or
         ($summary.transaction_scope -join ',') -cne 'sale,lease') { return $null }
     if ((Get-Variable -Name AdmitBaselineHoldAdditively -ValueOnly -ErrorAction SilentlyContinue) -and ($summary.PSObject.Properties['whole_source_coverage'] -eq $null -or
         $summary.whole_source_coverage -isnot [bool] -or $summary.whole_source_coverage -or
@@ -619,10 +754,11 @@ function Get-CreVerifiedSummary {
     $breakdownProperty = $summary.PSObject.Properties['transaction_breakdown']
     if ($null -ne $breakdownProperty) {
         $breakdown = $breakdownProperty.Value
+        $breakdownMeasurement = if ($activePeerSubset) { 'database_readback_transaction_types' } else { 'current_staged_inventory_transaction_types' }
         try {
             $validBreakdown = $null -ne $breakdown -and
                 $breakdown.measurement -is [string] -and
-                $breakdown.measurement -ceq 'current_staged_inventory_transaction_types' -and
+                $breakdown.measurement -ceq $breakdownMeasurement -and
                 (($breakdown.sale -is [long]) -or ($breakdown.sale -is [int])) -and
                 (($breakdown.lease -is [long]) -or ($breakdown.lease -is [int])) -and
                 (($breakdown.both -is [long]) -or ($breakdown.both -is [int])) -and
@@ -665,6 +801,24 @@ function Get-CreNotificationText {
             else { [char]::ConvertFromUtf32(0x26A0) + [char]0xFE0F }
         $lines = @('', "$statusMark *CRE pipeline | $title*", '', "$bullet *Duration:* $duration", '')
         $members = @($Summary.per_source_summaries)
+        if ($qualifiedSubsets.Count -gt 0) {
+            $lines += "$bullet *Complete brokerages:* $($members.Count - $qualifiedSubsets.Count) | *Qualified subsets:* $($qualifiedSubsets.Count)"
+        }
+        $unverifiableKeys = @()
+        if ($null -ne $Summary.PSObject.Properties['unverifiable_source_keys']) { $unverifiableKeys = @($Summary.unverifiable_source_keys) }
+        $failedCount = @($Summary.failed_source_keys).Count - $unverifiableKeys.Count
+        $unverifiableCount = if ($unverifiableKeys.Count -gt 0) { " | *Unverifiable:* $($unverifiableKeys.Count)" } else { '' }
+        $lines += "$bullet *Failed:* $failedCount$unverifiableCount | *Pending:* $(@($Summary.pending_source_keys).Count)"
+        if ((-not $Summary.complete -or $ExitCode -ne 0) -and -not $subsetOnlyAttention) {
+            $lines += "$bullet Partial result; the selected refresh did not finish successfully. Check the local CRE audit."
+        }
+        if (@($members | Where-Object {
+            $property = $_.PSObject.Properties['transaction_breakdown']
+            $null -ne $property -and $null -ne $property.Value
+        }).Count -gt 0) {
+            $lines += "$bullet Both counts overlap and are included in the For sale and For lease figures."
+        }
+        $lines += ''
         $displayed = @($members | Select-Object -First 20)
         if ($members.Count -gt 20) {
             $buildoutSubsets = @($qualifiedSubsets | Where-Object { Test-CreBuildoutIdentitySource $_.source_key })
@@ -675,7 +829,6 @@ function Get-CreNotificationText {
             }
         }
         $firstMember = $true
-        $hasTransactionFigures = $false
         foreach ($entry in $displayed) {
             if (-not $firstMember) { $lines += '' }
             $firstMember = $false
@@ -683,14 +836,33 @@ function Get-CreNotificationText {
             $count = ([long]$entry.verified_listings).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
             if ($null -ne $entry.PSObject.Properties['partial'] -and $entry.partial -eq $true) {
                 $held = ([long]$entry.held_count).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
+                if ($entry.source_key -ceq 'matthews') {
+                    $sourceHeld = ([long]$entry.source_held_count).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
+                    $lines += "$bullet *${broker}:* $count existing parents had missing fields filled; $held database identities and $sourceHeld source observations held. Whole brokerage incomplete."
+                    $lines += '    Only 12 fields on active existing parents are filled. New IDs, pricing, new children and unsupported fields are not saved; private source evidence is not durable history.'
+                    $lines += @(Get-CreMatthewsWarningLines $entry)
+                    continue
+                }
                 if ($entry.source_key -ceq 'jll-investor') {
                     $lines += "$bullet *${broker}:* Verified subset refreshed; $count emitted; $held database identity conflicts held; source exclusions unknown. Whole brokerage incomplete."
                     continue
                 }
                 $buildoutSubset = Test-CreBuildoutIdentitySource $entry.source_key
-                if ($buildoutSubset -or @('colliers','lyon-stahl','franklin-street','nai-global') -ccontains $entry.source_key) {
-                    if ($buildoutSubset) {
+                if ($buildoutSubset -or @('colliers','colliers-main','lyon-stahl','franklin-street','nai-global','cushman-wakefield','cbre-dealflow','avison-young','foundry-commercial','essex-realty','matthews') -ccontains $entry.source_key) {
+                    if ($buildoutSubset -or $entry.source_key -ceq 'essex-realty') {
                         $lines += "$bullet *$broker* $count listings verified. $held held for identity conflicts. Brokerage coverage is incomplete."
+                    } elseif ($entry.source_key -ceq 'foundry-commercial') {
+                        $lines += "$bullet *$broker* $count active listings verified by database readback. $held observations held. Brokerage coverage is incomplete."
+                    } elseif ($entry.source_key -ceq 'avison-young') {
+                        $databaseHeld = ([long]$entry.database_held_count).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
+                        $lines += "$bullet *$broker* $count active listings verified by database readback. $held source observations held. $databaseHeld database identities held. Brokerage coverage is incomplete."
+                    } elseif ($entry.source_key -ceq 'colliers-main') {
+                        $reasons = @()
+                        if ($entry.unavailable_count -gt 0) { $reasons += "$($entry.unavailable_count) confirmed unavailable (HTTP 404)" }
+                        if ($entry.identity_conflict_count -gt 0) { $reasons += "$($entry.identity_conflict_count) held for conflicting property paths" }
+                        $unconfirmed = $entry.PSObject.Properties['unconfirmed_count']
+                        if ($null -ne $unconfirmed) { $reasons += "$($unconfirmed.Value) held pending confirmation of index omissions" }
+                        $lines += "$bullet *${broker}:* $count listings verified. $($reasons -join ', '). Brokerage coverage is incomplete."
                     } else {
                         $lines += "$bullet *${broker}:* Verified subset refreshed; $count emitted; $held held; whole brokerage incomplete."
                     }
@@ -712,7 +884,6 @@ function Get-CreNotificationText {
                         $lease = ([long]$property.Value.lease).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
                         $both = ([long]$property.Value.both).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
                         $lines += "    *For sale:* $sale | *For lease:* $lease | *Both:* $both"
-                        $hasTransactionFigures = $true
                     } else {
                         $lines += '    *For sale / lease / both:* unavailable'
                     }
@@ -723,14 +894,12 @@ function Get-CreNotificationText {
                 $both = ([long]$entry.transaction_breakdown.both).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
                 $leaseScope = "whole lease coverage $($entry.whole_lease_coverage)"
                 $unknownLine = if ($null -ne $entry.PSObject.Properties['retained_unknown_tenure_count']) { " | *Unknown tenure:* $($entry.retained_unknown_tenure_count)" } else { '' }
-                $hasTransactionFigures = $true
                 $lines += "$bullet *${broker}:* Verified subset refreshed; $count emitted; $held held`n    *For sale:* $sale | *For lease:* $lease | *Both:* $both$unknownLine`n    $lease verified subset leases; $leaseScope; whole brokerage incomplete."
                 continue
             }
             $scopeLabel = if ($null -ne $entry.PSObject.Properties['verified_inventory_only']) { 'property listings' } else { 'listings' }
             $breakdownProperty = $entry.PSObject.Properties['transaction_breakdown']
             if ($null -ne $breakdownProperty -and $null -ne $breakdownProperty.Value) {
-                $hasTransactionFigures = $true
                 $sale = ([long]$breakdownProperty.Value.sale).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
                 $lease = ([long]$breakdownProperty.Value.lease).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
                 $both = ([long]$breakdownProperty.Value.both).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
@@ -748,18 +917,6 @@ function Get-CreNotificationText {
             $lines += "$bullet $($members.Count - 20) additional verified brokerages are listed in the local CRE audit."
         }
         $lines += ''
-        if ($hasTransactionFigures) {
-            $lines += "$bullet Both counts overlap and are included in the For sale and For lease figures."
-            $lines += ''
-        }
-        if ($qualifiedSubsets.Count -gt 0) {
-            $lines += "$bullet *Complete brokerages:* $($members.Count - $qualifiedSubsets.Count) | *Qualified subsets:* $($qualifiedSubsets.Count)"
-        }
-        $unverifiableKeys = @()
-        if ($null -ne $Summary.PSObject.Properties['unverifiable_source_keys']) { $unverifiableKeys = @($Summary.unverifiable_source_keys) }
-        $failedCount = @($Summary.failed_source_keys).Count - $unverifiableKeys.Count
-        $unverifiableCount = if ($unverifiableKeys.Count -gt 0) { " | *Unverifiable:* $($unverifiableKeys.Count)" } else { '' }
-        $lines += "$bullet *Failed:* $failedCount$unverifiableCount | *Pending:* $(@($Summary.pending_source_keys).Count)"
         foreach ($key in @($Summary.failed_source_keys | Select-Object -First 20)) {
             $broker = (Get-CreBrokerageName $key).Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;')
             if ($null -ne $Summary.PSObject.Properties['unverifiable_source_keys'] -and @($Summary.unverifiable_source_keys) -ccontains $key) {
@@ -772,11 +929,17 @@ function Get-CreNotificationText {
             $broker = (Get-CreBrokerageName $key).Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;')
             $lines += "$bullet *${broker}:* Pending; verified counts unavailable."
         }
-        if ((-not $Summary.complete -or $ExitCode -ne 0) -and -not $subsetOnlyAttention) {
-            $lines += ''
-            $lines += "$bullet Partial result; the selected refresh did not finish successfully. Check the local CRE audit."
+        $text = $lines -join "`n"
+        $payload = [ordered]@{ text = $text } | ConvertTo-Json -Compress
+        if ([Text.Encoding]::UTF8.GetByteCount($payload) -le 4096) { return $text }
+        $details = $text -split "`n"
+        $more = "$bullet Additional source details are listed in the local CRE audit."
+        for ($end = $details.Count - 2; $end -ge 0; $end--) {
+            $text = ($details[0..$end] -join "`n") + "`n$more"
+            $payload = [ordered]@{ text = $text } | ConvertTo-Json -Compress
+            if ([Text.Encoding]::UTF8.GetByteCount($payload) -le 4096) { return $text }
         }
-        return (($lines -join "`n").Substring(0, [Math]::Min(4000, ($lines -join "`n").Length)))
+        return $more
     }
     if ($ExitCode -ne 0) {
         if ($Record.status -eq 'windows_terminal_audit_failed_linux_settlement_unverified') {
@@ -817,6 +980,29 @@ function Get-CreNotificationText {
                 $inventory = ([long]$Summary.inventory_count).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
                 $success = [char]::ConvertFromUtf32(0x2705)
                 return "`n$success *$name | Verified subset refreshed*`n`n$bullet *Duration:* $duration`n$bullet *Inventory:* $inventory observed; $count verified; $held held for legacy URL identity conflicts.`n$transactionLine`n$bullet *Database readback:* passed; no quality regression.`n$bullet *Coverage:* whole brokerage incomplete."
+            }
+            if ($Summary.source -ceq 'foundry-commercial') {
+                if ($Summary.verified_listings -eq 0) {
+                    return "`n$warning *$name | No active listings qualified*`n`n$bullet *Duration:* $duration`n$bullet $held observations held.`n$transactionLine`n$bullet *Coverage:* whole brokerage incomplete."
+                }
+                $success = [char]::ConvertFromUtf32(0x2705)
+                return "`n$success *$name | Verified subset refreshed*`n`n$bullet *Duration:* $duration`n$bullet $count active listings verified by database readback; $held observations held.`n$transactionLine`n$bullet *Coverage:* whole brokerage incomplete."
+            }
+            if ($Summary.source -ceq 'avison-young') {
+                $databaseHeld = ([long]$Summary.database_held_count).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
+                $headline = if ($Summary.verified_listings -eq 0) {
+                    ([char]::ConvertFromUtf32(0x26A0) + [char]0xFE0F) + " *$name | Needs attention*"
+                } else {
+                    [char]::ConvertFromUtf32(0x2705) + " *$name | Verified subset refreshed*"
+                }
+                return "`n$headline`n`n$bullet *Duration:* $duration`n$bullet $count active listings verified by database readback. $held source observations held. $databaseHeld database identities held.`n$transactionLine`n$bullet *Coverage:* whole brokerage incomplete."
+            }
+            if ($Summary.source -ceq 'matthews') {
+                $sourceHeld = ([long]$Summary.source_held_count).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
+                $warningText = @(Get-CreMatthewsWarningLines $Summary) -join "`n"
+                if ($warningText) { $warningText = "`n$warningText" }
+                $success = [char]::ConvertFromUtf32(0x2705)
+                return "`n$success *$name | Verified subset refreshed*`n`n$bullet *Duration:* $duration`n$bullet $count existing parents had missing fields filled; $held database identities and $sourceHeld source observations held.`n$bullet Only 12 fields on active existing parents are filled. New IDs, pricing, new children and unsupported fields are not saved; private source evidence is not durable history.`n$bullet *Database readback:* passed; no quality regression.`n$bullet *Coverage:* whole brokerage incomplete.$warningText"
             }
             if ($Summary.source -ceq 'jll-investor') {
                 $success = [char]::ConvertFromUtf32(0x2705)

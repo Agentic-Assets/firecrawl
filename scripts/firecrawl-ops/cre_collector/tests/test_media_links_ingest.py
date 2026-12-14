@@ -49,6 +49,7 @@ from cre_ingest import (
     merge_rows,
     to_row,
 )
+from full_scope_artifact import as_full_scope
 
 _SCRAPED_AT = datetime(2026, 6, 15, 0, 0, 0, tzinfo=timezone.utc).isoformat()
 _COLLECTOR_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -949,7 +950,7 @@ def test_media_links_archive_emitted_guarded_on_mark_missing(tmp_path):
             for i in range(3)
         ],
     }
-    art = _write_artifact(payload, tmp_path)
+    art = _write_artifact(as_full_scope(payload), tmp_path)
     rc, stderr, sql = _run_dry(art, tmp_path, mark_missing=True)
     assert rc == 0, f"ingestor exited {rc}. stderr:\n{stderr}"
     assert sql is not None

@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
+from source_fields.buildout_partition_policy import PILOT_SOURCES
 
 CONTRACT_VERSION = "producer-freshness-v1"
 PRODUCER_ID = "firecrawl-cre-listings"
@@ -389,8 +390,6 @@ def _qualified_whole_pipeline_peer(series_dir, manifest, checkpoint, child, sour
         document_incomplete,
         pipeline_source_qualified,
     )
-    from source_fields.buildout_partial_receipt import PILOT_SOURCES
-
     from reporting.partial_qualification import buildout_partial_child
 
     pipeline, config = _mapping(child.get("pipeline")), _mapping(child.get("config"))
@@ -434,7 +433,22 @@ def _qualified_whole_pipeline_peer(series_dir, manifest, checkpoint, child, sour
 
 
 def _qualified_subset_attempt(checkpoint, child, observation, *, computed_at, source_key=None):
-    if (source_key in {"gibson-commercial", "greysteel"}
+    if source_key == "colliers-main" and checkpoint.get("state") == "qualified_partial_subset" and isinstance(child, Mapping):
+        from reporting.partial_qualification import colliers_main_held_summary
+
+        source = _source_checkpoint(child, source_key)
+        result = _paired_pipeline_result(checkpoint, child, source_key)
+        start, observed, finish = (_parse_timestamp(value) for value in
+            (child.get("started_at"), observation, child.get("finished_at")))
+        return (
+            child.get("status") in {"qualified_partial_subset", "failed"}
+            and source.get("state") == "ingested"
+            and result is not None
+            and colliers_main_held_summary(source, child.get("run_id"), result=result) is not None
+            and None not in (start, observed, finish) and start <= observed <= finish
+            and _within_clock_skew(observation, computed_at)
+        )
+    if (source_key in PILOT_SOURCES
             and checkpoint.get("state") == "qualified_partial_subset" and isinstance(child, Mapping)):
         from reporting.partial_qualification import buildout_partial_child
 
@@ -463,6 +477,21 @@ def _qualified_subset_attempt(checkpoint, child, observation, *, computed_at, so
             and None not in (start, observed, finished) and start <= observed <= finished
             and _within_clock_skew(observation, computed_at)
         )
+    if (source_key in {"cushman-wakefield", "cbre-dealflow"}
+            and checkpoint.get("state") == "qualified_partial_subset" and isinstance(child, Mapping)):
+        if source_key == "cushman-wakefield":
+            from cushman.partial import qualified_summary
+        else:
+            from source_fields.cbre_dealflow_checkpoint import qualified_summary
+
+        source = _source_checkpoint(child, source_key)
+        result = _paired_pipeline_result(checkpoint, child, source_key)
+        start, finish = (_parse_timestamp(value) for value in (child.get("started_at"), child.get("finished_at")))
+        return (child.get("status") in {"qualified_partial_subset", "failed"}
+                and source.get("state") == "ingested" and result is not None
+                and qualified_summary(source, child.get("run_id"), result=result) is not None
+                and None not in (start, finish) and start <= finish
+                and _within_clock_skew(child.get("finished_at"), computed_at))
     if source_key == "nai-global" and checkpoint.get("state") == "qualified_partial_subset" and isinstance(child, Mapping):
         from cre_checkpoint_series import _pipeline_member_report_matches, nai_post_partial_child
 
@@ -476,6 +505,22 @@ def _qualified_subset_attempt(checkpoint, child, observation, *, computed_at, so
                     and source.get("state") == "ingested" and readback.get("ok") is True
                     and readback.get("kind") == "nai_public_post_partial"
                     and _pipeline_member_report_matches({"nai_post_partial_readback": bound}, source, source_key, child["run_id"])
+                    and None not in (start, finished) and start <= finished
+                    and _within_clock_skew(child.get("finished_at"), computed_at))
+        except (KeyError, TypeError, ValueError):
+            return False
+    if source_key == "matthews" and checkpoint.get("state") == "qualified_partial_subset" and isinstance(child, Mapping):
+        from reporting.partial_qualification import matthews_partial_child, partial_member_report_matches
+
+        try:
+            source = _source_checkpoint(child, source_key)
+            readback = _mapping(source.get("readback"))
+            bound = _mapping(readback.get("observation"))
+            start, finished = (_parse_timestamp(value) for value in (child.get("started_at"), child.get("finished_at")))
+            return (matthews_partial_child(child) and child.get("status") in {"qualified_partial_subset", "failed"}
+                    and source.get("state") == "ingested" and readback.get("ok") is True
+                    and readback.get("kind") == "matthews_existing_parent_partial"
+                    and partial_member_report_matches({"matthews_partial_readback": bound}, source, source_key, child["run_id"])
                     and None not in (start, finished) and start <= finished
                     and _within_clock_skew(child.get("finished_at"), computed_at))
         except (KeyError, TypeError, ValueError):
@@ -530,6 +575,21 @@ def _qualified_subset_attempt(checkpoint, child, observation, *, computed_at, so
                     and bound.get("generation_id") == child.get("run_id")
                     and bound.get("attempt_id") == source.get("subset_ingest_attempt_id")
                     and partial_member_report_matches({"colliers_partial_readback": bound}, source, source_key, child["run_id"])
+                    and None not in (start, finished) and start <= finished
+                    and _within_clock_skew(child.get("finished_at"), computed_at))
+        except (KeyError, TypeError, ValueError):
+            return False
+    if source_key == "essex-realty" and checkpoint.get("state") == "qualified_partial_subset" and isinstance(child, Mapping):
+        from cre_essex_identity import positive_child, positive_readback_matches
+
+        try:
+            source = _source_checkpoint(child, source_key)
+            readback = _mapping(source.get("readback"))
+            start, finished = (_parse_timestamp(value) for value in (child.get("started_at"), child.get("finished_at")))
+            return (positive_child(child) and child.get("status") in {"qualified_partial_subset", "failed"}
+                    and source.get("state") == "ingested" and readback.get("ok") is True
+                    and readback.get("kind") == "essex_positive_peers"
+                    and positive_readback_matches(source, child["run_id"], readback.get("observation"))
                     and None not in (start, finished) and start <= finished
                     and _within_clock_skew(child.get("finished_at"), computed_at))
         except (KeyError, TypeError, ValueError):
@@ -778,7 +838,7 @@ def build_receipt(
                 source,
                 computed_at=current_computed,
             )
-            if child and not (source in {"colliers", "lyon-stahl"} and checkpoint.get("state") == "qualified_partial_subset")
+            if child and not (source in {"colliers", "lyon-stahl", "cbre-dealflow"} and checkpoint.get("state") == "qualified_partial_subset")
             else None
         )
         whole_pipeline_peer = _qualified_whole_pipeline_peer(

@@ -15,7 +15,7 @@ function readTuples(path: URL, width: number, count: number): string[][] {
   return value as string[][];
 }
 
-const registered = readTuples(new URL("../../data/cre-buildout-sources.json", import.meta.url), 5, 25);
+const registered = readTuples(new URL("../../data/cre-buildout-sources.json", import.meta.url), 5, 26);
 const core = readTuples(new URL("../../data/cre-buildout-core-feeds.json", import.meta.url), 6, 4);
 export const registeredBuildoutTuples: readonly RegisteredBuildoutTuple[] = Object.freeze(registered.map((row) =>
   Object.freeze([row[0]!, row[1]!, row[2]!, row[3]!, row[4]!] as const)));
@@ -45,7 +45,7 @@ for (const feed of feeds) {
 }
 if (new Set(feeds.map((feed) => feed.feedKey)).size !== feeds.length
     || new Set(feeds.map((feed) => feed.pluginKey)).size !== feeds.length
-    || new Set(registered.map((row) => row[0])).size !== 25
+    || new Set(registered.map((row) => row[0])).size !== registered.length
     || new Set(core.map((row) => row[5])).size !== 4
     || new Set(core.map((row) => row[0])).size !== 3
     || !["svn", "lee-associates", "franklin-street-sale", "franklin-street-lease"].every(

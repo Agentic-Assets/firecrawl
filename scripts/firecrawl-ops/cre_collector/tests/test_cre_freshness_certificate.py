@@ -180,18 +180,19 @@ def _codes(result):
     return {failure["code"] for failure in result["failures"]}
 
 
-def test_certificate_accepts_exact_51_source_union_and_reports_policy_evidence(tmp_path):
+def test_certificate_accepts_exact_52_source_union_and_reports_policy_evidence(tmp_path):
     result = certificate.build_freshness_certificate(
         _valid_runs(tmp_path), max_source_age_hours=2, now=NOW
     )
 
     assert result["status"] == "valid"
-    assert result["certified_source_count"] == 51
+    assert result["certified_source_count"] == 52
     assert result["failures"] == []
     evidence = {row["source_key"]: row["evidence"]["evidence_class"] for row in result["sources"]}
     assert evidence["jll"] == "strict_detail"
     assert evidence["avison-young"] == "property_detail"
     assert evidence["svn"] == "authoritative_inventory_feed"
+    assert evidence["mcgraw-commercial"] == "authoritative_inventory_feed"
     assert evidence["cbre-dealflow"] == "authoritative_inventory_feed"
     assert evidence["colliers"] == "strict_detail"
 

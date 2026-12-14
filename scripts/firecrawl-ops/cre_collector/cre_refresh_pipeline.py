@@ -82,6 +82,25 @@ _OWNER_CHECK: ContextVar[Callable[[], None] | None] = ContextVar(
 _OWNER_LEASE: ContextVar[str | None] = ContextVar(
     "cre_pipeline_owner_lease", default=None
 )
+_WORK_DEADLINE_NS: ContextVar[int | None] = ContextVar(
+    "cre_pipeline_work_deadline_ns", default=None
+)
+# Settled units on the affected schedule took up to 111.343 seconds.
+_COLLIERS_PARTIAL_WRITE_RESERVE_NS = 150_000_000_000
+
+
+class ColliersWorkAdmissionClosed(RuntimeError):
+    """A new partial window has insufficient time before the owner deadline."""
+
+
+def _colliers_work_budget_available() -> bool:
+    deadline = _WORK_DEADLINE_NS.get()
+    return deadline is None or deadline - time.monotonic_ns() >= _COLLIERS_PARTIAL_WRITE_RESERVE_NS
+
+
+def require_colliers_work_budget() -> None:
+    if not _colliers_work_budget_available():
+        raise ColliersWorkAdmissionClosed("work deadline reserve closed Colliers partial admission")
 
 _COMPUTE_ROOT: ContextVar[Path | None] = ContextVar(
     "cre_pipeline_compute_root", default=None
@@ -319,15 +338,17 @@ def archive_failed_candidate(run_dir: Path, manifest: dict, source: str) -> None
 
     checkpoint = manifest["sources"][source]
     attempt = checkpoint["attempts"][-1]
-    # Franklin may already have archived the original before derivation failed.
-    # Keep both that evidence and any derived candidate in their private paths.
-    if source in {"franklin-street", "nai-global"} and attempt.get("rejected_artifact"):
+    # A derived candidate may have a separate sealed producer artifact already.
+    # Keep both pieces of evidence in their private paths.
+    if source in {"avison-young", "franklin-street", "nai-global", "foundry-commercial", "matthews"} and attempt.get("rejected_artifact"):
         return
     attempt["rejected_artifact"], attempt["rejected_artifact_sha256"] = (
         refresh.archive_rejected_with_evidence(
             run_dir / checkpoint["candidate"]["path"], run_dir, manifest, source, attempt
         )
     )
+    if source == "matthews":
+        refresh.retain_matthews_partial_candidate(run_dir, manifest, attempt)
 
 
 def prepare_candidate(run_dir: Path, manifest: dict, source: str) -> bool:
@@ -367,6 +388,42 @@ def prepare_candidate(run_dir: Path, manifest: dict, source: str) -> bool:
             },
         )
     except refresh.ArtifactValidationError as source_error:
+        if source == "foundry-commercial":
+            from foundry.partition import PRODUCER_ERROR
+
+            attempts = checkpoint.get("attempts") or []
+            attempt = attempts[-1] if attempts else {}
+            if (str(source_error) == PRODUCER_ERROR and attempt.get("number") == candidate.get("attempt_number")
+                    and type(attempt.get("rc")) is int and attempt["rc"] == 0 and not attempt.get("rejected_artifact")):
+                original = path.lstat()
+                identity = [original.st_dev, original.st_ino, original.st_size, original.st_mtime_ns, original.st_ctime_ns]
+                if identity != candidate.get("file_identity"):
+                    raise refresh.GlobalStageError("Foundry source candidate changed after inspection")
+                rejected = run_dir / "rejected" / f"{source}-attempt-{attempt['number']}.json"
+                if os.path.lexists(rejected):
+                    raise refresh.GlobalStageError("Foundry rejected evidence path already occupied")
+                require_pipeline_owner(manifest, _OWNER_LEASE.get())
+                attempt["error"] = str(source_error)
+                relative, digest = refresh.archive_rejected_with_evidence(path, run_dir, manifest, source, attempt)
+                attempt["rejected_artifact"], attempt["rejected_artifact_sha256"] = relative, digest
+                refresh.save_manifest(run_dir, manifest)
+                prepared = refresh.prepare_foundry_active_peers_candidate(run_dir, manifest, attempt, candidate_only=True)
+                require_pipeline_owner(manifest, _OWNER_LEASE.get())
+                if prepared:
+                    return prepare_candidate(run_dir, manifest, source)
+            raise
+        if source == "matthews":
+            attempts = checkpoint.get("attempts") or []
+            if not attempts or attempts[-1].get("number") != candidate.get("attempt_number"):
+                raise refresh.GlobalStageError("Matthews candidate attempt changed")
+            observed = path.lstat()
+            identity = [observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns, observed.st_ctime_ns]
+            if identity != candidate.get("file_identity"):
+                raise refresh.GlobalStageError("Matthews candidate changed after inspection")
+            archive_failed_candidate(run_dir, manifest, source)
+            if refresh.promote_matthews_partial_candidate(run_dir, manifest, attempts[-1], candidate_only=True):
+                return prepare_candidate(run_dir, manifest, source)
+            raise source_error
         if source == "nai-global":
             from datetime import datetime, timezone
             from nai_partial.inventory_recovery import _FRESHNESS_ERROR, prepare_owned
@@ -435,7 +492,11 @@ def preseal_essex_identity(run_dir: Path, manifest: dict, artifact: Path, env_fi
 
     import cre_checkpoint_refresh as refresh
     from cre_code_handoff_git import read_file
-    from cre_essex_identity import projection_digest, stage_essex_identity
+    from cre_essex_identity import (
+        bind_preseal_report,
+        positive_candidate,
+        stage_essex_identity,
+    )
 
     source = "essex-realty"
     checkpoint = manifest["sources"][source]
@@ -468,37 +529,21 @@ def preseal_essex_identity(run_dir: Path, manifest: dict, artifact: Path, env_fi
     argv = [sys.executable, str(refresh.COLLECTOR_DIR / "cre_essex_identity.py"),
             "--artifact", str(artifact), "--artifact-sha256", binding["artifact_sha256"],
             "--generation", binding["generation_id"], "--producer", binding["producer_sha"],
-            "--target-sha256", binding["database_target_sha256"], "--out", str(report)]
+            "--target-sha256", binding["database_target_sha256"], "--out", str(report),
+            "--include-partner-rows"]
     if env_file:
         argv.extend(["--env-file", str(env_file)])
     rc = refresh.run_command(argv, log, env=refresh.safe_process_env())
     if type(rc) is not int or rc != 0:
         raise refresh.GlobalStageError("Essex pre-seal identity probe failed")
     try:
-        def object_pairs(items):
-            result = {}
-            for key, value in items:
-                if key in result:
-                    raise ValueError("duplicate report field")
-                result[key] = value
-            return result
-
         result_raw = read_file(report)
         log_raw = read_file(log)
-        result = json.loads(result_raw, object_pairs_hook=object_pairs)
-        expected = {"schema", "source", "artifact_sha256", "generation_id", "producer_sha",
-                    "database_target_sha256", "staged_count", "staged_sha256", "conflicts", "verdict"}
-        valid = (isinstance(result, dict) and set(result) == expected
-                 and result["schema"] == "cre-essex-preseal-identity-v1" and result["source"] == source
-                 and all(result[key] == value for key, value in binding.items())
-                 and type(result["staged_count"]) is int and result["staged_count"] == len(rows)
-                 and result["staged_sha256"] == projection_digest(rows)
-                 and type(result["conflicts"]) is int and result["conflicts"] >= 0
-                 and result["verdict"] == ("hold" if result["conflicts"] else "clear"))
+        result, held, partition = bind_preseal_report(rows, result_raw, binding, coverage_digest)
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise refresh.GlobalStageError("Essex pre-seal identity report invalid") from exc
     require_pipeline_owner(manifest, _OWNER_LEASE.get())
-    if (not valid or read_file(report) != result_raw or read_file(log) != log_raw or read_file(artifact) != raw
+    if (read_file(report) != result_raw or read_file(log) != log_raw or read_file(artifact) != raw
             or refresh.git_identity() != (binding["producer_sha"], False)
             or refresh.database_target_fingerprint(env_file).get("value") != binding["database_target_sha256"]
             or manifest.get("collector_git_sha") != binding["producer_sha"]
@@ -514,8 +559,29 @@ def preseal_essex_identity(run_dir: Path, manifest: dict, artifact: Path, env_fi
                                       "sha256": hashlib.sha256(result_raw).hexdigest(), "bytes": len(result_raw),
                                       "log": refresh._relative_to_run(log, run_dir),
                                       "log_sha256": hashlib.sha256(log_raw).hexdigest(), "log_bytes": len(log_raw),
-                                      "verdict": result["verdict"], "conflicts": result["conflicts"], **binding}
+                                      "verdict": result["verdict"], "conflicts": result["conflicts"],
+                                      "held_count": len(held), "identity_clear_count": len(rows) - len(held),
+                                      **({"peer_partition": partition} if partition is not None else {}),
+                                      **binding}
     require_pipeline_owner(manifest, _OWNER_LEASE.get())
+    if partition is not None and partition.get("partner_witness_sha256") and coverage_gate.get("verdict") == refresh.current_inventory.VERDICT:
+        checkpoint["artifact"]["essex_positive_partial"] = True
+        if positive_candidate(manifest, source):
+            checkpoint["identity_preseal"]["coverage_gate"] = coverage_gate
+            scoped_report = refresh._load_json(coverage_path)
+            refresh._admit_current_inventory(run_dir, manifest, scoped_report, artifact, "source", source=source)
+            info = scoped_report["per_source"][source]
+            scoped_path = coverage_path.with_name("essex-realty-positive-peers.json")
+            if scoped_path.exists() or scoped_path.is_symlink():
+                raise refresh.GlobalStageError("Essex positive gate output already exists")
+            refresh.atomic_write_json(scoped_path, scoped_report)
+            checkpoint["gate"] = {**coverage_gate, "path": refresh._relative_to_run(scoped_path, run_dir),
+                                  **{key: info[key] for key in ("verdict", "reason", "admission_scope",
+                                                                "mark_missing_safe", "current_inventory_proof")}}
+            require_pipeline_owner(manifest, _OWNER_LEASE.get())
+            refresh.save_manifest(run_dir, manifest)
+            return True
+        checkpoint["artifact"].pop("essex_positive_partial")
     if result["conflicts"]:
         checkpoint["state"] = "gate_blocked"
         refresh.save_manifest(run_dir, manifest)
@@ -853,6 +919,8 @@ def run_database_unit(
     import cre_checkpoint_refresh as refresh
 
     sources = tuple(unit["sources"])
+    if sources == ("colliers",) and refresh.colliers_partial_candidate(manifest, "colliers"):
+        require_colliers_work_budget()
     evidence = run_dir / "pipeline" / unit["unit_id"]
     evidence.mkdir(parents=True, exist_ok=True)
     before = unit_before_report(
@@ -884,8 +952,13 @@ def run_database_unit(
         if (refresh.current_inventory.admission_configuration(manifest["config"], source)
                 or refresh.colliers_partial_candidate(manifest, source)
                 or refresh.franklin_partial_candidate(manifest, source)
+                or refresh.matthews_partial_candidate(manifest, source)
                 or refresh.lyon_partial_candidate(manifest, source)
-                or refresh.nai_post_partial_candidate(manifest, source)):
+                or refresh.nai_post_partial_candidate(manifest, source)
+                or refresh.cushman_partial_candidate(manifest, source)
+                or refresh.dealflow_shortfall_candidate(manifest, source)
+                or refresh.foundry_active_peers_candidate(manifest, source)
+                or refresh.avison_positive_candidate(manifest, source)):
             aggregate = refresh._load_json(evidence / "aggregate-gate.json")
             refresh._admit_current_inventory(
                 run_dir, manifest, aggregate, existing[0], "aggregate", source=source
@@ -1020,6 +1093,7 @@ def run_bounded_pipeline(
     source_workers,
     owner_check: Callable[[], None] | None = None,
     initial_before: InitialBeforeReport | None = None,
+    work_deadline_ns: int | None = None,
 ):
     """Run a finite rolling acquisition pool inside the existing flat owner."""
     import cre_checkpoint_refresh as refresh
@@ -1063,6 +1137,7 @@ def run_bounded_pipeline(
     root_token = _COMPUTE_ROOT.set(run_dir)
     owner_token = _OWNER_CHECK.set(owner_check)
     lease_token = _OWNER_LEASE.set(lease)
+    deadline_token = _WORK_DEADLINE_NS.set(work_deadline_ns)
 
     def counts():
         source_results = state["source_results"]
@@ -1104,6 +1179,27 @@ def run_bounded_pipeline(
         else:
             checkpoint["pipeline_stage"] = "failed"
             state["source_results"][source] = {"state": "failed", "reason": reason}
+
+    def close_colliers_admission():
+        from cre_colliers_partial_checkpoint import restore_last_verified_pipeline_window
+
+        require_pipeline_owner(manifest, lease)
+        checkpoint = manifest["sources"]["colliers"]
+        worker_state = (checkpoint.get("colliers_partial_worker") or {}).get("state")
+        if (
+            checkpoint.get("state") in {"ingesting", "ingest_recovery_required"}
+            or checkpoint.get("ingest") is not None
+            or worker_state in {"cursor_publishing", "cursor_recovery_required", "settlement_unknown"}
+        ):
+            raise refresh.GlobalStageError("deadline admission cannot settle existing Colliers work")
+        prior = restore_last_verified_pipeline_window(checkpoint)
+        if prior is not None:
+            state["source_results"]["colliers"] = prior
+        else:
+            checkpoint.update(state="pending", pipeline_stage="pending")
+        checkpoint["deadline_admission_closed"] = True
+        terminal_source_holds.add("colliers")
+        refresh.save_manifest(run_dir, manifest)
 
     def tick():
         nonlocal dispatch_pending
@@ -1241,7 +1337,8 @@ def run_bounded_pipeline(
         try:
             recovered = recover_prior_generation(owner,
                 expected_target=refresh.manifest_database_target_sha256(manifest), env_file=env_file,
-                before_publish=lambda: publication_state(True), after_publish=lambda: publication_state(False))
+                before_publish=lambda: publication_state(True), after_publish=lambda: publication_state(False),
+                **({"before_readback": require_colliers_work_budget} if work_deadline_ns is not None else {}))
         except SourceEvidenceRefusal as refusal:
             if state.get("cursor_recovery_outcome_unknown") is True:
                 raise
@@ -1269,6 +1366,12 @@ def run_bounded_pipeline(
                 "prior_window_qualified": False, "whole_source_coverage": False,
             }
             refresh.save_manifest(run_dir, manifest)
+        elif recovered is not None and recovered.get("rollback_verified") is True:
+            require_pipeline_owner(manifest, lease)
+            manifest["sources"]["colliers"]["cursor_recovery"] = {
+                **recovered, "state": "prior_window_exact_rollback", "whole_source_coverage": False,
+            }
+            refresh.save_manifest(run_dir, manifest)
         elif recovered is not None:
             manifest["sources"]["colliers"]["cursor_recovery"] = {
                 "generation": recovered["generation"], "attempt_id": recovered["attempt_id"],
@@ -1293,10 +1396,20 @@ def run_bounded_pipeline(
                     owner = getattr(_OWNER_CHECK.get(), "__self__", None)
                     if source == "colliers" and not cursor_recovery_checked:
                         cursor_recovery_checked = True
-                        if not recover_colliers_before_window(owner):
+                        try:
+                            recovered = recover_colliers_before_window(owner)
+                        except ColliersWorkAdmissionClosed:
+                            close_colliers_admission()
+                            recovered = False
+                        if not recovered:
                             preparing = ()
                             counts()
                             continue
+                    if source == "colliers" and not _colliers_work_budget_available():
+                        preparing = ()
+                        close_colliers_admission()
+                        counts()
+                        continue
                     if source == "lyon-stahl":
                         from cre_lyon_partial_checkpoint import run_replay_worker
                         candidate_path = run_replay_worker(run_dir, manifest, owner, refresh.save_manifest)
@@ -1343,6 +1456,16 @@ def run_bounded_pipeline(
 
                     counts()
                 if ready:
+                    colliers_checkpoint = manifest["sources"].get("colliers", {})
+                    if (
+                        "colliers" in ready
+                        and (colliers_checkpoint.get("colliers_partial_worker") or {}).get("state") == "settled"
+                        and not _colliers_work_budget_available()
+                    ):
+                        ready.remove("colliers")
+                        close_colliers_admission()
+                        counts()
+                        continue
                     oversized_index = next(
                         (
                             index
@@ -1366,9 +1489,12 @@ def run_bounded_pipeline(
                     # completed siblings therefore use the normal verified
                     # unit/baseline chain before a source-local rollback.
                     from source_fields.buildout_checkpoint_partition import selected as buildout_partition_selected
+                    from source_fields.cbre_dealflow_shortfall import eligible_configuration as dealflow_shortfall_enabled
 
                     guarded = next((source for source in ready[:take] if source in {"pyramid-brokerage", "transwestern", "jll", "daum-commercial"}
+                                    or (source == "cbre-dealflow" and dealflow_shortfall_enabled(manifest["config"]))
                                     or buildout_partition_selected(manifest, source)
+                                    or (source == "matthews" and (manifest["sources"][source].get("attempts") or [{}])[-1].get("matthews_partial_candidate", {}).get("state") == "sealed_unadmitted")
                                     or refresh.colliers_partial_candidate(manifest, source)
                                     or (source == "colliers" and
                                         (manifest["sources"][source].get("attempts") or [{}])[-1]
@@ -1445,6 +1571,7 @@ def run_bounded_pipeline(
                         state["active_unit"] = None
                         counts()
                         continue
+                    commits_before_unit = state["commit_sequence"]
                     try:
                         if initial_before is None:
                             previous = run_database_unit(
@@ -1455,12 +1582,26 @@ def run_bounded_pipeline(
                                 run_dir, manifest, unit, env_file, previous,
                                 initial_before=initial_before,
                             )
+                    except ColliersWorkAdmissionClosed:
+                        if sealed != ("colliers",) or state["commit_sequence"] != commits_before_unit:
+                            raise
+                        close_colliers_admission()
+                        unit.update(state="deferred", finished_at=refresh.utc_now(),
+                                    deadline_admission_closed=True)
+                        sealed = ()
+                        state["active_unit"] = None
+                        counts()
+                        refresh.save_manifest(run_dir, manifest)
+                        continue
                     except refresh.SourceGuardRefusal as exc:
                         from cre_pyramid_rollback_result import verified_rollback
                         require_pipeline_owner(manifest, _OWNER_LEASE.get())
                         if isinstance(exc, refresh.SettledIngestFailure):
                             from recovery.atomic_ingest_rollback import verified_rollback as verify_atomic
-                            verified = len(sealed) == 1 and verify_atomic(run_dir, manifest, sealed[0])
+                            verified = (len(sealed) == 1 and
+                                (refresh.verified_matthews_partial_rollback(run_dir, manifest)
+                                 if sealed[0] == "matthews" and refresh.matthews_partial_candidate(manifest, "matthews")
+                                 else verify_atomic(run_dir, manifest, sealed[0])))
                         else:
                             verified = (len(sealed) == 1 and sealed[0] in {"pyramid-brokerage", "transwestern", "jll"}
                                         and verified_rollback(run_dir, manifest, sealed[0]))
@@ -1487,6 +1628,19 @@ def run_bounded_pipeline(
                         raise refresh.GlobalStageError(
                             "pipeline member lacks exact readback"
                         )
+                    from reporting.partial_qualification import (
+                        buildout_partial_child,
+                        colliers_main_held_candidate,
+                        colliers_main_held_summary,
+                    )
+
+                    colliers_main_summary = {}
+                    if "colliers-main" in sealed:
+                        checkpoint = manifest["sources"]["colliers-main"]
+                        if colliers_main_held_candidate(checkpoint):
+                            colliers_main_summary = colliers_main_held_summary(checkpoint, manifest["run_id"])
+                            if colliers_main_summary is None:
+                                raise refresh.GlobalStageError("Colliers Main held readback is unverified")
                     unit.update(state="verified", finished_at=refresh.utc_now())
                     for source in sealed:
                         checkpoint = manifest["sources"][source]
@@ -1503,15 +1657,35 @@ def run_bounded_pipeline(
                             "generation_id": manifest["run_id"],
                             "artifact_sha256": checkpoint["artifact"]["sha256"],
                         }
-                        from reporting.partial_qualification import buildout_partial_child
-
-                        if buildout_partial_child(manifest, source):
+                        if source == "colliers-main":
+                            state["source_results"][source].update(colliers_main_summary)
+                        elif buildout_partial_child(manifest, source):
                             proof = checkpoint["readback"]["buildout_partition_proof"]
                             state["source_results"][source].update(
                                 qualification="qualified_partial_subset", partial=True,
                                 whole_source_coverage=False,
                                 emitted_count=proof["emitted_count"], held_count=proof["held_count"],
                             )
+                        elif refresh.dealflow_shortfall_candidate(manifest, source):
+                            from source_fields.cbre_dealflow_checkpoint import qualified_summary
+                            dealflow_summary = qualified_summary(checkpoint, manifest["run_id"])
+                            if dealflow_summary is None:
+                                raise refresh.GlobalStageError("Deal Flow shortfall readback lacks exact scope")
+                            state["source_results"][source].update(dealflow_summary)
+                        elif refresh.foundry_active_peers_candidate(manifest, source):
+                            from foundry.reporting import foundry_active_peers_summary
+
+                            summary = foundry_active_peers_summary(checkpoint, manifest["run_id"])
+                            if summary is None:
+                                raise refresh.GlobalStageError("Foundry positive partition lacks exact active readback")
+                            state["source_results"][source].update(summary)
+                        elif refresh.avison_positive_candidate(manifest, source):
+                            from avison.reporting import avison_positive_summary
+
+                            summary = avison_positive_summary(checkpoint, manifest["run_id"])
+                            if summary is None:
+                                raise refresh.GlobalStageError("Avison positive partition lacks exact active readback")
+                            state["source_results"][source].update(summary)
                         elif refresh.verified_subset_candidate(manifest, source):
                             binding = checkpoint.get("gate", {}).get("current_inventory_proof", {})
                             state["source_results"][source].update(
@@ -1519,6 +1693,17 @@ def run_bounded_pipeline(
                                 whole_source_coverage=False,
                                 emitted_count=binding.get("emitted_count"), held_count=binding.get("held_count"),
                             )
+                            if binding.get("schema") == "matthews-existing-parent-partial-v1":
+                                observed = (checkpoint.get("readback") or {}).get("observation") or {}
+                                state["source_results"][source].update(
+                                    candidate_count=binding.get("candidate_count"),
+                                    source_held_count=binding.get("source_held_count"),
+                                    receipt_warnings=binding.get("receipt_warnings", []),
+                                    held_count=len(observed.get("held") or []),
+                                    emitted_count=len(observed.get("updated") or []),
+                                    unchanged_count=binding.get("candidate_count", 0) - len(observed.get("held") or []) - len(observed.get("updated") or []),
+                                    visibility_limitation="active existing parents only; fills 12 fields; pricing, new children and unsupported fields are not saved; new listing IDs and ambiguous or stale identities are held; private source evidence is not a durable history",
+                                )
                             if binding.get("schema") == "nai-public-post-partial-v1":
                                 state["source_results"][source]["visibility_limitation"] = (
                                     "new post rows with unknown status are excluded from active listing views")
@@ -1568,6 +1753,13 @@ def run_bounded_pipeline(
         state["status"] = "partial" if failures or any(
             item.get("partial") is True for item in state["source_results"].values()
         ) else "complete"
+        if manifest["sources"].get("colliers", {}).get("deadline_admission_closed") is True:
+            if (state.get("cursor_recovery_outcome_unknown") is True or any(
+                checkpoint.get("state") in {"ingesting", "ingest_recovery_required"}
+                for checkpoint in manifest["sources"].values()
+            )):
+                raise refresh.GlobalStageError("deadline admission closed with unsettled work")
+            state["commit_outcome_unknown"] = False
         refresh.save_manifest(run_dir, manifest)
         return failures
     except BaseException as exc:
@@ -1601,8 +1793,11 @@ def run_bounded_pipeline(
             if dispatch_pending and not refresh._cleanup_unknown_in_chain(exc):
                 refresh._raise_unsettled_dispatch(exc)
         for source in selected:
-            if state["source_results"].get(source, {}).get("state") != "verified":
-                manifest["sources"][source]["pipeline_stage"] = "failed"
+            result_state = state["source_results"].get(source, {}).get("state")
+            if result_state == "verified":
+                continue
+            manifest["sources"][source]["pipeline_stage"] = "failed"
+            if result_state != "failed":
                 state["source_results"][source] = {
                     "state": "failed",
                     "reason": "global pipeline stop",
@@ -1624,3 +1819,4 @@ def run_bounded_pipeline(
         _COMPUTE_ROOT.reset(root_token)
         _OWNER_CHECK.reset(owner_token)
         _OWNER_LEASE.reset(lease_token)
+        _WORK_DEADLINE_NS.reset(deadline_token)

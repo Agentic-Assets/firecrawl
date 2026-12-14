@@ -1,0 +1,1 @@
+"""Cushman & Wakefield inventory admission."""

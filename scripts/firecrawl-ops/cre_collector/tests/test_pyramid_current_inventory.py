@@ -1315,10 +1315,14 @@ def test_gate_source_runs_bound_identity_probe_before_admission(tmp_path, produc
     assert checkpoint["gate"]["current_inventory_proof"]["held_count"] == 1
 
 
-def test_complete_inventory_with_native_transition_remains_partial_and_preserves(tmp_path, produced):
-    from cre_pyramid_identity_probe import projection_digest, stage
+def test_complete_inventory_with_native_transition_remains_partial_and_preserves(
+    tmp_path, produced, monkeypatch
+):
+    import cre_ingest
     from cre_pyramid_current_inventory import ingest_subset_context
-    run, path, artifact, manifest, report = setup(tmp_path, produced)
+    from cre_pyramid_identity_probe import projection_digest, stage
+
+    _, path, artifact, manifest, report = setup(tmp_path, produced)
     changed_key = artifact["listings"][0]["id"]
     manifest["sources"][SOURCE]["pyramid_identity_probe"] = {
         "schema": "pyramid-identity-probe-v1", "artifact_sha256": cp.sha256_file(path),
@@ -1335,6 +1339,25 @@ def test_complete_inventory_with_native_transition_remains_partial_and_preserves
     claims = ingest_subset_context(path, envelope, current_code_sha=manifest["collector_git_sha"],
         current_git_dirty=False, expected_database_target_sha256=TARGET, attempt_id="a" * 32)
     assert [m["external_id"] for m in claims["members"] if m["transition"]] == [changed_key]
+
+    claims_dir = tmp_path / "sealed-claims"
+    claims_dir.mkdir(mode=0o700)
+    claims_path = claims_dir / "pyramid.json"
+    claims_path.write_text(json.dumps(envelope))
+    claims_path.chmod(0o600)
+    dry_run_dir = tmp_path / "dry-run"
+    monkeypatch.setattr(cp, "git_identity", lambda: (manifest["collector_git_sha"], False))
+    monkeypatch.setattr(sys, "argv", [
+        "cre_ingest.py", "--in", str(path), "--dry-run",
+        "--keep-artifacts", str(dry_run_dir), "--require-strict-freshness",
+        "--pyramid-verified-subset-claims", str(claims_path),
+        "--checkpoint-ingest-attempt", envelope["attempt_id"],
+        "--expected-db-target-sha256", TARGET,
+    ])
+    cre_ingest.main()
+    sql = (dry_run_dir / "ingest.sql").read_text()
+    assert "CREATE TEMP TABLE _pyramid_subset_members" in sql
+    assert "m.transition IS TRUE" in sql
 
 
 def test_v2_serial_gate_worker_and_ingest_keep_bound_partition(tmp_path, monkeypatch):

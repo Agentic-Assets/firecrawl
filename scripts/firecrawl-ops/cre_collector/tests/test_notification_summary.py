@@ -231,6 +231,71 @@ def read(evidence, **changes):
     return summary.verified_summary(**args)
 
 
+@pytest.mark.parametrize("database_held", [0, 2])
+def test_singleton_avison_reports_exact_active_counts_and_separate_holds(evidence, database_held):
+    from avison.partition import SCHEMA, SCOPE, VERDICT
+    from cre_checkpoint_series import _expected_child_config
+
+    source = "avison-young"
+    active = 2 - database_held
+    parent, child, control = (evidence["values"][name] for name in ("parent", "child", "control"))
+    parent["config"].update(
+        sources=[source], page_cap=0, concurrency=1, source_workers=1,
+        host_cpu_guard={"max_host_cpu_percent": 80, "sustain_seconds": 10, "sample_seconds": 1},
+    )
+    parent["status"] = control["status"] = child["status"] = "qualified_partial_subset"
+    entry = parent["sources"].pop(SOURCE)
+    parent["sources"][source] = dict(entry, state="qualified_partial_subset", checkpoint_status=child["status"])
+    child["config"] = _expected_child_config(source, parent["config"])
+    child["scope"] = {"kind": "collector_registry_verified_subset", "whole_source_coverage": False}
+    target = {"algorithm": "sha256", "value": "d" * 64}
+    parent["database_target"] = child["preflight"]["database_target"] = target
+    checkpoint = child["sources"].pop(SOURCE)
+    child["sources"][source] = checkpoint
+    attempt = "f" * 32
+    digest = checkpoint["artifact"]["sha256"]
+    checkpoint["artifact"].update(avison_positive=True, staged_unique=2)
+    checkpoint["subset_ingest_attempt_id"] = attempt
+    checkpoint["ingest"].update(
+        attempt_id=attempt, finished_at=child["finished_at"],
+        additive=True, mark_missing=False, status_activation=False,
+    )
+    checkpoint["gate"] = {
+        "verdict": VERDICT, "mark_missing_safe": False,
+        "current_inventory_proof": {
+            "schema": SCHEMA, "scope": SCOPE, "source_key": source, "whole_source_coverage": False,
+            "artifact_sha256": digest, "database_target_sha256": target["value"], "generation_id": RUN,
+            "candidate_count": 2, "held_count": 3,
+        },
+    }
+    observation = {
+        "ok": True, "kind": SCOPE, "whole_source_coverage": False,
+        "artifact_sha256": digest, "database_target_sha256": target["value"],
+        "generation_id": RUN, "attempt_id": attempt,
+        "active_count": active, "sale_count": active, "lease_count": 0, "both_count": 0,
+        "held_count": 3, "database_held_count": database_held,
+    }
+    checkpoint["readback"] = {"ok": True, "kind": SCOPE, "observation": observation}
+    report_path = evidence["files"]["child"].parent / "validation.json"
+    report_path.write_text(json.dumps({"avison_positive_readback": observation}), encoding="utf-8")
+    report_path.chmod(0o600)
+    child["validation"]["path"] = report_path.name
+    evidence["save"]()
+
+    result = read(evidence, source=source)
+    assert result["verified_listings"] == result["emitted_count"] == active
+    assert result["partial"] is True and result["whole_source_coverage"] is False
+    assert result["held_count"] == 3 and result["database_held_count"] == database_held
+    assert result["transaction_breakdown"] == {
+        "sale": active, "lease": 0, "both": 0, "measurement": "database_readback_transaction_types",
+    }
+
+    observation["database_held_count"] = database_held + 1
+    evidence["save"]()
+    with pytest.raises(REFUSED):
+        read(evidence, source=source)
+
+
 def bind_staged_breakdown(
     evidence,
     source=SOURCE,
@@ -436,13 +501,11 @@ def rewrite_pipeline_validation(evidence, setup, mutate):
     raw = json.dumps(report, separators=(",", ":")).encode()
     path.write_bytes(raw)
     digest = hashlib.sha256(raw).hexdigest()
-    setup["child"]["pipeline"]["units"][0]["validation_sha256"] = digest
-    setup["child"]["pipeline"]["source_results"][SOURCE][
-        "validation_sha256"
-    ] = digest
-    setup["parent"]["sources"][SOURCE]["pipeline_result"][
-        "validation_sha256"
-    ] = digest
+    unit = setup["child"]["pipeline"]["units"][0]
+    unit["validation_sha256"] = digest
+    for source in unit["sources"]:
+        setup["child"]["pipeline"]["source_results"][source]["validation_sha256"] = digest
+        setup["parent"]["sources"][source]["pipeline_result"]["validation_sha256"] = digest
     evidence["save"]()
 
 
@@ -586,6 +649,32 @@ def test_pipeline_reports_only_qualified_source_from_one_shared_child(evidence):
     }
     assert "verified_listings" not in result
     assert "total_verified_listings" not in result
+
+
+@pytest.mark.parametrize(
+    ("manifest_bytes", "accepted"),
+    [(1_322_627, True), (summary.CRE_NOTIFICATION_PIPELINE_CHILD_MANIFEST_MAX_BYTES + 1, False)],
+    ids=["observed-broad-run-size", "over-child-manifest-budget"],
+)
+def test_pipeline_child_manifest_has_its_own_bounded_budget(evidence, manifest_bytes, accepted):
+    setup = pipeline_evidence(evidence)
+    child_manifest = evidence["files"]["child"]
+    raw = child_manifest.read_bytes()
+    child_manifest.write_bytes(raw.ljust(manifest_bytes, b" "))
+    assert child_manifest.stat().st_size == manifest_bytes
+
+    if not accepted:
+        with pytest.raises(summary.safe.StopRefused, match="oversized local evidence"):
+            read_pipeline(evidence)
+        return
+
+    result = read_pipeline(evidence)
+    assert result["verified"] is True
+    assert result["complete"] is False
+    assert result["failed_source_keys"] == [setup["source2"]]
+    assert [(row["source_key"], row["verified_listings"]) for row in result["per_source_summaries"]] == [
+        (SOURCE, 3)
+    ]
 
 
 def test_pipeline_uses_large_bound_staging_stats_without_reading_payload(
@@ -1364,6 +1453,7 @@ def test_actual_failed_pipeline_producer_preserves_settled_sibling_summary(
         pre_acquisition_refusal = False
         invocation_id = INVOCATION
         child_invocation_id = CHILD
+        work_deadline_monotonic_ns = None
 
         def prepare_checkpoint(self, *a):
             pass
@@ -2030,3 +2120,374 @@ def test_colliers_multiwindow_notification_counts_verified_units_and_keeps_peer(
     rows = {row["source_key"]: row for row in result["per_source_summaries"]}
     assert "colliers" not in rows and "colliers" in result["unverifiable_source_keys"]
     assert "cbre" in rows
+
+
+@pytest.mark.parametrize("tamper", [
+    "none", "complete", "missing_reproof", "stale_reproof", "missing_report", "complete_claim", "missing_gate",
+    "unconfirmed", "unconfirmed_mismatch", "unconfirmed_overclaim", "unconfirmed_injection",
+])
+def test_colliers_main_summary_requires_exact_unavailable_reproof(evidence, tamper):
+    source = "colliers-main"
+    setup = pipeline_evidence(evidence, primary_source=source)
+    parent, child = setup["parent"], setup["child"]
+    checkpoint = child["sources"][source]
+    artifact, readback = checkpoint["artifact"], checkpoint["readback"]
+    result = child["pipeline"]["source_results"][source]
+    held = {"artifact_sha256": artifact["sha256"], "generation_id": RUN, "unavailable_count": 2, "identity_conflict_count": 1}
+    is_unconfirmed = tamper in {"unconfirmed", "unconfirmed_mismatch", "unconfirmed_overclaim"}
+    if is_unconfirmed:
+        held.update(unavailable_count=0, unconfirmed_count=17)
+    if tamper != "complete":
+        artifact["colliers_main_held"] = held
+        checkpoint["gate"] = {"verdict": "ok", "mark_missing_safe": False, "baseline_update_safe": False}
+        readback["colliers_main_held"] = dict(held)
+        readback["whole_source_coverage"] = False
+        result.update(qualification="qualified_partial_subset", partial=True, whole_source_coverage=False,
+                      emitted_count=3, unavailable_count=held["unavailable_count"], identity_conflict_count=1,
+                      held_count=18 if is_unconfirmed else 3)
+        if is_unconfirmed:
+            result["unconfirmed_count"] = 17
+        parent["sources"][source]["state"] = "qualified_partial_subset"
+        clock = child["started_at"]
+        clocks = {key: clock for key in ("earliest_inventory_observed_at", "latest_inventory_observed_at",
+                                         "earliest_detail_observed_at", "latest_detail_observed_at")}
+        readback.update(clocks, evidence_class="strict_detail")
+        readback["inventory_fingerprint"] = {"sourceId": source, "publicationStatus": "partial", "rowCount": 3,
+                                             "maxRowUpdatedAt": clock, "maxObservationAt": clock}
+        path = evidence["series"] / "runs" / RUN / result["validation_path"]
+        report = json.loads(path.read_text())
+        report["queries"]["freshness_generations"] = [{
+            "source_key": source, "generation_id": RUN, "active": "3", "persisted_inventory_observed": "3",
+            "evidence_class": "strict_detail", **clocks,
+        }]
+        report["queries"]["inventory_generation_fingerprints"] = [{
+            "source_key": source, "row_count": "3", "max_row_updated_at": clock, "max_observation_at": clock,
+        }]
+        if tamper == "missing_report":
+            report["queries"]["freshness_generations"] = []
+        raw = json.dumps(report, separators=(",", ":")).encode()
+        path.write_bytes(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        result["validation_sha256"] = digest
+        child["pipeline"]["units"][0]["validation_sha256"] = digest
+    if tamper == "missing_reproof":
+        del readback["colliers_main_held"]
+    elif tamper == "stale_reproof":
+        readback["colliers_main_held"]["generation_id"] = "stale"
+    elif tamper == "complete_claim":
+        parent["sources"][source]["state"] = "complete"
+    elif tamper == "missing_gate":
+        del checkpoint["gate"]["baseline_update_safe"]
+    elif tamper == "unconfirmed_mismatch":
+        readback["colliers_main_held"]["unconfirmed_count"] = 18
+    elif tamper == "unconfirmed_overclaim":
+        result["unconfirmed_count"] = 18
+    elif tamper == "unconfirmed_injection":
+        result["unconfirmed_count"] = None
+    evidence["save"]()
+    observed = read_pipeline(evidence, source_keys=[source, setup["source2"]])
+    by_source = {row["source_key"]: row for row in observed["per_source_summaries"]}
+    if tamper in {"none", "complete", "unconfirmed"}:
+        assert by_source[source]["verified_listings"] == 3
+        if tamper in {"none", "unconfirmed"}:
+            assert observed["qualified_subset_source_keys"] == [source]
+            assert by_source[source]["partial"] is True
+            assert by_source[source]["whole_source_coverage"] is False
+            assert by_source[source]["unavailable_count"] == (0 if is_unconfirmed else 2)
+            assert by_source[source]["identity_conflict_count"] == 1
+            if is_unconfirmed:
+                assert by_source[source]["unconfirmed_count"] == 17
+                assert by_source[source]["held_count"] == 18
+        else:
+            assert observed["qualified_subset_source_keys"] == []
+            assert not by_source[source].get("partial")
+    else:
+        assert source in observed["failed_source_keys"]
+        assert source in observed["unverifiable_source_keys"]
+        assert source not in by_source
+
+
+@pytest.mark.parametrize("parent_state", ["qualified_partial_subset", "complete"])
+def test_cushman_pipeline_summary_requires_partial_parent_and_exact_readback(evidence, parent_state):
+    from cushman.partial import SCHEMA, SCOPE, SOURCE as cushman, VERDICT
+
+    setup = pipeline_evidence(evidence, primary_source=cushman)
+    parent, child = setup["parent"], setup["child"]
+    checkpoint = child["sources"][cushman]
+    artifact, readback = checkpoint["artifact"], checkpoint["readback"]
+    result = child["pipeline"]["source_results"][cushman]
+    clock = child["started_at"]
+    clocks = {"earliest_inventory_observed_at": clock, "latest_inventory_observed_at": clock,
+              "earliest_detail_observed_at": None, "latest_detail_observed_at": None}
+    artifact.update(cushman_partial=True, freshness_generation_id=RUN)
+    binding = {"schema": SCHEMA, "scope": SCOPE, "source_key": cushman, "generation_id": RUN,
+               "artifact_sha256": artifact["sha256"], "whole_source_coverage": False,
+               "emitted_count": 3, "held_count": 2}
+    checkpoint["gate"] = {"verdict": VERDICT, "admission_scope": SCOPE,
+                          "mark_missing_safe": False, "current_inventory_proof": binding}
+    readback.update(clocks, kind=SCOPE, evidence_class="authoritative_inventory_feed",
+                    whole_source_coverage=False, latest_inventory_batch_active=3, generation_id=RUN,
+                    inventory_fingerprint={"sourceId": cushman, "publicationStatus": "partial", "rowCount": 3,
+                                           "maxRowUpdatedAt": clock, "maxObservationAt": clock})
+    result.update(qualification="qualified_partial_subset", partial=True, whole_source_coverage=False,
+                  emitted_count=3, held_count=2)
+    parent["sources"][cushman]["state"] = parent_state
+    path = evidence["series"] / "runs" / RUN / result["validation_path"]
+    report = json.loads(path.read_text())
+    report["queries"]["freshness_generations"] = [{
+        "source_key": cushman, "generation_id": RUN, "active": "3", "persisted_inventory_observed": "3",
+        "evidence_class": "authoritative_inventory_feed", **clocks,
+    }]
+    report["queries"]["inventory_generation_fingerprints"] = [{
+        "source_key": cushman, "row_count": "3", "max_row_updated_at": clock, "max_observation_at": clock,
+    }]
+    raw = json.dumps(report, separators=(",", ":")).encode()
+    path.write_bytes(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    result["validation_sha256"] = digest
+    child["pipeline"]["units"][0]["validation_sha256"] = digest
+    evidence["save"]()
+    observed = read_pipeline(evidence, source_keys=[cushman, setup["source2"]])
+    rows = {row["source_key"]: row for row in observed["per_source_summaries"]}
+    if parent_state == "complete":
+        assert cushman in observed["unverifiable_source_keys"]
+        assert cushman not in rows
+    else:
+        assert observed["qualified_subset_source_keys"] == [cushman]
+        assert rows[cushman]["verified_listings"] == 3
+        assert rows[cushman]["held_count"] == 2
+        assert "transaction_breakdown" not in rows[cushman]
+
+
+@pytest.mark.parametrize("tamper", [None, "foreign_attempt", "lost_scope", "overreported_provisional", "false_complete"])
+def test_dealflow_shortfall_exposes_only_exact_positives_and_keeps_peer(evidence, tamper):
+    from source_fields.cbre_dealflow_checkpoint import REPORT_KEY, SCOPE, VERDICT
+
+    source = "cbre-dealflow"
+    setup = pipeline_evidence(evidence, primary_source=source)
+    qualify_pipeline_second_source(evidence, setup)
+    parent, child = setup["parent"], setup["child"]
+    checkpoint = child["sources"][source]
+    artifact = checkpoint["artifact"]
+    target = {"algorithm": "sha256", "value": "d" * 64}
+    child["preflight"]["database_target"] = parent["database_target"] = target
+    artifact.update(dealflow_shortfall=True, staged_unique=4)
+    binding = {"schema": SCOPE, "scope": SCOPE, "source_key": source, "artifact_sha256": artifact["sha256"],
+               "generation_id": RUN, "database_target_sha256": target["value"], "canonical_count": 4,
+               "provisional_count": 2, "whole_source_coverage": False, "collector_git_sha": SHA}
+    observed = {"kind": SCOPE, "ok": True, "outcome": "exact_commit", "artifact_sha256": artifact["sha256"],
+                "generation_id": RUN, "attempt_id": "f" * 32, "database_target_sha256": target["value"],
+                "whole_source_coverage": False, "expected": 4, "emitted": 3, "held": 1, "provisional_held": 2,
+                "sale": 3, "lease": 1, "both": 1, "inserted": 1}
+    checkpoint.update(gate={"verdict": VERDICT, "raw_verdict": "hold", "mark_missing_safe": False,
+                           "admission_scope": SCOPE, "current_inventory_proof": binding}, subset_ingest_attempt_id="f" * 32,
+                      readback={"ok": True, "kind": SCOPE, "whole_source_coverage": False, "observation": observed})
+    result = child["pipeline"]["source_results"][source]
+    result.update(qualification="qualified_partial_subset", partial=True, whole_source_coverage=False,
+                  emitted_count=3, held_count=3)
+    parent["sources"][source]["state"] = "qualified_partial_subset"
+    rewrite_pipeline_validation(evidence, setup, lambda report: report.update({REPORT_KEY: copy.deepcopy(observed)}))
+    if tamper == "foreign_attempt":
+        observed["attempt_id"] = "e" * 32
+    elif tamper == "lost_scope":
+        observed["whole_source_coverage"] = True
+    elif tamper == "overreported_provisional":
+        observed["provisional_held"] = 3
+    elif tamper == "false_complete":
+        parent["sources"][source]["state"] = "complete"
+    evidence["save"]()
+    summary = read_pipeline(evidence, source_keys=[source, setup["source2"]])
+    rows = {row["source_key"]: row for row in summary["per_source_summaries"]}
+    assert summary["complete"] is False
+    assert setup["source2"] in rows
+    if tamper is None:
+        assert rows[source]["verified_listings"] == rows[source]["emitted_count"] == 3
+        assert rows[source]["held_count"] == 3 and rows[source]["inventory_count"] == 6
+        assert rows[source]["partial"] is True and rows[source]["whole_source_coverage"] is False
+        assert rows[source]["transaction_breakdown"] == {
+            "sale": 3, "lease": 1, "both": 1, "measurement": "current_staged_inventory_transaction_types"}
+    else:
+        assert source not in rows and source in summary["unverifiable_source_keys"]
+
+
+@pytest.mark.parametrize("tamper", [None, "protected", "false_complete"])
+def test_pipeline_essex_hold_keeps_exact_peer_count(evidence, tamper):
+    from cre_current_inventory_admission import configuration
+    from cre_essex_identity import POSITIVE_SCHEMA, POSITIVE_SCOPE
+
+    source = "essex-realty"
+    setup = pipeline_evidence(evidence, primary_source=source)
+    qualify_pipeline_second_source(evidence, setup)
+    parent, child = setup["parent"], setup["child"]
+    for manifest in (parent, child):
+        manifest["config"].update(page_cap=0, max_items=0, additive=True, mark_missing=False, status_activation=False,
+                                  current_inventory_admissions={source: configuration(source)})
+    child["preflight"]["database_target"] = {"algorithm": "sha256", "value": "d"*64}
+    parent["database_target"] = child["preflight"]["database_target"]
+    checkpoint = child["sources"][source]
+    artifact = checkpoint["artifact"]
+    artifact.update(essex_positive_partial=True, staged_unique=5)
+    partition = {"artifact_sha256": artifact["sha256"], "generation_id": RUN, "producer_sha": SHA,
+                 "database_target_sha256": "d"*64, "staged_count": 5, "staged_sha256": "e"*64,
+                 "held_count": 2, "peer_count": 3, "partner_witness_sha256": "f"*64,
+                 "peer_staged_sha256": "0"*64, "preseal_report_sha256": "1"*64, "coverage_gate_sha256": "2"*64}
+    checkpoint["identity_preseal"] = {"sha256": "1"*64, "peer_partition": partition}
+    binding = {**{k: v for k, v in partition.items() if k != "peer_count"},
+               "schema": POSITIVE_SCHEMA, "scope": POSITIVE_SCOPE, "source_key": source, "base_inventory_sha256": "3"*64,
+               "emitted_count": 3, "whole_source_coverage": False}
+    attempt = checkpoint["subset_ingest_attempt_id"] = "a"*32
+    observation = {"binding": binding, "attempt_id": attempt, "expected": 3,
+                   "invalid": [], "protected_unchanged": tamper != "protected", "ok": True}
+    checkpoint["gate"] = {"verdict": "ok_additive_verified_subset", "mark_missing_safe": False,
+                          "admission_scope": POSITIVE_SCOPE, "current_inventory_proof": binding}
+    checkpoint["readback"].update(kind="essex_positive_peers", observation=observation, whole_source_coverage=False)
+    result = child["pipeline"]["source_results"][source]
+    result.update(qualification="qualified_partial_subset", partial=True, whole_source_coverage=False,
+                  emitted_count=3, held_count=2)
+    parent["sources"][source]["state"] = "complete" if tamper == "false_complete" else "qualified_partial_subset"
+    validation_path = evidence["series"] / "runs" / RUN / "pipeline/unit-0001/validation.json"
+    validation = json.loads(validation_path.read_bytes())
+    validation["essex_positive_readback"] = observation
+    raw = json.dumps(validation, separators=(",", ":")).encode()
+    validation_path.write_bytes(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    child["pipeline"]["units"][0]["validation_sha256"] = digest
+    for key in (source, setup["source2"]):
+        child["pipeline"]["source_results"][key]["validation_sha256"] = digest
+        parent["sources"][key]["pipeline_result"]["validation_sha256"] = digest
+    evidence["save"]()
+    from cre_essex_identity import (
+        positive_binding_matches,
+        positive_child,
+        positive_readback_matches,
+    )
+
+    assert positive_binding_matches(checkpoint, child["run_id"])
+    assert positive_child(child)
+    assert positive_readback_matches(checkpoint, child["run_id"], observation) is (tamper != "protected")
+    notification = read_pipeline(evidence, source_keys=[source, setup["source2"]])
+    peers = {row["source_key"]: row for row in notification["per_source_summaries"]}
+    assert setup["source2"] in peers and notification["complete"] is False
+    if tamper is None:
+        assert peers[source]["verified_listings"] == 3 and peers[source]["held_count"] == 2
+        assert peers[source]["transaction_breakdown"]["sale"] == 3
+    else:
+        assert source not in peers and source in notification["unverifiable_source_keys"]
+
+
+@pytest.mark.parametrize("tamper", [None, "attempt", "target", "count", "readback"])
+def test_pipeline_matthews_partial_summary_preserves_verified_peer(evidence, tamper):
+    setup = pipeline_evidence(evidence, primary_source="matthews")
+    parent, child = setup["parent"], setup["child"]
+    qualify_pipeline_second_source(evidence, setup)
+    source = "matthews"
+    checkpoint = child["sources"][source]
+    artifact = checkpoint["artifact"]
+    target = {"algorithm": "sha256", "value": "d" * 64}
+    child["preflight"]["database_target"] = parent["database_target"] = target
+    artifact.update(matthews_partial=True, staged_unique=3)
+    binding = {"schema": "matthews-existing-parent-partial-v1", "scope": "matthews_existing_parent_partial_v1",
+        "source_key": source, "artifact_sha256": artifact["sha256"], "candidate_sha256": "2" * 64,
+        "source_artifact_sha256": "1" * 64, "generation_id": RUN, "producer_sha": SHA,
+        "database_target_sha256": "d" * 64, "candidate_count": 3, "source_held_count": 1,
+        "whole_source_coverage": False}
+    warning = [{"transaction":"sale","reason":"held_receipt_counts_unverified","reported":[0,0,0],"verified":[1,0,0]}]
+    binding["receipt_warnings"] = warning
+    observed = {"occupied_jobs":1,"matching_jobs":1,"verified_jobs":1,"held":["held"],"updated":["saved"],
+        "held_reasons":{"held":"identity_conflict_or_unknown"},"artifact_sha256":artifact["sha256"],
+        "generation_id":RUN,"attempt_id":"f"*32,"database_target_sha256":"d"*64,
+        "candidate_count":3,"source_held_count":1,"whole_source_coverage":False}
+    checkpoint.update(gate={"verdict":"ok_additive_verified_subset","mark_missing_safe":False,
+        "admission_scope":"matthews_existing_parent_partial_v1","current_inventory_proof":binding},
+        attempts=[{"rejected_artifact_sha256":"1"*64,"matthews_partial_candidate":{"gate_sha256":artifact["sha256"],
+            "sha256":"2"*64,"original_sha256":"1"*64,"candidate_count":3,"held_count":1,"receipt_warnings":warning}}],
+        subset_ingest_attempt_id="f"*32,
+        readback={"ok":True,"kind":"matthews_existing_parent_partial","whole_source_coverage":False,"observation":observed})
+    result=child["pipeline"]["source_results"][source]
+    result.update(qualification="qualified_partial_subset",partial=True,whole_source_coverage=False,
+                  emitted_count=1,held_count=1,unchanged_count=1,candidate_count=3,source_held_count=1,receipt_warnings=warning)
+    parent["sources"][source]["state"]="qualified_partial_subset"
+    validation_path=evidence["series"]/"runs"/RUN/"pipeline/unit-0001/validation.json"
+    validation=json.loads(validation_path.read_text()); validation["matthews_partial_readback"]=copy.deepcopy(observed)
+    raw=json.dumps(validation,separators=(",", ":")).encode(); validation_path.write_bytes(raw)
+    digest=hashlib.sha256(raw).hexdigest(); child["pipeline"]["units"][0]["validation_sha256"]=digest
+    for key in (source,setup["source2"]):
+        child["pipeline"]["source_results"][key]["validation_sha256"]=digest
+        parent["sources"][key]["pipeline_result"]["validation_sha256"]=digest
+    if tamper=="attempt": checkpoint["subset_ingest_attempt_id"]="0"*32
+    elif tamper=="target": binding["database_target_sha256"]="0"*64
+    elif tamper=="count": result["emitted_count"]=3
+    elif tamper=="readback": observed["verified_jobs"]=0
+    evidence["save"]()
+    summary=read_pipeline(evidence,source_keys=[source,setup["source2"]])
+    rows={row["source_key"]:row for row in summary["per_source_summaries"]}
+    assert setup["source2"] in rows and summary["complete"] is False
+    if tamper is None:
+        assert rows[source]["partial"] is True and rows[source]["whole_source_coverage"] is False
+        assert rows[source]["verified_listings"]==1
+        assert rows[source]["receipt_warnings"] == warning
+    else:
+        assert source not in rows and source in summary["unverifiable_source_keys"]
+
+
+@pytest.mark.parametrize("tamper", [None, "receipt", "target", "attempt"])
+def test_serial_matthews_notification_requires_bound_receipt_and_discloses_scope(evidence, monkeypatch, tamper):
+    import cre_checkpoint_series
+
+    monkeypatch.setattr(cre_checkpoint_series, "_child_succeeded", lambda child, config: True)
+    values = evidence["values"]
+    parent, child = values["parent"], values["child"]
+    source = "matthews"
+    parent["config"]["sources"] = child["config"]["sources"] = [source]
+    parent["status"] = child["status"] = values["control"]["status"] = "qualified_partial_subset"
+    parent["sources"][source] = parent["sources"].pop(SOURCE)
+    child["sources"][source] = child["sources"].pop(SOURCE)
+    parent["sources"][source].update(state="qualified_partial_subset", checkpoint_status=child["status"])
+    target = {"algorithm": "sha256", "value": "d" * 64}
+    parent["database_target"] = child["preflight"]["database_target"] = target
+    checkpoint = child["sources"][source]
+    artifact = checkpoint["artifact"]
+    artifact.update(matthews_partial=True, staged_unique=3)
+    binding = {"schema": "matthews-existing-parent-partial-v1", "scope": "matthews_existing_parent_partial_v1",
+        "source_key": source, "artifact_sha256": artifact["sha256"], "candidate_sha256": "2" * 64,
+        "source_artifact_sha256": "1" * 64, "generation_id": RUN, "producer_sha": SHA,
+        "database_target_sha256": "d" * 64, "candidate_count": 3, "source_held_count": 1,
+        "whole_source_coverage": False}
+    warning = [{"transaction":"sale","reason":"held_receipt_counts_unverified","reported":[0,0,0],"verified":[1,0,0]}]
+    binding["receipt_warnings"] = warning
+    observed = {"occupied_jobs": 1, "matching_jobs": 1, "verified_jobs": 1, "held": ["new"],
+        "updated": ["saved"], "held_reasons": {"new": "identity_conflict_or_unknown"},
+        "artifact_sha256": artifact["sha256"], "generation_id": RUN, "attempt_id": "f" * 32,
+        "database_target_sha256": "d" * 64, "candidate_count": 3, "source_held_count": 1,
+        "whole_source_coverage": False}
+    checkpoint.update(gate={"verdict": "ok_additive_verified_subset", "mark_missing_safe": False,
+        "admission_scope": "matthews_existing_parent_partial_v1", "current_inventory_proof": binding},
+        attempts=[{"rejected_artifact_sha256": "1" * 64, "matthews_partial_candidate": {
+            "gate_sha256": artifact["sha256"], "sha256": "2" * 64, "original_sha256": "1" * 64,
+            "candidate_count": 3, "held_count": 1, "receipt_warnings": warning}}], subset_ingest_attempt_id="f" * 32,
+        readback={"ok": True, "kind": "matthews_existing_parent_partial",
+                  "whole_source_coverage": False, "observation": observed})
+    child["validation"]["path"] = "validation.json"
+    report = {"ok": True, "validation_profile": cre_validate.FULL_VALIDATION_PROFILE,
+        "audit_scope": cre_validate.VALIDATION_AUDIT_SCOPES[cre_validate.FULL_VALIDATION_PROFILE],
+        "queries": {name: [] for name in cre_validate.QUERIES},
+        "historical_primary_child_conflicts": [], "matthews_partial_readback": copy.deepcopy(observed)}
+    if tamper == "receipt":
+        report["matthews_partial_readback"]["verified_jobs"] = 0
+    elif tamper == "target":
+        binding["database_target_sha256"] = "0" * 64
+    elif tamper == "attempt":
+        checkpoint["subset_ingest_attempt_id"] = "0" * 32
+    path = evidence["series"] / "runs" / RUN / "validation.json"
+    path.write_text(json.dumps(report)); path.chmod(0o600)
+    evidence["save"]()
+    if tamper:
+        with pytest.raises(REFUSED):
+            read(evidence, source=source)
+    else:
+        result = read(evidence, source=source)
+        assert result["partial"] is True and result["whole_source_coverage"] is False
+        assert result["verified_listings"] == 1 and result["held_count"] == 1
+        assert result["receipt_warnings"] == warning
+        limitation = result["visibility_limitation"]
+        assert all(term in limitation for term in ("12 fields", "pricing", "new children", "unsupported fields", "new listing IDs", "not a durable history"))

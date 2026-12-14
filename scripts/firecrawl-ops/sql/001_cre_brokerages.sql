@@ -307,6 +307,11 @@ INSERT INTO credeals.cre_brokerages (name, slug, base_url, search_url, descripti
  'NAI Dominion. Public Buildout-backed commercial property inventory.',
  '{"pagination_strategy": "buildout_inventory_api", "buildout_plugin_key": "6a78703278580ac43114429ef6f4a0d484167434", "inventory_url": "https://buildout.com/plugins/{key}/inventory.json?page=N"}'::jsonb, true),
 
+('McGraw Commercial Properties', 'mcgraw-commercial',
+ 'https://www.mcgrawcp.com', 'https://www.mcgrawcp.com/commercial-listings',
+ 'McGraw Commercial Properties. Official public Buildout commercial property inventory.',
+ '{"pagination_strategy": "buildout_inventory_api", "buildout_plugin_key": "fb6d5eb760cb093c1ca0cb3172e37f523eb6a05f", "inventory_url": "https://buildout.com/plugins/{key}/inventory.json?page=N"}'::jsonb, true),
+
 -- 43-48. Dedicated restored adapters with current source-specific validation.
 ('Interra Realty', 'interra-realty',
  'https://www.interrarealty.com', 'https://interrarealty.com/listings/',

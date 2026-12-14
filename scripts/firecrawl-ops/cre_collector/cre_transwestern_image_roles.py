@@ -8,6 +8,12 @@ import re
 from datetime import datetime
 from urllib.parse import urljoin, urlsplit
 
+_PROPERTY_IMAGE = re.compile(
+    r"https://(?:images\.transwestern\.com/f[0-9]+/)?"
+    r"s3\.amazonaws\.com/transwestern-property/Images/"
+    r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})_([st])\.jpg"
+)
+
 
 def _url(value):
     # Lazy import keeps a future ingest hook free of a module-import cycle.
@@ -42,7 +48,8 @@ def _template(url):
     elif parsed.hostname != "transwestern.com":
         return False
     return re.fullmatch(
-        r"/assets/images/(?:tw_gl\.png|connect-image\.png|transwestern-mapmarker\.png|mail-3\.png)",
+        r"/assets/images/(?:tw_gl\.png|connect-image\.png|transwestern-mapmarker\.png|mail-3\.png"
+        r"|comment-icon-1\.png|comment-icon-green\.png)",
         path,
     ) is not None
 
@@ -108,18 +115,25 @@ def _leaf_proof(leaf, row):
         if (
             not isinstance(primary, dict)
             or set(primary) != {"url", "basis"}
-            or primary["basis"] not in ("provider_feed", "property_gallery")
+            or primary["basis"] not in ("provider_feed", "property_gallery", "property_detail_rendition")
             or not photos
             or primary["url"] != photos[0]
         ):
             raise ValueError("invalid Transwestern primary witness")
-        if primary["basis"] == "provider_feed":
+        if primary["basis"] != "property_gallery":
             feed = leaf.get("rawTranswesternFeed")
             feed_image = feed.get("PropertyImage") if isinstance(feed, dict) else None
-            if not isinstance(feed_image, str) or _url(urljoin(
-                "https://transwestern.com", " ".join(feed_image.split())
-            )) != primary["url"]:
+            if not isinstance(feed_image, str):
                 raise ValueError("Transwestern primary feed reference mismatch")
+            feed_url = _url(urljoin("https://transwestern.com", " ".join(feed_image.split())))
+            if primary["basis"] == "provider_feed":
+                if feed_url != primary["url"]:
+                    raise ValueError("Transwestern primary feed reference mismatch")
+            else:
+                thumbnail = _PROPERTY_IMAGE.fullmatch(feed_url)
+                detail = _PROPERTY_IMAGE.fullmatch(primary["url"])
+                if not thumbnail or not detail or (thumbnail[2], detail[2]) != ("s", "t") or thumbnail[1] != detail[1]:
+                    raise ValueError("Transwestern primary rendition does not match the thumbnail asset")
         primary = dict(primary)
     return photos, entries, primary
 

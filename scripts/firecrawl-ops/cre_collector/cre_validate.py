@@ -387,7 +387,7 @@ def atomic_settlement_query(artifact_run_key, source, generation):
     slugs = {source, SOURCE_TO_BROKERAGE[source][0]}
     slugs.update(slug for slug, _prefix, key in FOLDED_SOURCE_PREFIXES if key == source)
     slug_sql = ", ".join(_sql_literal(slug) for slug in sorted(slugs))
-    source_sql = source_key_sql("decoded")
+    source_sql = source_key_sql("decoded", raw_data_decoded=True)
     return f"""
 SELECT (SELECT count(*) FROM credeals.cre_scrape_jobs
         WHERE artifact_run_key = {_sql_literal(artifact_run_key)})::text AS matching_jobs,
@@ -698,7 +698,7 @@ ORDER BY metric;
     "source_counts": f"""
 WITH base AS (
   SELECT
-    {source_key_sql("decoded")} AS source_key,
+    {source_key_sql("decoded", raw_data_decoded=True)} AS source_key,
     b.slug AS brokerage_slug,
     l.transaction_type,
     l.scraped_at,
@@ -842,7 +842,7 @@ WITH source_policy (source_key, evidence_class, detail_claim) AS (
 -- production statement timeout.
 raw AS MATERIALIZED (
   SELECT
-    {source_key_sql("decoded")} AS source_key,
+    {source_key_sql("decoded", raw_data_decoded=True)} AS source_key,
     NULLIF(provenance."generationId", '') AS generation_id,
     NULLIF(provenance."detailScope", '') AS detail_scope,
     NULLIF(provenance."cacheDisposition", '') AS cache_disposition,

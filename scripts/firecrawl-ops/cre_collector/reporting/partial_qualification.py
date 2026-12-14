@@ -8,6 +8,10 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from source_fields.buildout_partition_policy import PILOT_SOURCES
+
+COLLIERS_MAIN_INDEX_CONFIRMATION_LIMIT = 16
+
 
 def _exact_json_equal(left: Any, right: Any) -> bool:
     """Compare persisted JSON without Python's bool/number equality aliasing."""
@@ -17,6 +21,80 @@ def _exact_json_equal(left: Any, right: Any) -> bool:
         ) == json.dumps(right, allow_nan=False, separators=(",", ":"), sort_keys=True)
     except (TypeError, ValueError):
         return False
+
+
+def colliers_main_held_candidate(checkpoint: Mapping[str, Any], result=None) -> bool:
+    readback = checkpoint.get("readback") or {}
+    result = result or {}
+    return (
+        "colliers_main_held" in (checkpoint.get("artifact") or {})
+        or "colliers_main_held" in readback
+        or readback.get("whole_source_coverage") is False
+        or (checkpoint.get("gate") or {}).get("baseline_update_safe") is False
+        or result.get("partial") is True
+        or result.get("whole_source_coverage") is False
+        or any(key in result for key in ("unavailable_count", "identity_conflict_count", "unconfirmed_count"))
+    )
+
+
+def colliers_main_held_artifact(artifact: Mapping[str, Any], run_id: str):
+    """Return an exact held proof, or None when absent or malformed."""
+    binding = artifact.get("colliers_main_held")
+    if not isinstance(run_id, str) or not run_id or not isinstance(binding, Mapping):
+        return None
+    digest = artifact.get("sha256")
+    unavailable = binding.get("unavailable_count")
+    conflicts = binding.get("identity_conflict_count")
+    unconfirmed = binding.get("unconfirmed_count", 0)
+    if (
+        not isinstance(digest, str) or re.fullmatch(r"[a-f0-9]{64}", digest) is None
+        or type(unavailable) is not int or unavailable < 0
+        or type(conflicts) is not int or conflicts < 0
+        or type(unconfirmed) is not int or unconfirmed < 0
+        or (unconfirmed and (unconfirmed <= COLLIERS_MAIN_INDEX_CONFIRMATION_LIMIT or unavailable))
+        or unavailable + conflicts + unconfirmed <= 0
+    ):
+        return None
+    expected = {"artifact_sha256": digest, "generation_id": run_id,
+                "unavailable_count": unavailable, "identity_conflict_count": conflicts}
+    if unconfirmed:
+        expected["unconfirmed_count"] = unconfirmed
+    if not _exact_json_equal(binding, expected):
+        return None
+    return binding
+
+
+def colliers_main_held_summary(checkpoint: Mapping[str, Any], run_id: str, *, result=None):
+    artifact = checkpoint.get("artifact") or {}
+    binding = colliers_main_held_artifact(artifact, run_id)
+    readback = checkpoint.get("readback") or {}
+    gate = checkpoint.get("gate") or {}
+    count = artifact.get("staged_unique")
+    if (
+        binding is None or type(count) is not int or count <= 0
+        or gate.get("mark_missing_safe") is not False or gate.get("baseline_update_safe") is not False
+        or readback.get("ok") is not True or readback.get("generation_id") != run_id
+        or readback.get("whole_source_coverage") is not False
+        or not _exact_json_equal(count, readback.get("expected_staged_unique"))
+        or not _exact_json_equal(count, readback.get("latest_inventory_batch_active"))
+        or not _exact_json_equal(binding, readback.get("colliers_main_held"))
+    ):
+        return None
+    unavailable, conflicts = binding["unavailable_count"], binding["identity_conflict_count"]
+    unconfirmed = binding.get("unconfirmed_count", 0)
+    fields = {
+        "qualification": "qualified_partial_subset", "partial": True, "whole_source_coverage": False,
+        "emitted_count": count, "held_count": unavailable + conflicts + unconfirmed,
+        "unavailable_count": unavailable, "identity_conflict_count": conflicts,
+    }
+    if unconfirmed:
+        fields["unconfirmed_count"] = unconfirmed
+    if result is not None:
+        if ("unconfirmed_count" in result) != bool(unconfirmed):
+            return None
+        if any(not _exact_json_equal(result.get(key), value) for key, value in fields.items()):
+            return None
+    return fields
 
 
 def interra_readback_matches(child: Mapping[str, Any], proof: Any) -> bool:
@@ -92,7 +170,7 @@ def buildout_observation_held_count(checkpoint, source, run_id):
         held = observation["held_external_ids"]
         count = observation["identity_held"]
         if (
-            source in {"gibson-commercial", "greysteel"}
+            source in PILOT_SOURCES
             and re.fullmatch(r"[a-f0-9]{32}", attempt)
             and attempt == ingest["attempt_id"]
             and scope["source_key"] == observation["source"] == source
@@ -122,7 +200,7 @@ def buildout_partition_matches(checkpoint, source, run_id, proof):
         staged = scope["staged_external_ids"]
         sale, lease, both = (proof[key] for key in ("sale_count", "lease_count", "both_count"))
         return (
-            source in {"gibson-commercial", "greysteel"}
+            source in PILOT_SOURCES
             and proof["schema"] == "buildout-partition-v1"
             and proof["outcome"] == "exact_commit"
             and proof["whole_source_coverage"] is False
@@ -181,6 +259,64 @@ def buildout_partial_child(child, source):
             and buildout_partition_matches(checkpoint, source, child["run_id"], proof)
         )
     except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
+def _matthews_receipt_warnings_valid(warnings: Any) -> bool:
+    if not isinstance(warnings, list) or len(warnings) > 2:
+        return False
+    seen = set()
+    for item in warnings:
+        if (not isinstance(item, dict)
+                or set(item) != {"transaction", "reason", "reported", "verified"}
+                or item.get("transaction") not in ("sale", "lease")
+                or item.get("transaction") in seen
+                or item.get("reason") != "held_receipt_counts_unverified"):
+            return False
+        seen.add(item["transaction"])
+        for key in ("reported", "verified"):
+            value = item.get(key)
+            if not isinstance(value, list) or len(value) != 3 or any(type(x) is not int or x < 0 for x in value):
+                return False
+        if item["reported"] == item["verified"] or not sum(item["verified"]):
+            return False
+    return True
+
+
+def matthews_partial_child(child: Mapping[str, Any]) -> bool:
+    """Recognize only a bound Matthews existing-parent partial."""
+    try:
+        source = child["sources"]["matthews"]
+        artifact, gate = source["artifact"], source["gate"]
+        binding = gate["current_inventory_proof"]
+        attempt = source["attempts"][-1]
+        candidate = attempt["matthews_partial_candidate"]
+        return (artifact.get("matthews_partial") is True
+                and isinstance(child.get("run_id"), str) and bool(child["run_id"])
+                and isinstance(child.get("collector_git_sha"), str)
+                and re.fullmatch(r"[a-f0-9]{40}", child["collector_git_sha"])
+                and gate.get("verdict") == "ok_additive_verified_subset" and gate.get("mark_missing_safe") is False
+                and gate.get("admission_scope") == "matthews_existing_parent_partial_v1"
+                and binding.get("schema") == "matthews-existing-parent-partial-v1"
+                and binding.get("scope") == "matthews_existing_parent_partial_v1"
+                and binding.get("source_key") == "matthews" and binding.get("whole_source_coverage") is False
+                and binding.get("artifact_sha256") == artifact.get("sha256") == candidate.get("gate_sha256")
+                and binding.get("candidate_sha256") == candidate.get("sha256")
+                and binding.get("source_artifact_sha256") == candidate.get("original_sha256") == attempt.get("rejected_artifact_sha256")
+                and all(isinstance(binding.get(key), str) and re.fullmatch(r"[a-f0-9]{64}", binding[key])
+                        for key in ("artifact_sha256", "candidate_sha256", "source_artifact_sha256", "database_target_sha256"))
+                and binding.get("generation_id") == child["run_id"]
+                and binding.get("producer_sha") == child["collector_git_sha"]
+                and binding.get("database_target_sha256") == child["preflight"]["database_target"]["value"]
+                and type(binding.get("candidate_count")) is int and binding["candidate_count"] > 0
+                and binding["candidate_count"] == candidate.get("candidate_count") == artifact.get("staged_unique")
+                and type(binding.get("source_held_count")) is int and binding["source_held_count"] >= 0
+                and binding["source_held_count"] == candidate.get("held_count")
+                and _matthews_receipt_warnings_valid(binding.get("receipt_warnings", []))
+                and _exact_json_equal(binding.get("receipt_warnings", []), candidate.get("receipt_warnings", []))
+                and isinstance(source.get("subset_ingest_attempt_id"), str)
+                and re.fullmatch(r"[a-f0-9]{32}", source["subset_ingest_attempt_id"]) is not None)
+    except (AttributeError, KeyError, TypeError, ValueError, IndexError):
         return False
 
 
@@ -321,6 +457,20 @@ def partial_member_report_matches(report: dict, checkpoint: dict, source: str, r
     """Return None when this source-specific partial proof does not apply."""
     artifact = checkpoint["artifact"]
     readback = checkpoint["readback"]
+    if source == "matthews" and artifact.get("matthews_partial") is True:
+        binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
+        observed = report.get("matthews_partial_readback")
+        return (isinstance(observed, dict) and _exact_json_equal(observed, readback.get("observation"))
+                and readback.get("ok") is True and readback.get("kind") == "matthews_existing_parent_partial"
+                and readback.get("whole_source_coverage") is False and observed.get("whole_source_coverage") is False
+                and all(type(observed.get(key)) is int and observed[key] == 1 for key in
+                        ("occupied_jobs", "matching_jobs", "verified_jobs"))
+                and observed.get("generation_id") == binding.get("generation_id") == run_id
+                and observed.get("artifact_sha256") == artifact.get("sha256") == binding.get("artifact_sha256")
+                and observed.get("database_target_sha256") == binding.get("database_target_sha256")
+                and observed.get("attempt_id") == checkpoint.get("subset_ingest_attempt_id")
+                and type(observed.get("candidate_count")) is int and observed["candidate_count"] == binding.get("candidate_count")
+                and type(observed.get("source_held_count")) is int and observed["source_held_count"] == binding.get("source_held_count"))
     if source == "franklin-street" and artifact.get("franklin_partial") is True:
         binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
         observed = report.get("franklin_partial_readback")

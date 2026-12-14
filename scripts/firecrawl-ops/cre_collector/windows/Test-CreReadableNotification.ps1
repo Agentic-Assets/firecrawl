@@ -13,7 +13,7 @@ $sourceText = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Invoke-CreGuarded
 $tokens=$null; $errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseInput($sourceText,[ref]$tokens,[ref]$errors)
 Assert-Cre ($errors.Count -eq 0) 'Shipped launcher must parse.'
-foreach ($name in @('Get-CreBrokerageName','Test-CreDaumSubsetSummary','Test-CreJllSubsetSummary','Test-CreBuildoutIdentitySource','Test-CreSourceSubsetSummary','Get-CreVerifiedSummary','Get-CreNotificationText','Set-CreNotification')) {
+foreach ($name in @('Get-CreBrokerageName','Get-CrePyramidEvidenceFields','Test-CreDaumSubsetSummary','Test-CreJllSubsetSummary','Test-CreBuildoutIdentitySource','Test-CreSourceSubsetSummary','Test-CreMatthewsSubsetSummary','Get-CreMatthewsWarningLines','Get-CreVerifiedSummary','Get-CreNotificationText','Set-CreNotification')) {
     $definition=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true))
     Assert-Cre ($definition.Count -eq 1) "Exactly one shipped $name function is required."
     if ($name -eq 'Set-CreNotification') {
@@ -26,6 +26,15 @@ foreach ($name in @('Get-CreBrokerageName','Test-CreDaumSubsetSummary','Test-Cre
         . ([scriptblock]::Create($definition[0].Extent.Text))
     }
 }
+$flowSubset = [pscustomobject]@{measurement='generation_exact_verified_subset';qualification='qualified_partial_subset';
+    partial=$true;whole_source_coverage=$false;inventory_count=1838;emitted_count=1300;held_count=538;verified_listings=1300;
+    transaction_breakdown=[pscustomobject]@{sale=1293;lease=7;both=0;measurement='current_staged_inventory_transaction_types'}}
+Assert-Cre (Test-CreSourceSubsetSummary $flowSubset 'cbre-dealflow') 'Deal Flow canonical subset must reconcile positive rows and held observations.'
+$flowSubset.transaction_breakdown.sale = 1292
+Assert-Cre (-not (Test-CreSourceSubsetSummary $flowSubset 'cbre-dealflow')) 'Deal Flow transaction counts must reconcile to the proved positives.'
+$flowSubset.transaction_breakdown.sale = 1293
+$flowSubset.inventory_count = 1839
+Assert-Cre (-not (Test-CreSourceSubsetSummary $flowSubset 'cbre-dealflow')) 'Deal Flow source partition must reconcile without coverage promotion.'
 Add-Type -TypeDefinition ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'CreNativeCapture.cs')))
 $fixtureSource=@'
 using System;
@@ -406,7 +415,7 @@ $unknownMixedRead = Get-CreVerifiedSummary (New-Record) 'subset-unknown-mixed'
 $unknownMixedText = Get-CreNotificationText (New-Record) 'Terminal' 0 $unknownMixedRead
 Assert-Cre ($null -ne $unknownMixedRead -and $unknownMixedText.Contains('*Unknown tenure:* 5') -and $unknownMixedText.Contains('whole lease coverage unknown')) 'Mixed pipeline retains the unknown partition and truthful lease scope.'
 $mixedSubset.per_source_summaries = @($subsetRow, [ordered]@{source_key='newmark';verified_listings=100;transaction_breakdown=[ordered]@{sale=100;lease=0;both=0;measurement='current_staged_inventory_transaction_types'}})
-foreach ($bad in @('complete','partition','duplicate','string-partition','low-floor','no-opt-in')) {
+foreach ($bad in @('complete','partition','duplicate','string-partition','low-floor','no-opt-in','pyramid-fields')) {
     $value = $mixedSubset | ConvertTo-Json -Depth 10 | ConvertFrom-Json
     switch ($bad) {
         'complete' { $value.complete = $true }
@@ -419,6 +428,12 @@ foreach ($bad in @('complete','partition','duplicate','string-partition','low-fl
             $value.per_source_summaries[0].transaction_breakdown.sale = 99; $value.per_source_summaries[0].transaction_breakdown.lease = 99; $value.per_source_summaries[0].transaction_breakdown.both = 99
         }
         'no-opt-in' { $AdmitDaumVerifiedSubset = $false }
+        'pyramid-fields' {
+            $value.per_source_summaries[0] | Add-Member -NotePropertyMembers @{
+                incomplete_count=0; transition_count=2
+                missing_field_counts=[ordered]@{state=0;city=0;assetType=0}
+            }
+        }
     }
     Save-Summary $value
     Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) ('subset-invalid-pipeline-'+$bad))) 'Malformed or subfloor pipeline subset never counts as full source acceptance.'
@@ -452,6 +467,65 @@ $mixedPyramid['failed_source_keys'] = @(); $mixedPyramid['pending_source_keys'] 
 Save-Summary $mixedPyramid
 $mixedPyramidRead = Get-CreVerifiedSummary (New-Record) 'pyramid-mixed'
 Assert-Cre ($null -ne $mixedPyramidRead -and (Get-CreNotificationText (New-Record) 'Terminal' 0 $mixedPyramidRead).Contains('*Complete brokerages:* 1 | *Qualified subsets:* 1')) 'Mixed Pyramid partial keeps healthy sibling complete and reports partial separately.'
+
+function New-PyramidV2PipelineSummary([int]$IncompleteCount, [int]$TransitionCount, $MissingFieldCounts) {
+    $value = $mixedPyramid | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+    $row = $value.per_source_summaries[0]
+    $row.inventory_count = 2066; $row.emitted_count = 2066; $row.held_count = 0; $row.verified_listings = 2066
+    $row.transaction_breakdown.sale = 811; $row.transaction_breakdown.lease = 1255
+    $row | Add-Member -NotePropertyMembers @{
+        incomplete_count=$IncompleteCount; transition_count=$TransitionCount; missing_field_counts=$MissingFieldCounts
+    }
+    return $value
+}
+$transitionOnly = New-PyramidV2PipelineSummary 0 3 ([pscustomobject]@{state=0;city=0;assetType=0})
+$incompleteOnly = New-PyramidV2PipelineSummary 2 0 ([pscustomobject]@{state=1;city=2;assetType=0})
+foreach ($case in @(@{name='transition';summary=$transitionOnly}, @{name='incomplete';summary=$incompleteOnly})) {
+    Save-Summary $case.summary
+    $record = New-Record
+    $record.nativeExitCode = 1
+    $read = Get-CreVerifiedSummary $record ('pyramid-zero-holds-'+$case.name)
+    $text = Get-CreNotificationText $record 'Terminal' 1 $read
+    Assert-Cre ($null -ne $read -and $read.per_source_summaries[0].verified_listings -eq 2066 -and
+        $read.per_source_summaries[1].verified_listings -eq 100 -and
+        $text.Contains('*Complete brokerages:* 1 | *Qualified subsets:* 1') -and
+        $text.Contains('whole lease coverage unknown') -and $text.Contains('Newmark')) "Pyramid $($case.name) evidence with zero holds preserves the qualified subset and its healthy peer."
+}
+foreach ($case in @('partial-trio','transition-string','transition-range','incomplete-range','missing-shape',
+        'missing-extra','missing-type','missing-range','missing-total','false-lease-proof','no-partial-reason')) {
+    $value = $incompleteOnly | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+    $row = $value.per_source_summaries[0]
+    switch ($case) {
+        'partial-trio' { $row.PSObject.Properties.Remove('transition_count') }
+        'transition-string' { $row.transition_count = '0' }
+        'transition-range' { $row.transition_count = 2067 }
+        'incomplete-range' { $row.incomplete_count = 2067 }
+        'missing-shape' { $row.missing_field_counts.PSObject.Properties.Remove('city') }
+        'missing-extra' { $row.missing_field_counts | Add-Member -NotePropertyName zip -NotePropertyValue 0 }
+        'missing-type' { $row.missing_field_counts.city = $true }
+        'missing-range' { $row.missing_field_counts.city = 3 }
+        'missing-total' { $row.missing_field_counts.state = 0; $row.missing_field_counts.city = 1 }
+        'false-lease-proof' { $row.whole_lease_coverage = 'proved' }
+        'no-partial-reason' {
+            $row.incomplete_count = 0
+            $row.missing_field_counts = [pscustomobject]@{state=0;city=0;assetType=0}
+            $row.whole_lease_coverage = 'proved'
+        }
+    }
+    Save-Summary $value
+    Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) ('pyramid-invalid-'+$case))) "Pyramid rejects $case."
+}
+$foreignEvidence = $transitionOnly | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+$foreignEvidence.per_source_summaries[1] | Add-Member -NotePropertyName transition_count -NotePropertyValue 1
+Save-Summary $foreignEvidence
+Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'pyramid-evidence-on-complete-peer')) 'Pyramid evidence on a complete peer is refused.'
+$falseComplete = $transitionOnly | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+foreach ($field in @('measurement','qualification','partial','emitted_count','held_count')) { $falseComplete.per_source_summaries[0].PSObject.Properties.Remove($field) }
+$falseComplete.qualified_subset_source_keys = @()
+$falseComplete.complete = $true
+Save-Summary $falseComplete
+Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'pyramid-evidence-false-complete')) 'Pyramid transition evidence cannot be relabeled complete.'
+Save-Summary $mixedPyramid
 $selectedAdmissionKeys = @()
 Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'pyramid-mixed-no-admission')) 'Mixed Pyramid partial requires existing admission.'
 $Source = 'jll-investor'; $selectedSourceArgument = $Source; $Pipeline = $false
@@ -488,6 +562,25 @@ Assert-Cre ($null -ne $unverifiableRead -and $unverifiableText.Contains('Readbac
 $mixedJll['unverifiable_source_keys'] = @('newmark'); Save-Summary $mixedJll
 Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'jll-unverifiable-forged')) 'Unverifiable source must be the failed JLL source.'
 
+$selectedSourceKeys = @('essex-realty','newmark'); $selectedSourceArgument = $selectedSourceKeys -join ','
+$essex = New-Summary
+$essex['selected_source_keys'] = $selectedSourceKeys
+$essex['qualified_subset_source_keys'] = @('essex-realty')
+$essex['failed_source_keys'] = @(); $essex['pending_source_keys'] = @(); $essex['complete'] = $false
+$essex['per_source_summaries'] = @([ordered]@{
+    source_key='essex-realty';verified_listings=41;inventory_count=44;emitted_count=41;held_count=3;
+    measurement='generation_exact_verified_subset';qualification='qualified_partial_subset';partial=$true;
+    whole_source_coverage=$false;whole_lease_coverage='proved';
+    transaction_breakdown=[ordered]@{sale=41;lease=0;both=0;measurement='current_staged_inventory_transaction_types'}
+}, [ordered]@{source_key='newmark';verified_listings=100})
+Save-Summary $essex
+$essexRead = Get-CreVerifiedSummary (New-Record) 'essex-subset'
+Assert-Cre ($null -ne $essexRead -and (Get-CreNotificationText (New-Record) 'Terminal' 0 $essexRead).Contains('41 listings verified. 3 held for identity conflicts. Brokerage coverage is incomplete.')) 'Essex reports protected holds separately alongside verified peers.'
+$essex.per_source_summaries[0].held_count = 2
+Save-Summary $essex
+Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'essex-impossible-holds')) 'Essex must reconcile exact staged, emitted and held counts.'
+
+
 $selectedSourceKeys = @('newmark','gibson-commercial','greysteel')
 $selectedSourceArgument = $selectedSourceKeys -join ','
 $buildout = New-Summary
@@ -505,6 +598,60 @@ Assert-Cre ($null -ne $buildoutRead -and $buildoutText.Contains('*Gibson Commerc
     $buildoutText.Contains('*Greysteel* 172 listings verified. 1 held for identity conflicts. Brokerage coverage is incomplete.') -and
     $buildoutText.Contains('*For sale:* 18 | *For lease:* 12 | *Both:* 3') -and
     $buildoutText.Contains('*Complete brokerages:* 1 | *Qualified subsets:* 2') -and $buildoutText -notmatch 'Completed') 'Buildout reports exact eligible and held counts alongside the complete peer.'
+$selectedSourceKeys = @('newmark','cushman-wakefield')
+$selectedSourceArgument = $selectedSourceKeys -join ','
+$cushman = New-Summary
+$cushman['selected_source_keys'] = $selectedSourceKeys
+$cushman['per_source_summaries'] = @(
+    [ordered]@{source_key='newmark';verified_listings=100},
+    [ordered]@{source_key='cushman-wakefield';verified_listings=11402;emitted_count=11402;held_count=1;measurement='generation_exact_verified_subset';qualification='qualified_partial_subset';partial=$true;whole_source_coverage=$false})
+$cushman['qualified_subset_source_keys'] = @('cushman-wakefield')
+$cushman['failed_source_keys'] = @(); $cushman['pending_source_keys'] = @(); $cushman['complete'] = $false
+Save-Summary $cushman
+$cushmanRead = Get-CreVerifiedSummary (New-Record) 'cushman-identity-partial'
+$cushmanText = Get-CreNotificationText (New-Record) 'Terminal' 0 $cushmanRead
+Assert-Cre ($null -ne $cushmanRead -and $cushmanText.Contains('11,402 emitted; 1 held; whole brokerage incomplete.') -and
+    $cushmanText.Contains('100 listings verified by database readback')) 'Cushman holds preserve the verified Cushman and peer counts.'
+$cushman.per_source_summaries[1].held_count = 0
+Save-Summary $cushman
+Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'cushman-invalid-zero-holds')) 'Cushman partial proof requires positive holds.'
+$buildoutPartialDisplayNames = [ordered]@{'metro-commercial'='Metro Commercial';'nai-hallmark'='NAI Hallmark'}
+foreach ($sourceKey in $buildoutPartialDisplayNames.Keys) {
+    $partial = $buildout | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+    $partial.per_source_summaries[1].source_key = $sourceKey
+    $partial.selected_source_keys[1] = $sourceKey
+    $partial.qualified_subset_source_keys[0] = $sourceKey
+    $selectedSourceKeys = @($partial.selected_source_keys)
+    $selectedSourceArgument = $selectedSourceKeys -join ','
+    Save-Summary $partial
+    $partialRead = Get-CreVerifiedSummary (New-Record) "$sourceKey-identity-partial"
+    $displayName = $buildoutPartialDisplayNames[$sourceKey]
+    Assert-Cre ($null -ne $partialRead -and (Get-CreNotificationText (New-Record) 'Terminal' 0 $partialRead).Contains("*$displayName* 27 listings verified. 1 held for identity conflicts. Brokerage coverage is incomplete.")) "$displayName identity holds preserve the verified listing count."
+}
+$selectedSourceKeys = @($buildout.selected_source_keys)
+$selectedSourceArgument = $selectedSourceKeys -join ','
+$widePartialKeys = @('33-realty','bradford-allen','bull-realty','greysteel','metro-commercial','nai-hallmark','nai-hiffman','nai-isaac','nai-martens','trinity-partners')
+$wideCompleteKeys = @('transwestern','jll-investor','cbre','cbre-dealflow','cushman-wakefield','kidder-mathews','lee-associates','srs','svn','hanley','marcus-millichap','savills')
+$wide = $buildout | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+$wide.per_source_summaries = @(
+    foreach ($key in $widePartialKeys) {
+        $entry = $wide.per_source_summaries[1] | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+        $entry.source_key = $key
+        $entry
+    }
+    foreach ($key in $wideCompleteKeys) {
+        [pscustomobject]@{source_key=$key;verified_listings=500;transaction_breakdown=[pscustomobject]@{sale=300;lease=250;both=50}}
+    }
+)
+$wide.qualified_subset_source_keys = $widePartialKeys
+$wide.failed_source_keys = @('franklin-street','essex-realty','lyon-stahl','berger-commercial','jll','colliers-main')
+$wide.pending_source_keys = @('cawley-chicago','nai-talcor','avison-young','colliers','foundry-commercial','nai-global','pyramid-brokerage','daum-commercial','fortis-net-lease','gibson-commercial','hudson-peters','kiser-group','leibsohn','nai-bergman','nai-dominion','nai-plotkin','pinnacle-rea','tri-commercial','unique-properties','faris-lee','matthews')
+$wideText = Get-CreNotificationText (New-Record) 'Terminal' 1 $wide
+$widePayload = [ordered]@{text=$wideText} | ConvertTo-Json -Compress
+Assert-Cre (([Text.Encoding]::UTF8.GetByteCount($widePayload) -le 4096) -and
+    $wideText.Contains('*Complete brokerages:* 12 | *Qualified subsets:* 10') -and
+    $wideText.Contains('*Failed:* 6 | *Pending:* 21') -and
+    $wideText.Contains('Additional source details are listed in the local CRE audit.')) 'Wide partial notifications preserve totals within the UTF-8 sender limit.'
 $ordinaryBuildout = $buildout | ConvertTo-Json -Depth 10 | ConvertFrom-Json
 $ordinaryBuildout.per_source_summaries[1] = [ordered]@{source_key='gibson-commercial';verified_listings=28}
 $ordinaryBuildout.per_source_summaries[2] = [ordered]@{source_key='greysteel';verified_listings=173}
@@ -575,6 +722,69 @@ Save-Summary $standaloneBuildout
 Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'buildout-standalone')) 'Buildout identity-hold summaries are pipeline-only.'
 $Source = $savedSource
 
+$Source = 'matthews'; $selectedSourceArgument = $Source; $Pipeline = $false
+$AdmitDaumVerifiedSubset = $false; $selectedAdmissionKeys = @()
+$matthews = New-Summary
+$matthews.Remove('transaction_breakdown')
+$matthews.source = 'matthews'; $matthews.verified_listings = 1
+$matthews.measurement = 'existing_parents_fields_filled'
+$matthews['qualification'] = 'qualified_partial_subset'; $matthews['partial'] = $true
+$matthews['whole_source_coverage'] = $false; $matthews['candidate_count'] = 3
+$matthews['emitted_count'] = 1; $matthews['held_count'] = 1; $matthews['source_held_count'] = 2
+$matthews['receipt_warnings'] = @([ordered]@{transaction='sale';reason='held_receipt_counts_unverified';reported=@(0,0,0);verified=@(1,0,0)})
+Save-Summary $matthews
+$matthewsRead = Get-CreVerifiedSummary (New-Record) 'matthews-serial'
+$matthewsText = Get-CreNotificationText (New-Record) 'Terminal' 0 $matthewsRead
+Assert-Cre ($null -ne $matthewsRead -and $matthewsText.Contains('1 existing parents') -and
+    $matthewsText.Contains('reported 0/0/0; verified 1/0/0') -and
+    $matthewsText.Contains('12 fields on active existing parents') -and $matthewsText.Contains('New IDs, pricing, new children') -and
+    $matthewsText.Contains('whole brokerage incomplete')) 'Serial Matthews renders verified fields, limitations and receipt discrepancy.'
+$invalidMatthews = $matthews | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+$invalidMatthews.receipt_warnings[0].verified = @(0,0,0)
+Save-Summary $invalidMatthews
+Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'matthews-invalid-warning')) 'Invalid Matthews warning cannot be presented as verified.'
+$matthews.verified_listings = 0; $matthews.emitted_count = 0; $matthews.receipt_warnings = @()
+Save-Summary $matthews
+$zeroMatthews = Get-CreVerifiedSummary (New-Record) 'matthews-zero'
+Assert-Cre ($null -ne $zeroMatthews -and (Get-CreNotificationText (New-Record) 'Terminal' 0 $zeroMatthews).Contains('0 existing parents')) 'A verified partial with no changed parents remains honest and visible.'
+$matthews.verified_listings = 1; $matthews.emitted_count = 1
+$matthews.receipt_warnings = @([ordered]@{transaction='sale';reason='held_receipt_counts_unverified';reported=@(0,0,0);verified=@(1,0,0)})
+$Pipeline = $true; $selectedSourceKeys = @('matthews','newmark'); $selectedSourceArgument = $selectedSourceKeys -join ','
+$matthews['source_key'] = 'matthews'
+$mixedMatthews = New-Summary
+$mixedMatthews['selected_source_keys'] = $selectedSourceKeys
+$mixedMatthews['per_source_summaries'] = @($matthews, [ordered]@{source_key='newmark';verified_listings=100;transaction_breakdown=[ordered]@{sale=100;lease=0;both=0;measurement='current_staged_inventory_transaction_types'}})
+$mixedMatthews['qualified_subset_source_keys'] = @('matthews')
+$mixedMatthews['failed_source_keys'] = @(); $mixedMatthews['pending_source_keys'] = @(); $mixedMatthews['complete'] = $false
+Save-Summary $mixedMatthews
+$matthewsMixedRead = Get-CreVerifiedSummary (New-Record) 'matthews-mixed'
+$matthewsMixedText = Get-CreNotificationText (New-Record) 'Terminal' 0 $matthewsMixedRead
+Assert-Cre ($null -ne $matthewsMixedRead -and $matthewsMixedText.Contains('*Matthews:* 1 existing parents') -and
+    $matthewsMixedText.Contains('reported 0/0/0; verified 1/0/0') -and $matthewsMixedText.Contains('*Newmark:* 100 listings verified') -and
+    $matthewsMixedText.Contains('Whole brokerage incomplete')) "Pipeline Matthews warning and healthy sibling remain separately visible. Reader null: $($null -eq $matthewsMixedRead); text: $matthewsMixedText"
+
+$mixedMatthews['per_source_summaries'] = @([ordered]@{source_key='newmark';verified_listings=100;transaction_breakdown=[ordered]@{sale=100;lease=0;both=0;measurement='current_staged_inventory_transaction_types'}})
+$mixedMatthews['qualified_subset_source_keys'] = @()
+$mixedMatthews['failed_source_keys'] = @('matthews')
+$mixedMatthews['unverifiable_source_keys'] = @('matthews')
+Save-Summary $mixedMatthews
+$matthewsUnverified = Get-CreVerifiedSummary (New-Record) 'matthews-unverifiable'
+$matthewsUnverifiedText = Get-CreNotificationText (New-Record) 'Terminal' 1 $matthewsUnverified
+Assert-Cre ($null -ne $matthewsUnverified -and $matthewsUnverifiedText.Contains('*Newmark:* 100 listings verified by database readback') -and
+    $matthewsUnverifiedText.Contains('*Matthews:* Readback could not be verified') -and
+    $matthewsUnverifiedText.Contains('*Failed:* 0 | *Unverifiable:* 1') -and
+    $matthewsUnverifiedText.Contains('Partial result')) 'Unverifiable Matthews preserves the healthy peer and reports incomplete status.'
+$mixedMatthews['unverifiable_source_keys'] = @()
+Save-Summary $mixedMatthews
+$matthewsFailed = Get-CreVerifiedSummary (New-Record) 'matthews-failed'
+$matthewsFailedText = Get-CreNotificationText (New-Record) 'Terminal' 1 $matthewsFailed
+Assert-Cre ($null -ne $matthewsFailed -and $matthewsFailedText.Contains('*Newmark:* 100 listings verified by database readback') -and
+    $matthewsFailedText.Contains('*Matthews:* Failed; verified counts unavailable.') -and
+    $matthewsFailedText.Contains('*Failed:* 1') -and $matthewsFailedText.Contains('Partial result')) 'Failed Matthews preserves the healthy peer and does not claim verification.'
+$mixedMatthews['unverifiable_source_keys'] = @('newmark')
+Save-Summary $mixedMatthews
+Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'matthews-forged-unverifiable')) 'A verified peer cannot be forged into the unverifiable partition.'
+
 $Pipeline = $true; $selectedSourceKeys = @('colliers','lyon-stahl','franklin-street','newmark','savills')
 $selectedSourceArgument = $selectedSourceKeys -join ','
 $mixedSources = New-Summary
@@ -598,6 +808,52 @@ Assert-Cre ($sourceText.Contains('*Colliers:* Verified subset refreshed; 7 emitt
     $sourceText.Contains('*Buildout pending:* 5 | *Source observations held:* 2') -and $sourceText.Contains('properties may overlap') -and
     $sourceText.Contains('*For sale / lease / both:* unavailable') -and
     $sourceText.Contains('*Newmark:* 100 listings verified') -and $sourceText.Contains('*Savills:* Failed')) 'Partial counts and known zero remain distinct from unavailable transaction counts.'
+$savedSelectedSourceKeys = $selectedSourceKeys
+$savedSelectedSourceArgument = $selectedSourceArgument
+$selectedSourceKeys = @('colliers-main','savills')
+$selectedSourceArgument = $selectedSourceKeys -join ','
+$colliersMain = New-Summary
+$colliersMain['selected_source_keys'] = $selectedSourceKeys
+$colliersMain['per_source_summaries'] = @(
+    [ordered]@{source_key='colliers-main';verified_listings=9;emitted_count=9;held_count=3;unavailable_count=2;identity_conflict_count=1;measurement='generation_exact_verified_subset';qualification='qualified_partial_subset';partial=$true;whole_source_coverage=$false;transaction_breakdown=[ordered]@{sale=3;lease=7;both=1;measurement='current_staged_inventory_transaction_types'}})
+$colliersMain['qualified_subset_source_keys'] = @('colliers-main')
+$colliersMain['failed_source_keys'] = @('savills')
+$colliersMain['pending_source_keys'] = @()
+$colliersMain['complete'] = $false
+Save-Summary $colliersMain
+$colliersMainRead = Get-CreVerifiedSummary (New-Record) 'colliers-main-held'
+Assert-Cre ($null -ne $colliersMainRead) 'Colliers Main exact held-count summary is accepted.'
+$colliersMainText = Get-CreNotificationText (New-Record) 'Terminal' 1 $colliersMainRead
+Assert-Cre ($colliersMainText.Contains('*Colliers Main:* 9 listings verified. 2 confirmed unavailable (HTTP 404), 1 held for conflicting property paths. Brokerage coverage is incomplete.') -and
+    $colliersMainText.Contains('*For sale:* 3 | *For lease:* 7 | *Both:* 1')) 'Colliers Main reports verified positives and the distinct held reasons.'
+$colliersMain['per_source_summaries'][0]['unavailable_count'] = 0
+Save-Summary $colliersMain
+Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'colliers-main-held-tampered')) 'Colliers Main rejects counts that do not account for all held members.'
+$mainRow = $colliersMain['per_source_summaries'][0]
+$mainRow['unconfirmed_count'] = 17
+$mainRow['held_count'] = 18
+Save-Summary $colliersMain
+$indexOmissionRead = Get-CreVerifiedSummary (New-Record) 'colliers-main-unconfirmed-index'
+Assert-Cre ($null -ne $indexOmissionRead) 'Colliers Main accepts separately verified unconfirmed omissions.'
+$indexOmissionText = Get-CreNotificationText (New-Record) 'Terminal' 1 $indexOmissionRead
+Assert-Cre ($indexOmissionText.Contains('17 held pending confirmation of index omissions') -and
+    -not $indexOmissionText.Contains('confirmed unavailable (HTTP 404)')) 'Unconfirmed index omissions have their own count and reason.'
+foreach ($case in @(
+    @{name='null'; value=$null}, @{name='boolean'; value=$false}, @{name='text'; value='17'},
+    @{name='under-budget'; value=16}, @{name='wrong-total'; value=18}
+)) {
+    $mainRow['unconfirmed_count'] = $case.value
+    Save-Summary $colliersMain
+    Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) ('colliers-main-unconfirmed-' + $case.name))) 'Colliers Main refuses an invalid unconfirmed count.'
+}
+$mainRow['unconfirmed_count'] = 17
+$mainRow['unavailable_count'] = 1
+$mainRow['held_count'] = 19
+Save-Summary $colliersMain
+Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'colliers-main-unconfirmed-with-unavailable')) 'A deferred confirmation cohort cannot contain confirmed unavailable members.'
+$selectedSourceKeys = $savedSelectedSourceKeys
+$selectedSourceArgument = $savedSelectedSourceArgument
+
 $stoppedSource = $mixedSources | ConvertTo-Json -Depth 10 | ConvertFrom-Json
 $stoppedSource.per_source_summaries[0].terminal_stop = 'source_stopped'
 Save-Summary $stoppedSource
@@ -722,6 +978,96 @@ foreach ($failure in @('unverified','conflict','audit-failed','nonpipeline')) {
     Assert-Cre ($payload.text -notmatch '59 listings|For sale:\* 59|Completed') 'Unavailable or unbound summaries never supply counts.'
     if ($failure -eq 'nonpipeline') { Assert-Cre (-not $record.Contains('notificationSummaryCapture')) 'A nonpipeline failure does not dispatch a summary reader.' }
 }
+
+$Pipeline=$true
+$selectedSourceKeys=@('avison-young','savills')
+$selectedSourceArgument=$selectedSourceKeys -join ','
+$avisonSummary=New-Summary
+$avisonSummary['selected_source_keys']=$selectedSourceKeys
+$avisonSummary['qualified_subset_source_keys']=@('avison-young')
+$avisonSummary['failed_source_keys']=@('savills')
+$avisonSummary['pending_source_keys']=@()
+$avisonSummary['complete']=$false
+$avisonRow=[ordered]@{source_key='avison-young';verified_listings=2;emitted_count=2;held_count=3;database_held_count=1;measurement='generation_exact_verified_subset';qualification='qualified_partial_subset';partial=$true;whole_source_coverage=$false;
+    transaction_breakdown=[ordered]@{sale=2;lease=1;both=1;measurement='database_readback_transaction_types'}}
+$avisonSummary['per_source_summaries']=@($avisonRow)
+Save-Summary $avisonSummary
+$avisonRead=Get-CreVerifiedSummary (New-Record) 'avison-pipeline-exact'
+$avisonText=Get-CreNotificationText (New-Record) 'Terminal' 1 $avisonRead
+Assert-Cre ($null -ne $avisonRead -and $avisonText.Contains('2 active listings verified by database readback') -and
+    $avisonText.Contains('*For sale:* 2 | *For lease:* 1 | *Both:* 1') -and
+    $avisonText.Contains('3 source observations held') -and $avisonText.Contains('1 database identities held') -and
+    $avisonText.Contains('*Savills:* Failed')) 'Avison pipeline reports exact active counts and retains failed peers.'
+$avisonRow.transaction_breakdown.measurement='current_staged_inventory_transaction_types'
+Save-Summary $avisonSummary
+Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'avison-pipeline-unbound-tenure')) 'Avison requires database-readback sale and lease membership.'
+$avisonRow.transaction_breakdown.measurement='database_readback_transaction_types'
+$avisonRow.verified_listings=0; $avisonRow.emitted_count=0
+$avisonRow.transaction_breakdown.sale=0; $avisonRow.transaction_breakdown.lease=0; $avisonRow.transaction_breakdown.both=0
+Save-Summary $avisonSummary
+$avisonAllHeld=Get-CreVerifiedSummary (New-Record) 'avison-pipeline-all-held'
+$avisonAllHeldText=Get-CreNotificationText (New-Record) 'Terminal' 1 $avisonAllHeld
+Assert-Cre ($null -ne $avisonAllHeld -and $avisonAllHeldText.Contains('0 active listings verified by database readback') -and
+    $avisonAllHeldText.Contains('1 database identities held') -and $avisonAllHeldText.Contains('*Savills:* Failed')) 'Avison all-held pipeline exposes the proved zero and preserves peers.'
+$avisonRow.verified_listings=2; $avisonRow.emitted_count=2
+$avisonRow.transaction_breakdown.sale=2; $avisonRow.transaction_breakdown.lease=1; $avisonRow.transaction_breakdown.both=1
+$Pipeline=$false
+$Source='avison-young'; $selectedSourceArgument='avison-young'; $selectedSourceKeys=@('avison-young')
+$avisonSingle=New-Summary
+foreach ($key in @('verified_listings','emitted_count','held_count','database_held_count','measurement','qualification','partial','whole_source_coverage','transaction_breakdown')) {
+    $avisonSingle[$key]=$avisonRow[$key]
+}
+Save-Summary $avisonSingle
+$avisonSingleRead=Get-CreVerifiedSummary (New-Record) 'avison-serial-exact'
+$avisonSingleText=Get-CreNotificationText (New-Record) 'Terminal' 0 $avisonSingleRead
+Assert-Cre ($null -ne $avisonSingleRead -and $avisonSingleText.Contains('2 active listings verified by database readback') -and
+    $avisonSingleText.Contains('*For sale:* 2 | *For lease:* 1')) 'Avison serial publishing uses the same exact database counts.'
+$avisonSingle['verified_listings']=0; $avisonSingle['emitted_count']=0
+$avisonSingle.transaction_breakdown.sale=0; $avisonSingle.transaction_breakdown.lease=0; $avisonSingle.transaction_breakdown.both=0
+Save-Summary $avisonSingle
+$avisonSingleAllHeld=Get-CreVerifiedSummary (New-Record) 'avison-serial-all-held'
+$allHeldText=Get-CreNotificationText (New-Record) 'Terminal' 0 $avisonSingleAllHeld
+Assert-Cre ($null -ne $avisonSingleAllHeld -and $allHeldText.Contains('0 active listings verified by database readback') -and
+    $allHeldText.Contains('Needs attention') -and -not $allHeldText.Contains('Verified subset refreshed')) 'An exact all-held singleton has a zero count and attention status.'
+$avisonSingle['database_held_count']=0
+Save-Summary $avisonSingle
+Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'avison-serial-unexplained-zero')) 'An unexplained Avison zero is refused.'
+Remove-Variable selectedSourceKeys,selectedSourceArgument -ErrorAction SilentlyContinue
+
+$Pipeline=$true
+$selectedSourceKeys=@('foundry-commercial','savills')
+$selectedSourceArgument=$selectedSourceKeys -join ','
+$foundrySummary=New-Summary
+$foundrySummary['selected_source_keys']=$selectedSourceKeys
+$foundrySummary['qualified_subset_source_keys']=@('foundry-commercial')
+$foundrySummary['failed_source_keys']=@('savills')
+$foundrySummary['pending_source_keys']=@()
+$foundrySummary['complete']=$false
+$foundryRow=[ordered]@{source_key='foundry-commercial';verified_listings=2;emitted_count=2;held_count=3;database_held_count=1;measurement='generation_exact_verified_subset';qualification='qualified_partial_subset';partial=$true;whole_source_coverage=$false;
+    transaction_breakdown=[ordered]@{sale=2;lease=1;both=1;measurement='database_readback_transaction_types'}}
+$foundrySummary['per_source_summaries']=@($foundryRow)
+Save-Summary $foundrySummary
+$foundryRead=Get-CreVerifiedSummary (New-Record) 'foundry-pipeline-exact'
+$foundryText=Get-CreNotificationText (New-Record) 'Terminal' 1 $foundryRead
+Assert-Cre ($null -ne $foundryRead -and $foundryText.Contains('2 active listings verified by database readback') -and
+    $foundryText.Contains('*For sale:* 2 | *For lease:* 1 | *Both:* 1') -and
+    $foundryText.Contains('3 observations held') -and $foundryText.Contains('*Savills:* Failed')) 'Foundry pipeline reports exact active counts and retains failed peers.'
+$foundryRow.transaction_breakdown.measurement='current_staged_inventory_transaction_types'
+Save-Summary $foundrySummary
+Assert-Cre ($null -eq (Get-CreVerifiedSummary (New-Record) 'foundry-pipeline-unbound-tenure')) 'Foundry requires database-readback sale and lease membership.'
+$foundryRow.transaction_breakdown.measurement='database_readback_transaction_types'
+$Pipeline=$false
+$Source='foundry-commercial'; $selectedSourceArgument='foundry-commercial'; $selectedSourceKeys=@('foundry-commercial')
+$foundrySingle=New-Summary
+foreach ($key in @('verified_listings','emitted_count','held_count','database_held_count','measurement','qualification','partial','whole_source_coverage','transaction_breakdown')) {
+    $foundrySingle[$key]=$foundryRow[$key]
+}
+Save-Summary $foundrySingle
+$foundrySingleRead=Get-CreVerifiedSummary (New-Record) 'foundry-serial-exact'
+$foundrySingleText=Get-CreNotificationText (New-Record) 'Terminal' 0 $foundrySingleRead
+Assert-Cre ($null -ne $foundrySingleRead -and $foundrySingleText.Contains('2 active listings verified by database readback') -and
+    $foundrySingleText.Contains('*For sale:* 2 | *For lease:* 1')) 'Foundry serial publishing uses the same exact database counts.'
+Remove-Variable selectedSourceKeys,selectedSourceArgument -ErrorAction SilentlyContinue
 
 $Tier='enrich'; $Source='newmark'
 $record=New-Record; $record.nativeExitCode=20

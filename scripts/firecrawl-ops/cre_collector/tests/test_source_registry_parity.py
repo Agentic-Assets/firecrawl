@@ -36,6 +36,7 @@ RECOVERED_BUILDOUT_SOURCE_KEYS = {
     "nai-talcor",
     "nai-dominion",
 }
+REGISTERED_BUILDOUT_SOURCE_KEYS = RECOVERED_BUILDOUT_SOURCE_KEYS | {"mcgraw-commercial"}
 
 
 def _typescript_source_keys():
@@ -74,6 +75,20 @@ def test_current_inventory_admission_windows_allowlists_match_shared_registry():
         assert set(re.findall(r"'([^']+)'", match[1])) == allowed
 
 
+def test_buildout_partition_sources_match_registered_observation_sources():
+    from source_fields.buildout import observation_sources
+    from source_fields.buildout_partition_policy import PILOT_SOURCES
+
+    text = (COLLECTOR / "windows" / "Invoke-CreGuardedTier.ps1").read_text()
+    match = re.search(
+        r"function Test-CreBuildoutIdentitySource\s*\{[^{}]*?return @\((.*?)\)\s+-ccontains",
+        text,
+        re.S,
+    )
+    assert match is not None
+    assert set(re.findall(r"'([a-z0-9-]+)'", match[1])) == PILOT_SOURCES == observation_sources()
+
+
 def _collector_switch_source_keys():
     text = (COLLECTOR / "collect.ts").read_text(encoding="utf-8")
     return set(re.findall(r'case "([a-z0-9-]+)":', text))
@@ -100,7 +115,7 @@ def test_typescript_and_ingest_source_registries_are_exactly_equal():
         "Source registry drift: update types.ts and cre_ingest.SOURCE_TO_BROKERAGE together. "
         f"TypeScript={ts_keys}; Python={py_keys}"
     )
-    assert len(ts_keys) == 51
+    assert len(ts_keys) == 52
 
 
 def test_buildout_sources_are_known_to_the_canonical_registry():
@@ -113,21 +128,23 @@ def test_every_source_has_an_explicit_adapter_or_registered_buildout_fallback():
     )
 
 
-def test_recovered_buildout_registry_is_exactly_the_historical_25_firms():
-    assert set(_registered_buildout_source_keys()) == RECOVERED_BUILDOUT_SOURCE_KEYS
+def test_registered_buildout_registry_keeps_the_historical_firms_and_adds_mcgraw():
+    registered = _registered_buildout_source_keys()
+    assert len(registered) == len(REGISTERED_BUILDOUT_SOURCE_KEYS)
+    assert set(registered) == REGISTERED_BUILDOUT_SOURCE_KEYS
 
 
-def test_recovered_buildout_sources_share_strict_ingest_and_seed_contracts():
-    assert cre_ingest.BUILDOUT_SOURCE_KEYS == RECOVERED_BUILDOUT_SOURCE_KEYS | {
+def test_registered_buildout_sources_share_strict_ingest_and_seed_contracts():
+    assert cre_ingest.BUILDOUT_SOURCE_KEYS == REGISTERED_BUILDOUT_SOURCE_KEYS | {
         "svn",
         "lee-associates",
         "franklin-street",
     }
-    assert RECOVERED_BUILDOUT_SOURCE_KEYS <= cre_ingest.STRICT_FRESHNESS_SOURCE_KEYS
-    assert RECOVERED_BUILDOUT_SOURCE_KEYS <= (
+    assert REGISTERED_BUILDOUT_SOURCE_KEYS <= cre_ingest.STRICT_FRESHNESS_SOURCE_KEYS
+    assert REGISTERED_BUILDOUT_SOURCE_KEYS <= (
         cre_ingest.CHILD_PRESERVING_AUTHORITATIVE_FEED_SOURCE_KEYS
     )
-    assert RECOVERED_BUILDOUT_SOURCE_KEYS <= _seeded_brokerage_slugs()
+    assert REGISTERED_BUILDOUT_SOURCE_KEYS <= _seeded_brokerage_slugs()
 
 
 def test_source_freshness_and_lifecycle_classes_are_exact():

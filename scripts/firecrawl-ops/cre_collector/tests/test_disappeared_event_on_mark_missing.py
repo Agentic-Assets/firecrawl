@@ -25,6 +25,7 @@ import sys
 from datetime import datetime, timezone
 
 from cre_ingest import build_sql
+from full_scope_artifact import as_full_scope
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -63,8 +64,9 @@ def _svn_listing(idx=0):
 
 
 def _write_artifact(payload, tmp_path, name="artifact.json"):
+    # Full-scope shape, so each case is refused only for the guard it names.
     path = tmp_path / name
-    path.write_text(json.dumps(payload))
+    path.write_text(json.dumps(as_full_scope(payload)))
     return str(path)
 
 

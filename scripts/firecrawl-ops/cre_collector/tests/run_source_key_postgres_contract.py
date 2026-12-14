@@ -20,6 +20,7 @@ import cre_validate as validate  # noqa: E402
 IMAGE = "sha256:2d2b8998d31037bf721cfdf764d76ba74171b4fab3431b7f72c27c56ddbdf9e3"
 LABEL = "firecrawl.source-key-contract-owner"
 ORACLE = Path(__file__).parent / "fixtures/source_key_sql_before_singletons.sql"
+ORACLE_SHA256 = "1fb36cd434c81b66b13a77be22970ca76b9d9554533c8bf78477a1dd16bb9b52"
 # JSON lines retain the original SQL's blank-line whitespace byte-for-byte.
 SOURCE_COUNTS_CONTROL = (
     Path(__file__).parent / "fixtures/source_counts_before_decoded_source_key.json"
@@ -113,10 +114,12 @@ CREATE UNLOGGED TABLE credeals.cre_listings(
     # Include SQL NULL independently of JSON null.
     sql += "INSERT INTO credeals.cre_listings(id,brokerage_id,external_id,raw_data) VALUES (90000,1,NULL,NULL);\n"
     for table in ("contacts", "documents", "images", "media", "links"):
+        document_column = ", url text" if table == "documents" else ""
+        document_url = ", 'https://fixture.invalid/brochures/' || id" if table == "documents" else ""
         sql += (
-            f"CREATE TABLE credeals.cre_listing_{table}(id bigint,listing_id bigint);\n"
+            f"CREATE TABLE credeals.cre_listing_{table}(id bigint,listing_id bigint{document_column});\n"
         )
-        sql += f"INSERT INTO credeals.cre_listing_{table} SELECT id,id FROM credeals.cre_listings WHERE id % 3=0;\n"
+        sql += f"INSERT INTO credeals.cre_listing_{table} SELECT id,id{document_url} FROM credeals.cre_listings WHERE id % 3=0;\n"
     singleton_ids = [
         broker_ids[slug]
         for slug, keys in ingest.SOURCE_KEYS_BY_SLUG.items()
@@ -139,6 +142,26 @@ ANALYZE;
     return sql
 
 
+def historical_source_counts_scope(sql):
+    """Keep both arms of the frozen alias benchmark on the same source registry."""
+    added_slug = ", 'mcgraw-commercial'"
+    if sql.count(added_slug) != 3:
+        raise RuntimeError("Current SQL is not bound to the McGraw source registry")
+    return sql.replace(added_slug, "")
+
+
+def current_scope_oracle():
+    """Compare the frozen algorithm over the same registry as the candidate."""
+    raw = ORACLE.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != ORACLE_SHA256:
+        raise RuntimeError("Frozen source-key oracle hash mismatch")
+    oracle = raw.decode("utf-8").strip()
+    neighbors = "'matthews', 'metro-commercial'"
+    if oracle.count(neighbors) != 2:
+        raise RuntimeError("Frozen source-key oracle registry anchors differ")
+    return oracle.replace(neighbors, "'matthews', 'mcgraw-commercial', 'metro-commercial'")
+
+
 def queries(source_counts_json_root_control=None):
     if source_counts_json_root_control is not None:
         control_bytes = "".join(
@@ -147,22 +170,28 @@ def queries(source_counts_json_root_control=None):
         if hashlib.sha256(control_bytes).hexdigest() != SOURCE_COUNTS_CONTROL_SHA256:
             raise RuntimeError("Frozen source_counts control hash mismatch")
         control = control_bytes.decode("utf-8").strip().removesuffix(";")
-        old_expression = ingest.source_key_sql()
-        new_expression = ingest.source_key_sql("decoded")
+        # The frozen control predates the single-decode projection (AGENTIC-6390).
+        old_expression = historical_source_counts_scope(
+            ingest.source_key_sql(raw_data_decoded=True)
+        )
+        new_expression = historical_source_counts_scope(ingest.source_key_sql("decoded", raw_data_decoded=True))
         if control.count(old_expression) != 1:
             raise RuntimeError("Frozen source_counts control is not the expected SQL")
-        candidate = validate.QUERIES["source_counts"].strip().removesuffix(";")
+        candidate = historical_source_counts_scope(
+            validate.QUERIES["source_counts"].strip().removesuffix(";")
+        )
         if candidate != control.replace(old_expression, new_expression, 1):
             raise RuntimeError("Candidate source_counts SQL differs beyond alias")
         if control == candidate:
             raise RuntimeError("Source_counts control and candidate are identical")
         return {"source_counts": {"old": control, "new": candidate}}
 
-    old = ORACLE.read_text().strip()
+    old = current_scope_oracle()
     result = {}
     for name in FAMILIES:
+        predecoded = name == "source_counts"
         current = ingest.source_key_sql(
-            "decoded" if name == "source_counts" else "l"
+            "decoded" if predecoded else "l", raw_data_decoded=predecoded
         )
         if validate.QUERIES[name].count(current) != 1:
             raise RuntimeError("Attribution expression is not bound to fixture query")
@@ -176,6 +205,37 @@ def queries(source_counts_json_root_control=None):
             "new": validate.QUERIES[name].rstrip().removesuffix(";"),
         }
     return result
+
+
+def verify_projection_aliases(sql):
+    """Execute the pre/post source-key expressions in staging and upsert aliases."""
+    old_stage = ingest.source_key_sql("s", "b", raw_data_decoded=True)
+    new_stage = ingest.source_key_sql("s", "b")
+    old_inbound = ingest.source_key_sql("EXCLUDED", "b_jll", raw_data_decoded=True)
+    new_inbound = ingest.source_key_sql("EXCLUDED", "b_jll")
+    result = sql(f"""
+BEGIN;
+SELECT 'staged|' || count(*)
+FROM credeals.cre_listings s JOIN credeals.cre_brokerages b ON b.id = s.brokerage_id
+WHERE ({old_stage}) IS DISTINCT FROM ({new_stage});
+CREATE TEMP TABLE source_key_upsert (
+  id bigint PRIMARY KEY, brokerage_id integer, external_id text, raw_data jsonb,
+  old_key text, new_key text
+);
+INSERT INTO source_key_upsert(id) SELECT id FROM credeals.cre_listings;
+INSERT INTO source_key_upsert(id, brokerage_id, external_id, raw_data)
+SELECT id, brokerage_id, external_id, raw_data FROM credeals.cre_listings
+ON CONFLICT (id) DO UPDATE SET
+  old_key = (SELECT ({old_inbound}) FROM credeals.cre_brokerages b_jll
+             WHERE b_jll.id = EXCLUDED.brokerage_id),
+  new_key = (SELECT ({new_inbound}) FROM credeals.cre_brokerages b_jll
+             WHERE b_jll.id = EXCLUDED.brokerage_id);
+SELECT 'excluded|' || count(*) FROM source_key_upsert WHERE old_key IS DISTINCT FROM new_key;
+ROLLBACK;
+""").splitlines()
+    if result != ["staged|0", "excluded|0"]:
+        raise RuntimeError("Source-key projection alias parity rejected")
+    return {"staged": 0, "excluded": 0}
 
 
 def json_root_fixture_sql():
@@ -665,17 +725,18 @@ BEGIN EXECUTE q; RETURN '00000'; EXCEPTION WHEN OTHERS THEN RETURN SQLSTATE; END
                 raise RuntimeError("JSON root value/type parity rejected")
             summary["rootValueAndTypeDifferences"] = 0
         if args.source_counts_json_root_control:
-            old = ingest.source_key_sql("l")
-            new = ingest.source_key_sql("decoded")
+            old = ingest.source_key_sql("l", raw_data_decoded=True)
+            new = ingest.source_key_sql("decoded", raw_data_decoded=True)
             scalar_from = """FROM credeals.cre_listings l
 JOIN credeals.cre_brokerages b ON b.id=l.brokerage_id
 CROSS JOIN LATERAL (
   SELECT l.external_id, l.raw_data #> '{}'::text[] AS raw_data OFFSET 0
 ) AS decoded"""
         else:
-            old = ORACLE.read_text().strip()
+            old = current_scope_oracle()
             new = ingest.source_key_sql()
             scalar_from = "FROM credeals.cre_listings l JOIN credeals.cre_brokerages b ON b.id=l.brokerage_id"
+            summary["projectionAliasDifferences"] = verify_projection_aliases(sql)
         scalar_check = (old, new, scalar_from)
         mixed = compare_and_measure(
             sql,

@@ -60,6 +60,7 @@ def test_checkpoint_consumes_only_bound_settled_pyramid_results(
 
     checkpoint = {"state": "dry_run_passed", "artifact": {}}
     manifest = {
+        "config": {"sources": ["pyramid-brokerage"]},
         "sources": {"pyramid-brokerage": checkpoint},
         "collector_git_sha": "e" * 40,
     }

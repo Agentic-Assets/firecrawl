@@ -410,6 +410,79 @@ test("Foundry parser excludes terminal pages and holds unknown or tenure-ambiguo
   );
 });
 
+test("Foundry recognizes a single explicit transaction in the matching property title when available", () => {
+  // Sanitize the title/status layout observed on Foundry's 4001 35th St N and Dalton Avenue pages.
+  for (const [title, transaction, other, expected] of [
+    ["4001 35th St N – For Sale", "sale", "lease", "Sale"],
+    ["Dalton Avenue – Outside Storage For Lease", "lease", "sale", "Lease"],
+  ] as const) {
+    const url = "https://www.foundrycommercial.com/property/example/";
+    const html = foundryFixture({ path: "example", status: "Available", title });
+    const outcome = parseFoundryCommercialDetail(html, url, transaction, { strict: true });
+    assert.equal(outcome.kind, "accepted");
+    assert.equal(outcome.listing.transactionType, expected);
+    assert.equal(outcome.listing.statusBadge, "available");
+    assert.equal(outcome.listing.foundryPostId, "23716");
+    assert.equal(outcome.listing.extraFacts.providerTenureSource, "property_title");
+    assert.equal(parseFoundryCommercialDetail(html, url, other, { strict: true }).kind, "other_tenure");
+  }
+});
+
+test("Foundry uses explicit title tenure when its stated city and state match the listing address", () => {
+  // These title and address layouts appeared in the retained Foundry attempt.
+  const url = "https://www.foundrycommercial.com/property/example/";
+  for (const [title, street, transaction, opposite, expected] of [
+    ["Religious Property for Sale in Belmont, NH", "304 Laconia Road, Belmont, NH, USA", "sale", "lease", "Sale"],
+    ["Religious/Educational Space for Lease in Palm Springs, CA", "1020 East Ramon Road, Palm Springs, CA, USA", "lease", "sale", "Lease"],
+  ] as const) {
+    const fixture = foundryFixture({ path: "example", status: "Available", title });
+    const html = fixture.replace("5430 Wade Park Boulevard, Raleigh, NC, USA", street);
+    assert.notEqual(html, fixture);
+    const result = parseFoundryCommercialDetail(html, url, transaction, { strict: true });
+    assert.equal(result.kind, "accepted");
+    assert.equal(result.listing.transactionType, expected);
+    assert.equal(result.listing.extraFacts.providerTenureSource, "property_title");
+    assert.equal(parseFoundryCommercialDetail(html, url, opposite, { strict: true }).kind, "other_tenure");
+  }
+
+  for (const title of [
+    "Building 2 For Lease in Durham, NC",
+    "Building 2 For Lease in Raleigh, VA",
+    "Building 2 For Lease in Downtown Raleigh, NC",
+    "Building 2 For Lease in Raleigh, NC or For Sale",
+    "Building 2 is Not For Lease in Raleigh, NC",
+  ]) {
+    const html = foundryFixture({ path: "example", status: "Available", title });
+    assert.equal(parseFoundryCommercialDetail(html, url, "lease", { strict: true }).kind, "held", title);
+  }
+});
+test("Foundry leaves unavailable, ambiguous, and mismatched title evidence held or rejected", () => {
+  const url = "https://www.foundrycommercial.com/property/example/";
+  const title = "Building 2 For Lease";
+  const matching = foundryFixture({ path: "example", status: "Available", title });
+  const differentHeading = matching.replace("<h1>Building 2 For Lease</h1>", "<h1>Building 2 For Sale</h1>");
+  const duplicateListing = matching.replace(/<script type="application\/ld\+json">[\s\S]+?<\/script>/, "$&\n$&");
+  const differentListingUrl = matching.replace(
+    '"url": "https://www.foundrycommercial.com/property/example/"',
+    '"url": "https://www.foundrycommercial.com/property/other/"'
+  );
+  assert.notEqual(differentHeading, matching);
+  assert.notEqual(duplicateListing, matching);
+  assert.notEqual(differentListingUrl, matching);
+
+  for (const [html, state] of [
+    [differentHeading, "held"],
+    [duplicateListing, "held"],
+    [differentListingUrl, "rejected"],
+    [foundryFixture({ path: "example", status: "Closed", title }), "terminal"],
+    [foundryFixture({ path: "example", status: "1,632 - 2,482 +/- RSF", title }), "held"],
+    [foundryFixture({ path: "example", status: "Available", title, transactionNote: "Available for sale" }), "held"],
+    [foundryFixture({ path: "example", status: "Available", title: "Building 2 For Sale or For Lease" }), "held"],
+    [foundryFixture({ path: "example", status: "Available", title: "Building 2 is Not For Lease" }), "held"],
+  ] as const) {
+    assert.equal(parseFoundryCommercialDetail(html, url, "lease", { strict: true }).kind, state);
+  }
+});
 test("Foundry source holds unknown status, marks coverage incomplete, and never requests PDFs", async (t) => {
   const originalFetch = globalThis.fetch;
   const calls: string[] = [];

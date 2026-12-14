@@ -3,15 +3,22 @@ import { NativeEvidenceTerminalError } from "./lib/source-evidence/terminal-erro
 import { observationNow } from "./lib/observation-clock.js";
 import { reservePrivateCollectorDirectory, writeCollectorArtifact, writeTerminalCollectorArtifact } from "./lib/source-evidence/artifact-output.js";
 import { join } from "node:path";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { observePages, readObservationInput } from "./lib/page-observations/index.js";
 import { captureBuildoutObservationForCaller } from "./sources/pure/buildout-property-observations/index.js";
 // collect.ts - extracted verbatim from collect.ts (see tasks/tmp backup)
 import {
   AVISON_YOUNG_TERMINAL_404_EXIT_CODE,
+  AVISON_YOUNG_PRIVATE_PARTIAL_EXIT_CODE,
+  AVISON_YOUNG_ACCESS_DENIED_EXIT_CODE,
+  AVISON_YOUNG_UNSETTLED_EXIT_CODE,
+  AvisonYoungAccessDeniedError,
   isAvisonYoungTerminalSourceError,
   isExclusiveAvisonYoungTerminal404Failure,
   srcAvisonYoung,
 } from "./sources/avison-young.js";
+import { AvisonYoungUnsettledError } from "./sources/avison-young-transport.js";
 import { brokerIndex, brokers } from "./lib/broker.js";
 import {
   BUILDOUT_SOURCE_INVENTORY_OPTS,
@@ -24,23 +31,31 @@ import { srcCbreDealflow } from "./sources/cbre-dealflow.js";
 import { srcColliers } from "./sources/colliers.js";
 import {
   COLLIERS_MAIN_BOOTSTRAP_DENIED_EXIT_CODE,
-  ColliersMainBootstrapDeniedError, srcColliersMain,
+  COLLIERS_MAIN_RATE_LIMIT_EXIT_CODE,
+  ColliersMainBootstrapDeniedError, ColliersMainRateLimitedError, srcColliersMain,
 } from "./sources/colliers-main.js";
 import { API_URL, OUT_PATH, PAGE_CAP, flags } from "./lib/config.js";
-import { srcCushman } from "./sources/cushman-wakefield.js";
+import { isolateCushmanHeldKeys, srcCushman } from "./sources/cushman-wakefield.js";
 import { srcDaumCommercial } from "./sources/daum-commercial.js";
 import { srcEssexRealty } from "./sources/essex-realty.js";
 import { srcFoundryCommercial } from "./sources/foundry-commercial.js";
 import { srcFranklinStreet } from "./sources/franklin-street.js";
 import { srcHanley } from "./sources/hanley.js";
 import { srcInterraRealty } from "./sources/interra-realty.js";
-import { preserveJllSubleaseFact, srcJll } from "./sources/jll.js";
+import {
+  JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT, JllSearchOperationRejectedError,
+  preserveJllSubleaseFact, srcJll,
+} from "./sources/jll.js";
 import { srcJllInvestor } from "./sources/jll-investor.js";
-import { srcKidderMathews } from "./sources/kidder-mathews.js";
+import {
+  KIDDER_CLEANUP_UNKNOWN_EXIT, KIDDER_INVENTORY_TERMINAL_EXIT,
+  KidderInventoryCleanupUnknown, KidderSettledInventoryDenial, srcKidderMathews,
+} from "./sources/kidder-mathews.js";
 import { preserveLyonStahlOffers, srcLyonStahl } from "./sources/lyon-stahl.js";
 import { srcLyonSearchPartial } from "./sources/lyon-search-observation.js";
 import { srcMarcusMillichap } from "./sources/marcus-millichap.js";
-import { srcMatthews, validateMatthewsTargetedRefresh } from "./sources/matthews.js";
+import { MatthewsPartialOutcomeError, srcMatthews, validateMatthewsTargetedRefresh } from "./sources/matthews.js";
+import { MatthewsRedirectCleanupUnknown, MATTHEWS_REDIRECT_CLEANUP_UNKNOWN_EXIT } from "./sources/matthews-transport.js";
 import { srcNaiGlobal } from "./sources/nai-global.js";
 import { srcNewmark } from "./sources/newmark.js";
 import { srcPyramidBrokerage, PyramidAccessDenied, PYRAMID_DENIED_EXIT } from "./sources/pyramid-brokerage.js";
@@ -180,7 +195,8 @@ async function runSource(key: SourceKey, tx: Tx, max: number, monitor: boolean,
               kind: "detail_outcomes", pass: 1, observedAt: observationNow(), documents: outcomes }); }
             catch { spools["avison-young"]!.markFailure(); }
           }
-        : undefined);
+        : undefined,
+        Boolean(OUT_PATH) && requestedSources.length === 1 && process.env.AVISON_YOUNG_DETAIL_TRANSPORT === "direct");
     case "savills":
       return srcSavills(tx, max, monitor);
     case "svn":
@@ -198,11 +214,11 @@ async function runSource(key: SourceKey, tx: Tx, max: number, monitor: boolean,
       );
     }
     case "nai-global":
-      return srcNaiGlobal(tx, max, monitor);
+      return srcNaiGlobal(tx, max, monitor, Boolean(OUT_PATH) && requestedSources.length === 1);
     case "transwestern":
       return srcTranswestern(tx, max, monitor);
     case "matthews":
-      return srcMatthews(tx, max, monitor);
+      return srcMatthews(tx, max, monitor, spools.matthews);
     case "franklin-street":
       return srcFranklinStreet(tx, max, monitor);
     case "srs":
@@ -218,7 +234,7 @@ async function runSource(key: SourceKey, tx: Tx, max: number, monitor: boolean,
     case "pyramid-brokerage":
       return srcPyramidBrokerage(tx, max, monitor);
     case "daum-commercial":
-      return srcDaumCommercial(tx, max, monitor);
+      return srcDaumCommercial(tx, max, monitor, Boolean(OUT_PATH) && requestedSources.length === 1);
     case "foundry-commercial":
       return srcFoundryCommercial(tx, max, monitor);
     case "lyon-stahl":
@@ -228,6 +244,8 @@ async function runSource(key: SourceKey, tx: Tx, max: number, monitor: boolean,
       throw new Error(`unhandled source ${key}`);
   }
 }
+
+let avisonBlockedExit: number | undefined;
 
 async function main() {
   const startedAt = observationNow();
@@ -241,14 +259,34 @@ async function main() {
       attempts[key] = attempt;
     }
   }
+  let matthewsDirectSpool = false;
+  let matthewsSpoolUnavailable = false;
+  if (!MONITOR && requireFreshDetails() && requestedSources.includes("matthews")) {
+    try {
+      if (!spools.matthews) {
+        const directory = mkdtempSync(join(tmpdir(), "cre-matthews-partial-"));
+        spools.matthews = new PartialPageSpool(join(directory, "attempt-1.jsonl"),
+          refreshGenerationId() ?? "direct-unbound", 1, undefined, "matthews");
+        attempts.matthews = 1;
+        matthewsDirectSpool = true;
+      }
+      if (!spools.matthews.writable) throw new Error("spool unavailable");
+      console.error(`Matthews private evidence (unverified until sealed): ${spools.matthews.path}`);
+    } catch {
+      matthewsSpoolUnavailable = true;
+      console.error("Matthews private evidence spool unavailable; interrupted observations may be lost");
+    }
+  }
   const sources: any[] = [];
-  const listings: any[] = [];
+  let listings: any[] = [];
+  const avisonRawByListing = new Map<any, unknown>();
   const avisonTerminalFailures: Array<{
     transaction: Tx;
     failures: Array<{ listingId: string; role: string; status: 404 }>;
   }> = [];
   let avisonOtherFailures = 0;
   let terminalCaptureFailure = false;
+  let jllTerminalRejection = false;
 
   sourceLoop: for (const key of requestedSources) {
     if (UNSUPPORTED[key]) {
@@ -291,11 +329,15 @@ async function main() {
         });
         for (const l of res.listings) {
           const listing = prune({ sourceKey: key, sourceCompany: res.company, transactionMode: tx, ...l });
+          if (key === "cushman-wakefield" && l.rawCushmanApi) listing.rawCushmanApi = l.rawCushmanApi;
           if (l.buildoutRawRetention) preserveBuildoutRaw(listing, l.rawBuildout, l.buildoutRawRetention, key);
           if (key === "newmark" && l.newmarkNimRawRetention) preserveNewmarkNimRaw(listing, l.rawNewmarkNimRecord, l.newmarkNimRawRetention);
           if (key === "kidder-mathews") preserveKidderRaw(listing, l.rawKidder, l.kidderRawRetention);
           if (key === "srs") preserveSrsRaw(listing, l.rawSrs, l.srsRawRetention);
           if (key === "lyon-stahl") preserveLyonStahlOffers(listing, l.extraFacts?.providerOffers);
+          if (key === "avison-young" && l.rawSharpLaunch !== undefined) {
+            avisonRawByListing.set(listing, l.rawSharpLaunch);
+          }
           listings.push(key === "jll"
             ? preserveJllSubleaseFact(listing, l.jllDetail?.isSubleaseOnly)
             : listing);
@@ -325,6 +367,26 @@ async function main() {
           }
           break;
         }
+        if (key === "kidder-mathews" && err instanceof KidderInventoryCleanupUnknown) {
+          console.error(`  ${key}/${tx} FAILED: inventory response cleanup unknown`);
+          process.exitCode = KIDDER_CLEANUP_UNKNOWN_EXIT;
+          return;
+        }
+        if (key === "kidder-mathews" && err instanceof KidderSettledInventoryDenial) {
+          console.error(`  ${key}/${tx} FAILED: inventory HTTP ${err.status}`);
+          if (requestedSources.length === 1) {
+            process.exitCode = KIDDER_INVENTORY_TERMINAL_EXIT[err.status];
+            return;
+          }
+          sources.push({ sourceKey: key, transaction: tx, supported: true, error: `inventory HTTP ${err.status}` });
+          break;
+        }
+        if (key === "matthews" && (err instanceof MatthewsRedirectCleanupUnknown ||
+            (err instanceof RetainedSourceError && err.cause instanceof MatthewsRedirectCleanupUnknown))) {
+          console.error("  matthews: redirect response cleanup unknown; source dispatch stopped");
+          process.exitCode = MATTHEWS_REDIRECT_CLEANUP_UNKNOWN_EXIT;
+          return;
+        }
         if (err instanceof NativeEvidenceTerminalError) {
           sources.push({ sourceKey: key, transaction: tx, supported: true, error: "native_capture_failed" });
           console.error(`  ${key}/${tx} FAILED: native_capture_failed`);
@@ -342,6 +404,37 @@ async function main() {
           process.exitCode = COLLIERS_MAIN_BOOTSTRAP_DENIED_EXIT_CODE;
           return;
         }
+        if (key === "colliers-main" && err instanceof ColliersMainRateLimitedError) {
+          console.error(JSON.stringify({
+            event: "colliers_main_terminal_rate_limit", code: err.code, http_status: 429, stage: err.stage,
+          }));
+          if (!MONITOR && requestedSources.length === 1) {
+            process.exitCode = COLLIERS_MAIN_RATE_LIMIT_EXIT_CODE;
+            return;
+          }
+          sources.push({ sourceKey: key, transaction: tx, supported: true, error: err.message });
+          break;
+        }
+        if (key === "jll" && err instanceof RetainedSourceError
+            && err.cause instanceof JllSearchOperationRejectedError) {
+          console.error(JSON.stringify({
+            event: "jll_main_terminal_search_operation_rejection",
+            code: err.cause.code,
+            http_status: err.cause.status,
+          }));
+          sources.push({
+            sourceKey: key, transaction: tx, supported: true, error: err.message,
+            ...(err.retainedObservations.length ? { retainedObservations: err.retainedObservations } : {}),
+          });
+          if (requestedSources.length === 1) {
+            if (listings.length === 0 && err.retainedObservations.length === 0) {
+              process.exitCode = JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT;
+              return;
+            }
+            jllTerminalRejection = true;
+          }
+          break;
+        }
         if (key === "avison-young") {
           if (isAvisonYoungTerminalSourceError(err)) {
             avisonTerminalFailures.push({ transaction: tx, failures: err.failures });
@@ -355,27 +448,60 @@ async function main() {
           supported: true,
           error: String(err).slice(0, 300),
           ...(err instanceof RetainedSourceError ? { retainedObservations: err.retainedObservations } : {}),
+          ...(key === "matthews" && err instanceof RetainedSourceError &&
+            err.cause instanceof MatthewsPartialOutcomeError ? { matthewsPartialOutcome: err.cause.outcome } : {}),
         });
+        if (key === "avison-young" &&
+            (err instanceof AvisonYoungAccessDeniedError || err instanceof AvisonYoungUnsettledError)) {
+          if (requestedSources.length === 1) {
+            avisonBlockedExit = err instanceof AvisonYoungAccessDeniedError
+              ? AVISON_YOUNG_ACCESS_DENIED_EXIT_CODE : AVISON_YOUNG_UNSETTLED_EXIT_CODE;
+          }
+          break;
+        }
       }
     }
   }
 
+  listings = isolateCushmanHeldKeys(sources, listings);
+  if ((requestedSources.length > 1 || !OUT_PATH) &&
+      sources.some(source => source.sourceKey === "avison-young" && source.error)) {
+    for (let index = listings.length - 1; index >= 0; index--) {
+      if (listings[index].sourceKey === "avison-young") listings.splice(index, 1);
+    }
+    for (const source of sources) {
+      if (source.sourceKey === "avison-young" && !source.error) {
+        source.error = "Avison Young listings held after a failed transaction";
+        source.listingsCollected = 0;
+        source.truncated = true;
+      }
+    }
+  }
   let partialCaptureAttached = false;
   let partialSourceFailed = false;
   for (const key of PARTIAL_PAGE_SOURCES) {
     const spool = spools[key];
     if (!spool) continue;
     const receipt = spool.finish();
+    if (key === "matthews" && receipt.state !== "sealed") {
+      matthewsSpoolUnavailable = true;
+      console.error("Matthews private evidence spool was not fully sealed; interrupted observations may be lost");
+    }
     const failed = sources.find((source) => source.sourceKey === key && source.error);
     const source = failed ?? sources.find((entry) => entry.sourceKey === key);
     if (source) {
-      partialCaptureAttached = true;
+      partialCaptureAttached ||= key !== "matthews" || receipt.state !== "failed";
       partialSourceFailed ||= Boolean(failed);
       source.partialCapture = { ...receipt, sourceKey: key,
         generationId: refreshGenerationId(), attempt: attempts[key],
-        path: `${key}-partial/attempt-${attempts[key]}.jsonl`,
+        path: key === "matthews" && matthewsDirectSpool ? spool.path : `${key}-partial/attempt-${attempts[key]}.jsonl`,
         coverage: "unverified", outcome: failed ? "source_error" : "source_returned" };
     }
+  }
+  if (matthewsSpoolUnavailable && !spools.matthews) {
+    const source = sources.find(entry => entry.sourceKey === "matthews" && entry.error)
+      ?? sources.find(entry => entry.sourceKey === "matthews");
+    if (source) source.partialCapture = { state: "failed", sourceKey: "matthews", coverage: "unverified" };
   }
   const succeeded = new Set(
     sources.filter((s) => s.listingsCollected > 0).map((s) => s.sourceKey)
@@ -426,6 +552,10 @@ async function main() {
     // and a source emitting 0 rows is never evaluated for disappearance because its
     // key is absent from run_source_keys.
     if (!MONITOR && !evidenceOnly && !terminalCaptureFailure) {
+      if (avisonBlockedExit !== undefined) {
+        process.exitCode = avisonBlockedExit;
+        return;
+      }
       throw new Error("no listings collected from any source");
     }
     if (MONITOR) {
@@ -434,7 +564,7 @@ async function main() {
       );
     }
   }
-  if (!evidenceOnly && !terminalCaptureFailure) {
+  if (!evidenceOnly && !terminalCaptureFailure && !jllTerminalRejection) {
     console.error(
       `done: ${listings.length} listings from ${succeeded} sources, ${brokers.length} unique brokers`
     );
@@ -450,7 +580,9 @@ async function main() {
       pageCap: PAGE_CAP,
       mode: MONITOR ? "monitor" : "full",
       ...(terminalCaptureFailure ? { terminalCaptureFailure: true } : {}),
-      ...(evidenceOnly ? { evidenceOnly: true, evidencePurpose: "private_unqualified_source_observations" } : {}),
+      ...(evidenceOnly || jllTerminalRejection
+        ? { evidenceOnly: true, evidencePurpose: "private_unqualified_source_observations" }
+        : {}),
       startedAt,
       finishedAt: observationNow(),
       freshness: {
@@ -465,8 +597,19 @@ async function main() {
     brokers: brokers.map((b) => prune(b) ?? {}),
     totalListings: listings.length,
   };
+  const avisonHeldInventory = sources.some(source => source.sourceKey === "avison-young" &&
+    source.retainedObservations?.some((receipt: any) => receipt?.schema === "avison-young-held-inventory-v1"));
+  const avisonPrivateEvidence = avisonHeldInventory || (Boolean(OUT_PATH) && avisonBlockedExit !== undefined);
+  if (avisonPrivateEvidence) {
+    for (const listing of listings) {
+      if (avisonRawByListing.has(listing)) listing.rawSharpLaunch = avisonRawByListing.get(listing);
+    }
+    // The listing rows are indexed for review in a rejected artifact. The live
+    // writer accepts partial mode only under an existing source-specific claim.
+    Object.assign(out.runMeta, { mode: "partial", evidenceOnly: true, evidencePurpose: "avison_young_inventory_holds" });
+  }
   const json = JSON.stringify(out);
-  const privateEvidence = partialCaptureAttached || sources.some((source) => Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0) ||
+  const privateEvidence = avisonPrivateEvidence || partialCaptureAttached || sources.some((source) => Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0) ||
     listings.some((listing) => listing.srsRawRetention || listing.buildoutRawRetention || listing.kidderRawRetention || listing.newmarkNimRawRetention);
   const franklinFallback = !partialCaptureAttached && sources.some(source => source.sourceKey === "franklin-street" &&
       Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0) &&
@@ -502,9 +645,119 @@ async function main() {
     writeCollectorArtifact(outputCollision ? undefined : OUT_PATH, JSON.stringify(projection), false);
     if (outputCollision) console.error("existing output unchanged; Franklin projection written to stdout");
   };
+  if (jllTerminalRejection) {
+    try {
+      const path = writeTerminalCollectorArtifact(OUT_PATH, json);
+      console.error(`terminal partial artifact: ${path}`);
+    } catch {
+      // A local evidence-output failure does not make the provider refusal retryable.
+      if (OUT_PATH) {
+        try {
+          const path = writeTerminalCollectorArtifact(undefined, json);
+          console.error(`JLL Main private fallback artifact: ${path}`);
+        } catch {
+          console.error("JLL Main rejected search observations could not be retained");
+        }
+      } else {
+        console.error("JLL Main rejected search observations could not be retained");
+      }
+    }
+    process.exitCode = JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT;
+    return;
+  }
   if (terminalCaptureFailure) {
     const path = writeTerminalCollectorArtifact(OUT_PATH, json);
     console.error(`terminal partial artifact: ${path}`);
+  } else if (!OUT_PATH && privateEvidence && sources.some(source => source.sourceKey === "matthews") &&
+      (matthewsSpoolUnavailable || sources.some(source => source.sourceKey === "essex-realty" &&
+        Array.isArray(source.retainedObservations) && source.retainedObservations.some((value: any) =>
+          value?.schema === "essex-inventory-mismatch-v1")))) {
+    try {
+      const path = writeTerminalCollectorArtifact(undefined, json);
+      console.error(`Matthews private fallback artifact: ${path}`);
+    } catch {
+      console.error("Matthews private fallback artifact could not be retained; observations may be lost");
+      // Only bounded source status is safe to print: other sources may carry
+      // private observations or raw provider fields in either entry or listing.
+      // Use the existing Essex stdout eligibility boundary for peer rows.
+      // A private sidecar or non-Matthews retained/raw evidence forces status-only.
+      const healthyPeerKeys = new Set(requestedSources.filter(key => {
+        if (key === "matthews") return false;
+        const entries = sources.filter(source => source.sourceKey === key);
+        return entries.length > 0 && entries.every(source =>
+          source.supported === true && !source.error && source.truncated === false);
+      }));
+      const peerRows = listings.filter(listing => healthyPeerKeys.has(listing.sourceKey));
+      const withheldPeerRows = listings.filter(listing =>
+        listing.sourceKey !== "matthews" && !healthyPeerKeys.has(listing.sourceKey)).length;
+      const peerBrokerIds = new Set<number>();
+      let safeProjection = !partialCaptureAttached &&
+        !sources.some(source => source.sourceKey !== "matthews" &&
+          Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0) &&
+        !listings.some(listing => listing.srsRawRetention || listing.buildoutRawRetention ||
+          listing.kidderRawRetention || listing.newmarkNimRawRetention);
+      for (const listing of peerRows) {
+        if (listing.brokerIds !== undefined && !Array.isArray(listing.brokerIds)) safeProjection = false;
+        for (const id of Array.isArray(listing.brokerIds) ? listing.brokerIds : []) {
+          if (!Number.isSafeInteger(id) || id < 0 || id >= brokers.length ||
+              brokers[id]?.company === "Matthews") safeProjection = false;
+          else peerBrokerIds.add(id);
+        }
+      }
+      const secrets = Object.entries(process.env).flatMap(([key, value]) =>
+        /(?:api.?key|token|password|secret|credential)/i.test(key) && value && value.length >= 8 ? [value] : []);
+      const safeText = (value: unknown): value is string => typeof value === "string" &&
+        value.length > 0 && value.length <= 500 && !/[\u0000-\u001f\u007f]/.test(value) &&
+        !/(?:bearer\s+|(?:api.?key|token|password|secret|credential)\s*[:=])/i.test(value) &&
+        !secrets.some(secret => {
+          try { return value.includes(secret) || value.toLowerCase().includes(encodeURIComponent(secret).toLowerCase()) ||
+            value.includes(Buffer.from(secret).toString("base64")); }
+          catch { return true; }
+        });
+      const orderedIds = [...peerBrokerIds].sort((a, b) => a - b);
+      const remap = new Map(orderedIds.map((id, index) => [id, index]));
+      const brokerProjection = orderedIds.map(id => {
+        const broker = brokers[id];
+        if (!safeText(broker?.name) || !safeText(broker?.company)) safeProjection = false;
+        return { name: broker?.name, company: broker?.company };
+      });
+      const rowProjection = peerRows.map(listing => {
+        const row: Record<string, unknown> = { sourceKey: listing.sourceKey };
+        // Without source-specific proof an ID or URL path can itself contain
+        // opaque credentials. Neither belongs in this emergency stdout view.
+        if (!safeText(listing.name)) safeProjection = false;
+        for (const field of ["name", "transactionType", "transactionMode", "street", "city", "state"]) {
+          if (listing[field] === undefined || listing[field] === null) continue;
+          if (!safeText(listing[field])) safeProjection = false;
+          else row[field] = listing[field];
+        }
+        if (Array.isArray(listing.brokerIds)) row.brokerIds = listing.brokerIds.map((id: number) => remap.get(id));
+        return row;
+      });
+      const projectedListings = safeProjection ? rowProjection : [];
+      const projection = {
+        runMeta: { mode: MONITOR ? "monitor" : "full", evidenceOnly: true,
+          evidencePurpose: "private_retention_failed", coverage: "unverified",
+          peerRowsAvailable: safeProjection, withheldPeerRows,
+          omittedFields: "Only source, name, transaction, location and broker name/company are projected; IDs, URLs and other fields omitted" },
+        sources: sources.map(source => ({
+          sourceKey: requestedSources.includes(source.sourceKey) ? source.sourceKey : "unknown",
+          transaction: ["sale", "lease"].includes(source.transaction) ? source.transaction : null,
+          supported: source.supported === true,
+          failed: Boolean(source.error),
+          truncated: typeof source.truncated === "boolean" ? source.truncated : null,
+          listingsCollected: Number.isSafeInteger(source.listingsCollected) && source.listingsCollected >= 0
+            ? source.listingsCollected : null,
+        })),
+        listings: projectedListings,
+        brokers: safeProjection ? brokerProjection : [],
+        totalListings: projectedListings.length,
+      };
+      if (!safeProjection) console.error("Private peer evidence prevents row projection; peer data was not retained");
+      else if (withheldPeerRows) console.error("Incomplete peer source rows were not retained in the status projection");
+      writeCollectorArtifact(undefined, JSON.stringify(projection), false);
+    }
+    process.exitCode = 1;
   } else if (!OUT_PATH && sources.some(source => source.sourceKey === "essex-realty" &&
       Array.isArray(source.retainedObservations) && source.retainedObservations.some((value: any) =>
         value?.schema === "essex-inventory-mismatch-v1"))) {
@@ -544,6 +797,15 @@ async function main() {
     console.error(`wrote ${OUT_PATH} (${(json.length / 1e6).toFixed(1)} MB)`);
   }
   if (terminalCaptureFailure) process.exitCode = 1;
+  if (avisonBlockedExit !== undefined) {
+    process.exitCode = avisonBlockedExit;
+    return;
+  }
+  if (avisonHeldInventory) {
+    console.error("Avison Young peer observations retained privately; coverage is incomplete");
+    process.exitCode = AVISON_YOUNG_PRIVATE_PARTIAL_EXIT_CODE;
+    return;
+  }
   if (evidenceOnly) {
     console.error("no listings collected from any source");
     process.exitCode = avisonTerminal404 ? AVISON_YOUNG_TERMINAL_404_EXIT_CODE : 1;
@@ -703,5 +965,5 @@ async function dispatch(): Promise<void> {
 
 dispatch().catch((err) => {
   console.error(err);
-  process.exit(1);
+  process.exit(avisonBlockedExit ?? 1);
 });

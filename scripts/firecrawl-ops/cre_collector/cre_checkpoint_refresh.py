@@ -148,26 +148,59 @@ class ProcessCleanupUnknown(RefreshError):
 
 
 # Only the internal worker's known-settled return paths emit these codes.
+MATTHEWS_REDIRECT_CLEANUP_UNKNOWN_EXIT = 71
+COHORT_MATTHEWS_REDIRECT_CLEANUP_UNKNOWN_EXIT = 103
 COHORT_SETTLED_FAILURE_EXIT = 80
 COHORT_SETTLED_INTERRUPT_EXIT = 81
 COHORT_SETTLED_AVISON_TERMINAL_404_EXIT = 82
 COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT = 83
+KIDDER_TERMINAL_EXITS = {401: 92, 403: 93, 429: 94}
+KIDDER_CLEANUP_UNKNOWN_EXIT = 95
+COHORT_SETTLED_KIDDER_EXITS = {401: 96, 403: 97, 429: 98}
+COHORT_KIDDER_CLEANUP_UNKNOWN_EXIT = 99
+KIDDER_TERMINAL_CODE = "KIDDER_INVENTORY_HTTP_TERMINAL"
 PYRAMID_GUARD_SETTLED_EXIT = 86
 DAUM_ALL_HELD_SETTLED_EXIT = 87
+COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT = 89
+JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT = 90
+COHORT_SETTLED_JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT = 91
+JLL_MAIN_SEARCH_OPERATION_REJECTED_CODE = "JLL_MAIN_SEARCH_OPERATION_REJECTED"
 PYRAMID_DENIED_EXITS = {401: 76, 403: 77}
 COHORT_SETTLED_PYRAMID_DENIED_EXITS = {401: 84, 403: 85}
 PYRAMID_DENIED_FAILURE_CODE = "PYRAMID_HTTP_ACCESS_DENIED"
 COLLIERS_MAIN_BOOTSTRAP_DENIED_EXIT_CODE = 79
+COLLIERS_MAIN_RATE_LIMIT_EXIT_CODE = 88
 COLLIERS_MAIN_BOOTSTRAP_FAILURE_CODE = "COLLIERS_MAIN_BOOTSTRAP_HTTP_403"
+COLLIERS_MAIN_RATE_LIMIT_FAILURE_CODE = "COLLIERS_MAIN_HTTP_429"
 AVISON_YOUNG_TERMINAL_404_EXIT_CODE = 78
 AVISON_YOUNG_TERMINAL_FAILURE_CODE = "AVISON_YOUNG_REQUIRED_DETAIL_HTTP_404"
+AVISON_YOUNG_RAW_BLOCKED_EXITS = {74: 100, 73: 101, 72: 102}
+AVISON_YOUNG_BLOCKED_CODES = {
+    100: "AVISON_YOUNG_ACCESS_DENIED",
+    101: "AVISON_YOUNG_READ_UNSETTLED",
+    102: "AVISON_YOUNG_PRIVATE_PARTIAL",
+}
 COHORT_SETTLED_EXIT_CODES = frozenset(
     {
         0, COHORT_SETTLED_FAILURE_EXIT, COHORT_SETTLED_INTERRUPT_EXIT,
         COHORT_SETTLED_AVISON_TERMINAL_404_EXIT, COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT,
-        *COHORT_SETTLED_PYRAMID_DENIED_EXITS.values(),
+        COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT, *COHORT_SETTLED_PYRAMID_DENIED_EXITS.values(),
+        *COHORT_SETTLED_KIDDER_EXITS.values(),
     }
 )
+
+
+def cohort_exit_proves_settlement(source: str, rc: int | None) -> bool:
+    """Require source ownership for source-specific settlement receipts."""
+    if rc in AVISON_YOUNG_BLOCKED_CODES:
+        return source == "avison-young"
+    if rc in COHORT_SETTLED_KIDDER_EXITS.values():
+        return source == "kidder-mathews"
+    if rc == COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT:
+        return source == "colliers-main"
+    if rc == COHORT_SETTLED_JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT:
+        return source == "jll"
+    return rc in COHORT_SETTLED_EXIT_CODES
 
 
 def _cleanup_unknown_in_chain(error: BaseException | None) -> bool:
@@ -2971,6 +3004,11 @@ def jll_partial_candidate(manifest: Mapping[str, Any], source: str) -> bool:
             and (manifest["sources"].get(source, {}).get("artifact") or {}).get("jll_partial") is True)
 
 
+def matthews_partial_candidate(manifest: Mapping[str, Any], source: str) -> bool:
+    return (source == "matthews"
+            and (manifest["sources"].get(source, {}).get("artifact") or {}).get("matthews_partial") is True)
+
+
 def franklin_partial_candidate(manifest: Mapping[str, Any], source: str) -> bool:
     return (source == "franklin-street"
             and (manifest["sources"].get(source, {}).get("artifact") or {}).get("franklin_partial") is True)
@@ -2991,14 +3029,53 @@ def nai_post_partial_candidate(manifest: Mapping[str, Any], source: str) -> bool
             and (manifest["sources"].get(source, {}).get("artifact") or {}).get("nai_post_partial") is True)
 
 
+def cushman_partial_candidate(manifest: Mapping[str, Any], source: str) -> bool:
+    return (source == "cushman-wakefield"
+            and (manifest["sources"].get(source, {}).get("artifact") or {}).get("cushman_partial") is True)
+
+
+def dealflow_shortfall_candidate(manifest: Mapping[str, Any], source: str) -> bool:
+    return (source == "cbre-dealflow"
+            and (manifest["sources"].get(source, {}).get("artifact") or {}).get("dealflow_shortfall") is True)
+
+
+def foundry_active_peers_candidate(manifest: Mapping[str, Any], source: str) -> bool:
+    return (source == "foundry-commercial"
+            and (manifest["sources"].get(source, {}).get("artifact") or {}).get("foundry_active_peers") is True)
+
+
+def avison_positive_candidate(manifest: Mapping[str, Any], source: str) -> bool:
+    return (source == "avison-young"
+            and (manifest["sources"].get(source, {}).get("artifact") or {}).get("avison_positive") is True)
+
+
+def essex_positive_candidate(manifest: Mapping[str, Any], source: str) -> bool:
+    from cre_essex_identity import positive_candidate
+
+    return positive_candidate(manifest, source)
+
+
 def verified_subset_candidate(manifest: Mapping[str, Any], source: str) -> bool:
     return (current_inventory.is_verified_subset(manifest["config"], source)
             or pyramid_subset_candidate(manifest, source) or jll_partial_candidate(manifest, source)
             or franklin_partial_candidate(manifest, source) or colliers_partial_candidate(manifest, source)
-            or lyon_partial_candidate(manifest, source) or nai_post_partial_candidate(manifest, source))
+            or lyon_partial_candidate(manifest, source) or nai_post_partial_candidate(manifest, source)
+            or cushman_partial_candidate(manifest, source) or dealflow_shortfall_candidate(manifest, source)
+            or avison_positive_candidate(manifest, source) or foundry_active_peers_candidate(manifest, source)
+            or essex_positive_candidate(manifest, source) or matthews_partial_candidate(manifest, source))
 
 
 def subset_claims_key(manifest: Mapping[str, Any], source: str) -> str:
+    if cushman_partial_candidate(manifest, source):
+        return "cushman_partial_claims"
+    if dealflow_shortfall_candidate(manifest, source):
+        return "dealflow_shortfall_claims"
+    if foundry_active_peers_candidate(manifest, source):
+        return "foundry_active_peers_claims"
+    if avison_positive_candidate(manifest, source):
+        return "avison_positive_claims"
+    if essex_positive_candidate(manifest, source):
+        return "essex_positive_claims"
     if nai_post_partial_candidate(manifest, source):
         return "nai_post_claims"
     if lyon_partial_candidate(manifest, source):
@@ -3009,6 +3086,8 @@ def subset_claims_key(manifest: Mapping[str, Any], source: str) -> str:
         return "jll_partial_claims"
     if franklin_partial_candidate(manifest, source):
         return "franklin_partial_claims"
+    if matthews_partial_candidate(manifest, source):
+        return "matthews_partial_claims"
     return "pyramid_verified_subset_claims" if pyramid_subset_candidate(manifest, source) else "daum_verified_subset_claims"
 
 
@@ -3053,6 +3132,105 @@ def validate_source_artifact(
             "pyramid_subset_allowed": pyramid_subset_allowed,
         },
     })
+
+
+def _colliers_main_held_counts(entries, listings, *, started, finished, cutoff, staged, strict_scope):
+    """Verify the held IDs cover the same omitted members in both transaction passes."""
+    from urllib.parse import quote, urlsplit
+
+    from reporting.partial_qualification import COLLIERS_MAIN_INDEX_CONFIRMATION_LIMIT, _exact_json_equal
+
+    if not any("retainedObservations" in entry for entry in entries):
+        return {}
+    if not strict_scope or len(entries) != 2:
+        raise ArtifactValidationError("Colliers Main held evidence requires both strict transaction passes")
+    observations = entries[0].get("retainedObservations")
+    if (
+        not isinstance(observations, list) or not observations
+        or not _exact_json_equal(observations, entries[1].get("retainedObservations"))
+    ):
+        raise ArtifactValidationError("Colliers Main held evidence differs between transaction passes")
+
+    def owned_path(raw, native_id, *, inventory):
+        url = urlsplit(raw)
+        hosts = {"www.colliers.com"} if inventory else {"www.colliers.com", "cmimport.colliers.com"}
+        segments = url.path.split("/")
+        if (
+            not isinstance(raw, str) or "?" in raw or "#" in raw or url.scheme != "https"
+            or url.hostname not in hosts or url.port not in (None, 443)
+            or url.username is not None or url.password is not None
+            or not url.path.lower().startswith("/en/properties/")
+            or segments[-1].lower() != native_id or any(segment in {".", ".."} for segment in segments)
+        ):
+            raise ValueError("URL does not identify the expected Colliers Main property")
+        encoded = quote(url.path, safe="/%:@!$&'()*+,;=-._~")
+        return url.hostname, encoded
+
+    unavailable = conflicts = unconfirmed = 0
+    held = set()
+    omitted_batches = {}
+    try:
+        for row in observations:
+            native_id = row["id"]
+            observed = parse_iso8601(row["inventoryObservedAt"], field="inventoryObservedAt")
+            schema = row["schema"]
+            observation_field = (
+                "indexObservedAt" if schema == "colliers-main-unconfirmed-index-omission-v1" else "detailObservedAt"
+            )
+            resolution_observed = parse_iso8601(row[observation_field], field=observation_field)
+            if (not re.fullmatch(r"usa[0-9]{5,}", native_id) or native_id in held
+                    or not max(started, cutoff) <= observed <= resolution_observed <= finished
+                    or (row["sourceRevision"] is not None and not isinstance(row["sourceRevision"], str))):
+                raise ValueError("held property has invalid identity or observation times")
+            original = owned_path(row["url"], native_id, inventory=True)
+            if schema == "colliers-main-unavailable-v1":
+                if (type(row["httpStatus"]) is not int or row["httpStatus"] != 404
+                        or type(row["coveoExactQueryCount"]) is not int or row["coveoExactQueryCount"] != 0
+                        or original != owned_path(row["finalUrl"], native_id, inventory=True)
+                        or not re.fullmatch(r"[a-f0-9]{64}", row["responseBodySha256"])):
+                    raise ValueError("unavailable property lacks an exact 404 receipt")
+                unavailable += 1
+            elif schema == "colliers-main-path-conflict-v1":
+                if (original[1] == owned_path(row["coveoUrl"], native_id, inventory=False)[1]
+                        or not re.fullmatch(r"[a-f0-9]{64}", row["coveoRecordSha256"])):
+                    raise ValueError("held path conflict lacks distinct owned URLs")
+                conflicts += 1
+            elif schema == "colliers-main-unconfirmed-index-omission-v1":
+                batch = row["batchIndex"]
+                requested = row["batchRequested"]
+                returned = row["batchReturned"]
+                if (set(row) != {"schema", "id", "url", "sourceRevision", "inventoryObservedAt",
+                                 "indexObservedAt", "batchIndex", "batchRequested", "batchReturned"}
+                        or type(batch) is not int or batch < 0
+                        or type(requested) is not int or type(returned) is not int
+                        or not 0 < returned < requested <= 250):
+                    raise ValueError("unconfirmed index omission lacks a reconciled batch shortfall")
+                signature = (resolution_observed, requested, returned)
+                captured, omitted = omitted_batches.get(batch, (signature, 0))
+                if captured != signature:
+                    raise ValueError("unconfirmed index omission batch observations disagree")
+                omitted_batches[batch] = (signature, omitted + 1)
+                unconfirmed += 1
+            else:
+                raise ValueError("held receipt schema is unknown")
+            held.add(native_id)
+        if unconfirmed and (unconfirmed <= COLLIERS_MAIN_INDEX_CONFIRMATION_LIMIT or unavailable):
+            raise ValueError("unconfirmed index omissions do not match the confirmation budget outcome")
+        sitemap_count = staged + len(held)
+        for batch, ((_, requested, returned), omitted) in omitted_batches.items():
+            if requested != min(250, sitemap_count - batch * 250) or omitted != requested - returned:
+                raise ValueError("unconfirmed index omission batch counts do not reconcile")
+        positives = {row["id"].lower() for row in listings}
+        if (held & positives or len(positives) != staged
+                or any(type(entry.get("totalAvailableOnSource")) is not int
+                       or entry["totalAvailableOnSource"] != staged + len(held) for entry in entries)):
+            raise ValueError("positive and held identities do not reconcile to the sitemap count")
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise ArtifactValidationError(f"invalid Colliers Main held evidence: {exc}") from exc
+    counts = {"unavailable_count": unavailable, "identity_conflict_count": conflicts}
+    if unconfirmed:
+        counts["unconfirmed_count"] = unconfirmed
+    return counts
 
 
 def _validate_source_artifact_local(
@@ -3103,6 +3281,40 @@ def _validate_source_artifact_local(
                 "freshness_generation_id": expected_generation_id,
                 "freshness_generation_started_at": parse_iso8601(generation_start, field="generation_started_at").isoformat(),
                 "sha256": digest, "bytes": size}
+    if isinstance(data, dict) and data.get("schema") == "foundry-existing-active-peers/v1":
+        # The source-specific gate rederives the exact owned producer bytes.
+        from foundry.admission import stats as foundry_stats
+
+        try:
+            info = foundry_stats(data)
+            cutoff = (now or datetime.now(timezone.utc)) - timedelta(hours=max_observation_age_hours)
+            if (expected_source != "foundry-commercial" or tuple(expected_transactions) != TRANSACTIONS
+                    or info["freshness_generation_id"] != expected_generation_id
+                    or parse_iso8601(info["finished_at"], field="Foundry finished") < cutoff):
+                raise ValueError("Foundry derived source scope differs")
+            measured = compute_staged_stats(data)
+            if measured["staged_unique"] != info["staged_unique"] or measured["rejected_by_ingest"]:
+                raise ValueError("Foundry staging counts differ")
+            return {**info, **measured, "sha256": sha256_file(path), "bytes": path.stat().st_size}
+        except (OSError, TypeError, KeyError, ValueError, OverflowError) as exc:
+            raise ArtifactValidationError("Foundry derived artifact invalid") from exc
+    if isinstance(data, dict) and data.get("schema") == "avison-young-verified-peers-v1":
+        # The source-specific gate rederives the exact owned producer bytes.
+        from avison.admission import stats as avison_stats
+
+        try:
+            info = avison_stats(data)
+            cutoff = (now or datetime.now(timezone.utc)) - timedelta(hours=max_observation_age_hours)
+            if (expected_source != "avison-young" or tuple(expected_transactions) != TRANSACTIONS
+                    or info["freshness_generation_id"] != expected_generation_id
+                    or parse_iso8601(info["finished_at"], field="Avison finished") < cutoff):
+                raise ValueError("Avison derived source scope differs")
+            measured = compute_staged_stats(data)
+            if measured["staged_unique"] != info["staged_unique"] or measured["rejected_by_ingest"]:
+                raise ValueError("Avison staging counts differ")
+            return {**info, **measured, "sha256": sha256_file(path), "bytes": path.stat().st_size}
+        except (OSError, TypeError, KeyError, ValueError, OverflowError) as exc:
+            raise ArtifactValidationError("Avison derived artifact invalid") from exc
     if isinstance(data, dict) and data.get("schema") == "lyon-search-partial/v1":
         # Structure only: source custody and database identity are independently
         # rechecked at the source-specific subset gate before any write.
@@ -3114,6 +3326,8 @@ def _validate_source_artifact_local(
             source = candidate_structure(data)
             started = parse_iso8601(source["started_at"], field="lyon.startedAt")
             finished = parse_iso8601(source["finished_at"], field="lyon.finishedAt")
+            capture_finish = parse_iso8601(source.get("capture_finished_at", source["finished_at"]),
+                                          field="lyon.captureFinishedAt")
             generation_start = parse_iso8601(data["runMeta"]["freshness"]["generationStartedAt"],
                                              field="lyon.generationStartedAt")
             expected_attempt = (attempt_started_at if isinstance(attempt_started_at, datetime)
@@ -3124,13 +3338,15 @@ def _validate_source_artifact_local(
             cutoff = current - timedelta(hours=max_observation_age_hours)
             if (source["generation"] != expected_generation_id or started != expected_attempt
                     or generation_start != expected_generation or started < generation_start or finished < started
-                    or finished > current + timedelta(minutes=5)):
+                    or finished > current + timedelta(minutes=5) or capture_finish < started
+                    or capture_finish - finished > timedelta(minutes=5)
+                    or capture_finish > current + timedelta(minutes=5)):
                 raise ValueError("Lyon partial time binding differs")
             for record in source["records"]:
                 for occurrence in record["occurrences"]:
                     observed = parse_iso8601(occurrence["observedAt"], field="lyon.observedAt")
-                    if observed < cutoff or not started <= observed <= finished:
-                        raise ValueError("Lyon source observation is stale or outside its attempt")
+                    if observed < cutoff or not started <= observed <= capture_finish:
+                        raise ValueError("Lyon source observation is stale or outside its capture")
             stats = compute_staged_stats(data)
             if stats["rejected_by_ingest"] or stats["detail_errors"] or stats["staged_unique"] != len(source["staged"]):
                 raise ValueError("Lyon partial staging count differs")
@@ -3146,6 +3362,43 @@ def _validate_source_artifact_local(
                 "freshness_generation_id": source["generation"], "freshness_generation_started_at": generation_start.isoformat(),
                 "sha256": artifact_sha256, "bytes": artifact_bytes}
     meta = data.get("runMeta") if isinstance(data, dict) else None
+    if isinstance(meta, dict) and meta.get("matthewsPartialFill") is not None:
+        from cre_artifact_scope import require_canonical_artifact
+        from matthews_partial.fill import stage_observations
+
+        try:
+            if expected_source != "matthews" or tuple(expected_transactions) != TRANSACTIONS or not require_strict_freshness:
+                raise ValueError("Matthews partial source scope differs")
+            require_canonical_artifact(data, allow_matthews_partial_gate=True)
+            marker, fresh = meta["matthewsPartialFill"], meta.get("freshness") or {}
+            if (not re.fullmatch(r"[a-f0-9]{64}", str(marker.get("sourceArtifactSha256") or ""))
+                    or not re.fullmatch(r"[a-f0-9]{64}", str(marker.get("candidateSha256") or ""))
+                    or fresh.get("generationId") != expected_generation_id or fresh.get("requireFreshDetails") is not True
+                    or meta.get("mode") != "full" or meta.get("transactions") != ["sale", "lease"]
+                    or meta.get("maxItemsPerSource") is not None):
+                raise ValueError("Matthews partial marker differs")
+            generation_start = parse_iso8601(expected_generation_started_at, field="generation_started_at") if not isinstance(expected_generation_started_at, datetime) else expected_generation_started_at
+            attempt_start = parse_iso8601(attempt_started_at, field="attempt_started_at") if not isinstance(attempt_started_at, datetime) else attempt_started_at
+            started = parse_iso8601(meta["startedAt"], field="startedAt")
+            finished = parse_iso8601(meta["finishedAt"], field="finishedAt")
+            current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+            if (parse_iso8601(fresh.get("generationStartedAt"), field="generationStartedAt") != generation_start
+                    or not generation_start <= attempt_start <= started <= finished <= current + timedelta(minutes=5)
+                    or started < current - timedelta(hours=max_observation_age_hours)):
+                raise ValueError("Matthews partial clock differs")
+            wrapped = [{"schema": "matthews-completed-parse-observation/v1", "sourceKey": "matthews", "observation": row} for row in data["listings"]]
+            staged = stage_observations(wrapped, expected_generation_id, meta["startedAt"], meta["finishedAt"])
+            stats = compute_staged_stats(data)
+            if stats["rejected_by_ingest"] or stats["staged_unique"] != len(staged):
+                raise ValueError("Matthews partial staging differs")
+            digest, size = sha256_file(path), path.stat().st_size
+            return {**stats, "started_at": started.isoformat(), "finished_at": finished.isoformat(),
+                    "max_observation_age_hours": max_observation_age_hours, "strict_freshness": False,
+                    "property_detail_freshness": False, "matthews_partial": True,
+                    "freshness_generation_id": expected_generation_id,
+                    "freshness_generation_started_at": generation_start.isoformat(), "sha256": digest, "bytes": size}
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ArtifactValidationError("Matthews partial structural validation refused") from exc
     if isinstance(meta, dict) and meta.get("franklinSitePartial") is not None:
         if (expected_source != "franklin-street" or not require_strict_freshness
                 or tuple(expected_transactions) != TRANSACTIONS
@@ -3272,6 +3525,15 @@ def _validate_source_artifact_local(
             verified_members(data, generation)
         except (KeyError, TypeError, ValueError) as exc:
             raise ArtifactValidationError("JLL partial source identity evidence refused") from exc
+    cushman_partial = False
+    if expected_source == "cushman-wakefield":
+        from cushman.partial import marked, verify_partition
+        cushman_partial = marked(data)
+        if cushman_partial:
+            try:
+                verify_partition(data)
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise ArtifactValidationError("Cushman partial partition refused") from exc
     run_meta = data.get("runMeta")
     if not isinstance(run_meta, dict):
         raise ArtifactValidationError("runMeta must be an object")
@@ -3337,7 +3599,7 @@ def _validate_source_artifact_local(
             f"{expected_source} requires "
             "runMeta.freshness.requireFreshPropertyDetails=true"
         )
-    if require_strict_freshness and not strict_freshness:
+    if (require_strict_freshness or cushman_partial) and not strict_freshness:
         raise ArtifactValidationError(
             f"{expected_source} requires runMeta.freshness.requireFreshDetails=true"
         )
@@ -3432,11 +3694,12 @@ def _validate_source_artifact_local(
         if entry.get("error"):
             raise ArtifactValidationError(f"{expected_source}/{tx} reported an error")
         truncated = entry.get("truncated")
-        if truncated is True and not (daum_verified_subset or pyramid_partial or jll_partial):
+        subset = daum_verified_subset or pyramid_partial or jll_partial or cushman_partial
+        if truncated is True and not subset:
             raise ArtifactValidationError(
                 f"{expected_source}/{tx} reported truncated=true"
             )
-        if truncated is not False and not (daum_verified_subset or pyramid_partial or jll_partial):
+        if truncated is not False and not subset:
             raise ArtifactValidationError(
                 f"{expected_source}/{tx} is missing explicit truncated=false"
             )
@@ -3740,6 +4003,15 @@ def _validate_source_artifact_local(
         raise ArtifactValidationError("artifact has no usable unique rows")
     artifact_sha256 = sha256_file(path)
     artifact_bytes = path.stat().st_size
+    if expected_source == "colliers-main":
+        held = _colliers_main_held_counts(
+            entries, listings, started=started, finished=finished, cutoff=observation_cutoff,
+            staged=stats["staged_unique"], strict_scope=strict_freshness and bool(generation_id),
+        )
+        if held:
+            stats["colliers_main_held"] = {
+                **held, "artifact_sha256": artifact_sha256, "generation_id": generation_id,
+            }
     breakdown = stats.get("transaction_breakdown")
     if isinstance(breakdown, dict):
         stats["transaction_breakdown"] = {
@@ -3757,6 +4029,7 @@ def _validate_source_artifact_local(
         "property_detail_freshness": property_detail_freshness,
         **({"pyramid_subset": True} if pyramid_partial else {}),
         **({"jll_partial": True} if jll_partial else {}),
+        **({"cushman_partial": True} if cushman_partial else {}),
         "freshness_generation_id": generation_id,
         "freshness_generation_started_at": (
             generation_started.isoformat() if generation_started is not None else None
@@ -3981,10 +4254,14 @@ def run_cohort_collection_worker(
             "see sibling chunk logs for commands and output.\n",
             encoding="utf-8",
         )
-        return (
-            COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT
-            if rc == COLLIERS_MAIN_BOOTSTRAP_DENIED_EXIT_CODE else rc
-        )
+        if rc == COLLIERS_MAIN_BOOTSTRAP_DENIED_EXIT_CODE:
+            return COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT
+        if rc == COLLIERS_MAIN_RATE_LIMIT_EXIT_CODE:
+            return COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT
+        # The nested collector cannot emit the coordinator-only settlement code.
+        if rc == COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT:
+            return 1
+        return rc
     rc = run_command(
         build_collect_argv(
             source,
@@ -3996,8 +4273,29 @@ def run_cohort_collection_worker(
         attempt_log,
         env=env,
     )
-    if source == "avison-young" and rc == AVISON_YOUNG_TERMINAL_404_EXIT_CODE:
-        return COHORT_SETTLED_AVISON_TERMINAL_404_EXIT
+    if source == "matthews" and rc == MATTHEWS_REDIRECT_CLEANUP_UNKNOWN_EXIT:
+        return COHORT_MATTHEWS_REDIRECT_CLEANUP_UNKNOWN_EXIT
+    if source == "kidder-mathews":
+        for status, exit_code in KIDDER_TERMINAL_EXITS.items():
+            if rc == exit_code:
+                return COHORT_SETTLED_KIDDER_EXITS[status]
+        if rc == KIDDER_CLEANUP_UNKNOWN_EXIT:
+            return COHORT_KIDDER_CLEANUP_UNKNOWN_EXIT
+        # Only this worker converts a raw result into a settlement receipt.
+        if rc in COHORT_SETTLED_KIDDER_EXITS.values():
+            return 1
+    if source == "avison-young":
+        if rc == AVISON_YOUNG_TERMINAL_404_EXIT_CODE:
+            return COHORT_SETTLED_AVISON_TERMINAL_404_EXIT
+        if rc in AVISON_YOUNG_RAW_BLOCKED_EXITS:
+            return AVISON_YOUNG_RAW_BLOCKED_EXITS[rc]
+        if rc in AVISON_YOUNG_BLOCKED_CODES:
+            return 1
+    if source == "jll":
+        if rc == JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT:
+            return COHORT_SETTLED_JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT
+        if rc == COHORT_SETTLED_JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT:
+            return 1
     if source == "pyramid-brokerage":
         for status, exit_code in PYRAMID_DENIED_EXITS.items():
             if rc == exit_code:
@@ -4105,7 +4403,7 @@ def _terminate_cohort_processes(active: Iterable[CohortCollectionProcess]) -> No
     for item in processes:
         try:
             nested_settlement_known &= (
-                item.process.returncode in COHORT_SETTLED_EXIT_CODES
+                cohort_exit_proves_settlement(item.source, item.process.returncode)
             )
         except (Exception, KeyboardInterrupt):  # noqa: BLE001 - missing proof stays unknown
             nested_settlement_known = False
@@ -4333,7 +4631,7 @@ def _finalize_cohort_collection(
         item.owned_group = OwnedProcessGroup.from_spawn(item.process)
     if not getattr(item.owned_group, "gone", False):
         _require_completed_group_settlement(item.owned_group)
-    if rc not in COHORT_SETTLED_EXIT_CODES:
+    if not cohort_exit_proves_settlement(item.source, rc):
         raise ProcessCleanupUnknown(
             f"cohort worker exit {rc} does not prove nested command settlement"
         )
@@ -4398,15 +4696,34 @@ def _finalize_cohort_collection(
         )
         seal_source_evidence(run_dir, manifest, item.source, item.attempt,
                              run_dir / item.attempt["rejected_artifact"] if item.attempt["rejected_artifact"] else item.tmp_artifact)
+        if (item.source == "avison-young"
+                and prepare_avison_positive_candidate(run_dir, manifest, item.attempt, candidate_only=candidate_only)):
+            return True
+        if item.source == "matthews":
+            retain_matthews_partial_candidate(run_dir, manifest, item.attempt)
+            if promote_matthews_partial_candidate(run_dir, manifest, item.attempt, candidate_only=candidate_only):
+                return True
         if (item.source == "franklin-street" and rc == COHORT_SETTLED_FAILURE_EXIT
                 and prepare_franklin_partial_candidate(run_dir, manifest, item.attempt, candidate_only=candidate_only)):
             return True
         checkpoint["state"] = "collect_failed"
         terminal = None
-        if item.source == "avison-young" and rc == COHORT_SETTLED_AVISON_TERMINAL_404_EXIT:
-            terminal = {"code": AVISON_YOUNG_TERMINAL_FAILURE_CODE, "http_status": 404}
+        if item.source == "kidder-mathews":
+            for status, exit_code in COHORT_SETTLED_KIDDER_EXITS.items():
+                if rc == exit_code:
+                    terminal = {"code": KIDDER_TERMINAL_CODE, "http_status": status}
+                    break
+        elif item.source == "avison-young":
+            if rc == COHORT_SETTLED_AVISON_TERMINAL_404_EXIT:
+                terminal = {"code": AVISON_YOUNG_TERMINAL_FAILURE_CODE, "http_status": 404}
+            elif rc in AVISON_YOUNG_BLOCKED_CODES:
+                terminal = {"code": AVISON_YOUNG_BLOCKED_CODES[rc]}
         elif item.source == "colliers-main" and rc == COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT:
             terminal = {"code": COLLIERS_MAIN_BOOTSTRAP_FAILURE_CODE, "http_status": 403}
+        elif item.source == "colliers-main" and rc == COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT:
+            terminal = {"code": COLLIERS_MAIN_RATE_LIMIT_FAILURE_CODE, "http_status": 429}
+        elif item.source == "jll" and rc == COHORT_SETTLED_JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT:
+            terminal = {"code": JLL_MAIN_SEARCH_OPERATION_REJECTED_CODE, "http_status": 400}
         elif item.source == "pyramid-brokerage":
             for status, exit_code in COHORT_SETTLED_PYRAMID_DENIED_EXITS.items():
                 if rc == exit_code:
@@ -4417,10 +4734,16 @@ def _finalize_cohort_collection(
             item.attempt["terminal_failure"] = terminal
             checkpoint["terminal_collection_failure"] = terminal
             item.attempt["error"] = (
-                "typed terminal required-detail HTTP 404; see private attempt log"
+                "typed terminal Kidder inventory response; see private attempt log"
+                if item.source == "kidder-mathews"
+                else f"typed terminal {terminal['code']}; see private attempt log"
                 if item.source == "avison-young"
                 else "typed terminal Pyramid access denial; see private attempt log"
                 if item.source == "pyramid-brokerage"
+                else "typed terminal JLL Main SearchResults HTTP 400; see private attempt log"
+                if item.source == "jll"
+                else "typed terminal Colliers Main HTTP 429; see private attempt log"
+                if terminal["http_status"] == 429
                 else "typed terminal browser bootstrap HTTP 403; see private attempt log"
             )
         save_manifest(run_dir, manifest)
@@ -4487,6 +4810,13 @@ def _finalize_cohort_collection(
         ) = archive_rejected_with_evidence(
             item.tmp_artifact, run_dir, manifest, item.source, item.attempt
         )
+        if item.source == "foundry-commercial" and prepare_foundry_active_peers_candidate(
+                run_dir, manifest, item.attempt, candidate_only=candidate_only):
+            return True
+        if item.source == "matthews":
+            retain_matthews_partial_candidate(run_dir, manifest, item.attempt)
+            if promote_matthews_partial_candidate(run_dir, manifest, item.attempt, candidate_only=candidate_only):
+                return True
         if item.source == "franklin-street" and prepare_franklin_partial_candidate(
                 run_dir, manifest, item.attempt, candidate_only=candidate_only):
             return True
@@ -5009,6 +5339,119 @@ def archive_rejected_with_evidence(tmp_artifact: Path, run_dir: Path, manifest: 
         raise
 
 
+def prepare_foundry_active_peers_candidate(run_dir, manifest, attempt, *, candidate_only):
+    from foundry.admission import prepare
+
+    try:
+        path, info = prepare(run_dir, manifest, attempt, producer=git_identity())
+        measured = validate_source_artifact(
+            path, "foundry-commercial", attempt["started_at"], expected_generation_id=manifest["run_id"],
+            expected_generation_started_at=manifest["started_at"],
+            expected_transactions=tuple(manifest["config"]["transactions"]),
+        )
+    except (OSError, TypeError, KeyError, ValueError, RuntimeError, ArtifactValidationError):
+        return None
+    checkpoint = manifest["sources"]["foundry-commercial"]
+    if candidate_only:
+        identity = path.stat()
+        checkpoint["candidate"] = {
+            "path": info["path"], "attempt_started_at": attempt["started_at"], "attempt_number": attempt["number"],
+            "file_identity": [identity.st_dev, identity.st_ino, identity.st_size, identity.st_mtime_ns, identity.st_ctime_ns],
+            "bytes": identity.st_size, "original_sha256": info["original_sha256"],
+        }
+        checkpoint["state"] = "candidate"
+    else:
+        checkpoint["artifact"] = {**measured, **info}
+        checkpoint["state"] = "validated"
+    save_manifest(run_dir, manifest)
+    return path, {**measured, **info}
+
+
+def prepare_avison_positive_candidate(run_dir, manifest, attempt, *, candidate_only):
+    from avison.admission import prepare
+    from avison.settled_rate_limit import RATE_LIMIT_EXITS
+
+    rc = attempt.get("rc")
+    if rc not in (72, 102, *RATE_LIMIT_EXITS):
+        return None
+    checkpoint = manifest["sources"]["avison-young"]
+    if rc in RATE_LIMIT_EXITS:
+        terminal = {"code": "AVISON_YOUNG_ACCESS_DENIED", "attempt_number": attempt["number"]}
+        attempt["terminal_failure"] = terminal
+        checkpoint["terminal_collection_failure"] = terminal
+    try:
+        path, info = prepare(run_dir, manifest, attempt, producer=git_identity())
+        measured = validate_source_artifact(
+            path, "avison-young", attempt["started_at"], expected_generation_id=manifest["run_id"],
+            expected_generation_started_at=manifest["started_at"],
+            expected_transactions=tuple(manifest["config"]["transactions"]),
+        )
+    except (OSError, TypeError, KeyError, ValueError, RuntimeError, ArtifactValidationError):
+        return None
+    if candidate_only:
+        identity = path.stat()
+        checkpoint["candidate"] = {
+            "path": info["path"], "attempt_started_at": attempt["started_at"], "attempt_number": attempt["number"],
+            "file_identity": [identity.st_dev, identity.st_ino, identity.st_size, identity.st_mtime_ns, identity.st_ctime_ns],
+            "bytes": identity.st_size, "original_sha256": info["original_sha256"],
+        }
+        checkpoint["state"] = "candidate"
+    else:
+        checkpoint["artifact"] = {**measured, **info}
+        checkpoint["state"] = "validated"
+    save_manifest(run_dir, manifest)
+    return path, {**measured, **info}
+
+
+def retain_matthews_partial_candidate(run_dir, manifest, attempt):
+    """Seal eligible peers for later admission without changing failed state."""
+    if not attempt.get("rejected_artifact") or not attempt.get("rejected_artifact_sha256"):
+        return
+    from matthews_partial.checkpoint import prepare_candidate
+
+    try:
+        info = prepare_candidate(run_dir, manifest, attempt, git_identity=git_identity,
+                                 settled_rcs=(0, 1, COHORT_SETTLED_FAILURE_EXIT))
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        attempt["matthews_partial_candidate"] = {"state": "refused"}
+        return
+    attempt["matthews_partial_candidate"] = {"state": "sealed_unadmitted", **info}
+
+
+def promote_matthews_partial_candidate(run_dir, manifest, attempt, *, candidate_only):
+    """Promote a rechecked partial gate projection into the existing checkpoint."""
+    from matthews_partial.checkpoint import recheck_candidate
+
+    candidate = attempt.get("matthews_partial_candidate") or {}
+    if candidate.get("state") != "sealed_unadmitted":
+        return None
+    try:
+        recheck_candidate(run_dir, manifest, attempt, git_identity=git_identity,
+                          target_sha256=manifest_database_target_sha256(manifest),
+                          settled_rcs=(0, 1, COHORT_SETTLED_FAILURE_EXIT))
+        path = run_dir / candidate["gate_path"]
+        stats = validate_source_artifact(path, "matthews", attempt["started_at"],
+            require_strict_freshness=True, expected_generation_id=manifest["run_id"],
+            expected_generation_started_at=manifest["started_at"],
+            expected_transactions=tuple(manifest["config"]["transactions"]))
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+        if _cleanup_unknown_in_chain(exc):
+            raise GlobalStageError("Matthews candidate worker settlement unknown") from exc
+        return None
+    checkpoint = manifest["sources"]["matthews"]
+    if candidate_only:
+        identity = path.stat()
+        checkpoint["candidate"] = {"path": candidate["gate_path"], "attempt_started_at": attempt["started_at"],
+            "attempt_number": attempt["number"], "file_identity": [identity.st_dev, identity.st_ino, identity.st_size,
+            identity.st_mtime_ns, identity.st_ctime_ns], "bytes": identity.st_size}
+        checkpoint["state"] = "candidate"
+    else:
+        checkpoint["artifact"] = {**stats, "path": candidate["gate_path"], "attempt_started_at": attempt["started_at"]}
+        checkpoint["state"] = "validated"
+    save_manifest(run_dir, manifest)
+    return path, stats
+
+
 def prepare_franklin_partial_candidate(run_dir, manifest, attempt, *, candidate_only):
     """Publish preliminary Franklin cards; later gates still require exact claims."""
     relative = attempt.get("rejected_artifact")
@@ -5339,8 +5782,15 @@ def collect_colliers_main_chunks(
 def has_terminal_collection_failure(source: str, checkpoint: Mapping[str, Any]) -> bool:
     terminal = checkpoint.get("terminal_collection_failure")
     return isinstance(terminal, Mapping) and (
-        (source == "avison-young" and terminal.get("code") == AVISON_YOUNG_TERMINAL_FAILURE_CODE)
+        (source == "kidder-mathews" and terminal.get("code") == KIDDER_TERMINAL_CODE
+         and type(terminal.get("http_status")) is int and terminal["http_status"] in (401, 403, 429))
+        or (source == "avison-young" and terminal.get("code") in
+            (AVISON_YOUNG_TERMINAL_FAILURE_CODE, *AVISON_YOUNG_BLOCKED_CODES.values()))
         or (source == "colliers-main" and terminal.get("code") == COLLIERS_MAIN_BOOTSTRAP_FAILURE_CODE)
+        or (source == "colliers-main" and terminal.get("code") == COLLIERS_MAIN_RATE_LIMIT_FAILURE_CODE
+            and type(terminal.get("http_status")) is int and terminal["http_status"] == 429)
+        or (source == "jll" and terminal.get("code") == JLL_MAIN_SEARCH_OPERATION_REJECTED_CODE
+            and type(terminal.get("http_status")) is int and terminal["http_status"] == 400)
         or (source == "pyramid-brokerage" and terminal.get("code") == PYRAMID_DENIED_FAILURE_CODE
             and terminal.get("http_status") in (401, 403))
     )
@@ -5478,6 +5928,16 @@ def collect_source(
             )
         attempt["rc"] = rc
         attempt["finished_at"] = utc_now()
+        if source == "kidder-mathews" and rc == KIDDER_CLEANUP_UNKNOWN_EXIT:
+            attempt["error"] = "Kidder inventory response cleanup unknown"
+            checkpoint["state"] = "collect_infrastructure_failed"
+            save_manifest(run_dir, manifest)
+            raise ProcessCleanupUnknown("Kidder inventory response cleanup unknown")
+        if source == "matthews" and rc == MATTHEWS_REDIRECT_CLEANUP_UNKNOWN_EXIT:
+            attempt["error"] = "Matthews redirect cleanup unknown"
+            checkpoint["state"] = "collect_infrastructure_failed"
+            save_manifest(run_dir, manifest)
+            raise ProcessCleanupUnknown("Matthews redirect cleanup unknown")
         mark_source_document_settlement(manifest, attempt)
         if attempt.get("native_source_evidence"):
             from source_evidence import native_pages
@@ -5493,16 +5953,37 @@ def collect_source(
             seal_source_evidence(run_dir, manifest, source, attempt,
                                  run_dir / attempt["rejected_artifact"] if attempt["rejected_artifact"] else tmp_artifact)
             pump_source_evidence(run_dir, manifest)
+            if source == "avison-young":
+                partial = prepare_avison_positive_candidate(run_dir, manifest, attempt, candidate_only=False)
+                if partial:
+                    return partial
+            elif source == "matthews":
+                retain_matthews_partial_candidate(run_dir, manifest, attempt)
+                partial = promote_matthews_partial_candidate(run_dir, manifest, attempt, candidate_only=False)
+                if partial:
+                    return partial
             if source == "franklin-street" and rc == 1:
                 partial = prepare_franklin_partial_candidate(run_dir, manifest, attempt, candidate_only=False)
                 if partial:
                     return partial
             checkpoint["state"] = "collect_failed"
             terminal = None
-            if source == "avison-young" and rc == AVISON_YOUNG_TERMINAL_404_EXIT_CODE:
-                terminal = {"code": AVISON_YOUNG_TERMINAL_FAILURE_CODE, "http_status": 404}
+            if source == "kidder-mathews":
+                for status, exit_code in KIDDER_TERMINAL_EXITS.items():
+                    if rc == exit_code:
+                        terminal = {"code": KIDDER_TERMINAL_CODE, "http_status": status}
+                        break
+            elif source == "avison-young":
+                if rc == AVISON_YOUNG_TERMINAL_404_EXIT_CODE:
+                    terminal = {"code": AVISON_YOUNG_TERMINAL_FAILURE_CODE, "http_status": 404}
+                elif rc in AVISON_YOUNG_RAW_BLOCKED_EXITS:
+                    terminal = {"code": AVISON_YOUNG_BLOCKED_CODES[AVISON_YOUNG_RAW_BLOCKED_EXITS[rc]]}
             elif source == "colliers-main" and rc == COLLIERS_MAIN_BOOTSTRAP_DENIED_EXIT_CODE:
                 terminal = {"code": COLLIERS_MAIN_BOOTSTRAP_FAILURE_CODE, "http_status": 403}
+            elif source == "colliers-main" and rc == COLLIERS_MAIN_RATE_LIMIT_EXIT_CODE:
+                terminal = {"code": COLLIERS_MAIN_RATE_LIMIT_FAILURE_CODE, "http_status": 429}
+            elif source == "jll" and rc == JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT:
+                terminal = {"code": JLL_MAIN_SEARCH_OPERATION_REJECTED_CODE, "http_status": 400}
             elif source == "pyramid-brokerage":
                 for status, exit_code in PYRAMID_DENIED_EXITS.items():
                     if rc == exit_code:
@@ -5513,10 +5994,16 @@ def collect_source(
                 attempt["terminal_failure"] = terminal
                 checkpoint["terminal_collection_failure"] = terminal
                 attempt["error"] = (
-                    "typed terminal required-detail HTTP 404; see private attempt log"
+                    "typed terminal Kidder inventory response; see private attempt log"
+                    if source == "kidder-mathews"
+                    else f"typed terminal {terminal['code']}; see private attempt log"
                     if source == "avison-young"
                     else "typed terminal Pyramid access denial; see private attempt log"
                     if source == "pyramid-brokerage"
+                    else "typed terminal JLL Main SearchResults HTTP 400; see private attempt log"
+                    if source == "jll"
+                    else "typed terminal Colliers Main HTTP 429; see private attempt log"
+                    if terminal["http_status"] == 429
                     else "typed terminal browser bootstrap HTTP 403; see private attempt log"
                 )
                 save_manifest(run_dir, manifest)
@@ -5557,6 +6044,15 @@ def collect_source(
             ) = archive_rejected_with_evidence(
                 tmp_artifact, run_dir, manifest, source, attempt
             )
+            if source == "foundry-commercial":
+                partial = prepare_foundry_active_peers_candidate(run_dir, manifest, attempt, candidate_only=False)
+                if partial:
+                    return partial
+            if source == "matthews":
+                retain_matthews_partial_candidate(run_dir, manifest, attempt)
+                partial = promote_matthews_partial_candidate(run_dir, manifest, attempt, candidate_only=False)
+                if partial:
+                    return partial
             if source == "franklin-street":
                 partial = prepare_franklin_partial_candidate(run_dir, manifest, attempt, candidate_only=False)
                 if partial:
@@ -5653,7 +6149,7 @@ def _admit_current_inventory(
             artifact,
             source,
             info.get("attempt_started_at") or info["started_at"],
-            require_strict_freshness=franklin_partial_candidate(manifest, source),
+            require_strict_freshness=(franklin_partial_candidate(manifest, source) or matthews_partial_candidate(manifest, source)),
             expected_generation_id=manifest["run_id"],
             expected_generation_started_at=manifest["started_at"],
             expected_transactions=TRANSACTIONS,
@@ -5663,6 +6159,24 @@ def _admit_current_inventory(
             pyramid_subset_allowed=pyramid_subset_authorized(manifest["config"], source),
         )
         git_sha, git_dirty = git_identity()
+        if cushman_partial_candidate(manifest, source):
+            from cushman.partial import admit as admit_cushman
+            return admit_cushman(artifact, manifest, report, code_sha=git_sha, dirty=git_dirty, phase=phase)
+        if dealflow_shortfall_candidate(manifest, source):
+            from source_fields.cbre_dealflow_shortfall import admit
+            return admit(artifact, manifest, report, producer_sha=git_sha, dirty=git_dirty, phase=phase)["binding"]
+        if foundry_active_peers_candidate(manifest, source):
+            from foundry.admission import admit as admit_foundry
+
+            return admit_foundry(artifact, manifest, report, code_sha=git_sha, dirty=git_dirty, phase=phase)
+        if avison_positive_candidate(manifest, source):
+            from avison.admission import admit as admit_avison
+
+            return admit_avison(artifact, manifest, report, code_sha=git_sha, dirty=git_dirty, phase=phase)
+        if essex_positive_candidate(manifest, source):
+            from cre_essex_identity import admit_positive
+            return admit_positive(run_dir, artifact, manifest, report, current_code_sha=git_sha,
+                                  current_git_dirty=git_dirty, phase=phase)
         if nai_post_partial_candidate(manifest, source):
             from nai_partial.admission import admit as admit_nai_post
             return admit_nai_post(artifact, manifest, report, code_sha=git_sha, dirty=git_dirty, phase=phase)
@@ -5678,6 +6192,11 @@ def _admit_current_inventory(
             from cre_jll_partial import admit as admit_jll_partial
             return admit_jll_partial(artifact, manifest, report, current_code_sha=git_sha,
                                      current_git_dirty=git_dirty, phase=phase)
+        if matthews_partial_candidate(manifest, source):
+            from matthews_partial.checkpoint import admit_gate
+            return admit_gate(artifact, run_dir, manifest, report, git_identity=lambda: (git_sha, git_dirty),
+                              target_sha256=manifest_database_target_sha256(manifest), phase=phase,
+                              settled_rcs=(0, 1, COHORT_SETTLED_FAILURE_EXIT))
         if franklin_partial_candidate(manifest, source):
             from cre_franklin_site_admission import admit as admit_franklin
             return admit_franklin(artifact, manifest, report, code_sha=git_sha, dirty=git_dirty,
@@ -5717,6 +6236,12 @@ def gate_source(
     env_file: str | None,
 ) -> None:
     checkpoint = manifest["sources"][source]
+    if cushman_partial_candidate(manifest, source) and manifest["config"].get("pipeline") is not True:
+        checkpoint["state"] = "gate_blocked"
+        checkpoint["gate"] = {"verdict": "hold", "mark_missing_safe": False,
+                              "reason": "Cushman partial writes require the guarded pipeline owner"}
+        save_manifest(run_dir, manifest)
+        return
     full_transaction_scope = tuple(manifest["config"]["transactions"]) == TRANSACTIONS
     additive_hold_enabled = (
         manifest["config"].get("admit_baseline_hold_additively") is True
@@ -5744,6 +6269,31 @@ def gate_source(
     try:
         result = _load_json(gate_path)
         per_source = result["per_source"][source]
+        config = manifest["config"]
+        if (
+            source == "jll-investor" and full_transaction_scope
+            and not jll_partial_candidate(manifest, source)
+            and config.get("pipeline") is True and config.get("additive") is True
+            and config.get("mark_missing") is False and config.get("status_activation") is False
+            and config.get("max_items") == 0 and config.get("page_cap") in (None, 0)
+            and per_source.get("verdict") == "ok" and per_source.get("mark_missing_safe") is True
+        ):
+            from cre_jll_partial import run_identity_probe
+
+            try:
+                probe = run_identity_probe(
+                    artifact, checkpoint["artifact"]["sha256"], manifest["run_id"],
+                    manifest["collector_git_sha"], manifest_database_target_sha256(manifest), env_file,
+                    complete_capture=True,
+                )
+            except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError, SystemExit):
+                # Leave complete writing subject to the original transaction guard
+                # when a preflight cannot prove a held partition.
+                probe = None
+            staged_count = checkpoint["artifact"].get("staged_unique")
+            if probe is not None and type(staged_count) is int and 0 < len(probe["held"]) < staged_count:
+                checkpoint["jll_identity_probe"] = probe
+                checkpoint["artifact"].update(jll_partial=True, jll_db_identity_holds=True)
         if (source == "nai-global" and full_transaction_scope
                 and manifest["config"].get("pipeline") is True
                 and manifest["config"].get("additive") is True
@@ -5758,10 +6308,27 @@ def gate_source(
                 from cre_refresh_pipeline import _OWNER_CHECK
                 from nai_partial.coverage_candidate import prepare_owned
                 artifact = prepare_owned(run_dir, manifest, getattr(_OWNER_CHECK.get(), "__self__", None))
+        if source == "cbre-dealflow":
+            from source_fields.cbre_dealflow_shortfall import count_only_gate, eligible_configuration, project_artifact
+            if (eligible_configuration(manifest["config"]) and rc == 2
+                    and count_only_gate(result, checkpoint["artifact"].get("staged_unique"))):
+                code_sha, dirty = git_identity()
+                if dirty is not False:
+                    raise GlobalStageError("Deal Flow shortfall collector identity changed")
+                try:
+                    project_artifact(artifact, manifest, producer_sha=code_sha)
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    # Leave the ordinary count hold when the source-specific
+                    # identity or scope evidence is insufficient.
+                    pass
+                else:
+                    checkpoint["artifact"]["dealflow_shortfall"] = True
         if (current_inventory.admission_configuration(manifest["config"], source)
                 or jll_partial_candidate(manifest, source) or franklin_partial_candidate(manifest, source)
                 or colliers_partial_candidate(manifest, source) or lyon_partial_candidate(manifest, source)
-                or nai_post_partial_candidate(manifest, source)):
+                or nai_post_partial_candidate(manifest, source) or cushman_partial_candidate(manifest, source)
+                or dealflow_shortfall_candidate(manifest, source) or avison_positive_candidate(manifest, source)
+                or foundry_active_peers_candidate(manifest, source) or matthews_partial_candidate(manifest, source)):
             if nai_post_partial_candidate(manifest, source):
                 from nai_partial.admission import NaiSourceProbeRefusal, run_identity_probe
                 try:
@@ -5784,7 +6351,7 @@ def gate_source(
                     checkpoint["colliers_identity_probe"] = run_identity_probe(artifact, manifest, env_file)
                 except (OSError, RuntimeError, ValueError, TypeError, KeyError, SystemExit) as exc:
                     raise GlobalStageError("Colliers partial identity classification failed") from exc
-            if jll_partial_candidate(manifest, source):
+            if jll_partial_candidate(manifest, source) and checkpoint["artifact"].get("jll_db_identity_holds") is not True:
                 from cre_jll_partial import run_identity_probe
                 try:
                     checkpoint["jll_identity_probe"] = run_identity_probe(
@@ -5909,6 +6476,8 @@ def gate_source(
             if "current_inventory_proof" in per_source
             else {}
         ),
+        **({"baseline_update_safe": False} if source == "colliers-main"
+           and per_source.get("baseline_update_safe") is False else {}),
         # A transaction subset can prove additive freshness for the selected
         # rows, but can never authorize whole-source lifecycle deletion.
         "mark_missing_safe": (
@@ -5936,15 +6505,24 @@ def subset_ingest_arguments(run_dir, manifest, source):
     attempt = checkpoint.get("subset_ingest_attempt_id")
     if claims.get("attempt_id") != attempt:
         raise GlobalStageError("verified subset attempt changed")
-    flag = ("--nai-post-claims" if nai_post_partial_candidate(manifest, source)
+    flag = ("--essex-positive-claims" if essex_positive_candidate(manifest, source)
+            else "--cushman-partial-claims" if cushman_partial_candidate(manifest, source)
+            else "--dealflow-shortfall-claims" if dealflow_shortfall_candidate(manifest, source)
+            else "--foundry-active-peers-claims" if foundry_active_peers_candidate(manifest, source)
+            else "--avison-positive-claims" if avison_positive_candidate(manifest, source)
+            else "--nai-post-claims" if nai_post_partial_candidate(manifest, source)
             else "--lyon-partial-claims" if lyon_partial_candidate(manifest, source)
             else "--colliers-partial-claims" if colliers_partial_candidate(manifest, source)
             else "--jll-partial-claims" if jll_partial_candidate(manifest, source)
             else "--franklin-site-claims" if franklin_partial_candidate(manifest, source)
+            else "--matthews-partial-claims" if matthews_partial_candidate(manifest, source)
             else "--pyramid-verified-subset-claims" if pyramid else "--daum-verified-subset-claims")
-    return [flag, str(path),
-            "--checkpoint-ingest-attempt", attempt,
-            "--expected-db-target-sha256", manifest_database_target_sha256(manifest)]
+    result = [flag, str(path),
+              "--checkpoint-ingest-attempt", attempt,
+              "--expected-db-target-sha256", manifest_database_target_sha256(manifest)]
+    if matthews_partial_candidate(manifest, source):
+        result.extend(["--matthews-partial-claims-sha256", claims["sha256"]])
+    return result
 
 
 def _run_checkpoint_owned_command(argv, log_path, manifest):
@@ -5994,7 +6572,11 @@ def dry_run_source(
             sql_dir,
             require_strict_freshness=source in STRICT_FRESHNESS_SOURCE_KEYS,
         ) + subset_ingest_arguments(run_dir, manifest, source)
-    rc = (_run_checkpoint_owned_command(argv, log_path, manifest) if nai_post_partial_candidate(manifest, source)
+    rc = (_run_checkpoint_owned_command(argv, log_path, manifest)
+          if nai_post_partial_candidate(manifest, source) or cushman_partial_candidate(manifest, source)
+          or dealflow_shortfall_candidate(manifest, source)
+          or essex_positive_candidate(manifest, source)
+          or matthews_partial_candidate(manifest, source)
           else run_command(argv, log_path, env=safe_process_env()))
     sql_path = sql_dir / "ingest.sql"
     sql_info = None
@@ -6127,18 +6709,30 @@ def ingest_source(
         argv.extend(["--checkpoint-ingest-attempt", attempt_id])
     from interra.checkpoint import eligible as interra_hold_eligible, ingest_binding
     from source_fields.buildout_checkpoint_partition import selected as buildout_partition_selected
+    from source_fields.buildout_partial_receipt import (
+        PartitionEnvelopeExceeded,
+        partition_job_id,
+        prepare_expected_bindings,
+        staged_scope_within_bounds,
+    )
 
     interra_binding = None
     buildout_partial_attempt = None
     buildout_partial_job_id = None
-    if observation is not None and buildout_partition_selected(manifest, source):
-        if not atomic_recovery or subset:
-            raise GlobalStageError("Buildout identity holds lack exact rollback recovery")
-        from source_fields.buildout_partial_receipt import partition_job_id
-
-        buildout_partial_attempt = attempt_id
-        buildout_partial_job_id = partition_job_id(observation["scope"], attempt_id)
-        argv.append("--checkpoint-buildout-partition")
+    if (observation is not None and buildout_partition_selected(manifest, source)
+            and staged_scope_within_bounds(observation["scope"], checkpoint["artifact"].get("bytes"))):
+        try:
+            scope, _ = prepare_expected_bindings(
+                artifact.read_bytes(), manifest, source, producer_sha=code_sha, target_sha=target_sha,
+            )
+        except PartitionEnvelopeExceeded:
+            pass
+        else:
+            if scope != observation["scope"] or not atomic_recovery or subset:
+                raise GlobalStageError("Buildout identity holds lack exact rollback recovery")
+            buildout_partial_attempt = attempt_id
+            buildout_partial_job_id = partition_job_id(scope, attempt_id)
+            argv.append("--checkpoint-buildout-partition")
     if interra_hold_eligible(manifest, source):
         if not atomic_recovery or subset:
             raise GlobalStageError("Interra identity holds lack exact rollback recovery")
@@ -6163,6 +6757,10 @@ def ingest_source(
                      "--checkpoint-collector-git-sha", manifest["collector_git_sha"]])
         from cre_transwestern_rollback_result import expected_binding
         transwestern_binding = expected_binding(run_dir, manifest, attempt_id)
+    if source == "colliers" and colliers_partial_candidate(manifest, source):
+        from cre_refresh_pipeline import require_colliers_work_budget
+
+        require_colliers_work_budget()
     from source_fields.buildout import observation_sources
     checkpoint["ingest"] = {
         **({"buildout_observation": observation} if observation is not None else
@@ -6183,9 +6781,43 @@ def ingest_source(
     save_manifest(run_dir, manifest)
     rc = (_run_checkpoint_owned_command(argv, log_path, manifest)
           if interra_binding is not None or buildout_partial_attempt or nai_post_partial_candidate(manifest, source)
+          or cushman_partial_candidate(manifest, source)
+          or dealflow_shortfall_candidate(manifest, source)
+          or foundry_active_peers_candidate(manifest, source)
+          or avison_positive_candidate(manifest, source)
+          or essex_positive_candidate(manifest, source)
+          or matthews_partial_candidate(manifest, source)
           else run_command(argv, log_path, env=safe_process_env()))
     checkpoint["ingest"]["finished_at"] = utc_now()
     checkpoint["ingest"]["rc"] = rc
+    if rc != 0 and matthews_partial_candidate(manifest, source):
+        checkpoint["state"] = "ingest_recovery_required"
+        checkpoint["ingest_recovery"] = {"reason": "settled_matthews_partial_ingest", "subprocess_rc": rc, "readback_ok": False}
+        save_manifest(run_dir, manifest)
+        try:
+            observed = matthews_partial_readback(run_dir, manifest, env_file)
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+            raise GlobalStageError("Matthews partial write requires exact reconciliation") from exc
+        recovery_path = run_dir / "recovery" / "matthews-partial-validation.json"
+        atomic_write_json(recovery_path, observed)
+        recovery = checkpoint["ingest_recovery"]
+        recovery.update(validation_path=_relative_to_run(recovery_path, run_dir), validation_sha256=sha256_file(recovery_path))
+        if observed.get("occupied_jobs") == observed.get("matching_jobs") == observed.get("verified_jobs") == 0:
+            recovery.update(outcome="exact_rollback", readback_ok=True)
+            checkpoint["state"] = "settled_ingest_failed"
+            save_manifest(run_dir, manifest)
+            if not verified_matthews_partial_rollback(run_dir, manifest):
+                checkpoint["state"] = "ingest_recovery_required"
+                save_manifest(run_dir, manifest)
+                raise GlobalStageError("Matthews rollback proof changed")
+            raise SettledIngestFailure("Matthews partial write failed with exact rollback")
+        if observed.get("occupied_jobs") == observed.get("matching_jobs") == observed.get("verified_jobs") == 1:
+            recovery.update(outcome="exact_commit", readback_ok=True)
+            checkpoint["state"] = "ingested"
+            save_manifest(run_dir, manifest)
+            return
+        save_manifest(run_dir, manifest)
+        raise GlobalStageError("Matthews partial write outcome remains uncertain")
     if rc != 0:
         checkpoint["ingest_recovery"] = {
             "reason": "nonzero_live_ingest_result",
@@ -6193,6 +6825,37 @@ def ingest_source(
             "readback_ok": False,
         }
         save_manifest(run_dir, manifest)
+        if dealflow_shortfall_candidate(manifest, source):
+            from source_fields.cbre_dealflow_checkpoint import run_readback, verify_rollback
+
+            checkpoint["state"] = "ingest_recovery_required"
+            save_manifest(run_dir, manifest)
+            observed = run_readback(run_dir, manifest, env_file, allow_exact_rollback=True)
+            relative = f"recovery/{source}-shortfall-settlement.json"
+            outcome_path = run_dir / relative
+            outcome_path.parent.mkdir(exist_ok=True)
+            atomic_write_json(outcome_path, observed)
+            make_private_artifact(outcome_path)
+            checkpoint["ingest_recovery"] = {
+                "reason": "settled_ingest_failure", "outcome": observed["outcome"],
+                "validation_path": relative, "validation_sha256": sha256_file(outcome_path),
+                "subprocess_rc": rc, "replay_safe": not observed["ok"], "readback_ok": observed["ok"],
+            }
+            if observed["ok"]:
+                checkpoint["ingest"]["recovered_from_exact_readback"] = True
+                checkpoint["state"] = "ingested"
+                save_manifest(run_dir, manifest)
+                return
+            checkpoint["state"] = "settled_ingest_failed"
+            if not verify_rollback(run_dir, manifest):
+                checkpoint["state"] = "ingest_recovery_required"
+                save_manifest(run_dir, manifest)
+                raise GlobalStageError("Deal Flow rollback evidence is not bound")
+            save_manifest(run_dir, manifest)
+            trip = _peek_cpu_guard_trip()
+            if trip is not None:
+                raise CpuGuardTrip(trip)
+            raise SettledIngestFailure("Deal Flow shortfall ingest failed; exact rollback verified")
         if atomic_recovery:
             if git_identity() != (code_sha, False):
                 checkpoint["state"] = "ingest_recovery_required"
@@ -6231,7 +6894,9 @@ def ingest_source(
                 raise CpuGuardTrip(trip)
             raise SettledIngestFailure(f"{source} ingest failed; exact rollback verified")
         if (source in {"transwestern", "pyramid-brokerage", "jll"}
-                or franklin_partial_candidate(manifest, source) or poll_hook() is not None):
+                or foundry_active_peers_candidate(manifest, source)
+                or franklin_partial_candidate(manifest, source) or avison_positive_candidate(manifest, source)
+                or poll_hook() is not None):
             checkpoint["state"] = "ingest_recovery_required"
             save_manifest(run_dir, manifest)
             raise GlobalStageError("pipeline ingest requires manual exact-generation reconciliation")
@@ -6632,7 +7297,9 @@ def run_aggregate_gate(
         if (current_inventory.admission_configuration(manifest["config"], source)
                 or jll_partial_candidate(manifest, source) or franklin_partial_candidate(manifest, source)
                 or colliers_partial_candidate(manifest, source) or lyon_partial_candidate(manifest, source)
-                or nai_post_partial_candidate(manifest, source)):
+                or nai_post_partial_candidate(manifest, source) or cushman_partial_candidate(manifest, source)
+                or dealflow_shortfall_candidate(manifest, source) or avison_positive_candidate(manifest, source)
+                or foundry_active_peers_candidate(manifest, source) or matthews_partial_candidate(manifest, source)):
             _admit_current_inventory(run_dir, manifest, result, artifact, "aggregate", source=source)
             atomic_write_json(output, result)
     full_transaction_scope = tuple(manifest["config"]["transactions"]) == TRANSACTIONS
@@ -6782,6 +7449,19 @@ def _serial_owner_scope(owner_check):
         _OWNER_CHECK.reset(check_token)
 
 
+def run_serial_aggregate_gate(run_dir, manifest, env_file, *, owner_check):
+    """Run aggregate subset dry-runs under the existing serial owner."""
+    with _serial_owner_scope(owner_check):
+        return run_aggregate_gate(run_dir, manifest, env_file)
+
+
+def serial_write_outcome_unknown(manifest):
+    """Retain global recovery authority while a serial live write is unresolved."""
+    return any(checkpoint.get("state") in {"ingesting", "ingest_recovery_required"}
+               for checkpoint in (manifest.get("sources") or {}).values()
+               if isinstance(checkpoint, dict))
+
+
 def ingest_admitted_sources(
     run_dir: Path,
     manifest: dict[str, Any],
@@ -6811,10 +7491,13 @@ def ingest_admitted_sources(
             if owner_check is None:
                 raise GlobalStageError("serial rollback requires owner verification") from exc
             if (manifest["config"]["sources"] != [source]
-                    and (source != "jll" or not isinstance(exc, JllImageGuardRefusal))):
+                    and (source != "jll" or not isinstance(exc, JllImageGuardRefusal))
+                    and (source != "matthews" or not isinstance(exc, SettledIngestFailure))):
                 raise GlobalStageError("multi-source serial rollback requires reconciliation") from exc
             owner_check()
-            if isinstance(exc, SettledIngestFailure):
+            if isinstance(exc, SettledIngestFailure) and source == "matthews":
+                rollback_verified = verified_matthews_partial_rollback(run_dir, manifest)
+            elif isinstance(exc, SettledIngestFailure):
                 from recovery.atomic_ingest_rollback import verified_rollback as verified_atomic_rollback
                 rollback_verified = verified_atomic_rollback(run_dir, manifest, source)
             else:
@@ -6868,6 +7551,26 @@ def recover_interrupted_ingest(
 ) -> None:
     """Resolve an interrupted live-ingest window without replaying writes."""
     checkpoint = manifest["sources"][source]
+    if dealflow_shortfall_candidate(manifest, source):
+        checkpoint["state"] = "ingest_recovery_required"
+        checkpoint["ingest_recovery"] = {"reason": "interrupted_dealflow_shortfall_ingest", "readback_ok": False}
+        save_manifest(run_dir, manifest)
+        raise GlobalStageError("interrupted Deal Flow shortfall ingest requires exact settlement")
+    if foundry_active_peers_candidate(manifest, source):
+        checkpoint["state"] = "ingest_recovery_required"
+        checkpoint["ingest_recovery"] = {"reason": "interrupted_foundry_active_peers_ingest", "readback_ok": False}
+        save_manifest(run_dir, manifest)
+        raise GlobalStageError("interrupted Foundry ingest requires exact readback")
+    if avison_positive_candidate(manifest, source):
+        checkpoint["state"] = "ingest_recovery_required"
+        checkpoint["ingest_recovery"] = {"reason": "interrupted_avison_positive_ingest", "readback_ok": False}
+        save_manifest(run_dir, manifest)
+        raise GlobalStageError("interrupted Avison ingest requires exact readback")
+    if matthews_partial_candidate(manifest, source):
+        checkpoint["state"] = "ingest_recovery_required"
+        checkpoint["ingest_recovery"] = {"reason": "interrupted_matthews_partial_ingest", "readback_ok": False}
+        save_manifest(run_dir, manifest)
+        raise GlobalStageError("interrupted Matthews partial ingest requires settled-owner reconciliation")
     if nai_post_partial_candidate(manifest, source):
         checkpoint["state"] = "ingest_recovery_required"
         checkpoint["ingest_recovery"] = {"reason": "interrupted_nai_post_partial_ingest", "readback_ok": False}
@@ -7031,6 +7734,24 @@ def recover_interrupted_ingest(
                 }
             },
         }
+        if source == "colliers-main":
+            from reporting.partial_qualification import (
+                colliers_main_held_artifact,
+                colliers_main_held_candidate,
+            )
+
+            if colliers_main_held_candidate(checkpoint):
+                held = colliers_main_held_artifact(artifact_info, manifest["run_id"])
+                reproof = _manifest_checkpoint_artifact_valid(run_dir, manifest, source)
+                gate = checkpoint.get("gate") or {}
+                if (
+                    held is None or reproof is None or reproof[1].get("colliers_main_held") != held
+                    or gate.get("baseline_update_safe") is not False
+                    or gate.get("mark_missing_safe") is not False
+                ):
+                    raise ValueError("Colliers Main held artifact proof changed")
+                probe_manifest["run_id"] = manifest["run_id"]
+                probe_manifest["sources"][source]["gate"] = gate
         if source == "daum-commercial" and current_inventory.is_verified_subset(manifest["config"], source):
             from cre_daum_current_inventory import ingest_subset_context
 
@@ -7054,6 +7775,11 @@ def recover_interrupted_ingest(
                 raise ValueError("DAUM recovery binding changed")
             probe_manifest["config"] = {**manifest["config"], "sources": [source]}
             probe_manifest["sources"][source] = {"artifact": artifact_info, "gate": checkpoint["gate"]}
+        if essex_positive_candidate(manifest, source):
+            validation["essex_positive_readback"] = essex_positive_readback(run_dir, manifest, env_file)
+            atomic_write_json(output, validation)
+            probe_manifest = {**manifest, "config": {**manifest["config"], "sources": [source]},
+                              "sources": {source: dict(checkpoint)}}
         if jll_partial_candidate(manifest, source):
             validation["jll_partial_readback"] = jll_partial_readback(run_dir, manifest, env_file)
             atomic_write_json(output, validation)
@@ -7113,14 +7839,20 @@ def recover_interrupted_ingest(
             recovery["reason"] = "buildout_observation_readback_failed"
             save_manifest(run_dir, manifest)
             raise GlobalStageError("interrupted Buildout observation requires exact readback") from exc
-    if (recovery["reason"] == "settled_ingest_failure" and recovery["readback_ok"]
-            and fenced_counts(validation, source, manifest["run_id"], expected_probe) != (1, 1)):
+    if recovery["reason"] == "settled_ingest_failure" and recovery["readback_ok"]:
+        settled_counts = fenced_counts(validation, source, manifest["run_id"], expected_probe)
+        allowed_counts = {(1, 1), (1, 0)} if essex_positive_candidate(manifest, source) else {(1, 1)}
+    else:
+        settled_counts, allowed_counts = None, {None}
+    if settled_counts not in allowed_counts:
         checkpoint["state"] = "ingest_recovery_required"
         recovery["readback_ok"] = False
         save_manifest(run_dir, manifest)
         raise GlobalStageError("committed ingest and settlement fence disagree")
     if not recovery["readback_ok"] and (jll_partial_candidate(manifest, source)
                                             or franklin_partial_candidate(manifest, source)
+                                            or (essex_positive_candidate(manifest, source)
+                                                and recovery["reason"] != "settled_ingest_failure")
                                             or ((any((checkpoint.get("ingest") or {}).get(key) for key in
                                                      ("interra_identity_binding", "buildout_partial_attempt")))
                                                 and recovery["reason"] != "settled_ingest_failure")):
@@ -7266,6 +7998,36 @@ def _generation_evidence_values(row: Mapping[str, Any], field: str) -> set[str] 
     return values if len(values) == len(value) and values else None
 
 
+def foundry_active_peers_readback(run_dir, manifest, env_file):
+    from foundry.admission import run_readback
+
+    source = "foundry-commercial"
+    checkpoint = manifest["sources"][source]
+    arguments = subset_ingest_arguments(run_dir, manifest, source)
+    if len(arguments) < 2:
+        raise GlobalStageError("Foundry positive readback lacks sealed claims")
+    result = run_readback(run_dir / checkpoint["artifact"]["path"], _load_json(Path(arguments[1])),
+                          target=manifest_database_target_sha256(manifest),
+                          attempt_id=checkpoint["subset_ingest_attempt_id"], env_file=env_file)
+    subset_ingest_arguments(run_dir, manifest, source)
+    return result
+
+
+def avison_positive_readback(run_dir, manifest, env_file):
+    from avison.admission import run_readback
+
+    source = "avison-young"
+    checkpoint = manifest["sources"][source]
+    arguments = subset_ingest_arguments(run_dir, manifest, source)
+    if len(arguments) < 2:
+        raise GlobalStageError("Avison positive readback lacks sealed claims")
+    result = run_readback(run_dir / checkpoint["artifact"]["path"], _load_json(Path(arguments[1])),
+                          target=manifest_database_target_sha256(manifest),
+                          attempt_id=checkpoint["subset_ingest_attempt_id"], env_file=env_file)
+    subset_ingest_arguments(run_dir, manifest, source)
+    return result
+
+
 def nai_post_partial_readback(run_dir, manifest, env_file):
     """Revalidate sealed claims and read the exact post-scoped outcome."""
     from nai_partial.admission import run_readback
@@ -7279,6 +8041,64 @@ def nai_post_partial_readback(run_dir, manifest, env_file):
                           attempt_id=checkpoint["subset_ingest_attempt_id"], env_file=env_file)
     subset_ingest_arguments(run_dir, manifest, "nai-global")
     return result
+
+
+def matthews_partial_readback(run_dir, manifest, env_file):
+    """Read exact receipt on bound target; caller must own a settled writer."""
+    from matthews_partial.checkpoint import _read_private
+    from matthews_partial.worker import run_readback
+
+    source = "matthews"
+    checkpoint = manifest["sources"][source]
+    arguments = subset_ingest_arguments(run_dir, manifest, source)
+    if len(arguments) < 2:
+        raise GlobalStageError("Matthews partial readback claims are missing")
+    claim_path = Path(arguments[1])
+    envelope = json.loads(_read_private(claim_path))
+    target = manifest_database_target_sha256(manifest)
+    value = run_readback(run_dir / checkpoint["artifact"]["path"], envelope,
+                         target_sha256=target, attempt_id=checkpoint["subset_ingest_attempt_id"], env_file=env_file)
+    subset_ingest_arguments(run_dir, manifest, source)
+    return {**value, "artifact_sha256": checkpoint["artifact"]["sha256"],
+            "generation_id": manifest["run_id"], "database_target_sha256": target,
+            "attempt_id": checkpoint["subset_ingest_attempt_id"],
+            "source_held_count": envelope["binding"]["source_held_count"],
+            "candidate_count": envelope["binding"]["candidate_count"], "whole_source_coverage": False}
+
+
+def verified_matthews_partial_rollback(run_dir, manifest):
+    """Recheck the settled-owner exact-rollback evidence before peers continue."""
+    checkpoint = manifest["sources"]["matthews"]
+    recovery, ingest = checkpoint.get("ingest_recovery") or {}, checkpoint.get("ingest") or {}
+    relative = recovery.get("validation_path")
+    if (recovery.get("outcome") != "exact_rollback" or recovery.get("readback_ok") is not True
+            or type(ingest.get("rc")) is not int or ingest["rc"] == 0 or not ingest.get("finished_at")
+            or not isinstance(relative, str)):
+        return False
+    path = Path(relative)
+    if path.is_absolute() or ".." in path.parts or not path.parts or path.parts[0] != "recovery":
+        return False
+    try:
+        evidence_path = run_dir / path
+        if evidence_path.is_symlink() or sha256_file(evidence_path) != recovery.get("validation_sha256"):
+            return False
+        evidence = _load_json(evidence_path)
+        from matthews_partial.checkpoint import _read_private
+        from matthews_partial.worker import context
+        arguments = subset_ingest_arguments(run_dir, manifest, "matthews")
+        envelope = json.loads(_read_private(Path(arguments[1])))
+        code, dirty = git_identity()
+        context(run_dir / checkpoint["artifact"]["path"], envelope, code_sha=code, dirty=dirty,
+                target_sha256=manifest_database_target_sha256(manifest), attempt_id=checkpoint["subset_ingest_attempt_id"])
+        subset_ingest_arguments(run_dir, manifest, "matthews")
+        return (all(type(evidence.get(key)) is int and evidence[key] == 0
+                    for key in ("occupied_jobs", "matching_jobs", "verified_jobs"))
+                and evidence.get("artifact_sha256") == checkpoint["artifact"]["sha256"]
+                and evidence.get("generation_id") == manifest["run_id"]
+                and evidence.get("database_target_sha256") == manifest_database_target_sha256(manifest)
+                and evidence.get("attempt_id") == ingest.get("attempt_id") == checkpoint.get("subset_ingest_attempt_id"))
+    except (OSError, KeyError, IndexError, RuntimeError, TypeError, ValueError):
+        return False
 
 
 def franklin_partial_readback(run_dir, manifest, env_file):
@@ -7299,6 +8119,24 @@ def franklin_partial_readback(run_dir, manifest, env_file):
                                    env=safe_process_env())
     return run_readback(path, envelope["manifest"], claims, target_sha256=target,
                         env_file=env_file, process_env=safe_process_env())
+
+
+def essex_positive_readback(run_dir, manifest, env_file):
+    """Revalidate both Essex gates and read only the exact written members."""
+    from cre_essex_identity import ingest_positive_context, run_positive_readback
+
+    source = "essex-realty"
+    checkpoint = manifest["sources"][source]
+    arguments = subset_ingest_arguments(run_dir, manifest, source)
+    if len(arguments) < 2:
+        raise GlobalStageError("Essex positive readback claims are missing")
+    artifact = run_dir / checkpoint["artifact"]["path"]
+    envelope = _load_json(Path(arguments[1]))
+    code_sha, dirty = git_identity()
+    target = manifest_database_target_sha256(manifest)
+    claims = ingest_positive_context(artifact, envelope, code_sha=code_sha, dirty=dirty,
+                                     target_sha256=target, attempt_id=checkpoint["subset_ingest_attempt_id"])
+    return run_positive_readback(artifact, claims, target_sha256=target, env_file=env_file)
 
 
 def jll_partial_readback(run_dir, manifest, env_file):
@@ -7468,6 +8306,50 @@ def verify_validation_readback(
     for source in selected:
         checkpoint = manifest["sources"][source]
         artifact = checkpoint.get("artifact") or {}
+        if dealflow_shortfall_candidate(manifest, source):
+            from source_fields.cbre_dealflow_checkpoint import matches_observation
+            observed = validation.get("dealflow_shortfall_readback")
+            ok = matches_observation(checkpoint, manifest["run_id"], observed)
+            checkpoint["readback"] = {"ok": ok, "kind": "cbre_dealflow_canonical_shortfall_v1",
+                                      "whole_source_coverage": False, "observation": observed}
+            if not ok:
+                failures.append(source)
+            continue
+        if foundry_active_peers_candidate(manifest, source):
+            observed = validation.get("foundry_active_peers_readback") or {}
+            binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
+            ok = (observed.get("ok") is True and observed.get("whole_source_coverage") is False
+                  and observed.get("artifact_sha256") == artifact.get("sha256") == binding.get("artifact_sha256")
+                  and observed.get("generation_id") == binding.get("generation_id")
+                  and observed.get("attempt_id") == checkpoint.get("subset_ingest_attempt_id")
+                  and observed.get("database_target_sha256") == binding.get("database_target_sha256")
+                  and type(observed.get("active_count")) is int and observed["active_count"] >= 0
+                  and type(observed.get("database_held_count")) is int and observed["database_held_count"] >= 0
+                  and observed["active_count"] + observed["database_held_count"] == binding.get("candidate_count")
+                  and type(observed.get("held_count")) is int
+                  and observed["held_count"] - observed["database_held_count"] == binding.get("held_count"))
+            checkpoint["readback"] = {"ok": ok, "kind": "foundry_existing_active_verified_subset",
+                                      "whole_source_coverage": False, "observation": observed}
+            if not ok:
+                failures.append(source)
+            continue
+        if avison_positive_candidate(manifest, source):
+            observed = validation.get("avison_positive_readback") or {}
+            binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
+            ok = (observed.get("ok") is True and observed.get("whole_source_coverage") is False
+                  and observed.get("artifact_sha256") == artifact.get("sha256") == binding.get("artifact_sha256")
+                  and observed.get("generation_id") == binding.get("generation_id")
+                  and observed.get("attempt_id") == checkpoint.get("subset_ingest_attempt_id")
+                  and observed.get("database_target_sha256") == binding.get("database_target_sha256")
+                  and type(observed.get("active_count")) is int and observed["active_count"] >= 0
+                  and type(observed.get("database_held_count")) is int and observed["database_held_count"] >= 0
+                  and observed["active_count"] + observed["database_held_count"] == binding.get("candidate_count")
+                  and type(observed.get("held_count")) is int and observed["held_count"] == binding.get("held_count"))
+            checkpoint["readback"] = {"ok": ok, "kind": "avison_positive_only_v1",
+                                      "whole_source_coverage": False, "observation": observed}
+            if not ok:
+                failures.append(source)
+            continue
         if nai_post_partial_candidate(manifest, source):
             observed = validation.get("nai_post_partial_readback")
             binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
@@ -7517,6 +8399,25 @@ def verify_validation_readback(
             if not ok:
                 failures.append(source)
             continue
+        if matthews_partial_candidate(manifest, source):
+            observed = validation.get("matthews_partial_readback")
+            binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
+            ok = (isinstance(observed, dict)
+                  and all(type(observed.get(key)) is int and observed[key] == 1
+                          for key in ("occupied_jobs", "matching_jobs", "verified_jobs"))
+                  and observed.get("artifact_sha256") == artifact.get("sha256") == binding.get("artifact_sha256")
+                  and observed.get("generation_id") == binding.get("generation_id") == manifest.get("run_id")
+                  and observed.get("database_target_sha256") == binding.get("database_target_sha256")
+                  and observed.get("attempt_id") == checkpoint.get("subset_ingest_attempt_id")
+                  and observed.get("candidate_count") == binding.get("candidate_count")
+                  and observed.get("source_held_count") == binding.get("source_held_count")
+                  and observed.get("whole_source_coverage") is False)
+            checkpoint["readback"] = {"ok": ok, "kind": "matthews_existing_parent_partial",
+                                      "generation_id": binding.get("generation_id"),
+                                      "whole_source_coverage": False, "observation": observed}
+            if not ok:
+                failures.append(source)
+            continue
         if franklin_partial_candidate(manifest, source):
             observed = validation.get("franklin_partial_readback")
             binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
@@ -7558,6 +8459,18 @@ def verify_validation_readback(
             if not ok:
                 failures.append(source)
             continue
+        if essex_positive_candidate(manifest, source):
+            from cre_essex_identity import positive_readback_matches
+
+            observed = validation.get("essex_positive_readback")
+            ok = positive_readback_matches(checkpoint, manifest["run_id"], observed)
+            binding = checkpoint["gate"]["current_inventory_proof"]
+            checkpoint["readback"] = {"ok": ok, "kind": "essex_positive_peers", "observation": observed,
+                                      "generation_id": binding["generation_id"],
+                                      "expected_staged_unique": binding["emitted_count"], "whole_source_coverage": False}
+            if not ok:
+                failures.append(source)
+            continue
         if jll_partial_candidate(manifest, source):
             observed = validation.get("jll_partial_readback")
             binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
@@ -7579,7 +8492,20 @@ def verify_validation_readback(
         interra_proof = None
         interra_partial = False
         buildout_proof = None
+        colliers_main_held = None
         try:
+            if source == "colliers-main":
+                from reporting.partial_qualification import (
+                    colliers_main_held_artifact,
+                    colliers_main_held_candidate,
+                )
+
+                if colliers_main_held_candidate(checkpoint):
+                    colliers_main_held = colliers_main_held_artifact(artifact, manifest["run_id"])
+                    gate = checkpoint.get("gate") or {}
+                    if (colliers_main_held is None or gate.get("mark_missing_safe") is not False
+                            or gate.get("baseline_update_safe") is not False):
+                        raise ValueError("Colliers Main held artifact or coverage proof differs")
             staged = int(artifact["staged_unique"])
             ingest = checkpoint.get("ingest") or {}
             if ingest.get("buildout_partial_attempt"):
@@ -7991,7 +8917,8 @@ def verify_validation_readback(
                     "rowCount": fingerprint_count,
                     "maxRowUpdatedAt": fingerprint_updated.isoformat(),
                     "maxObservationAt": fingerprint_observed.isoformat(),
-                    "publicationStatus": "partial" if buildout_proof is not None else "complete",
+                    "publicationStatus": ("partial" if buildout_proof or colliers_main_held
+                                          or cushman_partial_candidate(manifest, source) else "complete"),
                 }
         checkpoint["readback"] = {
             "ok": ok,
@@ -8046,6 +8973,10 @@ def verify_validation_readback(
             **({"interra_identity_proof": interra_proof} if interra_proof is not None else {}),
             **({"kind": "buildout_identity_partial", "whole_source_coverage": False,
                 "buildout_partition_proof": buildout_proof} if buildout_proof is not None else {}),
+            **({"colliers_main_held": colliers_main_held, "whole_source_coverage": False}
+               if colliers_main_held is not None else {}),
+            **({"kind": "cushman_inventory_partial_v1", "whole_source_coverage": False}
+               if cushman_partial_candidate(manifest, source) else {}),
             "inventory_only": inventory_details,
             "inventory_fingerprint": inventory_fingerprint,
             "queue_health": (
@@ -8133,14 +9064,30 @@ def run_final_validation(
     from cre_colliers_image_transition import verified_checkpoint
     transition = verified_checkpoint(run_dir, manifest)
     absolute_quality = verify_absolute_validation_quality(result)
+    if (sources is None or "essex-realty" in sources) and essex_positive_candidate(manifest, "essex-realty"):
+        result["essex_positive_readback"] = essex_positive_readback(run_dir, manifest, env_file)
+        atomic_write_json(output, result)
     if (sources is None or "jll-investor" in sources) and jll_partial_candidate(manifest, "jll-investor"):
         result["jll_partial_readback"] = jll_partial_readback(run_dir, manifest, env_file)
+        atomic_write_json(output, result)
+    if (sources is None or "cbre-dealflow" in sources) and dealflow_shortfall_candidate(manifest, "cbre-dealflow"):
+        from source_fields.cbre_dealflow_checkpoint import run_readback
+        result["dealflow_shortfall_readback"] = run_readback(run_dir, manifest, env_file)
+        atomic_write_json(output, result)
+    if (sources is None or "foundry-commercial" in sources) and foundry_active_peers_candidate(manifest, "foundry-commercial"):
+        result["foundry_active_peers_readback"] = foundry_active_peers_readback(run_dir, manifest, env_file)
+        atomic_write_json(output, result)
+    if (sources is None or "avison-young" in sources) and avison_positive_candidate(manifest, "avison-young"):
+        result["avison_positive_readback"] = avison_positive_readback(run_dir, manifest, env_file)
         atomic_write_json(output, result)
     if (sources is None or "nai-global" in sources) and nai_post_partial_candidate(manifest, "nai-global"):
         result["nai_post_partial_readback"] = nai_post_partial_readback(run_dir, manifest, env_file)
         atomic_write_json(output, result)
     if (sources is None or "lyon-stahl" in sources) and lyon_partial_candidate(manifest, "lyon-stahl"):
         result["lyon_partial_readback"] = lyon_partial_readback(run_dir, manifest, env_file)
+        atomic_write_json(output, result)
+    if (sources is None or "matthews" in sources) and matthews_partial_candidate(manifest, "matthews"):
+        result["matthews_partial_readback"] = matthews_partial_readback(run_dir, manifest, env_file)
         atomic_write_json(output, result)
     if (sources is None or "franklin-street" in sources) and franklin_partial_candidate(manifest, "franklin-street"):
         result["franklin_partial_readback"] = franklin_partial_readback(run_dir, manifest, env_file)
@@ -8828,6 +9775,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--series-control-child-id", default=None, help=argparse.SUPPRESS
     )
+    parser.add_argument(
+        "--series-control-work-deadline-ns", type=int, default=None, help=argparse.SUPPRESS
+    )
     parser.add_argument("--out-root", default=str(DEFAULT_OUT_ROOT))
     parser.add_argument("--env-file", default=None)
     parser.add_argument("--source-evidence-policy", default=None)
@@ -8965,6 +9915,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.series_control_child_id is None
     ):
         parser.error("series control requires both exact invocation identities")
+    if args.series_control_work_deadline_ns is not None and (
+        args.series_control_invocation_id is None
+        or not args.pipeline
+        or args.series_control_work_deadline_ns <= 0
+    ):
+        parser.error("a monotonic work deadline requires a controlled pipeline invocation")
     if args.series_control_invocation_id is not None:
         from cre_series_control import SeriesControlError, validate_child_invocation
 
@@ -9023,11 +9979,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 daum_verified_subset=args.admit_daum_verified_subset,
                 daum_subset_policy=args.daum_subset_policy,
             )
-            if worker_rc == COHORT_SETTLED_AVISON_TERMINAL_404_EXIT:
+            if (args._cohort_collect_source == "matthews"
+                    and worker_rc == COHORT_MATTHEWS_REDIRECT_CLEANUP_UNKNOWN_EXIT):
+                return worker_rc
+            if (args._cohort_collect_source == "kidder-mathews"
+                    and worker_rc in {*COHORT_SETTLED_KIDDER_EXITS.values(), COHORT_KIDDER_CLEANUP_UNKNOWN_EXIT}):
+                return worker_rc
+            if (args._cohort_collect_source == "avison-young" and worker_rc in
+                    (COHORT_SETTLED_AVISON_TERMINAL_404_EXIT, *AVISON_YOUNG_BLOCKED_CODES)):
+                return worker_rc
+            if (args._cohort_collect_source == "jll"
+                    and worker_rc == COHORT_SETTLED_JLL_MAIN_SEARCH_OPERATION_REJECTED_EXIT):
                 return worker_rc
             if (
                 args._cohort_collect_source == "colliers-main"
-                and worker_rc == COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT
+                and worker_rc in (COHORT_SETTLED_COLLIERS_BOOTSTRAP_DENIED_EXIT,
+                                  COHORT_SETTLED_COLLIERS_RATE_LIMIT_EXIT)
             ):
                 return worker_rc
             if (args._cohort_collect_source == "pyramid-brokerage"
@@ -9461,6 +10428,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     attempts_this_run=args.attempts_per_source, env_file=args.env_file,
                     source_workers=args.source_workers,
                     owner_check=lock._require_authority,
+                    **({"work_deadline_ns": args.series_control_work_deadline_ns}
+                       if args.series_control_work_deadline_ns is not None else {}),
                     initial_before=initial_preflight_binding(
                         run_dir, manifest, fresh=not bool(recorded_pre_hash),
                         resumed=bool(args.resume), owner_check=lock._require_authority,
@@ -9495,7 +10464,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     phase="aggregate_gate",
                     active_operation="aggregate_gate",
                 )
-                run_aggregate_gate(run_dir, manifest, args.env_file)
+                run_serial_aggregate_gate(run_dir, manifest, args.env_file, owner_check=lock._require_authority)
                 set_cpu_guard_context(
                     cpu_guard,
                     phase="ingest",
@@ -9526,9 +10495,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                 )
             )
-            from reporting.partial_qualification import buildout_partial_child, interra_partial_child
+            from reporting.partial_qualification import (
+                buildout_partial_child,
+                colliers_main_held_summary,
+                interra_partial_child,
+            )
 
             if (interra_partial_child(manifest)
+                    or colliers_main_held_summary(manifest["sources"].get("colliers-main", {}), manifest["run_id"])
                     or any(buildout_partial_child(manifest, source) for source in manifest["config"]["sources"])
                     or any(verified_subset_candidate(manifest, source) for source in manifest["config"]["sources"])):
                 manifest["status"] = current_inventory.DAUM_SUBSET_STATUS
@@ -9664,6 +10638,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 and not terminal_publication_failed
                 and guards_stopped
                 and not settlement_unknown
+                and not serial_write_outcome_unknown(manifest)
                 and not (manifest.get("pipeline") or {}).get("commit_outcome_unknown", False)
                 and not (manifest.get("pipeline") or {}).get("cursor_recovery_outcome_unknown", False)
                 and not write_outcome_unresolved(run_dir, manifest)
@@ -9687,6 +10662,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     guards_stopped=guards_stopped,
                     nested_cleanup_confirmed=(
                         not settlement_unknown
+                        and not serial_write_outcome_unknown(manifest)
                         and not _cleanup_unknown_in_chain(sys.exception())
                         and (details is None or details.owned_processes_reaped)
                     ),

@@ -4,16 +4,27 @@ import { readFileSync } from "node:fs";
 import { allBuildoutFeeds, buildoutFeedFor, registeredBuildoutTuples } from "../../../sources/buildout-feeds/index.js";
 import { franklinStreetBuildoutConfig } from "../../../sources/franklin-street.js";
 
-test("shared registry preserves 25 registered tuples and exposes 29 distinct feeds", () => {
+test("shared registry preserves 26 registered tuples and exposes 30 distinct feeds", () => {
   const original = JSON.parse(readFileSync(new URL("../../../data/cre-buildout-sources.json", import.meta.url), "utf8"));
   assert.deepEqual(registeredBuildoutTuples, original);
-  assert.equal(allBuildoutFeeds.length, 29);
-  assert.equal(new Set(allBuildoutFeeds.map((feed) => feed.sourceKey)).size, 28);
-  assert.equal(new Set(allBuildoutFeeds.map((feed) => feed.pluginKey)).size, 29);
-  assert.equal(new Set(allBuildoutFeeds.map((feed) => feed.feedKey)).size, 29);
+  assert.equal(allBuildoutFeeds.length, 30);
+  assert.equal(new Set(allBuildoutFeeds.map((feed) => feed.sourceKey)).size, 29);
+  assert.equal(new Set(allBuildoutFeeds.map((feed) => feed.pluginKey)).size, 30);
+  assert.equal(new Set(allBuildoutFeeds.map((feed) => feed.feedKey)).size, 30);
   assert.equal(buildoutFeedFor("franklin-street"), null);
   assert.equal(buildoutFeedFor("svn", "lee-associates"), null);
   assert.equal(buildoutFeedFor("unknown"), null);
+});
+
+test("McGraw resolves to its exact publisher feed and listing host", () => {
+  assert.deepEqual(buildoutFeedFor("mcgraw-commercial"), {
+    sourceKey: "mcgraw-commercial",
+    company: "McGraw Commercial Properties",
+    pluginKey: "fb6d5eb760cb093c1ca0cb3172e37f523eb6a05f",
+    listingsPage: "https://www.mcgrawcp.com/commercial-listings",
+    detailHost: "www.mcgrawcp.com",
+    feedKey: "mcgraw-commercial",
+  });
 });
 
 test("core SVN and Lee bindings exactly match the existing collection routes", () => {
