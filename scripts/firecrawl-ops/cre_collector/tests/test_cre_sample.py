@@ -79,6 +79,7 @@ def test_failures_do_not_stop_peers_or_forward_secrets(tmp_path, monkeypatch):
         output.write_text("{" if key == "cbre" else json.dumps(artifact(key)))
         return subprocess.CompletedProcess(cmd, 0)
 
+    monkeypatch.setattr(sample, "sample_revision", lambda: "a" * 40)
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert (
         sample.main(["--board", str(tmp_path), "jll", "kidder-mathews", "cbre", "srs"])
@@ -86,7 +87,12 @@ def test_failures_do_not_stop_peers_or_forward_secrets(tmp_path, monkeypatch):
     )
     rows = {feed.key: feed for feed in read_summary(tmp_path)}
     assert rows["jll"].state == rows["cbre"].state == "Check"
-    assert rows["kidder-mathews"].note == "HTTP 403"
+    assert rows["kidder-mathews"].note == "inventory HTTP 403"
+    summary = json.loads((tmp_path / "summary.json").read_text())
+    assert summary["revision"] == "a" * 40 and summary["max_items"] == 6
+    result = next(r for r in summary["feeds"] if r["key"] == "kidder-mathews")
+    assert result["stage"] == "inventory" and result["http_status"] == 403
+    assert result["exit_code"] == 93 and result["started_utc"]
     assert rows["srs"].state == "Sample"
     assert "private-test-value" not in (tmp_path / "summary.json").read_text()
 
@@ -290,3 +296,49 @@ def test_public_candidates_require_explicit_opt_in(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="2"):
         sample.main(["--board", str(tmp_path), "svn"])
     assert [row.key for row in read_summary(tmp_path)] == ["tok-commercial"]
+
+
+def test_external_output_keeps_run_only_history(tmp_path, monkeypatch):
+    board = tmp_path / "board"
+    monkeypatch.setattr(
+        sample, "run_feed", lambda k, *_: Feed(k, "Sample", 2, 1, "Local")
+    )
+    for key in ("srs", "jll"):
+        assert (
+            sample.main(["--board", str(board), "--out", str(tmp_path / key), key]) == 0
+        )
+    archived = [read_summary(p) for p in board.iterdir() if p.is_dir()]
+    assert sorted([r.key for r in run] for run in archived) == [["jll"], ["srs"]]
+    assert len(read_summary(board)) == 2
+
+
+def test_sitemap_events_distinguish_denial_from_recovered_delay(tmp_path):
+    log = tmp_path / "log"
+    event = {
+        "event": "colliers_sitemap_request_failed",
+        "stage": "properties",
+        "status": 503,
+        "retry_ms": 30000,
+    }
+    retry = json.dumps(event, separators=(",", ":")) + "\n"
+    recovered = '{"event":"colliers_sitemap_recovered"}\n'
+    log.write_text(retry + recovered)
+    stage, status, retries, note = sample.sample_diagnostics(
+        log, "colliers-main", "Sample", "1 marked sold"
+    )
+    assert (stage, status, retries) == ("sitemap properties", 503, 1)
+    assert "recovered" in note and "sold" in note
+    assert sample.sample_diagnostics(
+        log, "colliers-main", "Review", "Listing details failed"
+    )[:3] == ("details", None, 1)
+    log.write_text(
+        retry
+        + json.dumps(dict(event, status=403, retry_ms=None), separators=(",", ":"))
+        + "\nsecret"
+    )
+    assert sample.sample_diagnostics(log, "colliers-main", "Check", "HTTP 503") == (
+        "sitemap properties",
+        403,
+        1,
+        "sitemap properties HTTP 403",
+    )

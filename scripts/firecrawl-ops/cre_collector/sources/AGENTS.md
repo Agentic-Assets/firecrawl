@@ -770,6 +770,12 @@ most one semantic read for an eligible page, not a source success or lifecycle
 waiver (AGENTIC-4520). The scheduled wait is recorded through the existing
 `http_helper` retry telemetry; non-strict monitoring is unchanged.
 
+Colliers Main sitemap discovery preserves the target HTTP status. A settled
+401/403 or explicit access wall exits 104 for an isolated collector. A client
+deadline with unconfirmed remote settlement exits 105. A sitemap 429 uses
+the existing rate-limit outcome (88). Retry only transient discovery failures
+and reuse the verified index. The private log records the stage and retry delay.
+
 Colliers-main treats only the non-OK browser sidecar's typed numeric
 `bootstrapStatus: 403` error envelope as a terminal bootstrap denial. Its full
 singleton collector exits 79 with no artifact, and the cohort wrapper carries

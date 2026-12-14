@@ -1005,8 +1005,8 @@ def test_pipeline_terminal_source_refusal_does_not_retry_or_block_peer(
     assert all(source not in unit["sources"] for unit in manifest["pipeline"]["units"])
 
 
-def test_pipeline_settled_provider_stop_is_archived_and_unrelated_peer_verifies(tmp_path, monkeypatch):
-    source = "foundry-commercial"
+@pytest.mark.parametrize("source", ["foundry-commercial", "colliers-main"])
+def test_pipeline_settled_provider_stop_is_archived_and_unrelated_peer_verifies(tmp_path, monkeypatch, source):
     manifest, events, failures = run_schedule(
         tmp_path, monkeypatch, 2, sources=(source, "hanley"), failure=source,
         provider_pacing_exit=refresh.SETTLED_PROVIDER_STOP_EXIT, attempts_this_run=3,
@@ -1019,12 +1019,13 @@ def test_pipeline_settled_provider_stop_is_archived_and_unrelated_peer_verifies(
     assert len([event for event in events if event[:2] == ("start", source)]) == 1
     checkpoint = manifest["sources"][source]
     attempt, = checkpoint["attempts"]
-    assert attempt["rejected_artifact"] == "rejected/foundry-commercial-attempt-1.json"
+    assert attempt["rejected_artifact"] == f"rejected/{source}-attempt-1.json"
     assert refresh.has_terminal_collection_failure(source, checkpoint)
 
 
 @pytest.mark.parametrize("source,exit_code", [
     ("essex-realty", refresh.PROVIDER_CLEANUP_UNKNOWN_EXIT),
+    ("colliers-main", refresh.PROVIDER_CLEANUP_UNKNOWN_EXIT),
     ("kidder-mathews", refresh.COHORT_KIDDER_CLEANUP_UNKNOWN_EXIT),
 ])
 def test_pipeline_unknown_provider_cleanup_enters_global_fence(tmp_path, monkeypatch, source, exit_code):
