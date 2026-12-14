@@ -46,3 +46,26 @@ JEV_MAX_INPUT_BYTES = 512 * 1024
 JEV_REVIEW_EXCERPT_MAX_CHARS = 2_000
 # Bound unique paid decisions and the size of the local per-item report.
 JEV_REVIEW_BATCH_MAX_ROWS = 256
+
+# Shared API pilot. The generated client and gateway settings share these bounds.
+SHARED_API = {
+    "requestBytes": 8192,
+    "resultBytes": 2_000_000,
+    "engineBytes": 8_000_000,
+    "maxUrl": 2048,
+    "mapLinks": 100,
+    "crawlPages": 5,
+    "requestsPerMinute": 12,
+    "requestsPerDay": 200,
+    "maxPending": 6,
+    "leaseMs": 180_000,
+    "requestTimeoutMs": 15_000,
+    "engineTimeoutMs": 20_000,
+    "attempts": 2,
+    "retryMs": 30_000,
+    "retentionMs": 3_600_000,
+    "idleMs": 5_000,
+    "pollMs": 2_000,
+    "clientWaitMs": 150_000,
+    "toolBytes": 100_000,
+}

@@ -1,0 +1,33 @@
+[Unit]
+Description=Outbound private Firecrawl job runner
+Wants=aa-firecrawl-engine.service network-online.target
+After=aa-firecrawl-engine.service network-online.target
+
+[Service]
+DynamicUser=yes
+WorkingDirectory=/opt/aa-firecrawl/current
+EnvironmentFile=/etc/aa-firecrawl/hosts
+EnvironmentFile=/etc/aa-firecrawl/gateway
+Environment=ENGINE_URL=http://127.0.0.1:35303
+LoadCredential=runner:/etc/aa-firecrawl/runner
+ExecStart=/opt/aa-firecrawl/current/node /opt/aa-firecrawl/current/worker.mjs
+Restart=always
+RestartSec=5
+RestartPreventExitStatus=77
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+UMask=0077
+MemoryMax=512M
+TasksMax=64
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

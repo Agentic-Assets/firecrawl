@@ -1,0 +1,16 @@
+--- a/apps/local/src/crawl.rs
++++ b/apps/local/src/crawl.rs
+@@ -472,2 +472,8 @@
+   let robots = load_robots(&engine, &seed).await;
++  // The shared runner uses map for bounded discovery. Never send it a
++  // disallowed seed or link. Defer multi-page work on paced sites.
++  let allowed = |url: &Url| robots.robot.as_ref().is_none_or(|r| r.allowed(url.as_str()));
++  if !allowed(&seed) || robots.delay.is_some_and(|seconds| seconds > 0.0) {
++    return Ok(Vec::new());
++  }
+   let mut candidates: Vec<String> = Vec::new();
+@@ -499,3 +505,3 @@
+       host_key(&h) == seed_host || (opts.include_subdomains && registrable(&h) == seed_domain);
+-    if !on_site {
++    if !on_site || !allowed(&url) {
+       continue;
