@@ -214,7 +214,18 @@ def compose(files: tuple[str, ...], *args: str) -> None:
     subprocess.run([*compose_argv(files), *args], cwd=REPO_ROOT, check=True, timeout=900)
 
 
-def running_containers(files: tuple[str, ...]) -> dict[str, tuple[str, str, str]]:
+def api_config_hash(files: tuple[str, ...]) -> str:
+    # Resolve the two expected API configurations before the first stack change.
+    output = subprocess.check_output(
+        [*compose_argv(files), "config", "--hash", "api"], cwd=REPO_ROOT, text=True, timeout=30,
+    )
+    match = re.fullmatch(r"api\s+([a-f0-9]{64})", output.strip())
+    if not match:
+        raise ValueError("could not pin trial API configuration")
+    return match[1]
+
+
+def running_containers(files: tuple[str, ...], api_hash: str) -> dict[str, tuple[str, str, str, str, str]]:
     ids = subprocess.check_output(
         [*compose_argv(files), "ps", "--quiet", "--status", "running", *sorted(EXPECTED_SERVICES)],
         cwd=REPO_ROOT, text=True, timeout=30,
@@ -224,18 +235,59 @@ def running_containers(files: tuple[str, ...]) -> dict[str, tuple[str, str, str]
     output = subprocess.check_output(
         ["docker", "inspect", "--format",
          ('{{.Id}}\t{{index .Config.Labels "com.docker.compose.service"}}\t'
-          '{{.State.StartedAt}}\t{{.RestartCount}}\t{{.State.OOMKilled}}'), *ids],
+          '{{.State.Running}}\t{{index .Config.Labels "com.docker.compose.config-hash"}}\t'
+          '{{.State.StartedAt}}\t{{.RestartCount}}\t{{.State.OOMKilled}}\t{{.Image}}\t'
+          '{{range .Config.Env}}{{if eq (index (split . "=") 0) "NUQ_WORKER_COUNT"}}'
+          '{{if eq . "NUQ_WORKER_COUNT=0"}}0{{else if eq . "NUQ_WORKER_COUNT=5"}}5'
+          '{{else}}invalid{{end}}{{end}}{{end}}'), *ids],
         text=True, timeout=30,
     )
     containers = {}
     for line in output.splitlines():
-        container, service, started, restarts, oom = line.split("\t")
-        if oom != "false" or container in containers:
+        container, service, running, config, started, restarts, oom, image, workers = line.split("\t")
+        if running != "true" or oom != "false" or restarts != "0" or container in containers:
             raise ValueError("trial container failed or appeared more than once")
-        containers[container] = (service, started, restarts)
+        if service == "api" and (config != api_hash or not expected_workers(files, workers)):
+            raise ValueError("trial API configuration or worker count changed")
+        containers[container] = (service, started, restarts, image, workers)
     if set(containers) != set(ids) or {value[0] for value in containers.values()} != EXPECTED_SERVICES:
         raise ValueError("running containers do not match the five expected Compose services")
     return containers
+
+
+def expected_workers(files: tuple[str, ...], workers: str) -> bool:
+    # An absent override uses apps/api/src/config.ts's default of five.
+    return workers == "0" if LEAN_FILE in files else workers in ("", "5")
+
+
+def comparable_containers(profiles: dict[str, Any]) -> bool:
+    """Only the API container and its worker setting may change between rounds."""
+    api_ids, images = set(), set()
+    dependencies = None
+    for name, files in PROFILES:
+        containers = profiles.get(name, {}).get("containers", {})
+        if len(containers) != len(EXPECTED_SERVICES):
+            return False
+        services = {}
+        for container, state in containers.items():
+            if not isinstance(state, (list, tuple)) or len(state) != 5:
+                return False
+            service, started, restarts, image, workers = state
+            if not container or not started or restarts != "0" or not image:
+                return False
+            services[service] = (container, state)
+            if service == "api":
+                if not expected_workers(files, workers):
+                    return False
+                api_ids.add(container)
+                images.add(image)
+        if services.keys() != EXPECTED_SERVICES:
+            return False
+        del services["api"]
+        if dependencies is not None and services != dependencies:
+            return False
+        dependencies = services
+    return len(api_ids) == len(PROFILES) and len(images) == 1
 
 
 def ensure_idle() -> None:
@@ -335,10 +387,10 @@ def collect(source: str, out: Path, user: str, max_items: int) -> dict[str, Any]
 
 
 def run_profile(name: str, files: tuple[str, ...], sources: list[str], out_dir: Path,
-                user: str, max_items: int, interval: float) -> dict[str, Any]:
+                user: str, max_items: int, interval: float, api_hash: str) -> dict[str, Any]:
     replace_stack(files)
     wait_for_api()
-    container_state = running_containers(files)
+    container_state = running_containers(files, api_hash)
     containers = {container: state[0] for container, state in container_state.items()}
     scrape_ok = scrape_probe.check()
     profile_dir = out_dir / name
@@ -361,9 +413,10 @@ def run_profile(name: str, files: tuple[str, ...], sources: list[str], out_dir: 
         if sampler.min_available is not None:
             available_samples.append(sampler.min_available)
         errors += sampler.errors
-    if running_containers(files) != container_state:
+    if running_containers(files, api_hash) != container_state:
         errors += 1
-    return {"compose_files": list(files), "scrape_ok": scrape_ok, "runs": runs, "peak_bytes": peaks,
+    return {"compose_files": list(files), "containers": container_state, "scrape_ok": scrape_ok,
+            "runs": runs, "peak_bytes": peaks,
             "peak_total_bytes": max(run["peak_total_bytes"] for run in runs.values()),
             "samples": sum(run["samples"] for run in runs.values()),
             "min_host_available_bytes": min(available_samples) if available_samples else None,
@@ -481,19 +534,14 @@ def load(path: Path, source: str, max_items: int, rc: int, generation: str) -> l
 
 def trial_exit_code(results: dict[str, str], profiles: dict[str, Any]) -> int:
     """Partial comparisons and absent/error memory observations cannot pass."""
-    for name, _ in PROFILES:
-        profile = profiles.get(name, {})
-        runs = profile.get("runs", {})
-        if profile.get("scrape_ok") is not True or set(runs) != set(results):
-            return 1
-        observations = [profile, *runs.values()]
-        if any(not memory_evidence_valid(observation) for observation in observations):
-            return 1
-    if not results or any(value not in ("same", "inconclusive") for value in results.values()):
-        return 1
-    if "inconclusive" in results.values():
+    outcome = memory_comparison(profiles, results)["verdict"]
+    if (
+        outcome == "not_comparable"
+        and set(results.values()) <= {"same", "inconclusive"}
+        and all(profiles[name].get("scrape_ok") is True for name, _ in PROFILES)
+    ):
         return 3
-    if memory_comparison(profiles)["verdict"] != "lower":
+    if outcome != "lower":
         return 1
     return 0 if set(DEFAULT_SOURCES) <= results.keys() else 3
 
@@ -511,19 +559,26 @@ def memory_evidence_valid(profile: dict[str, Any]) -> bool:
     )
 
 
-def memory_comparison(profiles: dict[str, Any]) -> dict[str, Any]:
+def memory_comparison(profiles: dict[str, Any], results: dict[str, str]) -> dict[str, Any]:
+    if not comparable_containers(profiles):
+        return {"verdict": "invalid"}
+    matched = bool(results) and all(value == "same" for value in results.values())
     for name, _ in PROFILES:
         profile = profiles.get(name, {})
         runs = profile.get("runs", {})
-        if not runs or not all(memory_evidence_valid(item) for item in [profile, *runs.values()]):
+        matched = matched and profile.get("scrape_ok") is True
+        if not runs or set(runs) != set(results) or not all(
+            memory_evidence_valid(item) for item in [profile, *runs.values()]
+        ):
             return {"verdict": "invalid"}
     baseline = profiles["baseline"]["peak_total_bytes"]
     repeat = profiles["baseline-repeat"]["peak_total_bytes"]
     lean = profiles["lean"]["peak_total_bytes"]
     minimum_savings = min(baseline, repeat) - lean
     baseline_spread = abs(baseline - repeat)
+    outcome = "lower" if minimum_savings > baseline_spread else "savings_not_demonstrated"
     return {
-        "verdict": "lower" if minimum_savings > baseline_spread else "savings_not_demonstrated",
+        "verdict": outcome if matched else "not_comparable",
         "minimum_observed_savings_bytes": minimum_savings,
         "baseline_spread_bytes": baseline_spread,
     }
@@ -561,6 +616,7 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("the test collector needs an unprivileged service user")
     ensure_idle()
 
+    hashes = {files: api_config_hash(files) for files in dict.fromkeys(files for _, files in PROFILES)}
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     out_dir = prepare_out_dir(args.out_dir) / stamp
     out_dir.mkdir(mode=0o700)
@@ -568,7 +624,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         for name, files in PROFILES:
             report["profiles"][name] = run_profile(name, files, sources, out_dir, args.user,
-                                                   args.max_items, args.interval)
+                                                   args.max_items, args.interval, hashes[files])
     finally:
         replace_stack(BASE_FILES)
 
@@ -584,7 +640,7 @@ def main(argv: list[str] | None = None) -> int:
     report["missing_pilot_sources"] = missing
     report["pilot_qualified"] = report["exit_code"] == 0
     report["output"] = results
-    report["memory_comparison"] = memory_comparison(report["profiles"])
+    report["memory_comparison"] = memory_comparison(report["profiles"], results)
     (out_dir / "report.json").write_text(json.dumps(report, indent=2))
     for name, _ in PROFILES:
         prof = report["profiles"][name]

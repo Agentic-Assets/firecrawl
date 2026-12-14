@@ -310,7 +310,17 @@ containers, while host memory also reflects the collector. Cushman requests unca
 search and rendered detail, so switching to inventory only cannot pass.
 A pass also requires matching listings and broker fields, no failed details,
 complete memory samples for all five services, no restarts
-and at least 4 GiB of host memory available throughout sampling. The peak
+and at least 4 GiB of host memory available throughout sampling.
+Before changing the stack, the trial pins both API configuration hashes. It
+verifies the running API matches its profile and keeps the same image across three distinct API
+containers, with five workers (default or explicit), zero, then five. The four
+dependencies must retain their container, image and start time across rounds.
+A changed stack or missing telemetry invalidates the comparison. A failed
+container check can abort before a report is written. Check the terminal
+error and confirm restoration before trying again. A failed
+probe or nonmatching output produces `not_comparable` even if the raw peak
+figures look favorable. Check the per-source sample counts when a short
+request finishes before two complete memory polls. The peak
 of simultaneous service totals must fall below both baselines by more than
 their spread. The report preserves source data and ignores collector clocks
 only in comparisons. Baseline drift or an otherwise passing subset exits 3.

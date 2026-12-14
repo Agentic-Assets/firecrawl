@@ -175,13 +175,30 @@ def test_load_rejects_unsuccessful_exit_even_with_matching_output(tmp_path, rc):
     assert ab.load(path, "svn", 2, rc, "test") is None
 
 
+def profile_containers(name):
+    api_id, workers = {"baseline": (1, ""), "lean": (2, "0"), "baseline-repeat": (3, "5")}[name]
+    containers = {
+        f"{number:064x}": (service, "stable-start", "0", f"sha256:{number:064x}", "")
+        for number, service in enumerate(sorted(ab.EXPECTED_SERVICES - {"api"}), start=4)
+    }
+    containers[f"{api_id:064x}"] = ("api", f"api-start-{name}", "0", f"sha256:{1:064x}", workers)
+    return containers
+
+
 def profiles_with_memory(sources=("svn",)):
     def observation(name):
         peak = {"baseline": 100, "lean": 60, "baseline-repeat": 110}[name]
         return {"min_host_available_bytes": 4 * 2**30, "peak_bytes": dict.fromkeys(ab.EXPECTED_SERVICES, peak),
                 "peak_total_bytes": 5 * peak, "sample_errors": 0, "samples": 2}
-    return {name: {**observation(name), "scrape_ok": True, "runs": {source: observation(name) for source in sources}}
-            for name, _ in ab.PROFILES}
+    return {
+        name: {
+            **observation(name),
+            "containers": profile_containers(name),
+            "scrape_ok": True,
+            "runs": {source: observation(name) for source in sources},
+        }
+        for name, _ in ab.PROFILES
+    }
 
 
 def test_one_match_and_five_inconclusive_cannot_pass():
@@ -207,7 +224,9 @@ def test_one_match_and_five_inconclusive_cannot_pass():
 def test_missing_or_invalid_memory_cannot_pass(change):
     profiles = profiles_with_memory()
     profiles["lean"].update(change)
-    assert ab.trial_exit_code({"svn": "same"}, profiles) == 1
+    results = {"svn": "same"}
+    assert ab.trial_exit_code(results, profiles) == 1
+    assert ab.memory_comparison(profiles, results)["verdict"] == "invalid"
 
 
 @pytest.mark.parametrize("results", [{}, {"svn": "different"}, {"svn": "invalid"}, {"svn": "missing"}])
@@ -221,15 +240,41 @@ def test_each_selected_source_requires_telemetry():
     assert ab.trial_exit_code({"svn": "same"}, profiles) == 1
 
 
+@pytest.mark.parametrize("fault", ["missing", "api-image", "api-id", "workers", "dependency-id", "dependency-state"])
+def test_unmatched_container_profiles_invalidate_memory(fault):
+    results = dict.fromkeys(ab.DEFAULT_SOURCES, "same")
+    profiles = profiles_with_memory(results)
+    lean = profiles["lean"]["containers"]
+    api = f"{2:064x}"
+    dependency = f"{4:064x}"
+    if fault == "missing":
+        profiles["lean"].pop("containers")
+    elif fault == "api-image":
+        lean[api] = (*lean[api][:3], f"sha256:{99:064x}", "0")
+    elif fault == "api-id":
+        lean[f"{1:064x}"] = lean.pop(api)
+    elif fault == "workers":
+        lean[api] = (*lean[api][:4], "5")
+    elif fault == "dependency-id":
+        lean[f"{99:064x}"] = lean.pop(dependency)
+    else:
+        service, _, restarts, image, workers = lean[dependency]
+        lean[dependency] = (service, "different-start", restarts, image, workers)
+
+    assert ab.trial_exit_code(results, profiles) == 1
+    assert ab.memory_comparison(profiles, results)["verdict"] == "invalid"
+
+
 def test_savings_must_exceed_baseline_run_to_run_spread():
     profiles = profiles_with_memory()
-    assert ab.memory_comparison(profiles) == {
+    results = {"svn": "same"}
+    assert ab.memory_comparison(profiles, results) == {
         "verdict": "lower", "minimum_observed_savings_bytes": 200, "baseline_spread_bytes": 50,
     }
     profiles["lean"]["peak_total_bytes"] = 460
     profiles["lean"]["peak_bytes"] = dict.fromkeys(ab.EXPECTED_SERVICES, 100)
-    assert ab.trial_exit_code({"svn": "same"}, profiles) == 1
-    assert ab.memory_comparison(profiles)["verdict"] == "savings_not_demonstrated"
+    assert ab.trial_exit_code(results, profiles) == 1
+    assert ab.memory_comparison(profiles, results)["verdict"] == "savings_not_demonstrated"
 
 
 def test_sampler_peaks_use_simultaneous_container_usage_only():
@@ -253,10 +298,23 @@ def test_sampler_peaks_use_simultaneous_container_usage_only():
         assert sampler.peak_total_bytes == 600
 
 
-def test_container_inventory_reconciles_running_labels(monkeypatch):
+@pytest.mark.parametrize(("profile", "workers", "accepted"), [
+    ("baseline", "", True), ("baseline", "5", True), ("baseline", "0", False),
+    ("lean", "0", True), ("lean", "", False), ("lean", "5", False),
+])
+def test_container_inventory_reconciles_running_labels_and_worker_setting(monkeypatch, profile, workers, accepted):
     names = sorted(ab.EXPECTED_SERVICES)
     ids = [f"{i:064x}" for i in range(1, 6)]
-    inspected = [f"{container}\t{name}\tstarted\t0\tfalse" for container, name in zip(ids, names, strict=True)]
+    images = [f"sha256:{i:064x}" for i in range(11, 16)]
+    expected = {
+        container: (name, "started", "0", image, workers if name == "api" else "")
+        for container, name, image in zip(ids, names, images, strict=True)
+    }
+    api_hash = "a" * 64
+    inspected = [
+        f"{container}\t{name}\ttrue\t{api_hash}\t{started}\t{restarts}\tfalse\t{image}\t{setting}"
+        for container, (name, started, restarts, image, setting) in expected.items()
+    ]
     outputs = iter(["\n".join(ids), "\n".join(inspected), "\n".join(ids[:-1])])
     commands = []
 
@@ -265,11 +323,29 @@ def test_container_inventory_reconciles_running_labels(monkeypatch):
         return next(outputs)
 
     monkeypatch.setattr(subprocess, "check_output", command)
-    assert ab.running_containers(ab.BASE_FILES) == dict(zip(ids, ((name, "started", "0") for name in names), strict=True))
+    files = dict(ab.PROFILES)[profile]
+    if accepted:
+        assert ab.running_containers(files, api_hash) == expected
+    else:
+        with pytest.raises(ValueError):
+            ab.running_containers(files, api_hash)
     assert commands[0][-5:] == names
     assert commands[1][-5:] == ids
     with pytest.raises(ValueError, match="five services"):
-        ab.running_containers(ab.BASE_FILES)
+        ab.running_containers(files, api_hash)
+
+
+@pytest.mark.parametrize("fault", ["stopped", "changed-config"])
+def test_trial_rejects_changed_api_after_compose_ps(monkeypatch, fault):
+    ids = [f"{i:064x}" for i in range(5)]
+    running = "false" if fault == "stopped" else "true"
+    config = "b" * 64 if fault == "changed-config" else "a" * 64
+    outputs = iter(["api " + "a" * 64, "\n".join(ids),
+                    f"{ids[0]}\tapi\t{running}\t{config}\tstarted\t0\tfalse\timage\t5"])
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: next(outputs))
+    pinned = ab.api_config_hash(ab.BASE_FILES)
+    with pytest.raises(ValueError, match="trial container failed|trial API configuration"):
+        ab.running_containers(ab.BASE_FILES, pinned)
 
 
 def test_collection_uses_unprivileged_argv_and_private_handoff(monkeypatch, tmp_path):
@@ -436,18 +512,30 @@ def test_broker_table_order_is_immaterial_but_lost_phone_is_visible():
 
 def test_every_profile_checks_fresh_scrape_even_for_direct_subset(monkeypatch, tmp_path):
     probes = iter([True, False, True])
+    containers = [profile_containers(name) for name, _ in ab.PROFILES]
+    inspections = iter(state for state in containers for _ in range(2))
     monkeypatch.setattr(ab, "replace_stack", lambda files: None)
     monkeypatch.setattr(ab, "wait_for_api", lambda: None)
-    monkeypatch.setattr(ab, "running_containers", lambda files: {})
+    monkeypatch.setattr(ab, "running_containers", lambda files, digest: next(inspections))
     monkeypatch.setattr(ab.scrape_probe, "check", lambda: next(probes))
     monkeypatch.setattr(ab.Sampler, "run", lambda self: None)
     monkeypatch.setattr(ab, "collect", lambda *args: {"rc": 0})
-    profiles = [ab.run_profile(name, files, ["svn"], tmp_path, "cre", 2, 1) for name, files in ab.PROFILES]
+    profiles = [ab.run_profile(name, files, ["svn"], tmp_path, "cre", 2, 1, "a" * 64) for name, files in ab.PROFILES]
     assert [p["scrape_ok"] for p in profiles] == [True, False, True]
+    assert [p["containers"] for p in profiles] == containers
 
 
-@pytest.mark.parametrize(("fault", "expected"), [(None, 0), ("drift", 3), ("stale", 1), ("rc", 1), ("memory", 1), ("direct", 3)])
-def test_simulated_trial_records_decision_and_restores_stack(monkeypatch, tmp_path, fault, expected):
+@pytest.mark.parametrize(("fault", "expected_exit", "expected_memory"), [
+    (None, 0, "lower"),
+    ("drift", 3, "not_comparable"),
+    ("different", 1, "not_comparable"),
+    ("probe", 1, "not_comparable"),
+    ("stale", 1, "not_comparable"),
+    ("rc", 1, "not_comparable"),
+    ("memory", 1, "invalid"),
+    ("direct", 3, "lower"),
+])
+def test_simulated_trial_records_decision_and_restores_stack(monkeypatch, tmp_path, fault, expected_exit, expected_memory):
     commands = []
     monkeypatch.setattr(ab.os, "geteuid", lambda: 0)
     monkeypatch.setattr(ab, "_ids", lambda user: (123, 123))
@@ -455,8 +543,11 @@ def test_simulated_trial_records_decision_and_restores_stack(monkeypatch, tmp_pa
     monkeypatch.setattr(ab, "prepare_out_dir", lambda path: path)
     monkeypatch.setattr(ab, "compose", lambda *args: commands.append(args))
 
-    def simulate(name, files, sources, out_dir, user, max_items, interval):
+    monkeypatch.setattr(ab, "api_config_hash", lambda files: "a" * 64)
+    def simulate(name, files, sources, out_dir, user, max_items, interval, api_hash):
         profile = profiles_with_memory(sources)[name]
+        if name == "lean" and fault == "probe":
+            profile["scrape_ok"] = False
         folder = out_dir / name
         folder.mkdir()
         for source in sources:
@@ -467,7 +558,7 @@ def test_simulated_trial_records_decision_and_restores_stack(monkeypatch, tmp_pa
             if source == "cushman-wakefield" and name == "lean" and fault == "stale":
                 sample["listings"][0]["detailObservedAt"] = "2026-11-30T10:00:00Z"
             if source == "svn":
-                if fault == "drift" and name == "baseline-repeat":
+                if (fault, name) in {("drift", "baseline-repeat"), ("different", "lean")}:
                     sample["listings"][0]["price"] = 500
                 if fault == "rc" and name == "lean":
                     run["rc"] = 1
@@ -478,11 +569,15 @@ def test_simulated_trial_records_decision_and_restores_stack(monkeypatch, tmp_pa
 
     monkeypatch.setattr(ab, "run_profile", simulate)
     args = ["--sources", "svn"] if fault == "direct" else []
-    assert ab.main(["--run", "--out-dir", str(tmp_path), "--max-items", "2", *args]) == expected
+    assert ab.main(["--run", "--out-dir", str(tmp_path), "--max-items", "2", *args]) == expected_exit
     report = json.loads(next(tmp_path.glob("*/report.json")).read_text())
-    assert report["exit_code"] == expected
-    assert report["pilot_qualified"] is (expected == 0)
+    assert report["exit_code"] == expected_exit
+    assert report["pilot_qualified"] is (expected_exit == 0)
     assert set(report["output"]) == ({"svn"} if fault == "direct" else set(ab.DEFAULT_SOURCES))
     assert report["missing_pilot_sources"] == (["cushman-wakefield", "lee-associates"] if fault == "direct" else [])
-    assert report["memory_comparison"]["verdict"] == ("invalid" if fault == "memory" else "lower")
+    memory = report["memory_comparison"]
+    assert memory["verdict"] == expected_memory
+    if expected_memory == "not_comparable":
+        assert memory["minimum_observed_savings_bytes"] == 200
+        assert memory["baseline_spread_bytes"] == 50
     assert commands[-1] == (ab.BASE_FILES, "up", "-d", "--no-build", "api")
