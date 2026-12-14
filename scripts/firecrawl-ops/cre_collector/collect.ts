@@ -989,5 +989,5 @@ async function dispatch(): Promise<void> {
 
 dispatch().catch((err) => {
   console.error(err);
-  process.exit(providerExit === PROVIDER_CLEANUP_UNKNOWN_EXIT ? providerExit : avisonBlockedExit ?? 1);
+  process.exit(providerExit ?? avisonBlockedExit ?? 1);
 });

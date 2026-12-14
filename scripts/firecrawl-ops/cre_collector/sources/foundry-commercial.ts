@@ -5,7 +5,7 @@ import {
   ResponseBodyLimitError,
   settleResponseBodyRead,
 } from "../lib/response-body.js";
-import { ProviderDeferred, ProviderCleanupUnknown } from "../lib/provider-outcome.js";
+import { isProviderAccessWall, ProviderDeferred, ProviderCleanupUnknown } from "../lib/provider-outcome.js";
 import { providerRetryDelayMs } from "../lib/provider-delay.js";
 import { observationNow } from "../lib/observation-clock.js";
 import { RetainedSourceError } from "../lib/source-observations.js";
@@ -564,8 +564,8 @@ export async function foundryFetchText(
           throw new Error(`Foundry detail returned ${contentType}`);
         }
         const body = await foundryBoundedResponseText(response, maxBytes, timeoutMs, controller, deadlineAt);
-        if (kind === "facet" && isSourceChallengeShell(body)) {
-          throw new ProviderDeferred("Foundry property filter returned a challenge");
+        if (isProviderAccessWall(body)) {
+          throw new ProviderDeferred("Foundry provider returned a challenge");
         }
         if (!body.trim()) throw new Error(`Foundry returned empty ${kind}`);
         return body;
@@ -622,7 +622,10 @@ export async function srcFoundryCommercial(
     propertySitemaps,
     Math.min(propertySitemaps.length, 2),
     (url) => get(url, "xml")
-  );
+  ).catch(error => {
+    // pmap drains in-flight siblings before rethrowing the first error.
+    throw pacing.stopped ?? error;
+  });
   const propertySnapshots = propertyXml.map((xml, index) => {
     try {
       return foundryPropertyUrls(xml);

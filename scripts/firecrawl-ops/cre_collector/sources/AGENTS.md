@@ -11,6 +11,19 @@ source metadata and evidence of missingness, follow the
 [listing fidelity standard](../../../../docs/firecrawl-ops/references/cre-brokerage-completion-playbook.md#comprehensive-listing-fidelity).
 An empty consumer field is not proof of source absence.
 
+Use the [offline review index](../reporting/review-index.md) to find retained
+evidence in private artifacts after collection. Reviewers can propose a field
+correction separately. An observation grants no write or lifecycle authority.
+
+Buildout direct requests, Essex and Foundry honor bounded provider waits within
+the affected feed. A settled refusal or a wait that cannot fit ends that feed
+for this generation (exit 104 for a single source). Preserve the private
+artifact and continue eligible feeds. Retry in the next eligible generation.
+If a response cannot be confirmed closed, exit 105 takes precedence after all
+in-flight requests settle and the checkpoint coordinator enters recovery.
+Never turn uncertain cleanup into a routine retry. Cover every shared
+transport caller in both CLI and checkpoint tests.
+
 Source adapters should isolate a settled record-local failure, retain its
 available observations and continue eligible peers through an implemented,
 tested partial path. Investigate redirects and changed URLs with source evidence;

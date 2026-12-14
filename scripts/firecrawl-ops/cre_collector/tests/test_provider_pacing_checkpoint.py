@@ -50,7 +50,17 @@ def assert_rejected(root, attempt, source):
     assert not (root / "sources" / f"{source}.json").exists()
 
 
-@pytest.mark.parametrize("source", ["foundry-commercial", "essex-realty", "33-realty"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        "foundry-commercial",
+        "essex-realty",
+        "33-realty",
+        "lee-associates",
+        "franklin-street",
+        "svn",
+    ],
+)
 def test_settled_stop_archives_evidence_and_blocks_resume_in_generation(
     tmp_path, monkeypatch, source
 ):
@@ -80,10 +90,12 @@ def test_settled_stop_archives_evidence_and_blocks_resume_in_generation(
     assert not refresh.has_terminal_collection_failure(other_source, checkpoint)
 
 
+@pytest.mark.parametrize(
+    "source", ["essex-realty", "lee-associates", "franklin-street", "svn"]
+)
 def test_unknown_cleanup_preserves_rejected_bytes_but_refuses_settlement(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, source
 ):
-    source = "essex-realty"
     manifest = refresh.new_manifest(
         tmp_path,
         git_sha="synthetic",
@@ -108,7 +120,7 @@ def test_unknown_cleanup_preserves_rejected_bytes_but_refuses_settlement(
     assert_rejected(tmp_path, attempt, source)
 
 
-@pytest.mark.parametrize("source", ["cbre", "lee-associates", "franklin-street", "svn"])
+@pytest.mark.parametrize("source", ["cbre", "nai-global"])
 def test_outside_registry_exit_is_ordinary_failure(tmp_path, monkeypatch, source):
     manifest = refresh.new_manifest(
         tmp_path,
@@ -137,7 +149,9 @@ def test_outside_registry_exit_is_ordinary_failure(tmp_path, monkeypatch, source
         ("foundry-commercial", True),
         ("essex-realty", True),
         ("mcgraw-commercial", True),
-        ("franklin-street", False),
+        ("franklin-street", True),
+        ("lee-associates", True),
+        ("svn", True),
         ("nai-global", False),
     ],
 )

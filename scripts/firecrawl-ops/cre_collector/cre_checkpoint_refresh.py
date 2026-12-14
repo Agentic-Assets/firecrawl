@@ -201,13 +201,9 @@ COHORT_SETTLED_EXIT_CODES = frozenset(
 
 
 def _supports_provider_pacing_exit(source: str) -> bool:
-    if source in {"foundry-commercial", "essex-realty"}:
-        return True
-    if source not in BUILDOUT_SOURCE_KEYS:
-        return False
-    from cre_buildout_current_inventory import definitions
-
-    return source in definitions()
+    # Every caller of the shared transport can emit these signals, including
+    # the three custom Buildout dispatch paths outside current-inventory admission.
+    return source in BUILDOUT_SOURCE_KEYS or source in {"foundry-commercial", "essex-realty"}
 
 
 def cohort_exit_proves_settlement(source: str, rc: int | None) -> bool:

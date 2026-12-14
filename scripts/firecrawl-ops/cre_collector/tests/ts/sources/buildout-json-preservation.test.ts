@@ -201,3 +201,15 @@ test("Buildout settles active feed pages before holding, stops recovery and leav
   assert.deepEqual(direct.at(-1), ["independent-fixture", 0]);
   assert.equal(fallback, 0);
 }));
+
+test("Buildout retains late unsettled cleanup after a sibling rejects an unsafe number", () => fixture(async () => {
+  globalThis.fetch = async input => {
+    const page = Number(new URL(String(input)).searchParams.get("page"));
+    if (page === 0) return Response.json({ inventory: [{ id: 1 }], meta: { total: 3, limit: 1 } });
+    if (page === 1) return new Response('{"inventory":[{"id":-0}],"meta":{"total":3,"limit":1}}');
+    await new Promise(resolve => setTimeout(resolve, 30));
+    return new Response(new ReadableStream({ cancel() { throw new Error("cannot cancel"); } }), { status: 429 });
+  };
+  await assert.rejects(buildoutInventory("Fixture", plugin, { ...opts, pageConcurrency: 2 }),
+    /response did not settle/);
+}));

@@ -2,7 +2,7 @@ import { observationNow } from "../lib/observation-clock.js";
 import { RetainedSourceError } from "../lib/source-observations.js";
 import { NativeEvidenceTerminalError } from "../lib/source-evidence/terminal-error.js";
 import { cancelResponseBody, readBoundedUtf8, ResponseBodyLimitError, settleResponseBodyRead } from "../lib/response-body.js";
-import { ProviderCleanupUnknown, ProviderDeferred } from "../lib/provider-outcome.js";
+import { isProviderAccessWall, ProviderCleanupUnknown, ProviderDeferred } from "../lib/provider-outcome.js";
 import { providerRetryDelayMs } from "../lib/provider-delay.js";
 import { createHash } from "node:crypto";
 import * as cheerio from "cheerio";
@@ -435,6 +435,9 @@ async function fetchEssexInventoryPass(transport: EssexTransport): Promise<{
   const responses: { endpoint: string; observedAt: string; responseTextSha256: string; responseText: string }[] = [];
   const read = async (endpoint: string) => {
     const responseText = await transport.getText(endpoint);
+    if (isProviderAccessWall(responseText) || /access denied|attention required/i.test(responseText)) {
+      throw new EssexAccessStoppedError("Essex inventory returned an access denial shell");
+    }
     const observedAt = observationNow();
     responses.push({ endpoint, observedAt, responseTextSha256: textSha256(responseText), responseText });
     return { responseText, observedAt };
@@ -519,7 +522,7 @@ export function parseEssexDetail(
   if (!canonicalUrl || !/^\/properties\/[^/]+\/?$/.test(new URL(canonicalUrl).pathname)) {
     throw new Error("Essex detail requested URL is invalid");
   }
-  if (/verify you are human|attention required|cf-chl-|access denied/i.test(html)) {
+  if (isProviderAccessWall(html) || /access denied|attention required/i.test(html)) {
     throw new EssexAccessStoppedError("Essex detail returned an access denial shell");
   }
   if (!html.trim() || /page not found|404 error/i.test(html)) {

@@ -720,6 +720,9 @@ export async function buildoutInventory(
           aborting = true;
         }
       }
+    }).catch(error => {
+      // A sibling may discover an unsettled response while pmap drains.
+      if (!control.hold) throw error;
     });
 
     if (control.hold) {
