@@ -553,6 +553,13 @@ def test_pipeline_lyon_partial_keeps_peer_running(tmp_path, monkeypatch, outcome
 
 @pytest.mark.parametrize("workers", [1, 2, 3, 4])
 def test_pipeline_refills_during_slow_compute_and_db(tmp_path, monkeypatch, workers):
+    select = refresh.select_cohort_sources
+
+    def select_when_available(pending, active, *, source_workers):
+        assert pending and len(active) < source_workers
+        return select(pending, active, source_workers=source_workers)
+
+    monkeypatch.setattr(refresh, "select_cohort_sources", select_when_available)
     manifest, events, failures = run_schedule(tmp_path, monkeypatch, workers)
     assert not failures
     assert len([e for e in events if e[0] == "start"]) == len(SOURCES)
@@ -1545,12 +1552,17 @@ def test_offline_matched_workers(tmp_path, monkeypatch, disk_pressure):
     def assert_exact_coverage(phase):
         assert sorted(phase) == sorted(sources)
 
-    # Explore two source orders using the existing dispatch input. Each order
+    from scheduling.priority import mixed_order
+    # Prior measurements are fixed before the later fixture runs.
+    earlier = dict(zip(sources, (29, 30, 25, 16, 12, 9, 1, 3, 2, 15), strict=True))
+    # Explore four source orders using the existing dispatch input. Each order
     # keeps its source scope, costs, provider groups and disk profile matched.
     results = {}
     orders = {
         "configured": sources,
-        "short-first": sorted(sources, key=durations.__getitem__),
+        "short-first": sorted(sources, key=earlier.__getitem__),
+        "long-first": sorted(sources, key=earlier.__getitem__, reverse=True),
+        "mixed": mixed_order(sources, [earlier]),
     }
     for order, dispatch_sources in orders.items():
         for workers in (2, 3, 4):
@@ -1633,7 +1645,8 @@ def test_offline_matched_workers(tmp_path, monkeypatch, disk_pressure):
                 assert all(not 1 <= when < 5 for when in started.values())
                 if order == "configured":
                     assert sum(when == 0 for when in started.values()) == 2
-                if workers > 2 or order == "short-first":
+                # Long-first can occupy every slot until after disk pressure clears.
+                if order != "long-first" and (workers > 2 or order == "short-first"):
                     assert disk_denials
 
             makespan = round(max(verified.values()), 2)
@@ -1641,6 +1654,7 @@ def test_offline_matched_workers(tmp_path, monkeypatch, disk_pressure):
             results[order, workers] = (makespan, small_last)
             print(
                 f"order={order} workers={workers} simulated_total={makespan:.2f}s "
+                f"first={min(verified.values()):.2f}s worst_wait={max(started.values()):.2f}s "
                 f"simulated_last_small={small_last:.2f}s "
                 f"observed_feeds={len(observed)} saved_feeds={len(saved)} "
                 f"verified_feeds={len(verified)}"
@@ -1658,3 +1672,5 @@ def test_offline_matched_workers(tmp_path, monkeypatch, disk_pressure):
         three_total, three_small = results["configured", 3]
         assert three_small < two_small
         assert three_total <= two_total
+        mixed_total, mixed_small = results["mixed", 2]
+        assert mixed_total < two_total and mixed_small < two_small

@@ -475,3 +475,37 @@ def test_cli_pins_series_directory_across_parent_and_child_reads(
     assert (
         progress["active_collection"]["fetching_sources"][0]["source"] == "transwestern"
     )
+
+
+def test_small_current_counter_replaces_large_capture_reads(active_pipeline, monkeypatch):
+    from reporting import series_activity
+
+    _, run, _, _, now = active_pipeline
+    partial = run / "matthews-partial/attempt-1.jsonl"
+    with partial.open("ab") as handle:
+        handle.truncate(MAX_ACTIVITY_BYTES + 1)
+    original = series_activity.read_local_file
+
+    def bounded(root, relative, **options):
+        assert relative.name != partial.name
+        return original(root, relative, **options)
+
+    monkeypatch.setattr(series_activity, "read_local_file", bounded)
+    path = partial.with_name(partial.name + ".progress")
+    record = {"schema": "partial-progress/v1", "generation": run.name, "attempt": 1,
+              "sourceKey": "matthews", "observedAt": now.isoformat(), "observationRecords": 4822}
+    write_json(path, record)
+    assert activity(active_pipeline)["fetching_sources"][1]["observation_records"] == 4822
+    record["observationRecords"] = 866  # two verified aliases have no spool entry
+    record["detail"] = {"transaction": "lease", "completed": 868, "total": 868}
+    write_json(path, record)
+    assert "lease detail 868/868" in status.render(snapshot(active_pipeline), color=False)
+    for change in ({"detail": {"transaction": "sale", "completed": 21, "total": 20}},
+                   {"generation": "old"}, {"attempt": True}, {"sourceKey": "cbre"},
+                   {"observationRecords": False}, {"observationRecords": -1},
+                   {"observedAt": (now - timedelta(minutes=2)).isoformat()},
+                   {"observedAt": (now + timedelta(seconds=1)).isoformat()}):
+        write_json(path, record | change)
+        assert activity(active_pipeline)["fetching_sources"][1] == {"source": "matthews", "attempt": 1}
+    path.write_text("{")
+    assert "observation_records" not in activity(active_pipeline)["fetching_sources"][1]

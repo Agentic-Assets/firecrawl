@@ -2146,7 +2146,8 @@ def reconcile_settled_interruption(series_dir: Path, manifest: dict, control) ->
     manifest["sources"] = candidate["sources"]
 
 
-def scheduled_deadline_priority(out_root: Path, current_dir: Path, manifest: dict) -> dict | None:
+def scheduled_deadline_priority(out_root: Path, current_dir: Path, manifest: dict,
+                                *, duration_priority: bool = False) -> dict | None:
     """Derive an order from the latest matching locally settled deadline.
 
     This changes scheduling order only. Every selected source is still run in
@@ -2154,7 +2155,12 @@ def scheduled_deadline_priority(out_root: Path, current_dir: Path, manifest: dic
     """
     from cre_series_control import read_receipt
     from cre_series_status import _read_regular_file
-    from scheduling.priority import after_deadline
+    from scheduling.priority import after_deadline, collection_times, mixed_order
+    from cre_checkpoint_refresh import COHORT_EXCLUSIVE_SOURCE_KEYS
+    from limits_and_budgets import CRE_DISPATCH_HISTORY_DAYS, CRE_DISPATCH_HISTORY_RUNS
+
+    history = []
+    provenance = []
 
     try:
         if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z", current_dir.name):
@@ -2189,12 +2195,22 @@ def scheduled_deadline_priority(out_root: Path, current_dir: Path, manifest: dic
                 continue
             # Never fall back to an older matching run if the latest cannot be
             # qualified: the full default scope remains eligible as usual.
-            if prior.get("status") != "interrupted":
-                return None
+            deadline = prior.get("status") == "interrupted"
+            if history and deadline:
+                break
+            if not deadline:
+                if (not duration_priority or prior.get("status") not in {"complete", "qualified_partial_subset", "failed"}
+                        or not _exact_json_equal(prior_config, manifest["config"])
+                        or prior_config.get("page_cap") != 0):
+                    break
+                age = (_parse_utc_timestamp(manifest["started_at"], field="start")
+                       - _parse_utc_timestamp(prior["finished_at"], field="finish"))
+                if not timedelta(0) <= age <= timedelta(days=CRE_DISPATCH_HISTORY_DAYS):
+                    break
             invocation = (prior.get("latest_invocation_control") or {}).get("invocation_id")
             receipt = read_receipt(prior_dir, invocation)
             last = receipt.get("last_checkpoint") or {}
-            if (receipt.get("status") != "deadline_interrupted"
+            if (receipt.get("status") != ("deadline_interrupted" if deadline else prior["status"])
                     or receipt.get("local_settlement") != "confirmed"):
                 return None
             refs = {row.get("checkpoint_run") for row in prior["sources"].values()}
@@ -2222,11 +2238,28 @@ def scheduled_deadline_priority(out_root: Path, current_dir: Path, manifest: dic
             if not _exact_json_equal(json.loads(child_raw), child):
                 return None
             pipeline = child.get("pipeline") or {}
-            if (pipeline.get("commit_outcome_unknown") is not False
+            if (pipeline.get("commit_outcome_unknown", deadline) is not False
                     or _pipeline_has_unresolved(child, prior["config"])
                     or any(row.get("state") in {"ingesting", "ingest_recovery_required"}
                            for row in child["sources"].values())):
                 return None
+            if not deadline:
+                # Performance hints have no admission authority. Reuse the local
+                # owner binding, never reparse listing artifacts to estimate time.
+                if (pipeline.get("status") not in {"complete", "partial"}
+                        or pipeline.get("active_unit") is not None
+                        or child["preflight"]["database_target"] != manifest["database_target"]
+                        or child.get("collector_git_dirty") is not False):
+                    break
+                times = collection_times(child, COHORT_EXCLUSIVE_SOURCE_KEYS)
+                if not times:
+                    break
+                history.append(times)
+                provenance.append({"series": prior_dir.name,
+                                   "child_sha256": hashlib.sha256(child_raw).hexdigest()})
+                if len(history) == CRE_DISPATCH_HISTORY_RUNS:
+                    break
+                continue
             reconciled = copy.deepcopy(prior)
             reconcile_pipeline_series(prior_dir, reconciled, publish=False)
             if any(
@@ -2242,9 +2275,14 @@ def scheduled_deadline_priority(out_root: Path, current_dir: Path, manifest: dic
                 return None
             return {"order": order, "previous_series": prior_dir.name,
                     "previous_manifest_sha256": hashlib.sha256(raw).hexdigest()}
+        if history:
+            sources = manifest["config"]["sources"]
+            order = mixed_order(sources, history)
+            if order != sources:
+                return {"order": order, "duration_history": provenance}
     except ProcessCleanupUnknown:
         raise
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, OverflowError):
         return None
     return None
 
@@ -3734,6 +3772,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--admit-baseline-hold-additively", action="store_true",
         help="Savills-only serial additive refresh retaining its historical coverage hold")
     parser.add_argument("--pipeline", action="store_true")
+    parser.add_argument("--duration-priority", action="store_true",
+                        help="Compare mixed ordering on a fresh two-worker uncapped series using local history")
     parser.add_argument("--source-workers", type=int, default=None)
     parser.add_argument("--page-cap", type=int, default=0)
     parser.add_argument("--concurrency", type=int, default=3)
@@ -3835,6 +3875,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if args.admit_baseline_hold_additively and (sources != ("savills",) or args.pipeline or args.admit_current_inventory_source):
             raise ValueError("baseline-hold admission requires a Savills-only serial series without other admissions")
+        if args.duration_priority and (args.resume or not args.pipeline or args.page_cap
+                                       or args.source_workers not in (None, 2)):
+            raise ValueError("duration-priority requires a fresh uncapped two-worker pipeline")
         if args.source_workers is not None and (not 1 <= args.source_workers <= 4 or
                 (not args.pipeline and args.source_workers != 1)):
             raise ValueError("source-workers must be 1–4 in pipeline mode; serial series requires 1")
@@ -3979,7 +4022,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     database_target=database_target,
                 )
             if not args.resume and config.get("pipeline"):
-                priority = scheduled_deadline_priority(series_dir.parent, series_dir, manifest)
+                priority = scheduled_deadline_priority(
+                    series_dir.parent, series_dir, manifest, duration_priority=args.duration_priority
+                )
                 if priority is not None:
                     manifest["pipeline_dispatch"] = priority
             # This is a replaceable latest-invocation observation, never config/history.

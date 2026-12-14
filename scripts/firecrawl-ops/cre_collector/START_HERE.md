@@ -195,7 +195,9 @@ cancelled, unstarted or prepared-but-never-ingested members remain unfinished. T
 summary, not whole-run success; unknown writes, active recovery, unsettled owners
 or invalid qualification evidence still make counts unavailable.
 
-For concise scheduled-run messages, see [Slack setup](slack-setup.md). It owns
+For Linux runs with [live Slack progress](slack-setup.md#live-progress-on-linux),
+watch the initial post for feed outcomes. The separate chart and thread report
+verified listings. [Slack setup](slack-setup.md) also owns
 the private webhook-file format, local configuration check and exact-channel
 delivery verification; it does not authorize or enable a schedule.
 

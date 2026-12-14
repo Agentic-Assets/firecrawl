@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import cre_current_inventory_admission as current_inventory
 import hashlib
 import json
 import math
@@ -19,6 +18,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
+import cre_current_inventory_admission as current_inventory
 from cre_ingest import SOURCE_TO_BROKERAGE
 from cre_performance_compare import compare_reports, source_stage_timing
 from cre_run_insights import build_trial_report, overlap, resource_report
@@ -47,7 +47,12 @@ SAFE_FILE = re.compile(r"[a-zA-Z0-9_.-]{1,200}\Z")
 DIRECT_PROVIDER_ROLES = {
     "essex-realty": {"current_archive", "closed_archive", "sitemap", "detail"},
     "pyramid-brokerage": {"current_archive", "detail"},
+    "foundry-commercial": {"sitemap", "facet", "detail"},
 }
+# Three transaction labels per role, plus Foundry's shared sale + lease.
+DIRECT_GROUP_LIMIT = 3 * sum(map(len, DIRECT_PROVIDER_ROLES.values())) + len(
+    DIRECT_PROVIDER_ROLES["foundry-commercial"]
+)
 DIRECT_PROVIDER_ERRORS = (
     "timeout",
     "http_4xx",
@@ -167,7 +172,7 @@ def _source_metrics(value: object, names: tuple[str, ...]) -> list[dict[str, Any
 
 def _direct_provider_metrics(value: object) -> list[dict[str, Any]]:
     records = _object(value).get("by_source_transaction_role")
-    if not isinstance(records, list) or len(records) > 18:
+    if not isinstance(records, list) or len(records) > DIRECT_GROUP_LIMIT:
         return []
     result = []
     seen: set[tuple[str, str, str]] = set()
@@ -197,7 +202,10 @@ def _direct_provider_metrics(value: object) -> list[dict[str, Any]]:
             not isinstance(source, str)
             or source not in DIRECT_PROVIDER_ROLES
             or not isinstance(transaction, str)
-            or transaction not in {"sale", "lease", "unknown"}
+            or (
+                transaction not in {"sale", "lease", "unknown"}
+                and not (source == "foundry-commercial" and transaction == "both")
+            )
             or not isinstance(role, str)
             or role not in DIRECT_PROVIDER_ROLES[source]
         ):
@@ -220,11 +228,24 @@ def _direct_provider_metrics(value: object) -> list[dict[str, Any]]:
             and all(left < right for left, right in pairwise(bounds))
         ):
             clean_histogram = {"bounds_ms": bounds, "counts": counts}
+        transport = {}
+        if source == "foundry-commercial":
+            transport = _numeric_fields(
+                record,
+                ("initial_fetches", "retries", "redirects", "responses_received", "bodies_measured"),
+            )
+            transport["refusals"] = _numeric_fields(
+                record.get("refusals"), ("denial", "delay", "challenge", "cleanup_unknown")
+            )
+            if record.get("payload_method") == "http_decoded_body":
+                transport["payload_method"] = "http_decoded_body"
+                transport["payload_bytes"] = _number(record.get("payload_bytes"))
         result.append(
             {
                 "source": source,
                 "transaction": transaction,
                 "role": role,
+                **transport,
                 **_numeric_fields(record, counters),
                 "latency_histogram": clean_histogram,
                 "error_categories": _numeric_fields(
@@ -304,6 +325,7 @@ def _snapshot(
     if direct_coverage not in (
         "essex_only_other_direct_sources_unknown",
         "essex_pyramid_only_other_direct_sources_unknown",
+        "essex_pyramid_foundry_only_other_direct_sources_unknown",
     ):
         direct_coverage = (
             "essex_only_other_direct_sources_unknown"
@@ -1145,6 +1167,11 @@ def build_report(path: Path, *, now: datetime | None = None) -> dict[str, Any]:
                 and end >= start
             ):
                 collection_intervals.append((start.timestamp(), end.timestamp()))
+    verified_times = [
+        row["stage_wall_seconds"]["queued_to_verified_seconds"] for row in rows
+        if row.get("verified_current_inventory_unique")
+        and _object(row.get("stage_wall_seconds")).get("queued_to_verified_seconds") is not None
+    ]
     collection_overlap = overlap(collection_intervals)
     collection_overlap["basis"] = (
         "terminal_collection_subprocess_wall_timestamps_not_request_or_server_concurrency"
@@ -1177,6 +1204,8 @@ def build_report(path: Path, *, now: datetime | None = None) -> dict[str, Any]:
         ),
         "resources": resource_report(root, now=now),
         "collection_overlap": collection_overlap,
+        "first_positive_readback_from_queue_seconds": min(verified_times, default=None),
+        "last_positive_readback_from_queue_seconds": max(verified_times, default=None),
         "shared_commands": [
             command
             for _, evidence in bound_runs.values()
@@ -1218,6 +1247,8 @@ def render(report: Mapping[str, Any]) -> str:
     lines = [
         f"CRE performance  {report['generation_id']}",
         f"Collector SHA    {report['collector_git_sha']}",
+        (f"Positive readbacks from queue   first {_display(report.get('first_positive_readback_from_queue_seconds'))}s"
+         f" / last {_display(report.get('last_positive_readback_from_queue_seconds'))}s"),
         f"Run elapsed     {_display(report.get('run_elapsed_seconds'))}s (wall time; overlapping commands are not summed)",
         "",
         "Source                Status                     Raw  Staged  Verified-current  Rejected  Readback   Timed commands",
@@ -1261,6 +1292,12 @@ def render(report: Mapping[str, Any]) -> str:
             lines.append(
                 f"  Dispatch wait={_display(stage.get('dispatch_wait_seconds'))}s; awaiting validation={stage['awaiting_validation_seconds']}s; collection-to-verified={_display(stage.get('source_elapsed_seconds'))}s."
             )
+        if stage.get("ready_to_writer_seconds") is not None:
+            lines.append(
+                f"  Collection finish to writer (including checks) {_display(stage['ready_to_writer_seconds'])}s"
+                f" / write {_display(stage.get('writer_seconds'))}s"
+                f" / post-write verification {_display(stage.get('post_ingest_to_verified_seconds'))}s"
+            )
         collection = [item for item in row["commands"] if item.get("scrape")]
         if collection:
             scrape = collection[-1]["scrape"]
@@ -1272,7 +1309,11 @@ def render(report: Mapping[str, Any]) -> str:
                 f"max locally awaited={requests['max_active_locally_awaited'] if requests['max_active_locally_awaited'] is not None else '?'}"
             )
             for direct in scrape.get("direct_provider_requests", []):
-                label = "Essex" if direct["source"] == "essex-realty" else "Pyramid"
+                label = {
+                    "essex-realty": "Essex",
+                    "pyramid-brokerage": "Pyramid",
+                    "foundry-commercial": "Foundry",
+                }[direct["source"]]
                 lines.append(
                     f"  {label} direct {direct['transaction']}/{direct['role']}: "
                     f"started={_display(direct['attempts_started'])}, "
@@ -1285,6 +1326,15 @@ def render(report: Mapping[str, Any]) -> str:
                     f"{_display(direct['pacing_wait_ms_elapsed'])}ms; "
                     f"HTTP statuses={direct['status_counts']}"
                 )
+                if direct["source"] == "foundry-commercial":
+                    lines.append(
+                        f"    Initial/retry/redirect {_display(direct['initial_fetches'])}/"
+                        f"{_display(direct['retries'])}/{_display(direct['redirects'])}"
+                        f" · HTTP responses {_display(direct['responses_received'])}"
+                        f" · decoded bytes {_display(direct.get('payload_bytes'))}"
+                        f" · bodies measured {_display(direct['bodies_measured'])}"
+                        f" · refusals {direct['refusals']}"
+                    )
         if row.get("warnings"):
             lines.append("  Evidence: " + ", ".join(row["warnings"]))
     if pending:

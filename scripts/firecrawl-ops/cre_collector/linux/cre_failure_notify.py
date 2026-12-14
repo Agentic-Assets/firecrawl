@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Send one terminal Slack result from the isolated Linux notifier.
+"""Send CRE Slack notifications from the isolated Linux notifier.
 
 systemd supplies the triggering unit and invocation. For supervised reviews,
 --audit selects a specific private launcher record. Never relay raw output.
@@ -107,7 +107,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--starting", action="store_true", help="announce startup checks"
     )
+    parser.add_argument(
+        "--follow", action="store_true", help="update a bot start message until launcher exit"
+    )
     args = parser.parse_args(argv)
+    if args.follow and not (args.starting and args.unit.endswith(".service")):
+        return 2
     if not UNIT_PATTERN.fullmatch(args.unit):
         print(
             "cre_failure_notify: --unit is not a plain systemd unit name",
@@ -131,22 +136,41 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run or args.thread_preview:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
+    binding = None
+    if args.follow and use_bot:
+        import cre_run_progress
+
+        binding = cre_run_progress.bind(args.unit)
+        if binding is None:
+            # The producer can finish before systemd starts its observer.
+            return 0
     try:
         if use_bot:
-            if isinstance(payload, ChartNotification):
+            token = os.environ["SLACK_BOT_TOKEN"]
+            if binding:
+                cards = [payload]
+                receipt = send_thread(token, cards, start_pidfd=binding[1])
+                if not receipt:
+                    return 0
+            elif isinstance(payload, ChartNotification):
                 cards = payload.cards
-                receipt = send_thread(os.environ["SLACK_BOT_TOKEN"], cards, chart_png=payload.png)
+                receipt = send_thread(token, cards, chart_png=payload.png)
             else:
                 cards = payload if isinstance(payload, list) else [payload]
-                receipt = send_thread(os.environ["SLACK_BOT_TOKEN"], cards)
+                receipt = send_thread(token, cards)
             print(
                 f"cre_failure_notify: Slack accepted {len(cards)} messages for {args.unit} ({receipt})"
             )
+            if binding:
+                cre_run_progress.follow(binding, token, receipt)
             return 0
         status = send(validate_webhook(os.environ.get(WEBHOOK_ENV)), payload)
     except (BotError, NotifyError) as exc:
         print(f"cre_failure_notify: {exc}", file=sys.stderr)
         return 1
+    finally:
+        if binding:
+            os.close(binding[1])
     if status == 200:
         print(f"cre_failure_notify: Slack accepted result for {args.unit}")
         return 0

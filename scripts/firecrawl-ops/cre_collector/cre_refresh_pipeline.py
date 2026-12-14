@@ -964,6 +964,7 @@ def run_database_unit(
                 run_dir, manifest, aggregate, existing[0], "aggregate", source=source
             )
         require_pipeline_owner(manifest, _OWNER_LEASE.get())
+        manifest["pipeline"]["source_timings"][source]["ingest_started_at"] = refresh.utc_now()
         refresh.ingest_source(run_dir, manifest, source, existing[0], env_file)
         manifest["pipeline"]["source_timings"][source]["ingested_at"] = (
             refresh.utc_now()
@@ -1238,6 +1239,11 @@ def run_bounded_pipeline(
         if partial_ready:
             # Do not start an exclusive source before the foreground partial
             # lane has had a chance to claim its settled work.
+            return
+        # Poll active work above, but avoid rebuilding the whole queue and
+        # scanning artifacts until there is room to admit another collector.
+        if (not pending or len(active) >= source_workers
+                or len(ready) + len(active) + len(preparing) >= budget.max_pending):
             return
         oversized = any(
             (manifest["sources"][source].get("candidate") or {}).get("bytes", 0)

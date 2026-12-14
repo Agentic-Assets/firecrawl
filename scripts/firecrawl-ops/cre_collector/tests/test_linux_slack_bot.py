@@ -6,6 +6,7 @@ from unittest.mock import Mock
 from urllib.parse import parse_qs
 
 import pytest
+
 from linux import cre_slack_bot as bot
 
 TOKEN = "xoxb-" + "synthetic" * 3
@@ -310,3 +311,39 @@ def test_ambiguous_image_parent_has_no_text_repost(wire, result, definite_reject
     assert sleeps == [2] * definite_rejections
     assert len(requests) == 5 + definite_rejections
     assert requests[-1].request.call_args.args[1] == "/api/chat.postMessage"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [POST, dict(POST, ts="2.000000"), dict(POST, channel="wrong"), TimeoutError(TOKEN)],
+)
+def test_update_can_only_edit_acknowledged_start(wire, reply):
+    requests, _, responses = wire
+    responses.append(reply)
+    card = dict(CARDS[0], channel="wrong", ts="wrong")
+    if reply == POST:
+        bot.update_start(TOKEN, POST["ts"], card)
+    else:
+        with pytest.raises(bot.BotError) as caught:
+            bot.update_start(TOKEN, POST["ts"], card)
+        assert TOKEN not in str(caught.value)
+    [request] = requests
+    _, path, data, _ = request.request.call_args.args
+    assert path == "/api/chat.update"
+    assert json.loads(data) == dict(CARDS[0], channel=bot.CHANNEL_ID, ts=POST["ts"])
+
+
+def test_launcher_ending_during_auth_suppresses_stale_start(wire, monkeypatch):
+    requests, _, responses = wire
+    responses.append(AUTH)
+    monkeypatch.setattr(bot.select, "select", lambda *_: ([9], [], []))
+    assert bot.send_thread(TOKEN, CARDS[:1], start_pidfd=9) == ""
+    assert len(requests) == 1
+
+
+def test_progress_rate_limit_returns_to_observer_without_retry(wire):
+    requests, sleeps, responses = wire
+    responses.append(429)
+    with pytest.raises(bot.EditLimited) as caught:
+        bot.update_start(TOKEN, POST["ts"], CARDS[0])
+    assert caught.value.delay == 3 and not sleeps and len(requests) == 1

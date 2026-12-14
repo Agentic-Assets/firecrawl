@@ -2,7 +2,7 @@
 process.argv = [process.argv[0]!, process.argv[1]!];
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
-import { fsyncSync, mkdtempSync, rmSync, writeSync } from "node:fs";
+import { mkdirSync, readFileSync, fsyncSync, mkdtempSync, rmSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PartialPageSpool } from "../../../lib/partial-page-spool.js";
@@ -179,3 +179,39 @@ for (const held of [false, true]) {
     assert.deepEqual(spool.finish(),{state:"failed"});
   });
 }
+
+
+test("Matthews publishes only attempt-bound counts and ignores a failed progress rename", t => {
+  const dir = mkdtempSync(join(tmpdir(), "matthews-count-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const attempt of [1, 2]) {
+    const path = join(dir, "attempt-" + attempt + ".jsonl");
+    const spool = new PartialPageSpool(path, "run", attempt, undefined, "matthews");
+    if (attempt === 2) mkdirSync(path + ".progress");
+    const observedAt = new Date().toISOString();
+    spool.record({ kind: "matthews_detail_outcome", transaction: "sale", pass: 1, page: 0,
+      observedAt, documents: [{ private: "must not appear" }] });
+    spool.detailProgress("sale", 1, 4, observedAt);
+    if (attempt === 1) {
+      assert.deepEqual(JSON.parse(readFileSync(path + ".progress", "utf8")), {
+        schema: "partial-progress/v1", sourceKey: "matthews", generation: "run",
+        attempt, observationRecords: 1, observedAt, detail: { transaction: "sale", completed: 1, total: 4 },
+      });
+    }
+    assert.equal(spool.finish().state, "sealed");
+  }
+});
+
+test("Matthews counts a verified provider 404 without inventing a spool observation", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "matthews-progress-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "attempt.jsonl");
+  const spool = new PartialPageSpool(path, "run", 1, undefined, "matthews");
+  provider(t, [page(0), `<link rel="canonical" href="${detail(1)}">NEXT_REDIRECT;replace;/listings;307; 404 - Page Not Found`], true);
+  const result = await srcMatthews("sale", Infinity, false, spool);
+  assert.equal(result.listings.length, 1);
+  assert.equal(spool.finish().state, "sealed");
+  const progress = JSON.parse(readFileSync(path + ".progress", "utf8"));
+  assert.equal(progress.observationRecords, 1);
+  assert.deepEqual(progress.detail, { transaction: "sale", completed: 2, total: 2 });
+});

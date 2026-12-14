@@ -246,3 +246,29 @@ def test_unverified_result_skips_renderer(record, evidence, monkeypatch):
     monkeypatch.setenv("MONITOR_UNIT", "different.service")
     monkeypatch.setattr(report, "render_png", lambda *a, **kw: pytest.fail("rendered unverified evidence"))
     assert "Unverified" in report.message(UNIT, chart=True)["text"]
+
+
+def test_trial_snapshot_preserves_verified_totals_and_shows_failed_check():
+    rows = [
+        {"source_key": key, "verified_listings": total,
+         "transaction_breakdown_status": {"status": "verified"},
+         "transaction_breakdown": {"sale": sale, "lease": lease, "both": both}}
+        for key, total, sale, lease, both in [
+            ("cbre", 50607, 19029, 34903, 3325), ("savills", 8726, 4338, 4812, 650)
+        ]
+    ]
+    result = {"per_source_summaries": rows, "failed_source_keys": ["matthews"],
+              "unverifiable_source_keys": ["matthews"], "pending_source_keys": [], "complete": False}
+    audit = {"sources": ["cbre", "savills", "matthews"], "wrapperExitCode": 1}
+    cards = report._result(audit, result, True, "Synthetic trial", threaded=True)
+    assert "59,333 verified" in cards[0]["text"]
+    assert "19,392 sale only  ·  35,740 lease only  ·  3,975 both  ·  226 unknown" in cards[0]["text"]
+    assert "Matthews  ·  Unverified" in cards[1]["text"]
+    rows.append({"source_key": "matthews", "verified_listings": 0, "partial": True,
+                 "measurement": "existing_parents_fields_filled", "candidate_count": 4820, "held_count": 4820,
+                 "source_held_count": 7})
+    result.update(failed_source_keys=[], unverifiable_source_keys=[])
+    cards = report._result(audit, result, False, "Reconciled trial", threaded=True)
+    assert "59,333 verified" in cards[0]["text"] and "Needs attention" in cards[0]["text"]
+    assert "0 updated, 0 unchanged, 4,820 held for review" in cards[1]["text"]
+    assert "7 source observations held before staging" in cards[1]["text"]

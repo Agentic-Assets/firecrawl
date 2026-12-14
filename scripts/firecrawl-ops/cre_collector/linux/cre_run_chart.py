@@ -7,11 +7,15 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 from collections import defaultdict
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from itertools import count, groupby
+from pathlib import Path
 from xml.sax.saxutils import escape
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from limits_and_budgets import (
     CRE_CHART_MAX_CAPTION_CHARS,

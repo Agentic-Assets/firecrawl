@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -227,6 +227,7 @@ def _verified_pipeline_series(tmp_path, *, fault=None, parent_status="failed"):
             "collection_started_at": "2026-10-15T12:00:01Z",
             "collection_finished_at": "2026-10-15T12:00:20Z",
             "validation_started_at": "2026-10-15T12:00:25Z",
+            "ingest_started_at": "2026-10-15T12:00:55Z",
             "ingested_at": "2026-10-15T12:01:00Z",
             "verified_at": "2026-10-15T12:01:30Z",
         }
@@ -280,6 +281,11 @@ def test_pipeline_performance_report_counts_only_a_source_with_exact_readback(tm
 
     assert result["run_status"] == "failed"
     row = result["sources"][0]
+    assert row["stage_wall_seconds"]["ready_to_writer_seconds"] == 35
+    assert row["stage_wall_seconds"]["writer_seconds"] == 5
+    assert result["first_positive_readback_from_queue_seconds"] == 90
+    assert result["last_positive_readback_from_queue_seconds"] == 90
+    assert "Collection finish to writer (including checks) 35" in report.render(result)
     assert row["verified_current_inventory_unique"] == 1
     assert row["verified_current_inventory_per_minute"] == pytest.approx(
         round(60 / 89, 3)
@@ -891,7 +897,7 @@ def test_real_typescript_snapshot_is_consumed_by_python_report(tmp_path):
     assert scrape["collector_process"]["rss_bytes"] == 200_000_000
     assert (
         scrape["coverage"]["direct_provider_requests"]
-        == "essex_pyramid_only_other_direct_sources_unknown"
+        == "essex_pyramid_foundry_only_other_direct_sources_unknown"
     )
     direct = scrape["direct_provider_requests"]
     assert len(direct) == 1
