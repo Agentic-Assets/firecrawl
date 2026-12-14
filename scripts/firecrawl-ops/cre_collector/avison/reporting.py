@@ -1,5 +1,7 @@
 """Exact active Avison scope for saved checkpoint and notification summaries."""
 
+import hashlib
+import json
 import re
 
 from reporting.partial_qualification import _exact_json_equal
@@ -12,6 +14,25 @@ def avison_positive_candidate(checkpoint):
             or binding.get("schema") == "avison-young-verified-peers-v1")
 
 
+def _confirmed_ingest(checkpoint, proof):
+    ingest = checkpoint["ingest"]
+    if type(ingest.get("rc")) is not int:
+        return False
+    if ingest["rc"] == 0:
+        return True
+    # The final independent readback must reproduce the saved settlement.
+    recovery = checkpoint.get("ingest_recovery") or {}
+    receipt = {**proof, "outcome": "exact_commit"}
+    encoded = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode()
+    return (ingest.get("recovered_from_exact_readback") is True
+            and recovery.get("reason") == "settled_ingest_failure"
+            and recovery.get("outcome") == "exact_commit"
+            and recovery.get("readback_ok") is True and recovery.get("replay_safe") is False
+            and type(recovery.get("subprocess_rc")) is int and recovery["subprocess_rc"] == ingest["rc"]
+            and recovery.get("validation_path") == "recovery/avison-young-positive-settlement.json"
+            and recovery.get("validation_sha256") == hashlib.sha256(encoded).hexdigest())
+
+
 def avison_positive_summary(checkpoint, generation, *, result=None):
     """Only report exact active rows from the locked Avison postimage."""
     try:
@@ -20,7 +41,7 @@ def avison_positive_summary(checkpoint, generation, *, result=None):
         readback = checkpoint["readback"]
         proof = readback["observation"]
         if (checkpoint.get("state") != "ingested" or artifact.get("avison_positive") is not True
-                or type(ingest.get("rc")) is not int or ingest["rc"] != 0
+                or not _confirmed_ingest(checkpoint, proof)
                 or ingest.get("additive") is not True or ingest.get("mark_missing") is not False
                 or ingest.get("status_activation") is not False or not ingest.get("finished_at")
                 or gate.get("verdict") != "ok_additive_verified_subset" or gate.get("mark_missing_safe") is not False

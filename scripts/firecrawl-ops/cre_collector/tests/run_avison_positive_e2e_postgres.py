@@ -195,6 +195,9 @@ def guarded_path(root, *, pipeline, rate_limited=False, reject_write=False, lost
 
         assert _pipeline_member_report_matches(report, checkpoint, "avison-young", run.name)
         summary = avison_positive_summary(checkpoint, run.name)
+        if lost_ack:
+            checkpoint["ingest_recovery"]["validation_sha256"] = "0" * 64
+            assert avison_positive_summary(checkpoint, run.name) is None
         assert summary["emitted_count"] == 1
         assert summary["held_count"] == observed["held_count"] == checkpoint["gate"]["current_inventory_proof"]["held_count"]
         assert summary["database_held_count"] == 1
