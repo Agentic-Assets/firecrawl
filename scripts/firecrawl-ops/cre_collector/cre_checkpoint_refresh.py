@@ -42,6 +42,15 @@ from typing import Any, NoReturn, Self
 if __name__ == "__main__":
     sys.modules["cre_checkpoint_refresh"] = sys.modules[__name__]
 
+from checkpoint.artifact_io import atomic_write_json, file_digest
+from checkpoint.errors import (
+    ArtifactValidationError,
+    DaumAllTargetHeld,
+    DaumPartialProbeHold,
+    GlobalStageError,
+    RefreshError,
+    SourceGuardRefusal,
+)
 import cre_recovery_guard_journal as recovery_guard_journal
 from cre_partial_page_custody import PARTIAL_PAGE_SOURCES, partial_env_name
 import cre_current_inventory_admission as current_inventory
@@ -143,10 +152,6 @@ FORBIDDEN_INGEST_FLAGS = {
     "--no-mark-missing",
     "--update-baseline",
 }
-
-
-class RefreshError(RuntimeError):
-    """Base runner error."""
 
 
 class ProcessCleanupUnknown(RefreshError):
@@ -289,10 +294,6 @@ def _raise_unsettled_dispatch(error: BaseException) -> None:
     raise unknown from error
 
 
-class ArtifactValidationError(RefreshError):
-    """Collector artifact violated the full-source contract."""
-
-
 class LockHeldError(RefreshError):
     """Shared lock acquisition or authority verification refused."""
 
@@ -305,28 +306,12 @@ class LockFlockBusyError(LockHeldError):
         self.lock_object = lock_object
 
 
-class GlobalStageError(RefreshError):
-    """A shared infrastructure or live-write stage failed."""
-
-
 class ClockOrderingPending(RefreshError):
     """A real wall timestamp is temporarily earlier than its prior event."""
 
 
-class SourceGuardRefusal(RefreshError):
-    """A typed source guard refusal with verified rollback."""
-
-
 class SettledIngestFailure(SourceGuardRefusal):
     """An ordinary ingest failed but its exact transaction fully rolled back."""
-
-
-class DaumPartialProbeHold(SourceGuardRefusal):
-    """Settled DAUM source identity output cannot be qualified."""
-
-
-class DaumAllTargetHeld(DaumPartialProbeHold):
-    """Every emitted DAUM observation was held by validated target checks."""
 
 
 class LyonPartialProbeHold(SourceGuardRefusal):
@@ -1101,36 +1086,7 @@ def parse_iso8601(value: Any, *, field: str) -> datetime:
 def sha256_file(path: Path) -> str:
     if poll_hook() is not None:
         return run_artifact_compute(compute_root(path), "hash", {"path": str(path)})["sha256"]
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def atomic_write_json(path: Path, value: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, raw_tmp = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
-    )
-    tmp = Path(raw_tmp)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(value, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-        try:
-            dir_fd = os.open(path.parent, os.O_RDONLY)
-        except OSError:
-            return
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    finally:
-        tmp.unlink(missing_ok=True)
+    return file_digest(path)
 
 
 def atomic_write_text(path: Path, text: str) -> None:

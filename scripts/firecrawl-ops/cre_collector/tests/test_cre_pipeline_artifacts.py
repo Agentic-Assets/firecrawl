@@ -262,3 +262,49 @@ def test_pending_output_scan_never_walks_auxiliary_or_symlink_directories(
     assert all("cache-alias" not in str(path) for path in visited)
     assert (tmp_path / "cache/page.json").read_bytes() == b"retained"
     assert (tmp_path / "rejected/old.json").read_bytes() == b"retained"
+
+
+def test_hash_worker_reads_current_bytes_without_loading_the_collector(tmp_path):
+    import hashlib
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    worker = Path(refresh.__file__).with_name("cre_pipeline_artifact_worker.py")
+    path = tmp_path / "input"
+    request, response = tmp_path / "request", tmp_path / "response"
+    request.write_text(
+        json.dumps(
+            {
+                "request_id": "probe",
+                "action": "hash",
+                "arguments": {"path": str(path)},
+            }
+        )
+    )
+    for value in (b"a" * 1048577, b"b" * 1048577):
+        path.write_bytes(value)
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys; import cre_pipeline_artifact_worker as w; "
+                    "status = w.main(); "
+                    "heavy = {'cre_checkpoint_refresh', 'cre_ingest', 'cre_validate'}; "
+                    "sys.exit(status or not heavy.isdisjoint(sys.modules))"
+                ),
+                "--request",
+                str(request),
+                "--response",
+                str(response),
+            ],
+            cwd=worker.parent,
+            check=True,
+            timeout=20,
+        )
+        assert json.loads(response.read_text()) == {
+            "request_id": "probe",
+            "ok": True,
+            "value": {"sha256": hashlib.sha256(value).hexdigest(), "bytes": len(value)},
+        }
