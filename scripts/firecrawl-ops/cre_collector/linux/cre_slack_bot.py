@@ -13,6 +13,7 @@ from urllib.parse import urlencode, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from limits_and_budgets import (
+    CRE_CHART_INDEX_RETRY_SECONDS,
     CRE_CHART_MAX_PNG_BYTES,
     CRE_CHART_UPLOAD_SECONDS,
     CRE_CHART_UPLOAD_URL_MAX_CHARS,
@@ -189,6 +190,26 @@ def _chart_image(token: str, png: bytes, deadline: float) -> dict:
     }
 
 
+def _post_chart_parent(
+    token: str, body: dict, text_blocks: list, deadline: float
+) -> dict:
+    attempt_deadline = deadline
+    for delay in (0, *CRE_CHART_INDEX_RETRY_SECONDS):
+        if delay:
+            # Leave one request window for text if indexing continues to lag.
+            attempt_deadline = deadline - REQUEST_SECONDS
+            if time.monotonic() + delay + REQUEST_SECONDS >= attempt_deadline:
+                break
+            _wait(delay, attempt_deadline)
+        try:
+            return _call("chat.postMessage", token, body, attempt_deadline)
+        except _InvalidBlocks:
+            # Slack explicitly refused this parent. The private file can take
+            # time to become available to Block Kit. Reuse the same image ID.
+            continue
+    return _call("chat.postMessage", token, {**body, "blocks": text_blocks}, deadline)
+
+
 def send_thread(
     token: str, cards: list[dict], *, chart_png: bytes | None = None
 ) -> str:
@@ -236,15 +257,8 @@ def send_thread(
             if not index and image is not None:
                 # Keep the visible summary and warnings ahead of the image.
                 body["blocks"] = [*card["blocks"][:-1], image, *card["blocks"][-1:]]
-            try:
-                posted = _call("chat.postMessage", token, body, deadline)
-            except _InvalidBlocks:
-                if index or image is None:
-                    raise
-                # A definite rejection may mean Slack has not indexed the file.
-                # Preserve the summary rather than repeat the image attempt.
-                _wait(1, deadline)
-                body["blocks"] = card["blocks"]
+                posted = _post_chart_parent(token, body, card["blocks"], deadline)
+            else:
                 posted = _call("chat.postMessage", token, body, deadline)
             ts = posted.get("ts")
             if (

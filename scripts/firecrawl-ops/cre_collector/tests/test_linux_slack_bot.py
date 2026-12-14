@@ -237,17 +237,58 @@ def test_upload_refusal_or_ambiguity_only_sends_one_text_parent(wire, upload_res
     assert [json.loads(r.request.call_args.args[2])["blocks"] for r in messages] == [[]]
 
 
-def test_explicit_invalid_image_block_waits_once_and_sends_text_parent(wire):
+INVALID_BLOCKS = {"ok": False, "error": "invalid_blocks"}
+
+
+@pytest.mark.parametrize("definite_rejections", [1, 2])
+def test_chart_parent_reuses_upload_after_indexing_delay_and_posts_reply(
+    wire, definite_rejections
+):
     requests, sleeps, responses = wire
     responses.extend(
-        [AUTH, TICKET, 200, COMPLETE, {"ok": False, "error": "invalid_blocks"}, POST]
+        [
+            AUTH,
+            TICKET,
+            200,
+            COMPLETE,
+            *[INVALID_BLOCKS] * definite_rejections,
+            POST,
+            dict(POST, ts="2.000000"),
+        ]
     )
+    assert bot.send_thread(TOKEN, CARDS[:2], chart_png=IMAGE) == POST["ts"]
+    assert sleeps == [*[2, 4][:definite_rejections], 1]
+    assert len(requests) == 6 + definite_rejections
+    assert all(
+        request.request.call_args == requests[4].request.call_args
+        for request in requests[5:-1]
+    )
+    parent = json.loads(requests[-2].request.call_args.args[2])
+    assert parent["blocks"][0]["slack_file"] == {"id": FILE_ID}
+    assert json.loads(requests[-1].request.call_args.args[2])["thread_ts"] == POST["ts"]
+
+
+def test_persistent_invalid_image_block_sends_one_text_parent(wire):
+    requests, sleeps, responses = wire
+    responses.extend([AUTH, TICKET, 200, COMPLETE, *[INVALID_BLOCKS] * 3, POST])
     assert bot.send_thread(TOKEN, CARDS[:1], chart_png=IMAGE) == POST["ts"]
-    assert sleeps == [1]
+    assert sleeps == [2, 4]
+    assert len(requests) == 8
+    assert requests[4].request.call_args == requests[5].request.call_args
+    assert requests[4].request.call_args == requests[6].request.call_args
     blocked, fallback = (json.loads(r.request.call_args.args[2]) for r in requests[-2:])
     assert blocked["blocks"][0]["slack_file"] == {"id": FILE_ID}
     assert fallback["blocks"] == CARDS[0]["blocks"]
     assert blocked["channel"] == fallback["channel"] == bot.CHANNEL_ID
+
+
+def test_indexing_retry_preserves_time_for_text_parent(wire, monkeypatch):
+    requests, sleeps, responses = wire
+    responses.extend([AUTH, TICKET, 200, COMPLETE, INVALID_BLOCKS, POST])
+    monkeypatch.setattr(bot, "DELIVERY_SECONDS", 17)
+    assert bot.send_thread(TOKEN, CARDS[:1], chart_png=IMAGE) == POST["ts"]
+    assert not sleeps and len(requests) == 6
+    assert json.loads(requests[-1].request.call_args.args[2])["blocks"] == []
 
 
 @pytest.mark.parametrize(
@@ -258,10 +299,14 @@ def test_explicit_invalid_image_block_waits_once_and_sends_text_parent(wire):
         {"error": "invalid_blocks"},
     ],
 )
-def test_ambiguous_image_parent_has_no_text_repost(wire, result):
-    requests, _, responses = wire
-    responses.extend([AUTH, TICKET, 200, COMPLETE, result])
+@pytest.mark.parametrize("definite_rejections", [0, 1])
+def test_ambiguous_image_parent_has_no_text_repost(wire, result, definite_rejections):
+    requests, sleeps, responses = wire
+    responses.extend(
+        [AUTH, TICKET, 200, COMPLETE, *[INVALID_BLOCKS] * definite_rejections, result]
+    )
     with pytest.raises(bot.BotError):
         bot.send_thread(TOKEN, CARDS, chart_png=IMAGE)
-    assert len(requests) == 5
+    assert sleeps == [2] * definite_rejections
+    assert len(requests) == 5 + definite_rejections
     assert requests[-1].request.call_args.args[1] == "/api/chat.postMessage"

@@ -7,10 +7,10 @@ import os
 import shutil
 import struct
 import subprocess
+from collections import Counter, defaultdict
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
-from hashlib import blake2s
-from itertools import groupby
+from itertools import count, groupby
 from xml.sax.saxutils import escape
 
 from limits_and_budgets import (
@@ -144,36 +144,80 @@ def _estimate(value: str, size: int) -> float:
 
 
 def _labels(rows: list[ChartRow]) -> list[str]:
+    partial_marker = STATES["Partial"][2]
+
+    def fit(name: str, suffix: str) -> str:
+        available = LABEL_WIDTH - _estimate(suffix + partial_marker, LABEL_SIZE)
+        while _estimate(name.rstrip(), LABEL_SIZE) > available:
+            name = name[:-1]
+        return name.rstrip() + suffix
+
     def abbreviate(name: str) -> str:
         if _estimate(name, LABEL_SIZE) <= LABEL_WIDTH:
             return name
         return " ".join(SHORT_WORDS.get(word, word) for word in name.split())
 
-    # A newly added key can spell an existing display name, e.g. jll-main.
-    aliases = {abbreviate(name).casefold(): key for key, name in DISPLAY_NAMES.items()}
-    partial_marker = STATES["Partial"][2]
-    names = []
-    for row in rows:
-        name = abbreviate(row.name)
+    def shorten(name: str) -> str:
+        if _estimate(name, LABEL_SIZE) <= LABEL_WIDTH:
+            return name
+        prefix = fit(name, "…")
+        head, _, last = name.rpartition(" ")
+        before_penultimate = head.rpartition(" ")[0]
+        suffix = f"… {last}"
+        # Keep a distant office token when the readable prefix never reaches
+        # the end of the name and the brokerage name still fits.
         if (
-            _estimate(name, LABEL_SIZE) > LABEL_WIDTH
-            or aliases.get(name.casefold(), row.key) != row.key
-            or "--" in row.key
-            or row.key.endswith("-")
+            before_penultimate
+            and not prefix.startswith(before_penultimate + " ")
+            and _estimate(name.split()[0] + suffix + partial_marker, LABEL_SIZE)
+            <= LABEL_WIDTH
         ):
-            # Reserve the key suffix and partial marker before cutting the name.
-            digest = blake2s(row.key.encode(), digest_size=4).hexdigest()
-            suffix = f"… {digest}"
-            available = LABEL_WIDTH - _estimate(suffix + partial_marker, LABEL_SIZE)
-            while _estimate(name.rstrip(), LABEL_SIZE) > available:
-                name = name[:-1]
-            name = name.rstrip() + suffix
-        names.append(name)
-    if len({" ".join(name.casefold().split()) for name in names}) != len(rows):
-        raise ChartError("Chart labels could not be distinguished")
+            return fit(head, suffix)
+        return prefix
+
+    labels = {row.key: shorten(abbreviate(" ".join(row.name.split()))) for row in rows}
+    groups = defaultdict(list)
+    for key, label in labels.items():
+        groups[label.casefold()].append(key)
+
+    # Reserve curated names even when their feed is out of scope for this chart.
+    aliases = {
+        shorten(abbreviate(name)).casefold(): key for key, name in DISPLAY_NAMES.items()
+    }
+    taken = set(groups) | set(aliases)
+    ordinals = count(1)
+    for label, keys in sorted(groups.items()):
+        owner = aliases.get(label)
+        if len(keys) == 1 and (owner is None or owner == keys[0]):
+            continue
+        tokens = {key: key.split("-") for key in keys}
+        frequency = Counter(token for parts in tokens.values() for token in set(parts))
+        for key in sorted(keys):
+            if key == owner:
+                continue
+            name = labels[key].rstrip("…")
+            for token in reversed(tokens[key]):
+                if not token or frequency[token] != 1 or token in label.split():
+                    continue
+                suffix = f"… {token.title()}"
+                if (
+                    _estimate(name[:4] + suffix + partial_marker, LABEL_SIZE)
+                    <= LABEL_WIDTH
+                ):
+                    candidate = fit(name, suffix)
+                    if candidate.casefold() not in taken:
+                        break
+            else:
+                # Number only names that cannot be distinguished by a readable
+                # token. One sequence spans every group, including after trimming.
+                candidate = fit(name, f"… [{next(ordinals)}]")
+                while candidate.casefold() in taken:
+                    candidate = fit(name, f"… [{next(ordinals)}]")
+            labels[key] = candidate
+            taken.add(candidate.casefold())
     return [
-        name + (partial_marker if row.state == "Partial" else "")
-        for row, name in zip(rows, names, strict=True)
+        labels[row.key] + (partial_marker if row.state == "Partial" else "")
+        for row in rows
     ]
 
 

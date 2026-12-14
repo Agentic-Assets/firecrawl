@@ -86,7 +86,8 @@ def test_label_collision_groups_remain_distinct_after_shortening():
     assert len({label.rstrip("*").casefold() for label in labels}) == len(keys)
     assert labels[0].endswith("*")
     assert all(
-        chart._estimate(label, chart.LABEL_SIZE) <= chart.LABEL_WIDTH for label in labels
+        chart._estimate(label, chart.LABEL_SIZE) <= chart.LABEL_WIDTH
+        for label in labels
     )
     svg, _, _ = chart._svg(rows)
     text = [node.text for node in ElementTree.fromstring(svg).iter(f"{SVG}text")]
@@ -107,6 +108,33 @@ def test_labels_stay_readable_with_new_keys_matching_display_names():
     assert original_labels == {"jll": "JLL Main", "colliers": "Colliers Sales"}
     assert {key: expanded_labels[key] for key in original_labels} == original_labels
     assert len(set(expanded_labels.values())) == len(expanded)
+
+
+def test_labels_keep_office_names_when_long_labels_share_a_brokerage():
+    keys = ("cbre-east-arizona-office", "cbre-east-texas-office")
+    rows = chart.build_chart_rows(keys, {})
+    arizona, texas = chart._labels(rows)
+    assert arizona.startswith("CBRE East Ariz")
+    assert texas.startswith("CBRE East Texa")
+
+
+def test_labels_keep_identifying_tokens_for_previously_colliding_digests():
+    keys = ("regional-brokerage-office-060122", "regional-brokerage-office-064567")
+    rows = chart.build_chart_rows(keys, {})
+    first, second = chart._labels(rows)
+    assert first.startswith("Regional") and "060122" in first
+    assert second.startswith("Regional") and "064567" in second
+    svg, _, _ = chart._svg(rows)
+    text = [node.text for node in ElementTree.fromstring(svg).iter(f"{SVG}text")]
+    assert text.count(first) == text.count(second) == 1
+
+
+def test_labels_are_unique_when_no_readable_token_can_distinguish_feeds():
+    keys = ("alpha-beta", "alpha--beta", "alpha---beta", "alpha-beta-")
+    rows = chart.build_chart_rows(keys, {})
+    labels = chart._labels(rows)
+    assert len(set(labels)) == len(keys)
+    assert chart._labels(rows[::-1]) == labels[::-1]
 
 
 @pytest.mark.parametrize("size", [1, 2, 5, 52, 72, 74, chart.CRE_CHART_MAX_FEEDS])

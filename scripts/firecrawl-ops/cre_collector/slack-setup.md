@@ -48,8 +48,10 @@ first row. A single-feed roster leaves the second row empty.
 The bot [uploads privately](https://docs.slack.dev/reference/methods/files.completeUploadExternal/)
 and adds the Slack file ID to the regular message. Keep Slack credentials in
 the notifier's private `EnvironmentFile`. A renderer or private upload
-failure leaves text delivery available. A definite rejection of the chart
-block permits one text-only parent attempt. An unconfirmed parent or reply
+failure leaves text delivery available. If Slack explicitly rejects the chart
+parent with `invalid_blocks`, the notifier reuses the private file after waits
+of two and then four seconds when the delivery budget permits. Continued
+rejection leaves one text-only parent attempt. An unconfirmed parent or reply
 requires channel reconciliation before any manual retry. To roll back chart
 delivery, remove the renderer from the notifier's `PATH` or restore the
 previous reviewed notifier revision. Neither step requires a collector run.
