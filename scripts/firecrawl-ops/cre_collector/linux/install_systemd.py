@@ -208,7 +208,9 @@ def _notify_template(plan: UnitPlan, *, starting: bool = False) -> str:
     lines = [
         "[Unit]",
         "Description=CRE collector notification for %i",
-        *([] if starting else [f"After={START_TEMPLATE}%i.service"]),
+        # Start alongside the producer even during boot. Ordering after the
+        # oneshot itself would wait until the entire collection had ended.
+        "After=network-online.target docker.service" if starting else f"After={START_TEMPLATE}%i.service",
         "",
         "[Service]",
         # Terminal hooks order after exec, never after the progress loop exits.

@@ -179,6 +179,7 @@ def test_notify_flag_reports_series_results_and_only_failed_age_checks():
         for hook in (ON_START, ON_FAILURE, ON_SUCCESS):
             stripped = stripped.replace(hook + "\n", "")
         assert stripped == plain[unit]
+    assert "After=network-online.target docker.service" in alerted[starter]
     assert '"%i" --starting --follow' in alerted[starter]
     assert {
         "Type=exec", "User=cre", "Group=cre", "Restart=no", "NoNewPrivileges=yes",
