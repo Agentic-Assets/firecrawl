@@ -322,7 +322,16 @@ Add `--run` as administrator only on a supervised, idle trial host. The tool
 checks for active collectors, scheduled services and writer locks before
 changing the stack. It runs baseline, lean and baseline again, collecting
 bounded sales as the service user without database credentials. It attempts
-to restore the baseline while idle. Check the active profile after interruption.
+to restore the baseline while idle. SIGINT and SIGTERM let the current
+collection finish within its 30-minute deadline and 10-second stop grace,
+then prevent further collection. After a profile change the trial attempts to restore the
+baseline and verifies API readiness, pinned configuration and containers.
+A successful profile check writes `baseline-restore.json` even if the
+comparison stops early. This alone does not qualify a profile. If Compose
+fails or times out, a daemon operation may remain outstanding. No
+competing restore is started. If the receipt is missing after a change,
+keep the trial stopped, confirm the operation has settled and check the
+active profile before restoring the baseline on an idle host.
 Evidence defaults to `/var/lib/cre-lean-trial` under an administrator-owned path.
 
 Each profile must return the IANA reference in a fresh loopback `/v2/scrape`

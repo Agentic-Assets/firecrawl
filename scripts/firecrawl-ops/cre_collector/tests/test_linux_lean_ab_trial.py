@@ -7,6 +7,7 @@ restarts and collections belong on the supervised trial server.
 from __future__ import annotations
 
 import json
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -357,6 +358,7 @@ def test_collection_uses_unprivileged_argv_and_private_handoff(monkeypatch, tmp_
 
     def command(argv, **kwargs):
         commands.append(argv)
+        assert kwargs["start_new_session"] is True
         if "collect.ts" in argv:
             staged = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--out="))
             assert Path(staged).parent != output.parent
@@ -514,15 +516,33 @@ def test_every_profile_checks_fresh_scrape_even_for_direct_subset(monkeypatch, t
     probes = iter([True, False, True])
     containers = [profile_containers(name) for name, _ in ab.PROFILES]
     inspections = iter(state for state in containers for _ in range(2))
-    monkeypatch.setattr(ab, "replace_stack", lambda files: None)
     monkeypatch.setattr(ab, "wait_for_api", lambda: None)
     monkeypatch.setattr(ab, "running_containers", lambda files, digest: next(inspections))
     monkeypatch.setattr(ab.scrape_probe, "check", lambda: next(probes))
     monkeypatch.setattr(ab.Sampler, "run", lambda self: None)
     monkeypatch.setattr(ab, "collect", lambda *args: {"rc": 0})
-    profiles = [ab.run_profile(name, files, ["svn"], tmp_path, "cre", 2, 1, "a" * 64) for name, files in ab.PROFILES]
+    profiles = [ab.run_profile(name, files, ["svn"], tmp_path, "cre", 2, 1, "a" * 64, lambda: None)
+                for name, files in ab.PROFILES]
     assert [p["scrape_ok"] for p in profiles] == [True, False, True]
     assert [p["containers"] for p in profiles] == containers
+
+
+@pytest.fixture
+def trial_host(monkeypatch):
+    monkeypatch.setattr(ab.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(ab, "_ids", lambda user: (123, 123))
+    monkeypatch.setattr(ab, "ensure_idle", lambda: None)
+    monkeypatch.setattr(ab, "prepare_out_dir", lambda path: path)
+    monkeypatch.setattr(ab, "api_config_hash", lambda files: "a" * 64 if files == ab.BASE_FILES else "b" * 64)
+    monkeypatch.setattr(ab, "wait_for_api", lambda: None)
+    monkeypatch.setattr(ab, "running_containers", lambda files, digest: profile_containers("baseline-repeat"))
+
+
+@pytest.fixture
+def simulated_trial_host(monkeypatch, trial_host):
+    commands = []
+    monkeypatch.setattr(ab, "compose", lambda *args: commands.append(args))
+    return commands
 
 
 @pytest.mark.parametrize(("fault", "expected_exit", "expected_memory"), [
@@ -535,16 +555,10 @@ def test_every_profile_checks_fresh_scrape_even_for_direct_subset(monkeypatch, t
     ("memory", 1, "invalid"),
     ("direct", 3, "lower"),
 ])
-def test_simulated_trial_records_decision_and_restores_stack(monkeypatch, tmp_path, fault, expected_exit, expected_memory):
-    commands = []
-    monkeypatch.setattr(ab.os, "geteuid", lambda: 0)
-    monkeypatch.setattr(ab, "_ids", lambda user: (123, 123))
-    monkeypatch.setattr(ab, "ensure_idle", lambda: None)
-    monkeypatch.setattr(ab, "prepare_out_dir", lambda path: path)
-    monkeypatch.setattr(ab, "compose", lambda *args: commands.append(args))
-
-    monkeypatch.setattr(ab, "api_config_hash", lambda files: "a" * 64)
-    def simulate(name, files, sources, out_dir, user, max_items, interval, api_hash):
+def test_simulated_trial_records_decision_and_restores_stack(
+    monkeypatch, tmp_path, simulated_trial_host, fault, expected_exit, expected_memory,
+):
+    def simulate(name, files, sources, out_dir, user, max_items, interval, api_hash, check_stop):
         profile = profiles_with_memory(sources)[name]
         if name == "lean" and fault == "probe":
             profile["scrape_ok"] = False
@@ -580,4 +594,132 @@ def test_simulated_trial_records_decision_and_restores_stack(monkeypatch, tmp_pa
     if expected_memory == "not_comparable":
         assert memory["minimum_observed_savings_bytes"] == 200
         assert memory["baseline_spread_bytes"] == 50
-    assert commands[-1] == (ab.BASE_FILES, "up", "-d", "--no-build", "api")
+    assert simulated_trial_host[-1] == (ab.BASE_FILES, "up", "-d", "--no-build", "api")
+    restoration = json.loads(next(tmp_path.glob("*/baseline-restore.json")).read_text())
+    assert restoration == {
+        "api_config_hash": "a" * 64,
+        "containers": {key: list(state) for key, state in profile_containers("baseline-repeat").items()},
+        "compared_to_initial_baseline": True,
+    }
+
+
+@pytest.mark.parametrize("when", ["lean", "restoring"])
+def test_termination_keeps_baseline_readback_and_disqualifies_trial(monkeypatch, tmp_path, simulated_trial_host, when):
+    collections = []
+
+    def collect(source, out, user, max_items):
+        name = out.parent.name
+        collections.append((name, source, "started"))
+        if when == name and source == ab.DEFAULT_SOURCES[0]:
+            signal.raise_signal(signal.SIGTERM)
+        collections.append((name, source, "finished"))
+        return {"rc": 0}
+
+    def inspect(files, api_hash):
+        if set(ab.STOP_SIGNALS) <= signal.pthread_sigmask(signal.SIG_BLOCK, set()):
+            assert files == ab.BASE_FILES and api_hash == "a" * 64
+            # This arrives during readback, even after an initial SIGTERM under lean.
+            signal.raise_signal(signal.SIGTERM)
+            return profile_containers("baseline-repeat")
+        name, expected_files = ab.PROFILES[len(simulated_trial_host) - 1]
+        assert files == expected_files
+        return profile_containers(name)
+
+    monkeypatch.setattr(ab, "collect", collect)
+    monkeypatch.setattr(ab.Sampler, "run", lambda self: None)
+    monkeypatch.setattr(ab.scrape_probe, "check", lambda: True)
+    monkeypatch.setattr(ab, "running_containers", inspect)
+    previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        assert ab.main(["--run", "--out-dir", str(tmp_path)]) == 143
+        assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    scheduled = [(name, source) for name, _ in ab.PROFILES for source in ab.DEFAULT_SOURCES]
+    if when == "lean":
+        scheduled = scheduled[:len(ab.DEFAULT_SOURCES) + 1]
+    assert collections == [(name, source, state) for name, source in scheduled for state in ("started", "finished")]
+    assert len(simulated_trial_host) == (3 if when == "lean" else 4)
+    assert simulated_trial_host[-1] == (ab.BASE_FILES, "up", "-d", "--no-build", "api")
+    assert len(list(tmp_path.glob("*/baseline-restore.json"))) == 1
+    assert not list(tmp_path.glob("*/report.json"))
+
+
+@pytest.mark.parametrize("drift", ["api-image", "dependency"])
+def test_restore_drift_cannot_publish_qualification(monkeypatch, tmp_path, simulated_trial_host, drift):
+    monkeypatch.setattr(ab, "run_profile", lambda name, *args: {"containers": profile_containers(name)})
+    containers = profile_containers("baseline-repeat")
+    if drift == "api-image":
+        api = f"{3:064x}"
+        service, started, restarts, _, workers = containers[api]
+        containers[api] = (service, started, restarts, f"sha256:{99:064x}", workers)
+    else:
+        containers[f"{99:064x}"] = containers.pop(f"{4:064x}")
+    monkeypatch.setattr(ab, "running_containers", lambda files, digest: containers)
+
+    with pytest.raises(RuntimeError, match="baseline restoration could not be verified") as raised:
+        ab.main(["--run", "--out-dir", str(tmp_path)])
+
+    assert str(raised.value.__cause__) == "restored stack differs from the initial baseline containers"
+    assert [call[0] for call in simulated_trial_host] == [files for _, files in ab.PROFILES] + [ab.BASE_FILES]
+    assert not list(tmp_path.glob("*/baseline-restore.json"))
+    assert not list(tmp_path.glob("*/report.json"))
+
+
+def test_restore_failure_keeps_original_trial_error(monkeypatch, tmp_path, simulated_trial_host):
+    def fail_profile(*args):
+        raise SystemExit("trial API failed")
+
+    def fail_readback():
+        raise SystemExit("restored API failed")
+
+    monkeypatch.setattr(ab, "run_profile", fail_profile)
+    monkeypatch.setattr(ab, "wait_for_api", fail_readback)
+    with pytest.raises(RuntimeError, match="baseline restoration could not be verified") as raised:
+        ab.main(["--run", "--out-dir", str(tmp_path)])
+
+    restore_error = raised.value.__cause__
+    assert str(restore_error) == "restored API failed"
+    assert str(restore_error.__context__) == "trial API failed"
+
+
+@pytest.mark.parametrize("stop_at", [2, 3])
+def test_stop_during_idle_check_never_starts_next_profile(monkeypatch, tmp_path, simulated_trial_host, stop_at):
+    checks = []
+
+    def check_idle():
+        checks.append(True)
+        if len(checks) == stop_at:
+            signal.raise_signal(signal.SIGINT)
+
+    monkeypatch.setattr(ab, "ensure_idle", check_idle)
+    monkeypatch.setattr(ab, "run_profile", lambda name, *args: {"containers": profile_containers(name)})
+    assert ab.main(["--run", "--out-dir", str(tmp_path)]) == 130
+    expected = [] if stop_at == 2 else [ab.BASE_FILES, ab.BASE_FILES]
+    assert [call[0] for call in simulated_trial_host] == expected
+    assert bool(list(tmp_path.glob("*/baseline-restore.json"))) == bool(expected)
+    assert not list(tmp_path.glob("*/report.json"))
+
+
+@pytest.mark.parametrize("failure", [1, -9, subprocess.TimeoutExpired("docker", 900)])
+def test_compose_failure_cannot_race_restore_or_issue_proof(monkeypatch, tmp_path, trial_host, failure):
+    from unittest.mock import MagicMock
+
+    proc = MagicMock(pid=123)
+    proc.__enter__.return_value = proc
+    proc.wait.side_effect = [0, failure]
+    popen = MagicMock(return_value=proc)
+    kill = MagicMock()
+    monkeypatch.setattr(ab.subprocess, "Popen", popen)
+    monkeypatch.setattr(ab.os, "killpg", kill)
+    monkeypatch.setattr(ab, "run_profile", lambda name, *args: {"containers": profile_containers(name)})
+    with pytest.raises(ab.ComposeUnsettled, match="verify the stack manually"):
+        ab.main(["--run", "--out-dir", str(tmp_path)])
+    assert popen.call_count == 2
+    assert popen.call_args.kwargs["start_new_session"]
+    if isinstance(failure, subprocess.TimeoutExpired):
+        kill.assert_called_once_with(proc.pid, signal.SIGKILL)
+    else:
+        kill.assert_not_called()
+    assert not list(tmp_path.glob("*/*.json"))

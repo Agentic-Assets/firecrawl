@@ -20,9 +20,10 @@ Exit 1 means invalid evidence, a mismatch, or savings not demonstrated.
 Exit 3 means inconclusive evidence or a diagnostic subset of the pilot.
 
 Without ``--run`` it only prints the plan. It never writes to the database or
-changes series units. It restores the baseline profile if the stack is still
-idle. Run it only during the supervised trial, before any series timer is
-enabled (it restarts the stack).
+changes series units. It restores and verifies the baseline profile if the
+stack is still idle, including after SIGINT or SIGTERM. Run it only during
+the supervised trial, before any series timer is enabled (it restarts the
+stack).
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ import argparse
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -38,6 +40,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+from collections.abc import Callable
 from datetime import datetime
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -51,6 +54,7 @@ sys.path.insert(0, str(LINUX_DIR))
 import cre_series_launcher as launcher
 import scrape_probe
 
+from checkpoint.artifact_io import atomic_write_json
 from scheduling.lock_status import observe as observe_writer_lock
 
 API_URL = "http://127.0.0.1:3002"
@@ -65,6 +69,7 @@ DEFAULT_SOURCES = ("cushman-wakefield", "lee-associates", "svn")
 EXPECTED_SERVICES = frozenset({"api", "playwright-service", "rabbitmq", "redis", "nuq-postgres"})
 MIN_MEMORY_SAMPLES = 2
 MAX_SAMPLE_BYTES = 64 * 2**20
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
 UNITS = {"B": 1, "KiB": 2**10, "MiB": 2**20, "GiB": 2**30, "kB": 10**3, "MB": 10**6, "GB": 10**9}
 READ_STAGED_ARTIFACT = """\
 import os, stat, sys
@@ -210,8 +215,25 @@ def compose_argv(files: tuple[str, ...]) -> list[str]:
     return argv
 
 
+class ComposeUnsettled(RuntimeError):
+    """A daemon-side change might still be active. Do not race it with a restore."""
+
+
 def compose(files: tuple[str, ...], *args: str) -> None:
-    subprocess.run([*compose_argv(files), *args], cwd=REPO_ROOT, check=True, timeout=900)
+    command = [*compose_argv(files), *args]
+    with subprocess.Popen(command, cwd=REPO_ROOT, start_new_session=True) as proc:
+        try:
+            code = proc.wait(timeout=900)
+        except subprocess.TimeoutExpired as error:
+            # The CLI can have a separate Compose plugin process in this group.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise ComposeUnsettled("Compose timed out; verify the stack manually before restarting") from error
+        if code:
+            # A plugin or transport failure can follow an accepted daemon request.
+            raise ComposeUnsettled(f"Compose exited {code}; verify the stack manually before restarting")
 
 
 def api_config_hash(files: tuple[str, ...]) -> str:
@@ -320,11 +342,28 @@ def ensure_idle() -> None:
         raise SystemExit("CRE writer lock is held or its settlement is uncertain")
 
 
-def replace_stack(files: tuple[str, ...]) -> None:
+def replace_stack(files: tuple[str, ...], before_change: Callable[[], None] | None = None) -> None:
     ensure_idle()
+    if before_change:
+        before_change()
     # Compose reconciles the changed API environment. Keep the other four
     # services up and avoid a redundant restart after the final baseline.
     compose(files, "up", "-d", "--no-build", "api")
+
+
+def restore_baseline(api_hash: str, original: dict | None) -> dict:
+    replace_stack(BASE_FILES)
+    wait_for_api()
+    containers = running_containers(BASE_FILES, api_hash)
+    if original is not None:
+        old_dependencies = {key: state for key, state in original.items() if state[0] != "api"}
+        dependencies = {key: state for key, state in containers.items() if state[0] != "api"}
+        old_image = next(state[3] for state in original.values() if state[0] == "api")
+        image = next(state[3] for state in containers.values() if state[0] == "api")
+        if dependencies != old_dependencies or image != old_image:
+            raise ValueError("restored stack differs from the initial baseline containers")
+    return {"api_config_hash": api_hash, "containers": containers,
+            "compared_to_initial_baseline": original is not None}
 
 
 def prepare_out_dir(path: Path) -> Path:
@@ -370,16 +409,17 @@ def collect(source: str, out: Path, user: str, max_items: int) -> dict[str, Any]
             result = subprocess.run(
                 [*as_user, "env", "-i", "PATH=/opt/node/bin:/usr/local/bin:/usr/bin:/bin",
                  f"CRE_REFRESH_GENERATION={generation}", f"BUILDOUT_CACHE_DIR={staging}/cache", *flags,
-                 f"FIRECRAWL_API_URL={API_URL}", "timeout", "1800", "node", "--import", "tsx", "collect.ts",
+                 f"FIRECRAWL_API_URL={API_URL}", "timeout", "--kill-after=10s", "1800",
+                 "node", "--import", "tsx", "collect.ts",
                  f"--source={source}", "--transaction=sale", f"--max-items={max_items}", f"--out={staged}"],
-                cwd=COLLECTOR_DIR, stdout=log, stderr=subprocess.STDOUT, check=False,
+                cwd=COLLECTOR_DIR, stdout=log, stderr=subprocess.STDOUT, check=False, start_new_session=True,
             )
         if result.returncode == 0:
             # Read the handoff with the collector's privileges and a bounded byte budget.
             copied = subprocess.run(
                 [*as_user, "/usr/bin/timeout", "10", "/usr/bin/python3", "-I", "-c", READ_STAGED_ARTIFACT,
                  staging, str(MAX_SAMPLE_BYTES)],
-                capture_output=True, check=False,
+                capture_output=True, check=False, start_new_session=True,
             )
             if copied.returncode == 0 and len(copied.stdout) <= MAX_SAMPLE_BYTES:
                 out.write_bytes(copied.stdout)
@@ -387,20 +427,25 @@ def collect(source: str, out: Path, user: str, max_items: int) -> dict[str, Any]
 
 
 def run_profile(name: str, files: tuple[str, ...], sources: list[str], out_dir: Path,
-                user: str, max_items: int, interval: float, api_hash: str) -> dict[str, Any]:
-    replace_stack(files)
+                user: str, max_items: int, interval: float, api_hash: str,
+                check_stop: Callable[[], None]) -> dict[str, Any]:
+    check_stop()
     wait_for_api()
+    check_stop()
     container_state = running_containers(files, api_hash)
     containers = {container: state[0] for container, state in container_state.items()}
+    check_stop()
     scrape_ok = scrape_probe.check()
     profile_dir = out_dir / name
     profile_dir.mkdir(mode=0o700)
     runs, peaks, available_samples = {}, {}, []
     errors = 0
     for source in sources:
+        check_stop()
         sampler = Sampler(interval, containers)
         sampler.start()
         try:
+            check_stop()
             run = collect(source, profile_dir / f"{source}.json", user, max_items)
         finally:
             sampler.stop_event.set()
@@ -413,6 +458,7 @@ def run_profile(name: str, files: tuple[str, ...], sources: list[str], out_dir: 
         if sampler.min_available is not None:
             available_samples.append(sampler.min_available)
         errors += sampler.errors
+    check_stop()
     if running_containers(files, api_hash) != container_state:
         errors += 1
     return {"compose_files": list(files), "containers": container_state, "scrape_ok": scrape_ok,
@@ -584,6 +630,10 @@ def memory_comparison(profiles: dict[str, Any], results: dict[str, str]) -> dict
     }
 
 
+class TrialInterrupted(Exception):
+    """Stop the measurement and unwind to a verified baseline."""
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--sources", default=",".join(DEFAULT_SOURCES))
@@ -621,12 +671,61 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = prepare_out_dir(args.out_dir) / stamp
     out_dir.mkdir(mode=0o700)
     report: dict[str, Any] = {"sources": sources, "max_items": args.max_items, "profiles": {}}
+    interrupted = None
+
+    def interrupt(signum, _frame):
+        nonlocal interrupted
+        if interrupted is None:
+            interrupted = signum
+
+    def check_stop():
+        if interrupted is not None:
+            raise TrialInterrupted
+
+    restore_needed = False
+
+    def begin_change():
+        nonlocal restore_needed
+        check_stop()
+        restore_needed = True
+
+    handlers = {signum: signal.getsignal(signum) for signum in STOP_SIGNALS}
     try:
-        for name, files in PROFILES:
-            report["profiles"][name] = run_profile(name, files, sources, out_dir, args.user,
-                                                   args.max_items, args.interval, hashes[files])
+        for signum in STOP_SIGNALS:
+            signal.signal(signum, interrupt)
+        try:
+            for name, files in PROFILES:
+                check_stop()
+                replace_stack(files, begin_change)
+                report["profiles"][name] = run_profile(name, files, sources, out_dir, args.user,
+                                                       args.max_items, args.interval, hashes[files], check_stop)
+        except TrialInterrupted:
+            pass
+        except ComposeUnsettled:
+            restore_needed = False
+            raise
+        finally:
+            if restore_needed:
+                # Protect restore subprocesses even after a foreground-group stop.
+                mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+                try:
+                    original = report["profiles"].get("baseline", {}).get("containers")
+                    restored = restore_baseline(hashes[BASE_FILES], original)
+                    receipt = out_dir / "baseline-restore.json"
+                    atomic_write_json(receipt, restored)
+                    print(f"baseline restoration verified: {receipt}")
+                except (Exception, SystemExit) as error:
+                    reason = f" after {signal.Signals(interrupted).name}" if interrupted else ""
+                    raise RuntimeError(f"baseline restoration could not be verified{reason}; keep the trial stopped") from error
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
     finally:
-        replace_stack(BASE_FILES)
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+
+    if interrupted is not None:
+        print(f"trial interrupted by {signal.Signals(interrupted).name}", file=sys.stderr)
+        return 128 + interrupted
 
     results = {}
     for source in sources:
@@ -641,7 +740,7 @@ def main(argv: list[str] | None = None) -> int:
     report["pilot_qualified"] = report["exit_code"] == 0
     report["output"] = results
     report["memory_comparison"] = memory_comparison(report["profiles"], results)
-    (out_dir / "report.json").write_text(json.dumps(report, indent=2))
+    atomic_write_json(out_dir / "report.json", report)
     for name, _ in PROFILES:
         prof = report["profiles"][name]
         print(f"{name}: scrape {prof['scrape_ok']}, peak simultaneous total {prof['peak_total_bytes'] / 2**30:.2f} GiB, "
