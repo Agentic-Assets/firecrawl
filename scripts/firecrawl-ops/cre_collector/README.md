@@ -106,6 +106,7 @@ coverage, or establish disappearance. Keep raw observations private.
 | Work | Start here |
 | --- | --- |
 | Brokerage inventory and listing detail | [sources/](sources/) and [collect.ts](collect.ts); shared scraping and parsing live in [lib/](lib/) |
+| Find brokerages to test | [Candidate brokerage catalog](../../../docs/firecrawl-ops/references/cre-brokerage-candidates.md) |
 | Normalize and save listings | [cre_ingest.py](cre_ingest.py); existing listing validation is in [cre_validate.py](cre_validate.py) |
 | Run a refresh on Windows | [guarded incremental tiers and Windows launcher](../../../docs/firecrawl-ops/references/guarded-incremental-tiers.md); the shared refresh and series entrypoints are [cre_checkpoint_refresh.py](cre_checkpoint_refresh.py) and [cre_checkpoint_series.py](cre_checkpoint_series.py) |
 | Source health and partial-result qualification | [reporting/](reporting/); series, health, and notification code share source-bound proof checks |
