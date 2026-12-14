@@ -4,8 +4,9 @@ import json
 import subprocess
 from pathlib import Path
 
-import cre_sample as sample
 import pytest
+
+import cre_sample as sample
 from reporting.fleet_watch import Feed, read_summary, render
 
 

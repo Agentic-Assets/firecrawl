@@ -468,8 +468,8 @@ cancellation within its separate one-second cleanup allowance before recovery.
 This does not independently bound a header fetch that ignores its AbortSignal.
 Only recognized transient failures and 500/502/503/504 without
 `Retry-After` retry; POST replay is limited to generated empty inventory pages.
-HTTP 403, 429 and any `Retry-After` response stop the current inventory
-acquisition before it can start another convergence pass. Settled provider
+HTTP 401, 403, 429, an explicit access challenge or any `Retry-After` response
+stops queued requests and the current inventory before another convergence pass. Settled provider
 stops block further collection attempts in that checkpoint generation. An
 unsettled response body is a collection infrastructure failure.
 Discarded bodies must settle before a retry; uncertain cleanup poisons that

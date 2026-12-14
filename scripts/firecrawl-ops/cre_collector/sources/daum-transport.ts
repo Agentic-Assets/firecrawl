@@ -1,5 +1,5 @@
 import { DAUM_SEARCH_URL, daumAbsoluteUrl, daumPageUrl } from "./pure/daum-identity.js";
-import { ProviderCleanupUnknown, ProviderDeferred } from "../lib/provider-outcome.js";
+import { isProviderAccessWall, ProviderCleanupUnknown, ProviderDeferred } from "../lib/provider-outcome.js";
 import {
   cancelResponseBody,
   readBoundedUtf8,
@@ -98,7 +98,7 @@ async function daumBoundedResponseText(
 export class DaumPoliteTransport {
   private lastStartedAt = 0;
   private queue: Promise<unknown> = Promise.resolve();
-  private poisoned = false;
+  private stopped?: ProviderCleanupUnknown | ProviderDeferred;
 
   constructor(
     private readonly fetchImpl: FetchLike = fetch,
@@ -119,14 +119,10 @@ export class DaumPoliteTransport {
     const task = this.queue.then(async () => {
       let lastError: unknown;
       for (let attempt = 1; attempt <= 2; attempt++) {
-        if (this.poisoned) {
-          throw new ProviderCleanupUnknown("DAUM transport refuses requests after uncertain response-body cleanup");
-        }
+        if (this.stopped) throw this.stopped;
         const waitMs = Math.max(0, this.delayMs - (Date.now() - this.lastStartedAt));
         if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
-        if (this.poisoned) {
-          throw new ProviderCleanupUnknown("DAUM transport refuses requests after uncertain response-body cleanup");
-        }
+        if (this.stopped) throw this.stopped;
 
         const controller = new AbortController();
         const deadlineAt = performance.now() + this.timeoutMs;
@@ -155,7 +151,8 @@ export class DaumPoliteTransport {
             throw error;
           }
           const hasRetryAfter = response.headers.has("retry-after");
-          const providerStop = response.status === 403 || response.status === 429 || hasRetryAfter;
+          const providerStop = [401, 403, 429].includes(response.status) || hasRetryAfter
+            || response.headers.get("cf-mitigated") === "challenge";
           if (!response.ok || providerStop) {
             const signal = hasRetryAfter ? " with Retry-After" : "";
             if (!await daumCancelBody(response.body)) {
@@ -169,17 +166,21 @@ export class DaumPoliteTransport {
             }
             throw new Error(`HTTP ${response.status}`);
           }
-          return await daumBoundedResponseText(response, this.maxResponseBytes, controller, deadlineAt);
+          const body = await daumBoundedResponseText(response, this.maxResponseBytes, controller, deadlineAt);
+          if (isProviderAccessWall(body)) throw new ProviderDeferred("DAUM returned an access challenge");
+          return body;
         } catch (error) {
           lastError = error;
-          if (error instanceof ProviderCleanupUnknown) this.poisoned = true;
+          if (error instanceof ProviderCleanupUnknown || error instanceof ProviderDeferred) {
+            this.stopped = error;
+            throw error;
+          }
           const retryable = retryAllowed && error instanceof DaumRetryableTransportError;
-          if (!retryable || attempt === 2 || this.poisoned) break;
+          if (!retryable || attempt === 2) break;
         } finally {
           clearTimeout(timeout);
         }
       }
-      if (lastError instanceof ProviderDeferred || lastError instanceof ProviderCleanupUnknown) throw lastError;
       throw new Error(`DAUM request failed for ${safeUrl}: ${String(lastError)}`, { cause: lastError });
     });
     this.queue = task.catch(() => undefined);
