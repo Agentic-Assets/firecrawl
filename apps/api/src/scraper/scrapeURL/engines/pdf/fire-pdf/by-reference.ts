@@ -11,7 +11,8 @@ import {
   getPDFPageMarkers,
 } from "../../../../../controllers/v2/types";
 import { deterministicPercentage } from "./routing";
-import { storage } from "../../../../../lib/gcs-jobs";
+import { isLocalFirePdfAdapter } from "./cache";
+import { storage } from "../../../../../lib/pdf-storage";
 import { FIRE_PDF_BY_REFERENCE_MAX_FILE_SIZE } from "../types";
 
 /** Input handle for a FirePDF async submit that travels by GCS reference
@@ -31,7 +32,7 @@ const REWRITE_TIMEOUT_MS = 30_000;
 
 function firePdfInputObjectKey(scrapeId: string, variant?: string): string {
   // Scrape ids are UUIDv7 (time-ordered); a short hash prefix spreads the
-  // keys across GCS partitions, same convention as gcs-jobs.ts. The variant
+  // keys across GCS partitions, same convention as pdf-storage.ts. The variant
   // suffix keeps transports on distinct keys: a timed-out (but still
   // running) rewrite must never race a fallback upload on the same object.
   const keyPrefix = createHash("sha256")
@@ -230,9 +231,8 @@ export function byReferenceReachableForRequest(meta: Meta): boolean {
  * request, judged from signals available before the file is downloaded.
  *
  * ZDR is excluded because the by-reference input object persists in GCS.
- * A forced FirePDF request (pages/blocks/markers) needs only the base URL,
- * mirroring the inline path's rule; otherwise both the master switch and
- * the by-reference switch must be on.
+ * The local Docling adapter has only a sync endpoint. Every by-reference
+ * request requires the by-reference switch, including requests for layout data.
  */
 function byReferenceConfigured(
   meta: Meta,
@@ -241,8 +241,9 @@ function byReferenceConfigured(
   return (
     !meta.internalOptions.zeroDataRetention &&
     !!config.FIRE_PDF_BASE_URL &&
-    (forceFirePdfRequested ||
-      (!!config.FIRE_PDF_ENABLE && config.FIRE_PDF_BY_REFERENCE_ENABLE))
+    !isLocalFirePdfAdapter() &&
+    config.FIRE_PDF_BY_REFERENCE_ENABLE &&
+    (forceFirePdfRequested || !!config.FIRE_PDF_ENABLE)
   );
 }
 

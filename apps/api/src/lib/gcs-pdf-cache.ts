@@ -4,7 +4,7 @@ import type { FirePdfProvenance } from "../scraper/scrapeURL/engines/pdf/fire-pd
 import { logger } from "./logger";
 import { config } from "../config";
 import crypto from "crypto";
-import { storage } from "./gcs-jobs";
+import { storage } from "./pdf-storage";
 
 type PdfCacheProvider = "runpod" | "firepdf";
 

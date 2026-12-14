@@ -4,20 +4,19 @@ import {
   SpanStatusCode,
   trace,
 } from "@opentelemetry/api";
-import {
-  InMemorySpanExporter,
-  type NodeTracerProvider,
-} from "@opentelemetry/sdk-trace-node";
+import { InMemorySpanExporter } from "@opentelemetry/sdk-trace-node";
+import type { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
 import {
   createTracerProvider,
+  recordSpanException,
   serializeTraceContext,
   setSpanAttributes,
   SpanKind,
   withSpan,
   withTraceContextAsync,
   withZeroDataRetention,
-  type SerializedTraceContext,
 } from "./otel-tracer";
+import type { SerializedTraceContext } from "./otel-tracer";
 
 describe("otel-tracer", () => {
   const exporter = new InMemorySpanExporter();
@@ -45,8 +44,11 @@ describe("otel-tracer", () => {
     context.disable();
     propagation.disable();
     for (const [key, value] of Object.entries(savedEnv)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
     }
   });
 
@@ -102,6 +104,20 @@ describe("otel-tracer", () => {
       message: "boom",
     });
     expect(span.events.map(event => event.name)).toContain("exception");
+  });
+
+  it("keeps the error status of a failure the span handled and returned from", async () => {
+    const result = await withSpan("test.handled", async span => {
+      recordSpanException(span, new Error("upstream down"));
+      return "fallback";
+    });
+
+    expect(result).toBe("fallback");
+    const [span] = await exportedSpans();
+    expect(span.status).toEqual({
+      code: SpanStatusCode.ERROR,
+      message: "upstream down",
+    });
   });
 
   it("parents nested and library spans under the active span", async () => {
@@ -223,9 +239,11 @@ describe("otel-tracer", () => {
     await withTraceContextAsync(undefined, () =>
       withSpan("worker.none", async () => {}),
     );
-    await withTraceContextAsync(
-      { sentryTrace: "legacy" } as unknown as SerializedTraceContext,
-      () => withSpan("worker.legacy", async () => {}),
+    const legacyContext: SerializedTraceContext & { sentryTrace: string } = {
+      sentryTrace: "legacy",
+    };
+    await withTraceContextAsync(legacyContext, () =>
+      withSpan("worker.legacy", async () => {}),
     );
 
     const spans = await exportedSpans();

@@ -2,7 +2,7 @@
 export function selfHostedConcurrencyLimit(
   useDbAuthentication: boolean | undefined,
   defaultLimit: number,
-  rawValue = process.env.SELF_HOSTED_CONCURRENCY_LIMIT,
+  rawValue: string | undefined,
 ): number {
   if (useDbAuthentication !== false || rawValue === undefined) {
     return defaultLimit;
