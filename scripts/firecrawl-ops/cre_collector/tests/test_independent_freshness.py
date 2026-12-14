@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+
 from reporting.independent_freshness import DATABASE_SQL, check, evaluate
 
 NOW = datetime(2026, 12, 13, 12, tzinfo=timezone.utc)
