@@ -103,13 +103,13 @@ export async function withRequestDeadline<T>(
   }
 }
 
-async function scrapeRawWithObservation(
+export async function scrapeRawWithObservation(
   url: string,
   opts: CollectorScrapeOpts = {},
 ): Promise<ScrapeResponseObservation> {
   recordLogicalScrapeCall("raw");
   let lastErr: unknown = null;
-  const maxAttempts = configuredScrapeMaxAttempts();
+  const maxAttempts = opts.singleAttempt ? 1 : configuredScrapeMaxAttempts();
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const performanceAttempt = recordClientAttemptStarted({
       freshRequested: opts.maxAge === 0,
@@ -122,10 +122,10 @@ async function scrapeRawWithObservation(
         ...(opts.proxy ? { proxy: opts.proxy } : {}),
         ...(opts.maxAge !== undefined ? { maxAge: opts.maxAge } : {}),
         timeout,
-      }, { signal }), timeout);
+      }, { signal, singleAttempt: opts.singleAttempt }), timeout);
       const response = doc as any;
       const rawHtml = response.rawHtml ?? "";
-      if (!rawHtml) throw new Error("empty response body");
+      if (!rawHtml && !opts.allowEmptyBody) throw new Error("empty response body");
       recordClientAttemptCompleted(performanceAttempt, { outcome: "succeeded" });
       return {
         rawHtml,

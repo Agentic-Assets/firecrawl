@@ -1459,3 +1459,47 @@ test("Colliers-main Coveo sale and lease type IDs are carried verbatim", () => {
   });
   assert.equal(mapped.colliersMain.rawPricing.saleType, "E339916E-B7C0-45AD-8178-6D862EB519FB");
 });
+
+test("Colliers keeps a verified index and slows only the temporarily unavailable child", async () => {
+  const old = firecrawl.scrape;
+  const calls: string[] = [];
+  const waits: number[] = [];
+  const child = "https://www.colliers.com/en/sitemap?type=properties";
+  resetColliersMainSitemapCacheForTest();
+  firecrawl.scrape = async (url, _options, transport) => {
+    assert.equal(transport?.singleAttempt, true);
+    calls.push(url);
+    if (calls.length === 1) return { rawHtml: "<html>temporarily unavailable</html>" };
+    if (calls.length === 2) return { rawHtml: `<loc>${child}</loc>` };
+    if (calls.length === 3) return { metadata: { statusCode: 503 } };
+    return { rawHtml: "<urlset><url><loc>https://www.colliers.com/en/properties/usa12345</loc></url></urlset>" };
+  };
+  try {
+    const entries = await fetchColliersMainEntries(undefined, async ms => { waits.push(ms); });
+    assert.deepEqual(entries.map(e => e.id), ["usa12345"]);
+    assert.deepEqual(calls, ["https://www.colliers.com/sitemap", "https://www.colliers.com/sitemap", child, child]);
+    assert.deepEqual(waits, [2500, 30000]);
+  } finally {
+    firecrawl.scrape = old;
+    resetColliersMainSitemapCacheForTest();
+  }
+});
+
+test("Colliers stops on explicit sitemap denial, even with misleading XML or no body", async () => {
+  const old = firecrawl.scrape;
+  try {
+    for (const rawHtml of ["", "<loc>https://www.colliers.com/en/sitemap?type=properties</loc>"]) {
+      resetColliersMainSitemapCacheForTest();
+      let calls = 0;
+      firecrawl.scrape = async () => {
+        calls++;
+        return { rawHtml, metadata: { statusCode: 403 } };
+      };
+      await assert.rejects(fetchColliersMainEntries(undefined, async () => assert.fail("unexpected retry")), /HTTP 403/);
+      assert.equal(calls, 1);
+    }
+  } finally {
+    firecrawl.scrape = old;
+    resetColliersMainSitemapCacheForTest();
+  }
+});
