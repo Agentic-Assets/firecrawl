@@ -40,7 +40,7 @@ import { srcDaumCommercial } from "./sources/daum-commercial.js";
 import { srcEssexRealty } from "./sources/essex-realty.js";
 import { providerOutcome, ProviderCleanupUnknown, ProviderDeferred,
   SETTLED_PROVIDER_STOP_EXIT, PROVIDER_CLEANUP_UNKNOWN_EXIT } from "./lib/provider-outcome.js";
-import { foundryRunFacets, srcFoundryCommercial } from "./sources/foundry-commercial.js";
+import { foundryRun } from "./sources/foundry-commercial.js";
 import { srcFranklinStreet } from "./sources/franklin-street.js";
 import { srcHanley } from "./sources/hanley.js";
 import { srcInterraRealty } from "./sources/interra-realty.js";
@@ -127,7 +127,7 @@ const UNSUPPORTED: Record<string, string> = {};
 
 // ---------- main ----------
 
-const foundryFacets = foundryRunFacets();
+const runFoundry = foundryRun(MAX_ITEMS, MONITOR, txArg === "both" && PAGE_CAP === 0);
 let providerExit: number | undefined;
 
 async function runSource(key: SourceKey, tx: Tx, max: number, monitor: boolean,
@@ -229,7 +229,7 @@ async function runSource(key: SourceKey, tx: Tx, max: number, monitor: boolean,
     case "daum-commercial":
       return srcDaumCommercial(tx, max, monitor, Boolean(OUT_PATH) && requestedSources.length === 1);
     case "foundry-commercial":
-      return srcFoundryCommercial(tx, max, monitor, foundryFacets);
+      return runFoundry(tx);
     case "lyon-stahl":
       if (!monitor && tx === "sale" && spools["lyon-stahl"]) return srcLyonSearchPartial(spools["lyon-stahl"]);
       return srcLyonStahl(tx, max, monitor);

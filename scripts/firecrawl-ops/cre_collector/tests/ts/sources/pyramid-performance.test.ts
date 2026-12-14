@@ -93,7 +93,7 @@ test("direct telemetry finite source-role matrix and truthful coverage", t => {
   assert.equal(start("detail", "unknown-adapter" as unknown as DirectProviderSource), undefined);
   const snapshot = f.snapshot();
   assert.equal(f.rows().length, 6);
-  assert.equal(snapshot.coverage.direct_provider_requests, "essex_pyramid_only_other_direct_sources_unknown");
+  assert.equal(snapshot.coverage.direct_provider_requests, "essex_pyramid_foundry_only_other_direct_sources_unknown");
   assert.equal(snapshot.coverage.direct_provider_request_sources["pyramid-brokerage"], "instrumented");
   assert.equal(snapshot.coverage.direct_provider_request_sources.other_direct_adapters, "unknown_uninstrumented");
 });

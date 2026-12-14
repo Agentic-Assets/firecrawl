@@ -85,6 +85,26 @@ the effective provider settings, source coverage, field fidelity, error rates
 and resource pressure before treating any elapsed difference as operational
 evidence.
 
+### Comparing order at two workers
+
+For a fresh, uncapped two-worker pipeline only, `--duration-priority` compares
+one long collection first followed by short collections. It changes dispatch
+only. The collector still uses its normal database and writes, so use a
+disposable target for experiments. Omit this flag to restore configured order.
+Deadline recovery takes precedence. Unknown and exclusive feeds keep their
+positions. Timing estimates use up to three matching settled runs from the
+last 14 days, with only single-attempt, fully verified collections eligible.
+Earlier runs need control receipts generated with `--work-deadline-seconds`.
+Do not enable this by default. The two-worker fixture improved first readback
+but the final readback regressed by 0.6 s under disk pressure.
+
+The report measures queue to first and last positive inventory readback.
+These times exclude unverified rows and zero-count checks. Per-source writer
+wait includes preparation. Older runs without a writer start leave that split
+unknown. Matthews reports detail progress through a small private, attempt-bound
+counter beside its spool. It is display-only. The sealed evidence and database
+readback still determine the result.
+
 ## Read it
 
 From `scripts/firecrawl-ops/cre_collector/`:
@@ -218,7 +238,7 @@ inconsistent qualification evidence still leaves the metric unknown.
 |---|---|---|
 | Command journal | `logs/COMMAND.performance.jsonl` | Start, terminal outcome and monotonic duration of collection, health, validation, gate and ingest subprocesses. Each invocation has a distinct ID, including repeated uses of the same log during resume. |
 | Validation query timings | `pre-validation.json` and `validation.json` under top-level `query_timings` | Per-query psql client elapsed milliseconds, keyed by the existing validation query name. This includes client-side result handling and is not pure server execution time. |
-| Scrape snapshot | `logs/COMMAND.INVOCATION.scrape-performance.json` | Logical helper calls, Firecrawl client attempts, retry/backoff, latency histogram, locally awaited concurrency, Essex/Pyramid direct-provider requests where instrumented, JLL detail cache, source outcomes and sampled Node resources. |
+| Scrape snapshot | `logs/COMMAND.INVOCATION.scrape-performance.json` | Logical helper calls, Firecrawl client attempts, retry/backoff, latency histogram, locally awaited concurrency, Essex, Pyramid and Foundry direct-provider requests where instrumented, JLL detail cache, source outcomes and sampled Node resources. |
 | Initial runtime configuration | `runtime-performance.json` | Known API/browser container IDs, image IDs and configured CPU/memory/PID/shared-memory/port limits, plus available host CPU/RAM configuration. One narrow read before the guard starts; not current usage. |
 | Resource timeline | `resource-usage.jsonl` | Five-second platform-specific CPU/load, memory/pressure/swap, filesystem capacity, owned process RSS and selected Compose API/browser container usage, limits and OOM/restart snapshots. Each resume has a distinct session ID and monotonic clock. |
 | Required guards | `logs/host-cpu-guard.jsonl`, `logs/host-memory-guard.jsonl` | Platform-selected CPU and memory-pressure stop decisions. Darwin uses Mach/sysctl; Linux uses `/proc`, PSI and visible cgroup evidence. Under WSL these cover the Linux VM, not aggregate Windows load. Memory warning defaults to 20 seconds; critical stops immediately; missing/stale required telemetry fails closed. |
@@ -249,11 +269,22 @@ governed artifact locations, not in the optimization log.
 
 Direct-provider telemetry is separate from Firecrawl helper requests. Supported
 coverage is Essex's current archive, closed archive, sitemap and detail roles,
-plus Pyramid's WordPress inventory (`current_archive`) and property `detail`
-roles. Metrics are grouped by source, transaction and role; a mismatched or
-absent source context has unknown transaction. Other direct adapters remain
-unknown. Read each saved snapshot's coverage: upgrading the reader does not
-add Pyramid timing to historical Essex-only or uninstrumented snapshots.
+Pyramid's WordPress inventory (`current_archive`) and property `detail`,
+and Foundry's `sitemap`, `facet` and `detail` requests. Other adapters and
+uninstrumented historical runs have unknown direct coverage.
+
+An uncapped Foundry run for both transaction types fetches and parses each
+unique property once per attempt. The two projections keep the original
+observation times. A final independent sitemap check guards against changed
+URLs or modification dates. In the request metrics, `both` counts shared
+work once. The first transaction's elapsed time includes that work. Capped,
+monitor and single-transaction runs keep their separate passes.
+
+Foundry counts each HTTP request separately as an initial fetch, retry or
+redirect. `payload_bytes` totals only the `bodies_measured` fully consumed
+after HTTP decoding. Discarded or interrupted bodies have unknown sizes.
+These are not wire bytes. The first request in each group forces a snapshot.
+Later requests use the normal flush interval to limit disk writes.
 
 Request latency covers the direct fetch and bounded body read, excluding local
 pacing and retry backoff. A Pyramid attempt includes its existing manual

@@ -104,8 +104,8 @@ export function captureSourcePageContext(html: string, options: {
 }
 
 /** Match only the existing Foundry title, heading and bounded body shell signals. */
-export function isSourceChallengeShell(html: string): boolean {
-  const $ = cheerio.load(html);
+export function isSourceChallengeShell(html: string | cheerio.CheerioAPI): boolean {
+  const $ = typeof html === "string" ? cheerio.load(html) : html;
   const heading = [clean($("title").first().text()), clean($("h1").first().text())].filter(Boolean).join(" ");
   // Adjacent DOM text nodes otherwise concatenate (e.g. "123Checking"),
   // hiding a word boundary that was present between separate elements.
