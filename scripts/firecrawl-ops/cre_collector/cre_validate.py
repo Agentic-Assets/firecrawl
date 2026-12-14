@@ -1151,6 +1151,10 @@ child_rows AS (
 )
 SELECT source_key, child_type, count::text
 FROM child_rows
+UNION ALL
+-- Without an active parent the grouped count has no row for the first-load receipt.
+SELECT 'transwestern', 'images', '0'
+WHERE NOT EXISTS (SELECT 1 FROM active WHERE source_key = 'transwestern')
 ORDER BY source_key, child_type;
 """,
     "bad_child_urls": """
