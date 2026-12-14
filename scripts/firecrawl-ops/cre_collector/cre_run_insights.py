@@ -215,6 +215,7 @@ def resource_report(run_dir: Path, *, now: datetime | None = None) -> dict[str, 
             defaultdict(lambda: defaultdict(list))
         )
         invalid_samples = 0
+        effective_memory_samples: list[int] = []
         pressures: Counter[str] = Counter()
         oom_snapshots: Counter[tuple[str, str]] = Counter()
         oom_observed: Counter[tuple[str, str]] = Counter()
@@ -229,6 +230,9 @@ def resource_report(run_dir: Path, *, now: datetime | None = None) -> dict[str, 
                 continue
             previous = clock
             host = obj(item.get("host"))
+            effective_memory = host.get("effective_memory_available_bytes")
+            if type(effective_memory) is int and number(effective_memory) is not None:
+                effective_memory_samples.append(effective_memory)
             pressure = host.get("memory_pressure")
             if pressure in ("normal", "warning", "critical"):
                 pressures[pressure] += 1
@@ -337,6 +341,13 @@ def resource_report(run_dir: Path, *, now: datetime | None = None) -> dict[str, 
                 "last_observation_at": items[-1]["observed_at"],
                 "sample_count": len(items),
                 "invalid_samples": invalid_samples,
+                "effective_memory_available_bytes": {
+                    "sampled_min": min(effective_memory_samples, default=None),
+                    "sample_count": len(effective_memory_samples),
+                    "unavailable_samples": (
+                        len(items) - invalid_samples - len(effective_memory_samples)
+                    ),
+                },
                 "memory_pressure_samples": dict(pressures),
                 "runtime_availability_samples": dict(runtime_availability),
                 "runtime_gap_code_samples": dict(runtime_gaps),

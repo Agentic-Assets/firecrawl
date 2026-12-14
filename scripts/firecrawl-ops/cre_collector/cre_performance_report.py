@@ -1478,6 +1478,14 @@ def _render_resources(
         lines.append(
             f"  Host RAM={_gib(_object(metrics.get('memory_total_bytes')).get('last_observed'))}; Docker VM capacity={_gib(_object(metrics.get('docker_vm_memory_total_bytes')).get('last_observed'))}; compressed memory sampled peak={_gib(_object(metrics.get('vm_compressor_bytes')).get('sampled_max'))}."
         )
+        effective_memory = _object(session.get("effective_memory_available_bytes"))
+        if effective_memory:
+            lines.append(
+                "  Minimum sampled effective available memory "
+                f"{_gib(effective_memory.get('sampled_min'))} "
+                f"(valid samples {_display(effective_memory.get('sample_count'))}, "
+                f"unavailable {_display(effective_memory.get('unavailable_samples'))})."
+            )
         swap = _object(metrics.get("swap_used_bytes"))
         first, last = (
             _number(swap.get("first_observed")),

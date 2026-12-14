@@ -697,7 +697,7 @@ The runner has platform-specific CPU guards and writes resumable
 evidence. For exact thresholds, resource-profile setup, guard and incident
 logs, full-registry commands, and stale-parent recovery, follow
 `START_HERE.md` rather than duplicating operational settings here. Serial
-mode uses one collection slot. Opt-in pipeline mode defaults to two;
+mode uses one collection slot. For pipeline defaults see [Start Here](START_HERE.md#opt-in-stage-overlap).
 `--source-workers` adjusts its collection slots independently of the single
 database lane. Preserve provider pacing and source-specific admission gates.
 `cre_checkpoint_series.py --sources all` is the serial full-registry path;
@@ -761,4 +761,4 @@ START_HERE.md for the current guard contract and SETUP.md for installation.
 
 ## Opt-in pipeline contract
 
-Use [Start Here](START_HERE.md#opt-in-stage-overlap) for the shared macOS/Linux foreground pipeline. `--source-workers` controls brokerage collection slots (1–4, default 2 when `--pipeline` is selected), separately from acquisition concurrency; one refresh owner and serial database transactions remain mandatory. Windows only forwards these portable settings. Serial resume requires identical configuration and admissions. Recorded pipeline state refuses mixed-stage resume; reconcile the exact generation and any uncertain writes before another invocation.
+Use [Start Here](START_HERE.md#opt-in-stage-overlap) for the shared macOS/Linux foreground pipeline. `--source-workers` controls brokerage collection slots (1–4), separately from acquisition concurrency; one refresh owner and serial database transactions remain mandatory. Windows only forwards these portable settings. Serial resume requires identical configuration and admissions. Recorded pipeline state refuses mixed-stage resume; reconcile the exact generation and any uncertain writes before another invocation.

@@ -17,7 +17,9 @@ def write(path, value):
 
 
 @pytest.fixture
-def kernel(tmp_path):
+def kernel(tmp_path, monkeypatch):
+    # Exercise the injected Linux counters even when pytest runs on macOS.
+    monkeypatch.setattr(memory.sys, "platform", "linux")
     proc = tmp_path / "proc"
     write(
         proc / "meminfo",
@@ -132,6 +134,46 @@ def test_unsupported_platform_cpu_admission_retains_exit_trip(tmp_path, monkeypa
 REAL_READ_MEMORY = memory.read_memory_pressure
 
 
+def test_extra_collection_slots_follow_fresh_guard_samples(tmp_path, kernel, monkeypatch):
+    sampler, group = kernel
+    clock = [1.0]
+    monkeypatch.setattr(refresh.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(refresh, "windows_wsl", lambda: False)
+    monkeypatch.setattr(memory, "read_memory_pressure", REAL_READ_MEMORY)
+    cpu = refresh.HostCpuGuard(tmp_path / "cpu", sampler=iter([25, 70, 80, 25]).__next__)
+    guard = memory.HostMemoryGuard(tmp_path / "memory", on_trip=lambda **kw: pytest.fail(str(kw)))
+    guard.linux_sampler = sampler
+    limit = refresh.collection_limit(4, cpu, guard)
+    assert limit() == 2
+    write(sampler.proc / "meminfo", "MemTotal: 12582912 kB\nMemAvailable: 8388608 kB\n"
+          "SwapTotal: 0 kB\nSwapFree: 0 kB\n")
+    write(group / "memory.max", str(8 * 1024**3))
+    for expected in (4, 3, 2, 4):
+        clock[0] += 2
+        cpu.sample_once()
+        guard.sample_once()
+        assert limit() == expected
+    assert refresh.collection_limit(3, cpu, guard)() == 3
+    assert refresh.collection_limit(2, cpu, guard) is None
+    for psi, expected in ((PSI.replace("some avg10=0.00", "some avg10=10.00"), 2), (PSI, 4)):
+        clock[0] += 0.25
+        write(sampler.proc / "pressure/memory", psi)
+        guard.sample_once()
+        assert limit() == expected
+    # Smaller cgroup headroom wins over 8 GiB available on the host.
+    for used, expected in ((3, 3), (4, 2), (1, 4)):
+        clock[0] += 0.5
+        write(group / "memory.current", str(used * 1024**3))
+        guard.sample_once()
+        assert limit() == expected
+    clock[0] += 2
+    assert limit() == 2  # Stale CPU, memory still fresh.
+    monkeypatch.setattr(refresh, "windows_wsl", lambda: True)
+    assert refresh.collection_limit(4, cpu, guard) is None
+    monkeypatch.setattr(refresh.sys, "platform", "darwin")
+    assert refresh.collection_limit(4, cpu, guard) is None
+
+
 def test_normal_linux_memory_and_old_swap_are_not_pressure(kernel):
     sampler, _ = kernel
     write(
@@ -190,6 +232,7 @@ def test_cgroup_limit_usage_thresholds(kernel, current, level):
     sampler, group = kernel
     write(group / "memory.current", str(current))
     assert sampler() == level
+    assert linux.effective_available_bytes(sampler.last_sample) == max(0, 1000000000 - current)
 
 
 def test_visible_ancestor_limit_also_protects_siblings(kernel):
@@ -199,6 +242,7 @@ def test_visible_ancestor_limit_also_protects_siblings(kernel):
         write(base / name, (group / name).read_text())
     write(base / "memory.current", "960000000")
     assert sampler() == 4
+    assert linux.effective_available_bytes(sampler.last_sample) == 40000000
 
 
 def test_namespaced_membership_maps_to_mount_root(kernel):
@@ -329,6 +373,7 @@ def test_unlimited_cgroup_keeps_host_and_psi_guards(kernel):
     sampler, group = kernel
     write(group / "memory.max", "max\n")
     assert sampler() == 1
+    assert linux.effective_available_bytes(sampler.last_sample) == 700000 * 1024
     write(group / "memory.pressure", PSI.replace("some avg10=0.00", "some avg10=10.00"))
     assert sampler() == 2
 
