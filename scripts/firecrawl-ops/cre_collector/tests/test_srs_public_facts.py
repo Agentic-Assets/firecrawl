@@ -2,6 +2,7 @@ import copy
 import json
 
 import pytest
+from test_ingest_stage_contract import _listing, parse_copy
 
 import cre_ingest
 
@@ -80,6 +81,82 @@ def test_unmarked_legacy_row_does_not_supply_public_envelope():
     value.pop('srsRawRetention')
     row = cre_ingest.to_row(value, {}, None)
     assert 'cre_public_listing_facts' not in (row['extra_facts'] or {})
+
+
+@pytest.mark.parametrize("invalid", ["\x00", chr(0xD800), chr(0xDFFF)])
+@pytest.mark.parametrize("marked", [False, True], ids=["legacy", "bound"])
+def test_ingest_omits_unrepresentable_srs_description_and_keeps_peer(invalid, marked):
+    value = listing()
+    value["canonicalUrl"] = value["url"]
+    value["description"] = f"Top{invalid}floor"
+    if not marked:
+        value.pop("srsRawRetention")
+    value["rawSrs"]["apto_data"].update(
+        Description__c=value["description"], sourceNote=r"literal \u0000 \ud800"
+    )
+    prior = copy.deepcopy(value)
+    finished = "2026-10-29T00:00:00Z"
+    peer = cre_ingest.to_row(_listing("hanley", 1, "sale"), {}, finished)
+    row = cre_ingest.to_row(value, {}, finished)
+    peer_columns, peer_values = parse_copy(
+        cre_ingest.build_sql([peer], [], finished, set()), "_stage"
+    )
+    cols, (staged_peer, staged_srs) = parse_copy(
+        cre_ingest.build_sql([peer, row], [], finished, set()), "_stage"
+    )
+
+    assert cols == peer_columns and staged_peer == peer_values[0]
+    stage = dict(zip(cols, staged_srs))
+    raw = json.loads(stage["raw_data"])
+    native = raw["rawSrs"]["apto_data"]
+    assert stage["external_id"] == native["SRS_Listings_ID__c"] == value["id"]
+    assert stage["source_url"] == stage["canonical_url"] == value["url"]
+    assert stage["description"] is None
+    assert raw["description"] == "Top�floor"
+    assert "Description__c" not in native
+    assert native["sourceNote"] == r"literal \u0000 \ud800"
+    assert raw["freshnessProvenance"] == prior["freshnessProvenance"]
+    assert raw["inventoryObservedAt"] == prior["inventoryObservedAt"]
+    assert raw["srsRawStaging"]["status"] == "redacted"
+    assert value == prior
+    if marked:
+        assert raw["srsRawRetention"] == prior["srsRawRetention"]
+        result = json.loads(stage["extra_facts"])["cre_public_listing_facts"]
+        assert result["captureCompleteness"] == "partial"
+        assert result["sourceUrl"] == value["url"]
+        assert result["observedAt"] == value["inventoryObservedAt"]
+        assert {"sourcePath": "/apto_data/Description__c",
+                "reason": "unverified_content_omitted"} in result["omissions"]
+        assert next(f["value"] for f in result["facts"] if f["label"] == "apto_data") == native
+        assert envelope(raw)["captureCompleteness"] == "partial"
+    else:
+        assert stage["extra_facts"] is None
+        assert "srsRawRetention" not in raw
+
+
+@pytest.mark.parametrize("field", ["SRS_Listings_ID__c", "unknown"])
+def test_srs_description_projection_does_not_hide_invalid_native_fields(field):
+    value = listing()
+    value["rawSrs"]["apto_data"].update(Description__c="Top\x00floor", **{field: "bad\x00"})
+    finished = "2026-10-29T00:00:00Z"
+    row = cre_ingest.to_row(value, {}, finished)
+    peer = cre_ingest.to_row(_listing("hanley", 1, "sale"), {}, finished)
+    with pytest.raises(ValueError, match="unrepresentable PostgreSQL"):
+        cre_ingest.build_sql([peer, row], [], finished, set())
+
+
+def test_srs_malformed_description_is_inspected_for_credentials_before_projection():
+    value = listing()
+    secret = "SRS_EXAMPLE_DESCRIPTION_SECRET"
+    value["description"] = f"Top\x00floor uses api_key={secret}"
+    value["rawSrs"]["apto_data"].update(Description__c=value["description"], duplicate=secret)
+    finished = "2026-10-29T00:00:00Z"
+    row = cre_ingest.to_row(value, {}, finished)
+    sql = cre_ingest.build_sql([row], [], finished, set())
+    assert secret not in sql
+    result = row["extra_facts"]["cre_public_listing_facts"]
+    assert result["captureCompleteness"] == "partial"
+    assert row["raw_data"]["srsRawStaging"]["status"] == "redacted"
 
 
 @pytest.mark.parametrize('url', [

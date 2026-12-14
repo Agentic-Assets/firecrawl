@@ -183,6 +183,71 @@ def test_optional_text_is_projected_without_renaming_keys_or_changing_peers(
     assert records[1:] == control[1:]
 
 
+@pytest.mark.parametrize("invalid", ["\x00", chr(0xD800), chr(0xDFFF)])
+def test_savills_projects_native_prose_and_scalar_highlights_in_ingest(tmp_path, invalid):
+    item = _listing("savills", 0, "sale")
+    headline = f"Top{invalid}floor"
+    item.update(
+        description=headline + "\nNative body",
+        highlights=f"Parking\nNear{invalid}transit",
+        canonicalUrl=item["url"],
+        rawSavillsProperty={
+            "ExternalPropertyID": item["id"],
+            "MetaInformation": {"CanonicalUrl": "property-detail/synthetic-0"},
+            "LongDescription": [
+                {"Head": headline, "Body": "Native body"},
+                {"Head": "Details", "Body": f"Second{invalid}section"},
+                {"Body": r"Literal \u0000"},
+            ],
+            "WebFeatureList": ["Parking", f"Near{invalid}transit", "", "Parking"],
+        },
+    )
+    peer = _listing("savills", 1, "sale")
+    _proc, _sql, (expected_peer,) = _stage(
+        tmp_path / "control", [peer], transactions=("sale",)
+    )
+
+    proc, _sql, (record, staged_peer) = _stage(
+        tmp_path / "dirty", [item, peer], transactions=("sale",)
+    )
+    raw = raw_passes(record["raw_data"])[0]
+    native = raw["rawSavillsProperty"]
+    assert staged_peer == expected_peer
+    assert record["description"] is None
+    assert record["highlights"] is None
+    assert raw["description"] == "Top�floor\nNative body"
+    assert raw["highlights"] == "Parking\nNear�transit"
+    assert native["LongDescription"] == [
+        {"Head": "Top�floor", "Body": "Native body"},
+        {"Head": "Details", "Body": "Second�section"},
+        {"Body": r"Literal \u0000"},
+    ]
+    assert native["WebFeatureList"] == ["Parking", "Near�transit", "", "Parking"]
+    assert record["external_id"] == native["ExternalPropertyID"] == item["id"]
+    assert record["canonical_url"] == record["source_url"] == item["url"]
+    assert native["MetaInformation"] == item["rawSavillsProperty"]["MetaInformation"]
+    assert "projected optional PostgreSQL text" in proc.stderr
+    retained = json.loads((tmp_path / "dirty" / "a.json").read_bytes())
+    assert retained["listings"] == [item, peer]
+
+
+@pytest.mark.parametrize("guarded", [
+    {"ExternalPropertyID": "identity\x00"},
+    {"MetaInformation": {"CanonicalUrl": "path\x00"}},
+    {"LongDescription": [{"Head": "Top\x00floor", "unknown": "unmapped\x00"}]},
+    {"WebFeatureList": ["Top\x00floor", {"id": "identity\x00"}]},
+])
+def test_savills_native_identity_and_unknown_fields_remain_guarded(guarded):
+    item = _listing("savills", 0, "sale")
+    item["rawSavillsProperty"] = {"LongDescription": [{"Body": "Top\x00floor"}], **guarded}
+    rows = [
+        cre_ingest.to_row(row, {}, "2026-11-02T06:00:00Z")
+        for row in (_listing("savills", 1, "sale"), item)
+    ]
+    with pytest.raises(ValueError, match="unrepresentable PostgreSQL"):
+        cre_ingest.build_sql(rows, [], "2026-11-02T06:00:00Z", set())
+
+
 @pytest.mark.parametrize("dirty_first", [True, False])
 def test_representable_optional_fields_win_across_passes(tmp_path, dirty_first):
     first = _listing("hanley", 0, "sale")

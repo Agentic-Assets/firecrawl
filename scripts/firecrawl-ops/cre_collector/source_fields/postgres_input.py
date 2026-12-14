@@ -98,11 +98,46 @@ def _project_raw_facts(value):
     return value
 
 
+def _project_text_fields(raw, fields):
+    if not isinstance(raw, dict):
+        return raw
+    changes = {
+        field: replace_invalid_text(value)
+        for field in fields
+        if isinstance(value := raw.get(field), str) and has_invalid_text(value)
+    }
+    return {**raw, **changes} if changes else raw
+
+
+def _project_savills_property(raw):
+    """Project the two native fields already used for optional display prose."""
+    if not isinstance(raw, dict):
+        return raw
+    changes = {}
+    descriptions = raw.get("LongDescription")
+    if isinstance(descriptions, list):
+        projected = [
+            _project_text_fields(part, ("Head", "Body")) for part in descriptions
+        ]
+        if projected != descriptions:
+            changes["LongDescription"] = projected
+    features = raw.get("WebFeatureList")
+    if isinstance(features, list):
+        projected = [
+            replace_invalid_text(item) if isinstance(item, str) else item
+            for item in features
+        ]
+        if projected != features:
+            changes["WebFeatureList"] = projected
+    return {**raw, **changes} if changes else raw
+
+
 def project_raw_display_fields(raw):
     """Project optional prose and string arrays, leaving raw evidence on disk."""
     if not isinstance(raw, dict):
         return raw
     projected = raw
+    source = raw.get("sourceKey")
     for field in (
         *_RAW_PROSE,
         *_STAGE_TEXT_ARRAYS,
@@ -115,7 +150,9 @@ def project_raw_display_fields(raw):
         original = raw[field]
         if field in ("primary", "secondary_pass"):
             value = project_raw_display_fields(original)
-        elif field in _RAW_PROSE:
+        elif field in _RAW_PROSE or (
+            source == "savills" and field == "highlights" and isinstance(original, str)
+        ):
             value = (
                 replace_invalid_text(original)
                 if isinstance(original, str)
@@ -140,17 +177,19 @@ def project_raw_display_fields(raw):
             if projected is raw:
                 projected = dict(raw)
             projected[field] = value
-    # SharpLaunch's original feed prose is also carried in the raw listing.
-    # Its IDs, URLs, and every other native field stay outside this projection.
-    native = raw.get("rawSharpLaunch")
-    if raw.get("sourceKey") == "avison-young" and isinstance(native, dict):
-        native_prose = {
-            field: replace_invalid_text(value)
-            for field in ("description", "meta_description")
-            if isinstance(value := native.get(field), str) and has_invalid_text(value)
-        }
-        if native_prose:
-            projected = {**projected, "rawSharpLaunch": {**native, **native_prose}}
+    # Native adapters also preserve copies of their display prose.
+    if source == "avison-young":
+        native = raw.get("rawSharpLaunch")
+        native_projected = _project_text_fields(
+            native, ("description", "meta_description")
+        )
+        if native_projected is not native:
+            projected = {**projected, "rawSharpLaunch": native_projected}
+    elif source == "savills":
+        native = raw.get("rawSavillsProperty")
+        native_projected = _project_savills_property(native)
+        if native_projected is not native:
+            projected = {**projected, "rawSavillsProperty": native_projected}
     return projected
 
 

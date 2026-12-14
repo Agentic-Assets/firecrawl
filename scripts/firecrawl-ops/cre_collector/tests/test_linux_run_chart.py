@@ -193,7 +193,7 @@ def test_actual_renderer_strips_environment_and_handles_current_registry(monkeyp
         pytest.skip("optional rsvg-convert is unavailable")
     keys = list(load_source_policy())
     counts = {
-        key: (22_000 - i * 307, i * 29, i * 13, i) for i, key in enumerate(keys[:-6])
+        key: (22_000 - i * 220, i * 29, i * 13, i) for i, key in enumerate(keys[:-6])
     }
     rows = chart.build_chart_rows(
         keys,
