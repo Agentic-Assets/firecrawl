@@ -8,9 +8,10 @@ from datetime import datetime, timedelta, timezone
 from itertools import count
 from pathlib import Path
 
+import pytest
+
 import cre_checkpoint_refresh as refresh
 import cre_checkpoint_series as series
-import pytest
 from cre_validate import CHECKPOINT_PREFLIGHT_QUERY_NAMES
 
 
@@ -41,6 +42,7 @@ def test_resource_observer_and_report_follow_checkpoint_lifecycle(
         def __enter__(self):
             events.append("lock_enter")
             self.held = True
+            self.lease_token = "a" * 32
             return self
 
         def _require_authority(self):
