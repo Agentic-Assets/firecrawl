@@ -55,29 +55,34 @@ def _candidates(directory, pattern):
     )[:LOOKBACK]
 
 
-def find_audit(unit, filename):
+def audit_for_invocation(invocation_id):
+    proof.require(re.fullmatch("[0-9a-f]{32}", invocation_id))
     directory = COLLECTOR / "out/linux-launcher"
-    if filename:
-        proof.require(AUDIT_NAME.fullmatch(filename))
-        audit = _read(directory, filename, 65536)
-    else:
-        key = os.environ.get("MONITOR_INVOCATION_ID", "")
-        proof.require(
-            re.fullmatch("[0-9a-f]{32}", key) and os.environ.get("MONITOR_UNIT") == unit
-        )
-        matches = []
-        for path in _candidates(directory, AUDIT_NAME):
-            try:
-                item = _read(directory, path.name, 65536)
-            except (OSError, ValueError, safe.StopRefused):
-                continue
-            if isinstance(item, dict) and item.get("systemdInvocationId") == key:
-                matches.append(item)
-        (audit,) = matches
+    matches = []
+    for path in _candidates(directory, AUDIT_NAME):
+        try:
+            item = _read(directory, path.name, 65536)
+        except (OSError, ValueError, safe.StopRefused):
+            continue
+        if isinstance(item, dict) and item.get("systemdInvocationId") == invocation_id:
+            matches.append(item)
+    (audit,) = matches
+    return _checked_audit(audit)
+
+
+def _checked_audit(audit):
     proof.require(
         audit["schemaVersion"] == 1 and audit["launcher"] == "linux_checkpoint_series"
     )
     return audit
+
+
+def find_audit(unit, filename):
+    if filename:
+        proof.require(AUDIT_NAME.fullmatch(filename))
+        return _checked_audit(_read(COLLECTOR / "out/linux-launcher", filename, 65536))
+    proof.require(os.environ.get("MONITOR_UNIT") == unit)
+    return audit_for_invocation(os.environ.get("MONITOR_INVOCATION_ID", ""))
 
 
 def verify(audit):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import re
+import select
 import sys
 import time
 from pathlib import Path
@@ -45,6 +46,14 @@ SAFE_ERRORS = {
 
 class BotError(Exception):
     """Only safe diagnostics may be shown in the service journal."""
+
+
+class EditLimited(BotError):
+    """Let the observer honor Retry-After without sleeping through exit."""
+
+    def __init__(self, delay):
+        super().__init__("Slack rate limited progress")
+        self.delay = delay
 
 
 class _InvalidBlocks(BotError):
@@ -88,6 +97,13 @@ def _call(method: str, token: str, payload: dict, deadline: float) -> dict:
             response = client.getresponse()
             if response.status == 429:
                 retry = response.getheader("Retry-After") or ""
+                if method == "chat.update":
+                    delay = (
+                        int(retry)
+                        if re.fullmatch(r"[0-9]{1,9}", retry)
+                        else float("inf")
+                    )
+                    raise EditLimited(max(1, delay))
                 if attempt or not re.fullmatch(r"[0-9]{1,4}", retry):
                     raise BotError("Slack rate limited delivery")
             elif response.status != 200:
@@ -211,7 +227,11 @@ def _post_chart_parent(
 
 
 def send_thread(
-    token: str, cards: list[dict], *, chart_png: bytes | None = None
+    token: str,
+    cards: list[dict],
+    *,
+    chart_png: bytes | None = None,
+    start_pidfd: int | None = None,
 ) -> str:
     """Return the acknowledged parent timestamp. Never fall back on partial delivery."""
     if not isinstance(token, str) or not re.fullmatch(
@@ -232,6 +252,9 @@ def send_thread(
     try:
         if _call("auth.test", token, {}, deadline).get("team_id") != TEAM_ID:
             raise BotError("Unexpected Slack workspace")
+        # Authentication can outlast a failed startup. Suppress obsolete starts.
+        if start_pidfd is not None and select.select([start_pidfd], [], [], 0)[0]:
+            return ""
         image = None
         if chart_png is not None:
             try:
@@ -276,3 +299,19 @@ def send_thread(
         if parent:
             detail = f"Parent {parent} accepted, reply {index} unconfirmed. {detail}"
         raise BotError(detail) from None
+
+
+def update_start(token: str, parent: str, card: dict) -> None:
+    """Edit only the timestamp acknowledged by send_thread in this process."""
+    body = {
+        "channel": CHANNEL_ID,
+        "ts": parent,
+        "text": card["text"],
+        "blocks": card["blocks"],
+    }
+    try:
+        result = _call("chat.update", token, body, time.monotonic() + REQUEST_SECONDS)
+    except TRANSPORT_ERRORS:
+        raise BotError("Slack progress delivery unconfirmed") from None
+    if result.get("channel") != CHANNEL_ID or result.get("ts") != parent:
+        raise BotError("Slack edit acknowledgment did not match")
