@@ -54,6 +54,37 @@ adapter or helper and reuse a proven family fix where its contract applies.
 The [source-module instructions](../../../scripts/firecrawl-ops/cre_collector/sources/AGENTS.md)
 own that implementation and regression-test guidance.
 
+## Offline source-worker comparison
+
+[AGENTIC-6912](https://linear.app/agenticassets/issue/AGENTIC-6912) compares the
+existing scheduler at two, three and four collection slots. In the standalone
+collector test clone, run:
+
+```bash
+cd scripts/firecrawl-ops/cre_collector
+python3 -m pytest -q -s tests/test_cre_bounded_pipeline.py -k offline_matched_workers
+```
+
+The synthetic fixtures run the bounded scheduler, provider lanes, pending
+output accounting and collection polling through serial publication. Stubbed
+collection, ingest and readback use a deterministic clock. The test reports
+dispatch, observation and verification times by feed and checks exact source
+membership at each phase. It measures scheduler behavior, with no broker
+requests, database work or production resource measurements.
+
+| Simulated case | Two slots | Three slots | Four slots |
+| --- | ---: | ---: | ---: |
+| Publisher contention, total / last small feed | 84.05 s / 76.00 s | 66.90 s / 43.75 s | 66.90 s / 15.20 s |
+| Disk backpressure, total / last small feed | 84.80 s / 76.75 s | 74.10 s / 55.70 s | 69.25 s / 54.80 s |
+
+Putting the shortest feeds first brought the last small-feed verification to
+15.20 s in both cases, while extending whole-run completion in all six matched
+comparisons. The existing `--pipeline --source-workers` opt-in is sufficient for
+testing higher widths when you have comparable live scope and readback. Match
+the effective provider settings, source coverage, field fidelity, error rates
+and resource pressure before treating any elapsed difference as operational
+evidence.
+
 ## Read it
 
 From `scripts/firecrawl-ops/cre_collector/`:
