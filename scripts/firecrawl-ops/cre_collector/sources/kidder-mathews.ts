@@ -50,6 +50,7 @@ export const KIDDER_INVENTORY_TERMINAL_EXIT = { 401: 92, 403: 93, 429: 94 } as c
 export const KIDDER_CLEANUP_UNKNOWN_EXIT = 95;
 class KidderInventoryStop extends Error {
   retainedObservations?: unknown[];
+  nativeCaptureFailed = false;
 }
 export class KidderSettledInventoryDenial extends KidderInventoryStop {
   constructor(message: string, readonly status: keyof typeof KIDDER_INVENTORY_TERMINAL_EXIT) {
@@ -344,6 +345,7 @@ export async function kidderFetchAll(max: number): Promise<KidderInventoryResult
   const first = await kidderPost(0, denials);
   const firstPage = assertKidderInventoryPage(first, 0, null, strict);
   const total = firstPage.total;
+  let captureFailed = false;
   const observed = new Map([[0, { at: observationNow(), rows: first.results as unknown[] }]]);
   const items: any[] = [...(first.results ?? [])];
   const allPages = Math.ceil(total / KIDDER_PAGE_SIZE);
@@ -359,8 +361,8 @@ export async function kidderFetchAll(max: number): Promise<KidderInventoryResult
       observed.set(page, { at: observationNow(), rows: data.results });
       return data.results;
     } catch (err) {
-      if (err instanceof NativeJsonFeedCaptureError || err instanceof KidderSettledInventoryDenial
-          || err instanceof KidderInventoryCleanupUnknown) throw err;
+      if (err instanceof NativeJsonFeedCaptureError) captureFailed = true;
+      if (err instanceof NativeJsonFeedCaptureError || err instanceof KidderInventoryStop) throw err;
       failed++;
       console.error(`  kidder: page ${page} failed: ${err}`);
       return [];
@@ -369,8 +371,9 @@ export async function kidderFetchAll(max: number): Promise<KidderInventoryResult
     // pmap drains started workers. An unsettled body from any of them must
     // retain the global fence, even when another worker settled its denial first.
     const outcomes = await Promise.all(denials);
-    const stop = outcomes.find(outcome => outcome instanceof KidderInventoryCleanupUnknown) ?? error;
+    const stop = outcomes.find(outcome => outcome instanceof KidderInventoryCleanupUnknown) ?? outcomes[0] ?? error;
     if (stop instanceof KidderInventoryStop) {
+      stop.nativeCaptureFailed = captureFailed;
       // Keep completed pages in offset order, including peers that finished while draining.
       let remaining = KIDDER_MAX_RESPONSE_BYTES;
       stop.retainedObservations = [...observed].sort(([a], [b]) => a - b).map(([page, { at, rows }]) => {

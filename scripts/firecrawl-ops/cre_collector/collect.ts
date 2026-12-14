@@ -380,13 +380,13 @@ async function main() {
           console.error(`  ${key}/${tx} FAILED: ${message}`);
           sources.push({ sourceKey: key, transaction: tx, supported: true, error: message,
             ...(err.retainedObservations ? { retainedObservations: err.retainedObservations } : {}) });
-          if (unknown || requestedSources.length === 1) {
+          if (unknown || err.nativeCaptureFailed || requestedSources.length === 1) {
             providerExit = unknown ? KIDDER_CLEANUP_UNKNOWN_EXIT : KIDDER_INVENTORY_TERMINAL_EXIT[err.status];
             if (!err.retainedObservations) {
               process.exitCode = providerExit;
               return;
             }
-            terminalCaptureFailure = unknown;
+            terminalCaptureFailure = unknown || err.nativeCaptureFailed;
             break sourceLoop;
           }
           break;

@@ -103,7 +103,7 @@ export async function observePages(items: PageItem[], fetchDoc: typeof scrapeDoc
       let captured: { value: unknown; incomplete: boolean } | undefined;
       let sourceObservationError: "capture_failed" | undefined;
       const berger = item.sourceKey === "berger-commercial" ||
-        [item.url, doc.metadata?.url, doc.metadata?.sourceURL].some(isBergerUrl);
+        [item.url, doc.metadata?.url, doc.metadata?.sourceURL, doc.metadata?.sourceUrl].some(isBergerUrl);
       try {
         if (!berger || item.sourceKey === "berger-commercial") {
           captured = captureSourceObservation?.(item.sourceKey, item.url, doc);

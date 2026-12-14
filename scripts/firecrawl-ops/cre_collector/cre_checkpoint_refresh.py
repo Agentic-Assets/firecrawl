@@ -4660,7 +4660,8 @@ def _finalize_cohort_collection(
     if not getattr(item.owned_group, "gone", False):
         _require_completed_group_settlement(item.owned_group)
     provider_cleanup_unknown = (
-        rc == PROVIDER_CLEANUP_UNKNOWN_EXIT and _supports_provider_pacing_exit(item.source)
+        (rc == PROVIDER_CLEANUP_UNKNOWN_EXIT and _supports_provider_pacing_exit(item.source))
+        or (item.source == "kidder-mathews" and rc == COHORT_KIDDER_CLEANUP_UNKNOWN_EXIT)
     )
     if not provider_cleanup_unknown and not cohort_exit_proves_settlement(item.source, rc):
         raise ProcessCleanupUnknown(
@@ -5991,13 +5992,11 @@ def collect_source(
             )
         attempt["rc"] = rc
         attempt["finished_at"] = utc_now()
-        if rc == PROVIDER_CLEANUP_UNKNOWN_EXIT and _supports_provider_pacing_exit(source):
+        if (
+            (rc == PROVIDER_CLEANUP_UNKNOWN_EXIT and _supports_provider_pacing_exit(source))
+            or (source == "kidder-mathews" and rc == KIDDER_CLEANUP_UNKNOWN_EXIT)
+        ):
             _refuse_unsettled_provider_collection(run_dir, manifest, source, attempt, tmp_artifact)
-        if source == "kidder-mathews" and rc == KIDDER_CLEANUP_UNKNOWN_EXIT:
-            attempt["error"] = "Kidder inventory response cleanup unknown"
-            checkpoint["state"] = "collect_infrastructure_failed"
-            save_manifest(run_dir, manifest)
-            raise ProcessCleanupUnknown("Kidder inventory response cleanup unknown")
         if source == "matthews" and rc == MATTHEWS_REDIRECT_CLEANUP_UNKNOWN_EXIT:
             attempt["error"] = "Matthews redirect cleanup unknown"
             checkpoint["state"] = "collect_infrastructure_failed"

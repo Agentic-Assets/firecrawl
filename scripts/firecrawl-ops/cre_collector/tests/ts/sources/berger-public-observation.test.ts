@@ -113,9 +113,14 @@ test("Berger preserves repeated carousel IDs only as flagged evidence and refuse
 });
 
 test("Berger pages cannot enter generic capture under another broker or after a redirect", async () => {
-  for (const requested of [origin + path, "https://example.org/listings/"]) {
+  for (const [requested, metadata] of [
+    [origin + path, {}],
+    ["https://example.org/listings/", { sourceURL: origin + path }],
+    ["https://example.org/listings/", { sourceUrl: origin + path }],
+    ["https://example.org/listings/", { url: origin + path }],
+  ] as const) {
     const result = await observePages([{ sourceKey: "cbre", url: requested }],
-      async () => page(), () => ({ value: "fixture-wrong-projection-credential", incomplete: false }));
+      async () => ({ ...page(), metadata }), () => ({ value: "fixture-wrong-projection-credential", incomplete: false }));
     assert.doesNotMatch(JSON.stringify(result), /fixture-.*credential/);
     assert.match(JSON.stringify(result), /source_projection_only/);
   }

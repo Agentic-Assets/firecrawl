@@ -91,7 +91,8 @@ def test_settled_stop_archives_evidence_and_blocks_resume_in_generation(
 
 
 @pytest.mark.parametrize(
-    "source", ["essex-realty", "lee-associates", "franklin-street", "svn"]
+    "source",
+    ["essex-realty", "lee-associates", "franklin-street", "svn", "kidder-mathews"],
 )
 def test_unknown_cleanup_preserves_rejected_bytes_but_refuses_settlement(
     tmp_path, monkeypatch, source
@@ -104,7 +105,12 @@ def test_unknown_cleanup_preserves_rejected_bytes_but_refuses_settlement(
         page_cap=0,
         concurrency=2,
     )
-    calls = stopped_worker(monkeypatch, refresh.PROVIDER_CLEANUP_UNKNOWN_EXIT)
+    calls = stopped_worker(
+        monkeypatch,
+        refresh.KIDDER_CLEANUP_UNKNOWN_EXIT
+        if source == "kidder-mathews"
+        else refresh.PROVIDER_CLEANUP_UNKNOWN_EXIT,
+    )
     with pytest.raises(
         refresh.ProcessCleanupUnknown, match="provider response cleanup unknown"
     ):

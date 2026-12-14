@@ -1023,16 +1023,19 @@ def test_pipeline_settled_provider_stop_is_archived_and_unrelated_peer_verifies(
     assert refresh.has_terminal_collection_failure(source, checkpoint)
 
 
-def test_pipeline_unknown_provider_cleanup_enters_global_fence(tmp_path, monkeypatch):
-    source = "essex-realty"
+@pytest.mark.parametrize("source,exit_code", [
+    ("essex-realty", refresh.PROVIDER_CLEANUP_UNKNOWN_EXIT),
+    ("kidder-mathews", refresh.COHORT_KIDDER_CLEANUP_UNKNOWN_EXIT),
+])
+def test_pipeline_unknown_provider_cleanup_enters_global_fence(tmp_path, monkeypatch, source, exit_code):
     with pytest.raises(refresh.ProcessCleanupUnknown, match="provider response cleanup unknown"):
         run_schedule(
             tmp_path, monkeypatch, 2, sources=(source, "hanley"), failure=source,
-            provider_pacing_exit=refresh.PROVIDER_CLEANUP_UNKNOWN_EXIT, attempts_this_run=3,
+            provider_pacing_exit=exit_code, attempts_this_run=3,
         )
     manifest = json.loads(next(tmp_path.glob("*/manifest.json")).read_text())
     assert manifest["pipeline"]["units"] == []
-    assert manifest["sources"][source]["attempts"][0]["rejected_artifact"] == "rejected/essex-realty-attempt-1.json"
+    assert manifest["sources"][source]["attempts"][0]["rejected_artifact"] == f"rejected/{source}-attempt-1.json"
     assert not refresh.has_terminal_collection_failure(source, manifest["sources"][source])
 
 
