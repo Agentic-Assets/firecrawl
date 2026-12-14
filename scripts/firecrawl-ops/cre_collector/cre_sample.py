@@ -19,17 +19,24 @@ from reporting.fleet_watch import DEFAULT_BOARD, Feed, read_summary
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
 SOURCES = json.loads((DATA / "cre-source-policy.json").read_text())
+CANDIDATES = frozenset(
+    json.loads((DATA / "cre-public-sample-candidates.json").read_text())
+)
 BUILDOUT = {
     row[0]
     for filename in ("cre-buildout-sources.json", "cre-buildout-core-feeds.json")
     for row in json.loads((DATA / filename).read_text())
 }
-FIRST_PAGE = BUILDOUT | {
-    "daum-commercial",
-    "pyramid-brokerage",
-    "jll-investor",
-    "lyon-stahl",
-}
+FIRST_PAGE = (
+    BUILDOUT
+    | {
+        "daum-commercial",
+        "pyramid-brokerage",
+        "jll-investor",
+        "lyon-stahl",
+    }
+    | CANDIDATES
+)
 BERGER = "berger-commercial"
 INVENTORY = {BERGER, "franklin-street", "daum-commercial", "newmark"}
 SHARED_ENDPOINT = BUILDOUT - {BERGER, "franklin-street"}
@@ -49,7 +56,7 @@ DIRECT = {
     "newmark",
     "pyramid-brokerage",
     "srs",
-}
+} | CANDIDATES
 PROVIDER = {"jll-investor": "jll", "colliers-main": "colliers", "cbre-dealflow": "cbre"}
 WORKERS_PER_POOL = 2
 TIMEOUT_SECONDS = 210
@@ -142,7 +149,14 @@ def classify(key: str, path: Path, code: int, log: Path) -> tuple[str, int, str]
         ):
             return "Review", count, "Partial inventory, see evidence"
         if key == BERGER:
-            return "Review", count, "IntellCRE IDs, legacy match open"
+            checks = observations[0].get("detailChecks", [])
+            matched = sum("reason" not in check for check in checks)
+            note = (
+                f"{matched}/{len(checks)} IDs matched, legacy open"
+                if checks
+                else "IntellCRE IDs, legacy match open"
+            )
+            return "Review", count, note
         if key != "franklin-street" or len(observations) != 2:
             return "Review", count, "Missing inventory pass"
         return "Sample", count, "Sale + lease index, metadata only"
@@ -198,6 +212,8 @@ def classify(key: str, path: Path, code: int, log: Path) -> tuple[str, int, str]
             return "Review", count, "Site cards, old feed retired"
         if key == "daum-commercial":
             return "Review", count, "First page, full inventory unchecked"
+        if key in CANDIDATES:
+            return "Sample", count, "Broker cards, candidate evidence only"
         return (
             "Sample",
             count,
@@ -290,9 +306,15 @@ def run_feed(key: str, folder: Path, cap: int | None) -> Feed:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("keys", nargs="*", help="registered brokerage keys")
-    parser.add_argument(
+    parser.add_argument("keys", nargs="*", help="brokerage keys")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
         "--all", action="store_true", help="check every registered feed"
+    )
+    selection.add_argument(
+        "--candidates",
+        action="store_true",
+        help="check named unregistered candidates: " + ", ".join(sorted(CANDIDATES)),
     )
     parser.add_argument(
         "--out", type=Path, help="new private run directory (default timestamped)"
@@ -300,7 +322,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--board",
         type=Path,
-        default=DEFAULT_BOARD,
         help="folder for the rolling dashboard",
     )
     mode = parser.add_mutually_exclusive_group()
@@ -311,13 +332,23 @@ def main(argv: list[str] | None = None) -> int:
         help="retain inventory for Berger, Franklin Street, DAUM or Newmark",
     )
     args = parser.parse_args(argv)
-    if args.all == bool(args.keys) or set(args.keys) - SOURCES.keys():
-        parser.error("choose --all or one or more registered feed keys")
-    if args.inventory and (args.all or set(args.keys) - INVENTORY):
+    allowed_keys = CANDIDATES if args.candidates else SOURCES.keys()
+    if args.all == bool(args.keys) or set(args.keys) - allowed_keys:
+        parser.error(
+            "choose --all or name feed keys (use --candidates for unregistered keys)"
+        )
+    if args.inventory and (args.all or args.candidates or set(args.keys) - INVENTORY):
         parser.error("--inventory supports only " + ", ".join(sorted(INVENTORY)))
-    board = args.board.resolve()
+    default_board = (
+        DEFAULT_BOARD.with_name("cre-candidate-watch")
+        if args.candidates
+        else DEFAULT_BOARD
+    )
+    board = (args.board or default_board).resolve()
     board.mkdir(mode=0o700, parents=True, exist_ok=True)
     previous = read_summary(board)
+    if any((row.key in CANDIDATES) != args.candidates for row in previous or []):
+        parser.error("use separate boards for registered feeds and candidates")
     if previous is None and (board / "summary.json").exists():
         parser.error("board already contains an unreadable summary")
     out = (
@@ -335,7 +366,7 @@ def main(argv: list[str] | None = None) -> int:
     earlier = [
         replace(row, earlier=True)
         for row in previous or []
-        if row.key in SOURCES
+        if row.key in allowed_keys
         and row.key not in feeds
         and row.state not in ("Running", "Waiting")
     ]

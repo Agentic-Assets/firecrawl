@@ -1,4 +1,5 @@
 import { DAUM_SEARCH_URL, daumAbsoluteUrl, daumPageUrl } from "./pure/daum-identity.js";
+import { ProviderCleanupUnknown, ProviderDeferred } from "../lib/provider-outcome.js";
 import {
   cancelResponseBody,
   readBoundedUtf8,
@@ -11,7 +12,7 @@ export const DAUM_ROBOTS_DELAY_MS = 3_000;
 export const DAUM_MAX_RESPONSE_BYTES = 5_000_000;
 const DAUM_BODY_CLEANUP_TIMEOUT_MS = 1_000;
 const DAUM_USER_AGENT = "Mozilla/5.0 (compatible; AgenticAssetsCRE/1.0)";
-const DAUM_RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+const DAUM_RETRYABLE_HTTP_STATUSES = new Set([500, 502, 503, 504]);
 const DAUM_RETRYABLE_NATIVE_CODES = new Set([
   "ETIMEDOUT",
   "ECONNRESET",
@@ -29,8 +30,6 @@ type FetchLike = (
 type DaumRequestMethod = "GET" | "POST";
 
 class DaumRetryableTransportError extends Error {}
-
-class DaumUnsettledBodyError extends Error {}
 
 function daumErrorCode(error: unknown): string | null {
   if (!error || typeof error !== "object") return null;
@@ -66,7 +65,7 @@ async function daumBoundedResponseText(
   const contentLength = Number(response.headers.get("content-length"));
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
     if (!await daumCancelBody(response.body)) {
-      throw new DaumUnsettledBodyError("DAUM oversized response body did not settle");
+      throw new ProviderCleanupUnknown("DAUM oversized response body did not settle");
     }
     throw new Error(`response Content-Length ${contentLength} exceeds ${maxBytes} bytes`);
   }
@@ -77,7 +76,7 @@ async function daumBoundedResponseText(
   } catch (error) {
     if (error instanceof ResponseBodyLimitError) {
       if (!await daumCancelBody(reader)) {
-        throw new DaumUnsettledBodyError("DAUM response body did not settle after exceeding its size limit", { cause: error });
+        throw new ProviderCleanupUnknown("DAUM response body did not settle after exceeding its size limit", { cause: error });
       }
       throw new Error(`response body exceeds ${maxBytes} bytes`, { cause: error });
     }
@@ -87,7 +86,7 @@ async function daumBoundedResponseText(
       controller.abort(new Error("DAUM response body deadline exceeded", { cause: error }));
     }
     if (!await settleResponseBodyRead(reader, error, DAUM_BODY_CLEANUP_TIMEOUT_MS)) {
-      throw new DaumUnsettledBodyError("DAUM response body read failed and did not settle", { cause: error });
+      throw new ProviderCleanupUnknown("DAUM response body read failed and did not settle", { cause: error });
     }
     if (!daumKnownTransientError(error, timedOut)) throw error;
     throw new DaumRetryableTransportError("DAUM response body read failed", { cause: error });
@@ -121,12 +120,12 @@ export class DaumPoliteTransport {
       let lastError: unknown;
       for (let attempt = 1; attempt <= 2; attempt++) {
         if (this.poisoned) {
-          throw new Error("DAUM transport refuses requests after uncertain response-body cleanup");
+          throw new ProviderCleanupUnknown("DAUM transport refuses requests after uncertain response-body cleanup");
         }
         const waitMs = Math.max(0, this.delayMs - (Date.now() - this.lastStartedAt));
         if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
         if (this.poisoned) {
-          throw new Error("DAUM transport refuses requests after uncertain response-body cleanup");
+          throw new ProviderCleanupUnknown("DAUM transport refuses requests after uncertain response-body cleanup");
         }
 
         const controller = new AbortController();
@@ -155,16 +154,17 @@ export class DaumPoliteTransport {
             }
             throw error;
           }
-          if (!response.ok) {
+          const hasRetryAfter = response.headers.has("retry-after");
+          const providerStop = response.status === 403 || response.status === 429 || hasRetryAfter;
+          if (!response.ok || providerStop) {
+            const signal = hasRetryAfter ? " with Retry-After" : "";
             if (!await daumCancelBody(response.body)) {
-              this.poisoned = true;
-              throw new DaumUnsettledBodyError(`DAUM HTTP ${response.status} body did not settle`);
+              throw new ProviderCleanupUnknown(`DAUM HTTP ${response.status}${signal} body did not settle`);
             }
-            if (
-              retryAllowed
-              && DAUM_RETRYABLE_HTTP_STATUSES.has(response.status)
-              && !response.headers.has("retry-after")
-            ) {
+            if (providerStop) {
+              throw new ProviderDeferred(`DAUM request stopped for ${safeUrl}: HTTP ${response.status}${signal}`);
+            }
+            if (retryAllowed && DAUM_RETRYABLE_HTTP_STATUSES.has(response.status)) {
               throw new DaumRetryableTransportError(`DAUM HTTP ${response.status}`);
             }
             throw new Error(`HTTP ${response.status}`);
@@ -172,14 +172,15 @@ export class DaumPoliteTransport {
           return await daumBoundedResponseText(response, this.maxResponseBytes, controller, deadlineAt);
         } catch (error) {
           lastError = error;
-          if (error instanceof DaumUnsettledBodyError) this.poisoned = true;
+          if (error instanceof ProviderCleanupUnknown) this.poisoned = true;
           const retryable = retryAllowed && error instanceof DaumRetryableTransportError;
           if (!retryable || attempt === 2 || this.poisoned) break;
         } finally {
           clearTimeout(timeout);
         }
       }
-        throw new Error(`DAUM request failed for ${safeUrl}: ${String(lastError)}`, { cause: lastError });
+      if (lastError instanceof ProviderDeferred || lastError instanceof ProviderCleanupUnknown) throw lastError;
+      throw new Error(`DAUM request failed for ${safeUrl}: ${String(lastError)}`, { cause: lastError });
     });
     this.queue = task.catch(() => undefined);
     return task as Promise<string>;

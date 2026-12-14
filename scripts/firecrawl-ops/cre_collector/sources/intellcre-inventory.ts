@@ -83,7 +83,8 @@ export async function captureIntellcreInventory(route: Route) {
   const response = await fetch(origin + base + "/?icli_inventory=1", {
     signal, redirect: "manual", cache: "no-store", headers: { Accept: "application/json" },
   });
-  if (response.status !== 200 || !response.body ||
+  if (response.headers.has("retry-after") || response.headers.get("cf-mitigated") === "challenge" ||
+      response.status !== 200 || !response.body ||
       !/^application\/json(?:\s*;|$)/i.test(response.headers.get("content-type") ?? "")) {
     if (!await cancelResponseBody(response.body, 1000)) throw new Error("Inventory cleanup unsettled");
     throw new Error("Inventory unavailable");

@@ -152,3 +152,71 @@ test("Pyramid stops before a peer when a 404 body does not settle", async t => {
     { row, reason: "detail_request_failed" }, { row: peer, reason: "not_attempted" },
   ]);
 });
+
+test("Candidate diagnostic bounds records, retains address evidence, and never fetches an offer link", async (t) => {
+  const index = "https://tokcommercial.com/available-commercial-real-estate-listing-inventory/";
+  const table = `<table><thead><tr><th>Market</th><th>Type</th><th>Property Name</th><th>Street address</th><th>City, state ZIP</th></tr></thead>
+    <tbody>
+      <tr><td>Boise</td><td>Office</td><td><a href="https://www.tokcommercial.com/properties?propertyId=office-lease">Office</a></td><td>1 Test St</td><td>Boise, ID 83713</td></tr>
+      <tr><td>Boise</td><td>Land</td><td><a href="https://www.tokcommercial.com/properties?propertyId=land-sale">Land</a></td><td>2 Test St</td><td>Boise, ID 83713</td></tr>
+      <tr><td>Boise</td><td>Retail</td><td><a href="https://example.org/properties?propertyId=retail-lease">Wrong host</a></td><td>3 Test St</td><td>Boise, ID 83713</td></tr>
+    </tbody></table>`;
+  const get = t.mock.method(globalThis, "fetch", async (input: string | URL | Request, options?: RequestInit) => {
+    assert.equal(String(input), index);
+    assert.equal(options?.redirect, "manual");
+    const response = new Response(table, { headers: { "content-type": "text/html" } });
+    Object.defineProperty(response, "url", { value: index });
+    return response;
+  });
+
+  const page = evidenceFor(await sampleFirstPage("tok-commercial", 1));
+  assert.equal(get.mock.callCount(), 1);
+  assert.equal(page.passes[0].combinedProviderTotal, null);
+  assert.equal(page.passes[0].pageRowCount, 3);
+  assert.equal(page.passes[0].pageEvidence?.pageUrl, index);
+  assert.match(page.passes[0].pageEvidence?.decodedHtmlSha256 ?? "", /^[a-f0-9]{64}$/);
+  assert.deepEqual(page.heldOccurrences, [
+    { occurrence: 2, sourceListingId: undefined, reason: "invalid_listing_card" },
+  ]);
+  assert.deepEqual(page.samples.map(sample => {
+    const { sourceListingId, address } = sample as { sourceListingId: string; address: string };
+    return [sourceListingId, address];
+  }), [["office-lease", "1 Test St, Boise, ID 83713"]]);
+});
+
+test("Candidate diagnostic stops at refusal without a redirect or fallback", async (t) => {
+  const get = t.mock.method(globalThis, "fetch", async () => new Response(null, {
+    status: 403,
+    headers: { location: "https://example.org/elsewhere" },
+  }));
+  await assert.rejects(sampleFirstPage("tok-commercial", 6), /HTTP 403/);
+  assert.equal(get.mock.callCount(), 1);
+});
+
+test("Blanca candidate keeps distinct offer URLs for the same building", async (t) => {
+  const index = "https://blancacre.com/properties";
+  const card = (slug: string, size: string) => `<div class="properties-collection-item w-dyn-item">
+    <div fs-list-field="transaction">Lease</div>
+    <a fs-list-field="title" href="/properties/${slug}">Test Financial Center</a>
+    <p fs-list-field="address">1 Test St, Miami, FL</p>
+    <div fs-list-field="property-square-footage">${size}</div>
+  </div>`;
+  t.mock.method(globalThis, "fetch", async () => {
+    const response = new Response(card("test-financial-center", "1,001 – 2,500 SF")
+      + card("test-financial-center-2", "2,501 – 5,000 SF"), { headers: { "content-type": "text/html" } });
+    Object.defineProperty(response, "url", { value: index });
+    return response;
+  });
+
+  const observed = evidenceFor(await sampleFirstPage("blanca-commercial", 2));
+  assert.deepEqual(observed.heldOccurrences, []);
+  assert.deepEqual(observed.samples.map(sample => {
+    const { sourceListingId, transactionLabel, sizeBands } = sample as {
+      sourceListingId: string; transactionLabel: string; sizeBands: string[];
+    };
+    return { sourceListingId, transactionLabel, sizeBands };
+  }), [
+    { sourceListingId: "test-financial-center", transactionLabel: "Lease", sizeBands: ["1,001 – 2,500 SF"] },
+    { sourceListingId: "test-financial-center-2", transactionLabel: "Lease", sizeBands: ["2,501 – 5,000 SF"] },
+  ]);
+});

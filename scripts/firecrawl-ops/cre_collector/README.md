@@ -26,11 +26,20 @@ python3 cre_sample.py --max-items 6 lyon-stahl
 python3 cre_sample.py --inventory berger-commercial franklin-street daum-commercial newmark
 ```
 
+To sample the additional brokerages without changing the registered feed
+dashboard, use the separate candidate board. These commands keep first-page
+evidence for review. They do not register sources or ingest listings.
+
+```sh
+python3 cre_sample.py --candidates tok-commercial blanca-commercial bwe dahlem
+python3 -m reporting.fleet_watch ../../../.scratch/cre-candidate-watch
+```
+
 The default is six rows per transaction where supported. Use `--max-items 1`
 through `10`. Buildout reads one shared page per brokerage, DAUM, Pyramid and
 JLL Investor check details from the first page, and Lyon Stahl checks up to six
 details per public sale and lease filter with ten seconds between starts.
-The Lyon check separates identity-matched page observations, visible terms
+The Lyon check keeps returned cards beyond the detail cap and separates identity-matched page observations, visible terms
 and structured offers. A lease filter can include a sale investment.
 Franklin checks public cards and Berger
 observes one whole public page. Other adapters run the capped collector and may still
@@ -43,6 +52,9 @@ requests. Run one sampler at a time per dashboard.
 
 Use `--inventory` separately from `--max-items` for deeper local diagnosis.
 Berger and Franklin Street use the published IntellCRE inventory request.
+Berger compares up to three ACTIVE and three CLOSED cards against their
+detail pages, ten seconds apart. A matched ID connects only the two IntellCRE
+observations. Each original label stays separate from the detail deal stage.
 Only selected public fields are retained. Filter labels and numeric sort
 values do not establish market status, pricing units, or historical identity.
 DAUM retains at most 12 pages per pass. When page boundaries repeat listings

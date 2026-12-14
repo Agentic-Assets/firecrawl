@@ -39,7 +39,9 @@ test("DAUM refuses definitive HTTP responses and Retry-After without retrying", 
     { name: "401", status: 401 },
     { name: "403", status: 403 },
     { name: "404", status: 404 },
+    { name: "429 without Retry-After", status: 429 },
     { name: "manual redirect", status: 302, headers: { location: "https://example.com/" } },
+    { name: "200 with Retry-After", status: 200, headers: { "retry-after": "120" } },
     { name: "503 with Retry-After", status: 503, headers: { "retry-after": "120" } },
   ];
 
@@ -63,7 +65,7 @@ test("DAUM refuses definitive HTTP responses and Retry-After without retrying", 
 });
 
 test("DAUM retries only the bounded transient HTTP status set without Retry-After", async (t) => {
-  for (const status of [429, 500, 502, 503, 504]) {
+  for (const status of [500, 502, 503, 504]) {
     await t.test(String(status), async () => {
       let calls = 0;
       let cancellations = 0;

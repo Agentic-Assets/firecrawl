@@ -55,6 +55,7 @@ def assert_rejected(root, attempt, source):
     [
         "foundry-commercial",
         "essex-realty",
+        "daum-commercial",
         "33-realty",
         "lee-associates",
         "franklin-street",
@@ -92,7 +93,7 @@ def test_settled_stop_archives_evidence_and_blocks_resume_in_generation(
 
 @pytest.mark.parametrize(
     "source",
-    ["essex-realty", "lee-associates", "franklin-street", "svn", "kidder-mathews"],
+    ["essex-realty", "daum-commercial", "lee-associates", "franklin-street", "svn", "kidder-mathews"],
 )
 def test_unknown_cleanup_preserves_rejected_bytes_but_refuses_settlement(
     tmp_path, monkeypatch, source
@@ -154,6 +155,7 @@ def test_outside_registry_exit_is_ordinary_failure(tmp_path, monkeypatch, source
     [
         ("foundry-commercial", True),
         ("essex-realty", True),
+        ("daum-commercial", True),
         ("mcgraw-commercial", True),
         ("franklin-street", True),
         ("lee-associates", True),

@@ -466,8 +466,12 @@ immediately ready zero-byte chunks cannot extend that body budget. DAUM retains
 reader ownership and requires exact read-error settlement or acknowledged
 cancellation within its separate one-second cleanup allowance before recovery.
 This does not independently bound a header fetch that ignores its AbortSignal.
-Only recognized transient failures and 429/500/502/503/504 without
+Only recognized transient failures and 500/502/503/504 without
 `Retry-After` retry; POST replay is limited to generated empty inventory pages.
+HTTP 403, 429 and any `Retry-After` response stop the current inventory
+acquisition before it can start another convergence pass. Settled provider
+stops block further collection attempts in that checkpoint generation. An
+unsettled response body is a collection infrastructure failure.
 Discarded bodies must settle before a retry; uncertain cleanup poisons that
 transport instance and prevents queued requests from starting.
 Foundry retries only its bounded transient transport failures and HTTP 429/500/
@@ -538,6 +542,13 @@ pages retain their hashes and explicit omission counts. The artifact can
 support later identity reconciliation; it grants
 neither verified subset nor lifecycle authority. Convergence and provider
 request budgets still apply.
+
+For the same explicitly retained acquisition, a failed later page preserves the
+parsed prefix and the failed page number. A downloaded but unparseable page is
+represented by a response hash, including a failed first page. A terminal
+convergence failure also retains individually reconciled passes that lacked a
+consecutive match, with the same per-pass payload budget and an explicit false
+coverage marker.
 
 The separate `--admit-daum-verified-subset` permission uses versioned
 `daum-verified-subset-v1` proof, never the complete proof above. It still proves
@@ -1368,6 +1379,13 @@ can prevent the size-based price outlier check. In this invalid-measurement
 path, only an explicit dollar total may populate the numeric total; retain
 other price text without treating a rate or range as a total. When the bounded raw snapshot is omitted,
 the diagnostic does not retain arbitrary nonnumeric source values.
+
+NIM lease listings retain the public card's quote text. Explicit dollar rates
+per square foot per month or year from US-only records can populate the
+source-specific `newmarkNimLeaseQuote.displayedUsdPerSf` observation. Keep it
+in its original period and out of canonical fields. Card ranges may combine
+spaces or use a different period from a broker flyer. A total, an alternative area unit, an ambiguous range, or
+multiple lease bases retain text only.
 
 `srcNewmark` serves full and monitor collection from the direct public NIM
 search POST. It enumerates ascending 100-row pages for each transaction,

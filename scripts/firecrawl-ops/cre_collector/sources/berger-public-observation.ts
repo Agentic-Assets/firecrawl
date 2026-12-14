@@ -34,10 +34,13 @@ export async function fetchBergerObservationDoc(url: string, fetchImpl: typeof f
     redirect: "manual", cache: "no-store", signal, headers: { Accept: "text/html" },
   });
   const doc = { rawHtml: "", markdown: "", links: [], metadata: { url: response.url, statusCode: response.status } };
-  if (response.status !== 200 || !response.body || !/^text\/html(?:;|$)/i.test(response.headers.get("content-type") ?? "")) {
+  const pause = response.headers.has("retry-after") || response.headers.get("cf-mitigated") === "challenge";
+  if (pause ||
+      response.status !== 200 || !response.body || !/^text\/html(?:;|$)/i.test(response.headers.get("content-type") ?? "")) {
     if (!await cancelResponseBody(response.body, BODY_CLEANUP_TIMEOUT_MS)) {
       throw new Error("Berger observation response cleanup could not be confirmed");
     }
+    if (pause) throw new Error("Berger requested a pause");
     return doc;
   }
   const reader = response.body.getReader();

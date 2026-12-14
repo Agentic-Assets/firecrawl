@@ -13,6 +13,7 @@ import {
 } from "./jll-investor.js";
 import { sampleLyonStahl } from "./lyon-filtered-sample.js";
 import { sampleBuildout } from "./buildout.js";
+import { isPublicSampleCandidate, samplePublicCandidate } from "./public-candidate-sample.js";
 import { captureFranklinPage } from "./franklin-street-evidence.js";
 import { projectFranklinSiteCards } from "./franklin-site-cards.js";
 import {
@@ -25,13 +26,14 @@ import {
 } from "./pyramid-brokerage.js";
 
 type SamplePass = {
-  transaction: Tx | "both";
+  transaction: Tx | "both" | "unfiltered";
   method: string;
   combinedProviderTotal: number | null;
   pageRowCount: number;
   sampleOffset: number;
   sampleCount: number;
   publisherIndex?: { basis: string; referencedListings: number };
+  pageEvidence?: { pageUrl: string; observedAt: string; decodedHtmlSha256: string };
   filterEvidence?: Awaited<ReturnType<typeof sampleLyonStahl>>["results"][number]["filterEvidence"];
 };
 
@@ -62,7 +64,19 @@ export async function sampleFirstPage(key: string, max: number) {
   const held: unknown[] = [];
   const passes: SamplePass[] = [];
   const startedAt = observationNow();
-  if (key === "jll-investor") {
+  if (isPublicSampleCandidate(key)) {
+    const page = await samplePublicCandidate(key, max);
+    passes.push({
+      transaction: "unfiltered", method: "Broker-published listing cards",
+      combinedProviderTotal: null, pageRowCount: page.pageRowCount,
+      sampleOffset: 0, sampleCount: page.samples.length,
+      pageEvidence: {
+        pageUrl: page.pageUrl, observedAt: page.observedAt, decodedHtmlSha256: page.decodedHtmlSha256,
+      },
+    });
+    samples.push(...page.samples);
+    held.push(...page.held);
+  } else if (key === "jll-investor") {
     const html = await scrapeRaw(JLL_INVESTOR_SEARCH_URL, {
       waitFor: JLL_INVESTOR_DETAIL_WAIT_MS, timeout: 60_000, maxAge: 0,
     });
