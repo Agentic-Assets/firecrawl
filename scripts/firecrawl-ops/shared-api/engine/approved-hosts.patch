@@ -1,0 +1,36 @@
+--- a/apps/local/src/guard.rs
++++ b/apps/local/src/guard.rs
+@@ -141,6 +141,10 @@
+ /// Check a URL before any network activity. Called on the first URL and on
+ /// every redirect hop.
+ pub fn check_url(url: &Url, policy: NetworkPolicy) -> Result<(), Blocked> {
++  // Shared API only. Apply to initial loads, redirects and sitemap requests.
++  if !approved_target(url, &std::env::var("SHARED_HOSTS").unwrap_or_default()) {
++    return Err(Blocked("outside approved HTTPS destinations".to_owned()));
++  }
+   match url.scheme() {
+     "http" | "https" => {}
+     other => {
+@@ -249,4 +253,22 @@
+     )
+     .is_err());
+   }
++}
++
++fn approved_target(url: &Url, hosts: &str) -> bool {
++  url.scheme() == "https"
++    && url.port().is_none()
++    && url.host_str().is_some_and(|host| hosts.split(',').any(|allowed| allowed == host))
++}
++
++#[test]
++fn shared_api_requires_an_exact_https_host() {
++  let hosts = "example.com,www.example.org";
++  let allowed = |s| approved_target(&Url::parse(s).unwrap(), hosts);
++  assert!(allowed("https://example.com/a"));
++  assert!(allowed("https://www.example.org/"));
++  assert!(!allowed("https://other.example.com/"));
++  assert!(!allowed("https://example.com:8443/"));
++  assert!(!allowed("http://example.com/"));
++  assert!(!approved_target(&Url::parse("https://example.com").unwrap(), ""));
+ }

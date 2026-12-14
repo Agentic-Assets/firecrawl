@@ -7,6 +7,8 @@ description: Operate, verify, sync, and troubleshoot the self-hosted Firecrawl s
 
 Use this skill for runtime, sync, and platform work around this fork's self-hosted Firecrawl stack. For directly calling scrape/search/parse endpoints, pair it with `firecrawl-local-api`.
 
+For private agent or backend jobs, use the [shared API guide](../../../scripts/firecrawl-ops/shared-api/README.md). Keep the local CRE API on loopback. Verify client registration and the job result separately.
+
 ## First Checks
 
 Run from the repo root unless `FC_DIR` is set:

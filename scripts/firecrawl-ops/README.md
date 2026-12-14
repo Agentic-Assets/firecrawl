@@ -7,6 +7,8 @@ upstream Firecrawl package. Treat it as Agentic Assets local infrastructure.
 Use `AGENTS.md` for agent routing; `CLAUDE.md` points to it. Use this README when you need a
 more detailed operator guide.
 
+For authenticated agent or backend jobs, see the [private Firecrawl pilot](shared-api/README.md) for setup, limits and rollback.
+
 > **Verify before operating.** Runtime, scheduler, lock, and database state
 > are host-specific and change without a repository commit. Before a CRE run,
 > use `firecrawl_healthcheck.sh`, `cre_status.sh`, and the exact checkpoint
