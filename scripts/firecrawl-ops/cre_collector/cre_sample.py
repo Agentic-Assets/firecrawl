@@ -298,6 +298,18 @@ def sample_diagnostics(log: Path, key: str, state: str, note: str):
     stage = None
     retries = None
     status = None
+    if key in SHARED_ENDPOINT:
+        if "Buildout connection timed out, retrying once" in text:
+            retries = 1
+            if state == "Sample":
+                stage = "inventory"
+                note += ", recovered after connection timeout"
+        if note == "No output, see local log" and "UND_ERR_CONNECT_TIMEOUT" in text:
+            stage = "inventory"
+            note = "Buildout connection timed out"
+        elif note == "No output, see local log" and retries:
+            stage = "inventory"
+            note = "Buildout retry did not recover"
     if key == "colliers-main":
         for line in text.splitlines():
             if not line.startswith('{"event":"colliers_sitemap_') or len(line) > 256:

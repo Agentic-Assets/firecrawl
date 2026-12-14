@@ -89,8 +89,10 @@ enumerate inventory or use cached Firecrawl responses. Allow up to 210 seconds
 per feed (240 for Lyon Stahl). The sampler runs up to five checks at once. Two workers handle known
 direct feeds and two handle the remaining sites, including Firecrawl users.
 Sister feeds for CBRE, Colliers and JLL stay together in sequence. One dedicated
-worker handles Buildout serially with bounded provider backoff. Long provider holds defer the remaining shared
-requests. Run one sampler at a time per dashboard.
+worker handles Buildout serially. A connection timeout on the first direct
+inventory request gets one retry within the same 15-second page budget.
+The dashboard reports recovery or failure. Provider backoff is counted separately.
+Long provider holds defer the remaining shared requests. Run one sampler at a time per dashboard.
 
 Use `--inventory` separately from `--max-items` for deeper local diagnosis.
 Berger and Franklin Street use the published IntellCRE inventory request.

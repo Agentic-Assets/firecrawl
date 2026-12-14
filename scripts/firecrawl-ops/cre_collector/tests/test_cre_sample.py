@@ -342,3 +342,33 @@ def test_sitemap_events_distinguish_denial_from_recovered_delay(tmp_path):
         1,
         "sitemap properties HTTP 403",
     )
+
+
+def test_buildout_connection_timeout_diagnostics(tmp_path):
+    log = tmp_path / "log"
+    log.write_text("Buildout connection timed out, retrying once\n")
+    assert sample.sample_diagnostics(log, "svn", "Sample", "First page") == (
+        "inventory",
+        None,
+        1,
+        "First page, recovered after connection timeout",
+    )
+    log.write_text(
+        "Buildout connection timed out, retrying once\ncode: 'UND_ERR_CONNECT_TIMEOUT'"
+    )
+    assert sample.sample_diagnostics(
+        log, "svn", "Check", "No output, see local log"
+    ) == ("inventory", None, 1, "Buildout connection timed out")
+    log.write_text("Buildout connection timed out, retrying once\nAbortError")
+    assert sample.sample_diagnostics(
+        log, "svn", "Check", "No output, see local log"
+    ) == ("inventory", None, 1, "Buildout retry did not recover")
+    assert sample.sample_diagnostics(log, "svn", "Check", "HTTP 403")[1:] == (
+        403,
+        1,
+        "HTTP 403",
+    )
+    assert (
+        sample.sample_diagnostics(log, "svn", "Check", sample.BUILDOUT_DELAY)[-1]
+        == sample.BUILDOUT_DELAY
+    )
