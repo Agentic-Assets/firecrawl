@@ -23,7 +23,12 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from cre_linux_telemetry import LinuxMemorySampler, LinuxTelemetryError, memory_policy
+from cre_linux_telemetry import (
+    LinuxMemorySampler,
+    LinuxTelemetryError,
+    effective_available_bytes,
+    memory_policy,
+)
 from cre_performance import resolve_runtime_target, utc_now
 from cre_posix import fcntl
 from cre_runtime_observability import sanitize_context
@@ -261,30 +266,8 @@ def _append_record(path: Path, record: Mapping[str, object]) -> None:
 
 def _linux_memory_observation(
     sampler: LinuxMemorySampler, deadline: float
-) -> tuple[int, int, dict[str, int], str]:
-    """Read bounded Linux totals; reuse the existing PSI/cgroup pressure policy."""
-    if time.monotonic() >= deadline:
-        raise TimeoutError("sample deadline")
-    with (sampler.proc / "meminfo").open("r", encoding="ascii") as handle:
-        text = handle.read(MAX_COMMAND_BYTES + 1)
-    if len(text) > MAX_COMMAND_BYTES:
-        raise ValueError("Linux memory evidence exceeds cap")
-    required = {"MemTotal", "MemAvailable", "SwapTotal", "SwapFree"}
-    info = {}
-    for line in text.splitlines():
-        key, _, value = line.partition(":")
-        if key not in required:
-            continue
-        match = re.fullmatch(r"\s*([0-9]{1,24})\s+kB\s*", value)
-        if match is None or key in info or int(match[1]) * 1024 >= 2**63:
-            raise ValueError("Linux memory evidence invalid")
-        info[key] = int(match[1]) * 1024
-    if set(info) != required:
-        raise ValueError("Linux memory evidence incomplete")
-    total, available = info["MemTotal"], info["MemAvailable"]
-    swap_total, swap_free = info["SwapTotal"], info["SwapFree"]
-    if not total or available > total or swap_free > swap_total:
-        raise ValueError("Linux memory totals invalid")
+) -> tuple[int, int, int, dict[str, int], str]:
+    """Project totals and headroom from one bounded PSI/cgroup sample."""
     if time.monotonic() >= deadline:
         raise TimeoutError("sample deadline")
     level = sampler()
@@ -295,9 +278,18 @@ def _linux_memory_observation(
     )
     if pressure is None or time.monotonic() >= deadline:
         raise ValueError("Linux memory pressure unavailable or stale")
+    sample = sampler.last_sample
+    if sample is None:
+        raise ValueError("Linux memory evidence incomplete")
+    host = sample["host"]
+    total, available = host["memory_total_bytes"], host["memory_available_bytes"]
+    swap_total, swap_free = host["swap_total_bytes"], host["swap_free_bytes"]
+    if max(total, available, swap_total, swap_free) >= 2**63:
+        raise ValueError("Linux memory evidence invalid")
     return (
         total,
         available,
+        effective_available_bytes(sample),
         {
             "total_bytes": swap_total,
             "free_bytes": swap_free,
@@ -422,16 +414,18 @@ class ResourceUsageSampler:
             if sys.platform.startswith("linux"):
                 linux_host = {
                     "memory_available_bytes": None,
+                    "effective_memory_available_bytes": None,
                     "memory_telemetry_scope": memory_policy()["telemetry_scope"],
                     "memory_pressure_basis": memory_policy()["basis"],
                 }
                 try:
                     if self.stop_event.is_set():
                         raise TimeoutError("sample stopped")
-                    total_memory, available, swap, pressure = _linux_memory_observation(
-                        self.linux_memory_sampler, deadline
+                    total_memory, available, effective, swap, pressure = (
+                        _linux_memory_observation(self.linux_memory_sampler, deadline)
                     )
                     linux_host["memory_available_bytes"] = available
+                    linux_host["effective_memory_available_bytes"] = effective
                 except (
                     OSError,
                     UnicodeError,

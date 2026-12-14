@@ -284,15 +284,18 @@ def test_pipeline_manifest_api_defaults_match_portable_cli_defaults(tmp_path):
         pipeline=True,
     )["config"]
     assert config["pipeline"] is True
-    assert config["source_workers"] == 2
+    assert config["source_workers"] == pipeline.resolve_source_workers(True, None)
     assert config["current_inventory_admissions"] == {}
 
 
-@pytest.mark.parametrize("platform", ["linux", "darwin"])
+@pytest.mark.parametrize(("platform", "wsl", "slots"), [
+    ("linux", False, 4), ("linux", True, 2), ("darwin", False, 2),
+])
 def test_pipeline_configuration_and_default_workers_share_one_platform_path(
-    tmp_path, monkeypatch, platform
+    tmp_path, monkeypatch, platform, wsl, slots
 ):
     monkeypatch.setattr(refresh.sys, "platform", platform)
+    monkeypatch.setattr("cre_platform.windows_wsl", lambda: wsl)
     manifest = refresh.new_manifest(
         tmp_path / "generation",
         git_sha="a" * 40,
@@ -303,7 +306,7 @@ def test_pipeline_configuration_and_default_workers_share_one_platform_path(
         pipeline=True,
     )
     assert manifest["config"]["pipeline"] is True
-    assert manifest["config"]["source_workers"] == 2
+    assert manifest["config"]["source_workers"] == slots
     assert pipeline.resolve_source_workers(True, 4) == 4
     assert pipeline.resolve_source_workers(False, None) == 1
 

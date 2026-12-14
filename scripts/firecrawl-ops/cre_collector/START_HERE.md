@@ -126,8 +126,11 @@ Scheduling and full-source acceptance remain separately gated.
 
 The same foreground pipeline runs on macOS and Linux/WSL. Serial behavior is
 still the default on both hosts. Opt in with `--pipeline`; its brokerage-slot
-setting is `--source-workers` (1–4, default 2). Changing this setting changes
-collection capacity only. Database transactions remain serial.
+setting is `--source-workers` (1–4). Native Linux defaults to four collection
+slots. macOS, Windows/WSL and the two-worker `--duration-priority` comparison
+default to two. On an eligible series resume, omitting the width keeps the
+recorded worker count. An explicit width must match. Database transactions
+remain serial.
 
 ```bash
 python3 cre_checkpoint_series.py --pipeline --source-workers 2 \
@@ -228,9 +231,9 @@ python3 cre_checkpoint_refresh.py \
   --env-file "$HOME/.config/cre/equire.env"
 ```
 
-`--source-workers` resolves to `1` in serial mode and `2` in `--pipeline` mode
-unless explicitly set. The collection pool is capped at `4`; this setting does
-not change per-source `--concurrency` or permit concurrent database transactions.
+Serial mode uses one worker by default. In pipeline mode the
+[platform defaults](#opt-in-stage-overlap) affect how many brokerages can
+run together. Each site's `--concurrency` stays independent.
 `cre_checkpoint_series.py` supports the same foreground pipeline mode and worker
 setting. The checkpoint coordinator remains the only manifest writer.
 
@@ -243,9 +246,19 @@ completion is not all-source success. Reconcile the exact failed attempt before
 further work rather than replaying uncertain writes.
 
 Colliers Main is exclusive; the JLL, CBRE, and Buildout source families each
-share a provider lane. Four workers are available for explicitly authorized
-supervised calibration; retain the selected cohort's calibrated setting until
-further evidence supports changing it.
+share a provider lane. The worker count is a ceiling. On native Linux, the
+runner uses fresh watchdog readings before admitting a third or fourth source
+attempt. CPU is measured across the VM and cannot show throttling inside a
+CPU-limited service. With the usual 90% CPU guard, four slots require CPU below
+70% and at least 6 GiB available. Three require CPU below 80% and at least
+5 GiB. Availability is the smaller of host available memory and unused space
+under every visible finite cgroup limit. The optional resource report shows
+the sampled minimum and how many readings were available.
+
+Under pressure or with stale readings, only the first two slots refill.
+Running collectors can finish and spare slots reopen on fresh healthy readings.
+The watchdogs still stop unsafe runs. Set `--source-workers 2` to keep the
+original ceiling. This does not change serial mode, site pacing or writes.
 
 ### CPU and memory safety and evidence
 

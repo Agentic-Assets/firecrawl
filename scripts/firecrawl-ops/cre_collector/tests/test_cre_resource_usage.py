@@ -8,11 +8,11 @@ import os
 import stat
 import subprocess
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-
 import cre_resource_usage as usage
+import pytest
 from cre_linux_telemetry import LinuxMemorySampler
 
 VM = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n" + "\n".join(
@@ -414,13 +414,25 @@ def linux_sampled(sampled, tmp_path, monkeypatch):
 
 
 def test_linux_observation_has_real_units_scope_and_no_darwin_categories(
-    linux_sampled, capsys
+    linux_sampled, capsys, monkeypatch
 ):
     sampler, calls = linux_sampled
+    meminfo = sampler.linux_memory_sampler.proc / "meminfo"
+    original_open = Path.open
+    memory_reads = []
+
+    def observe_open(file_path, *args, **kwargs):
+        if file_path == meminfo:
+            memory_reads.append(file_path)
+        return original_open(file_path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", observe_open)
     result = sampler.sample_once()
     host = result["host"]
+    assert memory_reads == [meminfo]
     assert host["memory_total_bytes"] == 1000000 * 1024
     assert host["memory_available_bytes"] == 700000 * 1024
+    assert host["effective_memory_available_bytes"] == host["memory_available_bytes"]
     assert host["swap"] == {
         "total_bytes": 200000 * 1024,
         "free_bytes": 150000 * 1024,
@@ -437,6 +449,29 @@ def test_linux_observation_has_real_units_scope_and_no_darwin_categories(
         argv[0] in {"/usr/bin/vm_stat", "/usr/sbin/sysctl"} for argv, _ in calls
     )
     assert capsys.readouterr().err == ""
+
+
+def test_linux_observer_records_effective_headroom_and_clears_it_on_cgroup_loss(
+    linux_sampled,
+):
+    sampler, _ = linux_sampled
+    memory = sampler.linux_memory_sampler
+    (memory.proc / "self/cgroup").write_text("0::/workload\n")
+    group = memory.filesystem / "sys/fs/cgroup/workload"
+    group.mkdir()
+    (group / "memory.max").write_text("600000000\n")
+    (group / "memory.current").write_text("400000000\n")
+    (group / "memory.events").write_text("high 0\nmax 0\noom 0\noom_kill 0\n")
+    (group / "memory.pressure").write_text((memory.proc / "pressure/memory").read_text())
+
+    result = sampler.sample_once()
+    assert result["host"]["memory_available_bytes"] == 700000 * 1024
+    assert result["host"]["effective_memory_available_bytes"] == 200000000
+    (group / "memory.current").unlink()
+
+    result = sampler.sample_once()
+    assert result["host"]["effective_memory_available_bytes"] is None
+    assert "linux_memory" in result["unavailable_fields"]
 
 
 @pytest.mark.parametrize(
@@ -462,6 +497,7 @@ def test_missing_linux_evidence_degrades_without_darwin_fallback(
     result = sampler.sample_once()
     assert result["host"]["memory_total_bytes"] is None
     assert result["host"]["memory_available_bytes"] is None
+    assert result["host"]["effective_memory_available_bytes"] is None
     assert result["host"]["memory_pressure"] is None
     assert result["host"]["vm"] == {}
     assert "host_memory_fields" in result["unavailable_fields"]
@@ -511,6 +547,7 @@ def test_linux_memory_size_swap_and_psi_failures_remain_unknown(
         p.write_text(p.read_text().replace("some avg10=0.00", "some avg10=nan"))
     result = sampler.sample_once()
     assert result["host"]["memory_total_bytes"] is None
+    assert result["host"]["effective_memory_available_bytes"] is None
     assert result["host"]["memory_pressure"] is None
     assert all(value is None for value in result["host"]["swap"].values())
     assert "linux_memory" in result["unavailable_fields"]
@@ -613,6 +650,7 @@ def test_first_cpu_sample_keeps_docker_reads_within_shared_budget(
         advance(0.01)
         return (
             32 * 1024**3,
+            24 * 1024**3,
             24 * 1024**3,
             {"total_bytes": 2 * 1024**3, "free_bytes": 2 * 1024**3, "used_bytes": 0},
             "normal",

@@ -125,7 +125,9 @@ class PipelineBudget:
 
 
 def resolve_source_workers(pipeline: bool, configured: int | None) -> int:
-    value = (2 if pipeline else 1) if configured is None else configured
+    from cre_platform import default_pipeline_workers
+
+    value = (default_pipeline_workers() if pipeline else 1) if configured is None else configured
     if type(value) is not int or not 1 <= value <= 4:
         raise ValueError("source-workers must be between 1 and 4")
     return value
@@ -1092,6 +1094,7 @@ def run_bounded_pipeline(
     attempts_this_run,
     env_file,
     source_workers,
+    collection_limit: Callable[[], int] | None = None,
     owner_check: Callable[[], None] | None = None,
     initial_before: InitialBeforeReport | None = None,
     work_deadline_ns: int | None = None,
@@ -1242,7 +1245,8 @@ def run_bounded_pipeline(
             return
         # Poll active work above, but avoid rebuilding the whole queue and
         # scanning artifacts until there is room to admit another collector.
-        if (not pending or len(active) >= source_workers
+        slots = min(source_workers, collection_limit()) if collection_limit else source_workers
+        if (not pending or len(active) >= slots
                 or len(ready) + len(active) + len(preparing) >= budget.max_pending):
             return
         oversized = any(
@@ -1272,7 +1276,7 @@ def run_bounded_pipeline(
             )
         }
         candidates = refresh.select_cohort_sources(
-            pending, [item.source for item in active], source_workers=source_workers
+            pending, [item.source for item in active], source_workers=slots
         )
         for source in candidates:
             if source in refresh.COHORT_EXCLUSIVE_SOURCE_KEYS and (
@@ -1291,6 +1295,10 @@ def run_bounded_pipeline(
                 active_sizes=active_sizes,
                 free_bytes=free,
             ):
+                break
+            # A guard may publish new evidence during selection or disk checks.
+            # Let busy slots drain without creating a deferred source attempt.
+            if collection_limit and len(active) >= collection_limit():
                 break
             dispatch_pending = True
             try:

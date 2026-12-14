@@ -44,6 +44,10 @@ CRE_SERIES_HOST_SAMPLE_MAX_AGE_SECONDS = 60
 CRE_DISPATCH_HISTORY_DAYS = 14
 CRE_DISPATCH_HISTORY_RUNS = 3
 
+# Additional collection slots on native Linux only. Keep the 4 GiB trial
+# reserve plus 1 GiB and 10 CPU percentage points per extra slot.
+CRE_EXTRA_SLOT_RESERVES = ((4, 6 * 1024**3, 20), (3, 5 * 1024**3, 10))
+
 # One wall-clock recheck for small database/checker clock differences.
 CRE_INDEPENDENT_FRESHNESS_CLOCK_RECHECK_MAX_SECONDS = 1
 

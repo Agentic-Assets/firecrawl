@@ -45,7 +45,7 @@ def test_explicit_workers_reach_single_portable_owner(workers, tmp_path):
 def test_defaults_preserve_serial_on_every_host():
     assert config()["source_workers"] == 1
     assert "pipeline" not in config()
-    assert config(pipeline=True)["source_workers"] == 2
+    assert config(pipeline=True)["source_workers"] == series.default_pipeline_workers()
 
 
 @pytest.mark.parametrize("workers", [0, 5, True, 1.5])
@@ -310,7 +310,7 @@ def test_status_reads_shared_pipeline_owner_once(tmp_path):
     child["sources"]["jll"] = {"state": "collecting"}
     (run / "manifest.json").write_text(json.dumps(child))
     counts = status.pipeline_progress(manifest, directory / "manifest.json")
-    assert counts["source_workers"] == 2
+    assert counts["source_workers"] == settings["source_workers"]
     assert counts["fetching"] == 1
     assert counts["verified"] == 1
     child.update(status="running", finished_at=None)
@@ -323,16 +323,27 @@ def test_status_reads_shared_pipeline_owner_once(tmp_path):
 def test_pipeline_resume_rejects_worker_or_source_selection_drift(tmp_path):
     import json
 
-    settings = config(pipeline=True)
+    settings = config(pipeline=True, source_workers=2)
     manifest = series.new_manifest(tmp_path, git_sha="a" * 40, config=settings)
     path = tmp_path / "manifest.json"
     path.write_text(json.dumps(manifest))
+    fresh = config(pipeline=True, source_workers=4)
+    resumed = series.load_resume_manifest(
+        path, git_sha="a" * 40, config=fresh, reuse_pipeline_width=True
+    )
+    assert resumed["config"]["source_workers"] == 2
+    assert fresh["source_workers"] == 4
     for changed in (
         config(pipeline=True, source_workers=3),
         config(pipeline=True, sources=["jll", "cbre"]),
     ):
         with pytest.raises(series.SeriesError, match="configuration differs"):
             series.load_resume_manifest(path, git_sha="a" * 40, config=changed)
+    for invalid in (True, 0, 5, None):
+        manifest["config"]["source_workers"] = invalid
+        path.write_text(json.dumps(manifest))
+        with pytest.raises(series.SeriesError, match="invalid recorded pipeline worker count"):
+            series.load_resume_manifest(path, git_sha="a" * 40, config=fresh, reuse_pipeline_width=True)
 
 
 def test_pipeline_stale_reconciliation_uses_same_terminal_owner(monkeypatch, tmp_path):
