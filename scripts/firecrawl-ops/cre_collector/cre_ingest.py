@@ -44,7 +44,9 @@ import sys
 import tempfile
 import unicodedata
 import uuid
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import Optional  # used in the "Optional[str]" string return annotations
 from urllib.parse import parse_qsl, quote, unquote_to_bytes, urlsplit, urlunsplit
 
@@ -4238,6 +4240,8 @@ def build_sql(
     interra_identity_binding=None,
     buildout_partial_attempt=None,
     essex_positive_claims=None,
+    *,
+    write_line=None,
 ):
     def daum_marker(payload):
         if not isinstance(payload, dict):
@@ -4645,7 +4649,7 @@ WHERE p.image_id IS NULL;
         inventory_preserve_sql + ")"
     )
     lines = []
-    w = lines.append
+    w = lines.append if write_line is None else write_line
     staged_source_key_sql = source_key_sql("s", "b")
     buildout_source_keys_sql = ", ".join(f"'{key}'" for key in sorted(BUILDOUT_SOURCE_KEYS))
     live_source_key_sql = source_key_sql("l", "b")
@@ -7505,7 +7509,25 @@ FROM credeals.cre_listings l
 JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
 GROUP BY 1 ORDER BY 1;
 """)
-    return "\n".join(lines)
+    if write_line is None:
+        return "\n".join(lines)
+
+
+def _stream_sql(path, generate):
+    """Publish only complete SQL, matching the in-memory builder's newline join."""
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as staging:
+        with tempfile.NamedTemporaryFile("w", dir=staging, encoding="utf-8", delete=False) as output:
+            first = True
+
+            def write_line(line):
+                nonlocal first
+                if not first:
+                    output.write("\n")
+                first = False
+                output.write(line)
+
+            generate(write_line=write_line)
+        os.replace(output.name, path)
 
 
 def sql_lit(s):
@@ -8406,11 +8428,14 @@ def main():
                 or set(page_claim) != {"id", "claimedAt", "attempts", "brokerageId"}):
             sys.exit("refusing invalid Newmark page claim")
         newmark_page_claim = {**page_claim, "externalId": item.get("externalId"), "url": item.get("url")}
+    staged_inputs = []
     for path in args.inputs:
         with open(path, "rb") as f:
             image_transition_input = f.read()
+        input_digest = hashlib.sha256(image_transition_input).hexdigest()
+        staged_inputs.append((path, input_digest))
         if (interra_binding is not None
-                and hashlib.sha256(image_transition_input).hexdigest() != interra_binding["artifact_sha256"]):
+                and input_digest != interra_binding["artifact_sha256"]):
             raise ValueError("Interra checkpoint artifact changed before staging")
         data = json.loads(image_transition_input)
         # Franklin card subsets require a future, exact guarded claims lane.
@@ -8427,7 +8452,7 @@ def main():
         if cushman_partial_marked(data) != (cushman_partial_claims is not None):
             sys.exit("refusing Cushman partial artifact without guarded checkpoint admission")
         if (cushman_partial_claims is not None
-                and hashlib.sha256(image_transition_input).hexdigest() != cushman_partial_claims["artifact_sha256"]):
+                and input_digest != cushman_partial_claims["artifact_sha256"]):
             sys.exit("Cushman partial artifact changed after gate revalidation")
         if data.get("schema") == "foundry-existing-active-peers/v1":
             sys.exit("refusing Foundry positive artifact without guarded checkpoint admission")
@@ -8438,13 +8463,13 @@ def main():
         if is_lyon_partial != (lyon_partial_claims is not None):
             sys.exit("refusing Lyon partial artifact without guarded checkpoint admission")
         if (lyon_partial_claims is not None and
-                hashlib.sha256(image_transition_input).hexdigest() != lyon_partial_claims["binding"]["artifact_sha256"]):
+                input_digest != lyon_partial_claims["binding"]["artifact_sha256"]):
             sys.exit("Lyon partial artifact changed after gate revalidation")
         is_colliers_partial = data.get("schema") == "colliers-partial-window/v1"
         if is_colliers_partial != (colliers_partial_claims is not None):
             sys.exit("refusing Colliers partial artifact without guarded checkpoint admission")
         if (colliers_partial_claims is not None and
-                hashlib.sha256(image_transition_input).hexdigest() != colliers_partial_claims["binding"]["artifact_sha256"]):
+                input_digest != colliers_partial_claims["binding"]["artifact_sha256"]):
             sys.exit("Colliers partial artifact changed after gate revalidation")
         if data.get("artifactKind") == RETIRED_OM_PARSE_ARTIFACT_KIND:
             sys.exit(
@@ -8460,7 +8485,7 @@ def main():
         if is_jll_partial != (jll_partial_claims is not None and not complete_jll_capture):
             sys.exit("refusing JLL partial artifact without its guarded claims")
         if (jll_partial_claims is not None
-                and hashlib.sha256(image_transition_input).hexdigest() != jll_partial_claims["binding"]["artifact_sha256"]):
+                and input_digest != jll_partial_claims["binding"]["artifact_sha256"]):
             sys.exit("JLL partial artifact changed after gate revalidation")
         is_pyramid_subset = any(
             isinstance(entry, dict) and isinstance(entry.get("currentInventoryProof"), dict)
@@ -8470,7 +8495,7 @@ def main():
         # the target identity probe finds holds or native identity transitions.
         if is_pyramid_subset and pyramid_subset_claims is None:
             sys.exit("refusing Pyramid subset without its guarded claims")
-        if pyramid_subset_claims is not None and hashlib.sha256(image_transition_input).hexdigest() != pyramid_subset_claims["binding"]["artifact_sha256"]:
+        if pyramid_subset_claims is not None and input_digest != pyramid_subset_claims["binding"]["artifact_sha256"]:
             sys.exit("Pyramid subset artifact changed after gate revalidation")
         is_daum_subset = any(
             isinstance(entry, dict) and isinstance(entry.get("currentInventoryProof"), dict)
@@ -8480,7 +8505,7 @@ def main():
             sys.exit("refusing DAUM subset without its explicit guarded claims")
         if daum_subset_claims is not None:
             from pathlib import Path
-            if hashlib.sha256(image_transition_input).hexdigest() != daum_subset_claims["binding"]["artifact_sha256"]:
+            if input_digest != daum_subset_claims["binding"]["artifact_sha256"]:
                 sys.exit("DAUM subset artifact changed after gate revalidation")
         run_meta = data.get("runMeta") or {}
         is_matthews_enrich = run_meta.get("mode") == "enrich" and any(
@@ -8513,9 +8538,9 @@ def main():
         except ValueError as exc:
             sys.exit(f"refusing strict freshness artifact: {exc}")
         from source_fields.buildout import qualified_counts
-        field_candidates = qualified_counts(data, hashlib.sha256(image_transition_input).hexdigest())
+        field_candidates = qualified_counts(data, input_digest)
         from source_fields.transwestern import qualified_building_fields
-        building_candidates = qualified_building_fields(data, hashlib.sha256(image_transition_input).hexdigest())
+        building_candidates = qualified_building_fields(data, input_digest)
         if is_matthews_enrich and targeted_claims is None:
             sys.exit("refusing strict freshness Matthews enrichment without caller-bound targeted claims")
         has_colliers_main = any(
@@ -8858,7 +8883,11 @@ def main():
         )
     ]
 
+    # Bind the independent disk readback to the bytes used to build these rows.
     artifact_run_key, _ = artifact_run_identity(args.inputs)
+    staged_key, _ = artifact_run_identity_from_digests(digest for _, digest in sorted(staged_inputs))
+    if artifact_run_key != staged_key:
+        sys.exit("refusing ingest: input artifact changed during staging")
     if (interra_binding is not None
             and artifact_run_key != artifact_run_identity_from_digests([interra_binding["artifact_sha256"]])[0]):
         raise ValueError("Interra checkpoint job identity differs")
@@ -8976,7 +9005,8 @@ def main():
         if history_holds != context["history_holds"]:
             sys.exit("Colliers partial history partition changed")
     else:
-        sql = build_sql(
+        generate = partial(
+            build_sql,
             rows,
             job_meta,
             started_at,
@@ -9007,6 +9037,8 @@ def main():
             buildout_partial_attempt=(args.checkpoint_ingest_attempt
                                      if args.checkpoint_buildout_partition else None),
         )
+        if cushman_partial_claims is not None:
+            sql = generate()
 
     print(
         f"staged listings: {len(rows)}; inventory-only index rows: "
@@ -9026,8 +9058,13 @@ def main():
         with os.fdopen(descriptor, "w") as f:
             f.write(sql)
     else:
-        with open(sql_path, "w") as f:
-            f.write(sql)
+        try:
+            _stream_sql(sql_path, generate)
+        except BaseException:
+            if not args.keep_artifacts:
+                with suppress(OSError):
+                    os.rmdir(out_dir)  # Only our own empty staging directory.
+            raise
     print(
         f"sql: {sql_path} ({os.path.getsize(sql_path) / 1e6:.1f} MB)", file=sys.stderr
     )
