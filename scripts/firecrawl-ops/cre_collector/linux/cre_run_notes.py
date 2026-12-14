@@ -1,0 +1,66 @@
+"""Allowlisted Slack annotations for verified rows and launcher startup evidence."""
+
+from __future__ import annotations
+
+import sys
+
+
+def broker_note(row: dict) -> str:
+    """Describe explicit holds and limitations without relaying provider text."""
+    notes = []
+    if row.get("measurement") == "existing_parents_fields_filled":
+        notes.append("existing listings updated only")
+    if row.get("baseline_hold_retained") is True:
+        notes.append("baseline still on hold")
+    if row.get("terminal_stop") == "worker_failed":
+        notes.append("later batch failed")
+    elif row.get("terminal_stop") == "source_stopped":
+        notes.append("detail collection stopped")
+
+    fields = [
+        ("held_count", "held for review"),
+        ("database_held_count", "held in database checks"),
+        ("buildout_pending", "pending on Buildout"),
+        ("verified_inventory_only", "indexed without detail refresh"),
+        ("incomplete_count", "with missing fields"),
+    ]
+    if row.get("source_key") == "colliers-main":
+        # These three reasons partition the holds. Do not add them again.
+        fields[0:1] = [
+            ("unavailable_count", "unavailable (HTTP 404)"),
+            ("identity_conflict_count", "held for conflicting property paths"),
+            ("unconfirmed_count", "awaiting confirmation"),
+        ]
+    elif row.get("source_key") == "avison-young":
+        fields[0] = ("held_count", "source observations held")
+    for field, description in fields:
+        count = row.get(field)
+        if type(count) is int and 0 < count <= sys.maxsize:
+            included = (
+                field == "database_held_count"
+                and row.get("source_key") == "foundry-commercial"
+            )
+            prefix = "including " if included else ""
+            notes.append(f"{prefix}{count:,} {description}")
+    if row.get("whole_lease_coverage") == "unknown":
+        notes.append("lease coverage unconfirmed")
+    return ", ".join(notes)
+
+
+def performance_lines(audit: dict) -> list[str]:
+    """Startup diagnostics only. The launcher does not measure whole-run peaks."""
+    lines = []
+    startup = audit.get("startupAdmission")
+    if isinstance(startup, dict):
+        elapsed = startup.get("elapsedMilliseconds")
+        if type(elapsed) is int and 0 <= elapsed <= sys.maxsize:
+            lines.append(f"Startup checks  ·  {elapsed / 1000:.1f}s")
+    host = audit.get("hostAdmission")
+    if isinstance(host, dict) and host.get("scope") == "linux_host_start_time_only":
+        memory = host.get("effectiveAvailableGiB")
+        if type(memory) in (int, float) and 0 <= memory <= sys.maxsize:
+            lines.append(f"Memory available at startup  ·  {memory:.2f} GiB")
+        cpu = host.get("cpuPercentDiagnostic")
+        if type(cpu) in (int, float) and 0 <= cpu <= 100:
+            lines.append(f"Host CPU at startup  ·  {cpu:.1f}%")
+    return lines
