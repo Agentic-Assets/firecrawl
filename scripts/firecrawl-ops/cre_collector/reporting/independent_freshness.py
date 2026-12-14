@@ -8,9 +8,14 @@ import math
 import os
 import re
 import stat
+import sys
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from limits_and_budgets import CRE_INDEPENDENT_FRESHNESS_CLOCK_RECHECK_MAX_SECONDS
 
 DAY = 86400
 TOKEN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,127}$")
@@ -47,6 +52,13 @@ def stamp(value):
 
 def count(value):
     return value if type(value) is int and value >= 0 else None
+
+
+def _target_id(config):
+    target = config.get("targetId")
+    if not isinstance(target, str) or not TOKEN.fullmatch(target):
+        raise ValueError("targetId must be a safe identifier")
+    return target
 
 
 def load_incidents(previous, target, scope, conditions, now):
@@ -260,9 +272,7 @@ def evaluate(config, evidence, previous=None, *, now):
         for key in expected
     ):
         raise ValueError("invalid source key")
-    target = config.get("targetId")
-    if not isinstance(target, str) or not TOKEN.fullmatch(target):
-        raise ValueError("targetId must be a safe identifier")
+    target = _target_id(config)
     db = evidence.get("database") or {}
     captured = clock(db.get("checkedAt"))
     trusted = (
@@ -377,6 +387,21 @@ def check(config, evidence, previous, *, now, sink):
     return report, state
 
 
+def _live_now(config, evidence):
+    target = _target_id(config)
+    database = evidence.get("database") or {}
+    captured = (
+        clock(database.get("checkedAt")) if database.get("targetId") == target else None
+    )
+    now = datetime.now(timezone.utc)
+    if captured is not None:
+        lead = (captured - now).total_seconds()
+        if 0 < lead <= CRE_INDEPENDENT_FRESHNESS_CLOCK_RECHECK_MAX_SECONDS:
+            time.sleep(lead)
+            now = datetime.now(timezone.utc)
+    return now
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -397,17 +422,22 @@ def main():
         return 0
     if not all((args.config, args.input, args.state)):
         parser.error("--config, --input and --state are required")
-    now = clock(args.now) if args.now else datetime.now(timezone.utc)
-    if now is None:
-        parser.error("--now requires an ISO timestamp with timezone")
+    now = None
+    if args.now is not None:
+        now = clock(args.now)
+        if now is None:
+            parser.error("--now requires an ISO timestamp with timezone")
     try:
         previous = read_cache(args.state)
         config = json.loads(args.config.read_text())
         if args.pipeline_only:
             config["scope"] = "pipeline"
+        evidence = json.loads(args.input.read_text())
+        if now is None:
+            now = _live_now(config, evidence)
         report, state = check(
             config,
-            json.loads(args.input.read_text()),
+            evidence,
             previous,
             now=now,
             sink=lambda event: None,

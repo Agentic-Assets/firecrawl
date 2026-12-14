@@ -41,6 +41,9 @@ CRE_SERIES_ACTIVITY_FILE_MAX_BYTES = 16 * 1024 * 1024
 CRE_SERIES_ACTIVITY_LOG_TAIL_BYTES = 64 * 1024
 CRE_SERIES_HOST_SAMPLE_MAX_AGE_SECONDS = 60
 
+# One wall-clock recheck for small database/checker clock differences.
+CRE_INDEPENDENT_FRESHNESS_CLOCK_RECHECK_MAX_SECONDS = 1
+
 # Jev handles one short advisory decision at a time. Leave room for Gateway
 # latency, never replay a potentially billed call, and reject oversized input
 # explicitly. The byte bound is a local safety ceiling, not a token estimate.
