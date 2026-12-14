@@ -136,3 +136,19 @@ test("JLL Investor sample reads one US search page and keeps a detail peer besid
   assert.deepEqual(page.samples.map((row: any) => row.id), [listings[1].id]);
   assert.equal(page.heldOccurrences.length, 1);
 });
+
+test("Pyramid stops before a peer when a 404 body does not settle", async t => {
+  const row = JSON.parse(readFileSync(new URL("../../fixtures/pyramid-354272-record.json", import.meta.url), "utf8"));
+  const peer = { ...row, id: row.id + 1, link: "https://www.pyramidbrokerage.com/listings/other/" };
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string) => {
+    calls.push(String(input));
+    if (String(input) === pyramidInventoryUrl(1)) return Response.json([row, peer]);
+    return new Response(new ReadableStream({ cancel() { throw new Error("unsettled"); } }), { status: 404 });
+  });
+  const page = evidenceFor(await sampleFirstPage("pyramid-brokerage", 2));
+  assert.deepEqual(calls, [pyramidInventoryUrl(1), row.link]);
+  assert.deepEqual(page.heldOccurrences, [
+    { row, reason: "detail_request_failed" }, { row: peer, reason: "not_attempted" },
+  ]);
+});

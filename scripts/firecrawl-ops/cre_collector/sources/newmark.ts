@@ -1,3 +1,4 @@
+import { NEWMARK_HELD_BYTES, NEWMARK_ROW_BYTES } from "../lib/evidence-limits.js";
 import { captureNewmarkNimRaw, preserveNewmarkNimRaw } from "./pure/newmark-nim-raw-retention.js";
 import { NEWMARK_NIM_HELD_IDENTITY_SCHEMA, newmarkNimCanonicalIdentity, NewmarkNimStagingWebsiteUrl } from "./pure/newmark-nim-identity.js";
 export { newmarkNimCanonicalIdentity } from "./pure/newmark-nim-identity.js";
@@ -1011,7 +1012,7 @@ export async function srcNewmark(
   const usListings: any[] = [];
   // Keep every held identity. Share the old eight 1 MB snapshots' budget
   // across the actual observations instead of dropping everything after #8.
-  let remainingBytes = 8_000_000;
+  let remainingBytes = NEWMARK_HELD_BYTES;
   const heldRecords: Array<{ providerId: string | null; rawRecord?: unknown }> = [];
   for (const record of globalRows) {
     try {
@@ -1021,7 +1022,7 @@ export async function srcNewmark(
       if (!(error instanceof NewmarkNimStagingWebsiteUrl)) throw error;
       const held: (typeof heldRecords)[number] = { providerId: clean(record?.id) };
       try {
-        const raw = snapshotJsonValue(record, Math.min(remainingBytes, 1_000_000));
+        const raw = snapshotJsonValue(record, Math.min(remainingBytes, NEWMARK_ROW_BYTES));
         remainingBytes -= Buffer.byteLength(JSON.stringify(raw));
         held.rawRecord = raw;
       }

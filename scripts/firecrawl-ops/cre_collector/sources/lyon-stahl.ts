@@ -819,10 +819,13 @@ export async function lyonStahlFetchText(
           const status = response.status;
           const hasRetryAfter = response.headers.has("retry-after");
           const cancelled = await lyonStahlCancelBody(response.body, timeoutMs);
-          if (kind === "search" && !cancelled) throw new NativeEvidenceTerminalError(`Lyon Stahl HTTP ${status} response body did not settle`);
+          if (!cancelled) {
+            const message = `Lyon Stahl HTTP ${status} response body did not settle`;
+            throw kind === "search" ? new NativeEvidenceTerminalError(message) : new Error(message);
+          }
           if (kind === "search" && ([401, 403, 429].includes(status) || hasRetryAfter)) throw new LyonSearchAccessError(`Lyon Stahl search HTTP ${status}`, status);
           if (kind === "search") throw new LyonSearchHttpError(status);
-          if ([429, 500, 502, 503, 504].includes(status) && !hasRetryAfter && cancelled) {
+          if ([429, 500, 502, 503, 504].includes(status) && !hasRetryAfter) {
             throw new LyonStahlRetryableFetchError(`Lyon Stahl HTTP ${status}`);
           }
           throw new Error(`Lyon Stahl HTTP ${status}`);

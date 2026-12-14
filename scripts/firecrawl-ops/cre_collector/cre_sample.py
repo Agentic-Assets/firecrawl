@@ -36,12 +36,15 @@ SHARED_ENDPOINT = BUILDOUT - {BERGER, "franklin-street"}
 # shared Firecrawl pool until their dependencies have been checked.
 DIRECT = {
     BERGER,
+    "cbre-dealflow",
+    "colliers",
     "daum-commercial",
     "essex-realty",
     "foundry-commercial",
     "franklin-street",
     "interra-realty",
     "lyon-stahl",
+    "marcus-millichap",
     "newmark",
     "pyramid-brokerage",
     "srs",
@@ -309,7 +312,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         ]
         for keys in groups.values():
-            pool = direct if keys[0] in DIRECT else browser
+            pool = direct if all(key in DIRECT for key in keys) else browser
             jobs.append(pool.submit(lane, keys, 0))
         try:
             for job in jobs:

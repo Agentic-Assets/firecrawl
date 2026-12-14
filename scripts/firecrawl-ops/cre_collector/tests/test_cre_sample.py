@@ -150,7 +150,12 @@ def test_shared_rate_limit_does_not_block_unrelated_feed(tmp_path, monkeypatch):
     assert rows["srs"].state == "Sample"
 
 
-def test_independent_feeds_overlap_while_sister_feeds_are_serial(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "sisters", [("cbre", "cbre-dealflow"), ("cbre-dealflow", "cbre")]
+)
+def test_independent_feeds_overlap_while_sister_feeds_are_serial(
+    tmp_path, monkeypatch, sisters
+):
     import threading
 
     # Two browser-backed, two direct, and one shared-provider job must all
@@ -159,16 +164,16 @@ def test_independent_feeds_overlap_while_sister_feeds_are_serial(tmp_path, monke
     completed = threading.Event()
 
     def fake_feed(key, folder, cap):
-        if key == "cbre-dealflow":
+        if key == sisters[1]:
             assert completed.is_set()
         else:
             together.wait()
-            if key == "cbre":
+            if key == sisters[0]:
                 completed.set()
         return Feed(key, "Sample", 1, 1, "Local")
 
     monkeypatch.setattr(sample, "run_feed", fake_feed)
-    keys = ["cbre", "cbre-dealflow", "savills", "srs", "newmark", "svn"]
+    keys = [*sisters, "savills", "colliers", "marcus-millichap", "svn"]
     assert sample.main(["--board", str(tmp_path), *keys]) == 0
     assert sorted(row.key for row in read_summary(tmp_path)) == sorted(keys)
 

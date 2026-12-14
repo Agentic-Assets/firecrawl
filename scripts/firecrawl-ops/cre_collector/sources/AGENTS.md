@@ -533,7 +533,9 @@ Progress includes no listing identifiers or URLs and changes no pacing or proof.
 A rejected duplicate pass may retain private page receipts and parsed cards.
 The V2 evidence covers every already downloaded and parsed page, including pages
 outside the first duplicate's two positions. It preserves repeated cards in
-page order. The artifact can support later identity reconciliation; it grants
+page order. If a pass exceeds its private evidence budget, the affected
+pages retain their hashes and explicit omission counts. The artifact can
+support later identity reconciliation; it grants
 neither verified subset nor lifecycle authority. Convergence and provider
 request budgets still apply.
 

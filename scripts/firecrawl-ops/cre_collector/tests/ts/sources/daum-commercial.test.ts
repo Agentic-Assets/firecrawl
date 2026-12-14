@@ -11,6 +11,7 @@ import {
   assertDaumUniqueProviderIds,
   canonicalDaumPropertyUrl,
   daumPageUrl,
+  daumRejectedPages,
   daumSnapshotIdentitySignature,
   daumTenure,
   daumBelongsToTx,
@@ -669,6 +670,24 @@ for (const scenario of [
     assert.equal(calls, scenario.calls);
   });
 }
+
+test("DAUM rejected pages share one budget and keep compact evidence on overflow", () => {
+  const page = parseDaumSearchPage(searchHtml());
+  const members: DaumInventoryPass["pages"][number]["members"] =
+    page.rows.map(row => [row.url, row.tenure, row.tenureText]);
+  const receipt = {
+    endpoint: daumPageUrl(1), method: "POST" as const, observedAt: new Date().toISOString(),
+    responseTextSha256: "a".repeat(64), reportedTotal: 1, reportedPages: 1, members,
+  };
+  const budget = 2 * Buffer.byteLength(JSON.stringify(members)) + Buffer.byteLength(JSON.stringify(page.rows));
+  const result = daumRejectedPages([receipt, receipt, receipt], [page, page, page], budget);
+  const { members: _members, ...metadata } = receipt;
+  assert.deepEqual(result, [
+    { ...receipt, page: 1, inventory: page.rows },
+    { ...receipt, page: 2, omittedInventory: 1 },
+    { ...metadata, page: 3, omittedMembers: 1, omittedInventory: 1 },
+  ]);
+});
 
 test("DAUM strict failure retains every parsed page and card after exhausting convergence", async (t) => {
   const generationId = "daum-cross-page-duplicate";

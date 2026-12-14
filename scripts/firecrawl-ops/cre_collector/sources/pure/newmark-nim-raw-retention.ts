@@ -1,8 +1,8 @@
+import { NEWMARK_ROW_BYTES } from "../../lib/evidence-limits.js";
 import { snapshotJsonValue } from "../../lib/json-value.js";
 import { clean } from "../../lib/util.js";
 import type { CacheDisposition, Tx } from "../../types.js";
 
-const MAX_RAW_BYTES = 1_000_000;
 export type NewmarkNimRawRetention = {
   schema: "newmark-nim-raw-retention-v1";
   status: "complete" | "omitted";
@@ -23,7 +23,7 @@ export function captureNewmarkNimRaw(value: unknown, transactionMode: Tx, listin
   cacheDisposition: CacheDisposition): { raw?: unknown; marker: NewmarkNimRawRetention } {
   const marker: NewmarkNimRawRetention = { schema: "newmark-nim-raw-retention-v1", status: "omitted",
     sourceKey: "newmark", binding: "id_and_url", transactionMode, listingId, listingUrl, providerId, inventoryObservedAt, cacheDisposition };
-  try { return { raw: snapshotJsonValue(value, MAX_RAW_BYTES), marker: { ...marker, status: "complete" } }; }
+  try { return { raw: snapshotJsonValue(value, NEWMARK_ROW_BYTES), marker: { ...marker, status: "complete" } }; }
   catch { return { marker: { ...marker, reason: "invalid_or_over_limit" } }; }
 }
 
