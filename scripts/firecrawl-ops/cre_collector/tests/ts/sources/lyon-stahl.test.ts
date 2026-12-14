@@ -1151,3 +1151,22 @@ test("Lyon samples both inventories and alternates detail requests before a prov
   assert.deepEqual(page.passes.map(pass => pass.pageRowCount), [2, 1]);
   assert.deepEqual(page.heldOccurrences.at(-1), { transaction: "sale", url: next, reason: "detail_not_attempted" });
 });
+
+test("Lyon continues past a settled transient detail failure without repeating the request", async t => {
+  const { sampleFirstPage } = await import("../../../sources/first-page-sample.js");
+  const first = "https://lyonstahl.com/properties/first/";
+  const peer = "https://lyonstahl.com/properties/two/";
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    calls.push(url);
+    if (url === LYON_SEARCH_URLS.sale) return Response.json([{ permalink: first }, { permalink: peer }]);
+    if (url === LYON_SEARCH_URLS.lease) return Response.json([]);
+    if (url === first) throw new TypeError("fetch failed", { cause: { code: "ECONNRESET" } });
+    return new Response(lyonFixture({ id: "50002", path: "two" }), { headers: { "content-type": "text/html" } });
+  });
+  const result = await withLyonClock(t, () => sampleFirstPage("lyon-stahl", 6));
+  const page = result.sources[0].retainedObservations[0];
+  assert.deepEqual(calls, [LYON_SEARCH_URLS.sale, LYON_SEARCH_URLS.lease, first, peer]);
+  assert.equal(page.samples.length, 1);
+  assert.deepEqual(page.heldOccurrences, [{ transaction: "sale", url: first, reason: "detail_request_failed" }]);
+});

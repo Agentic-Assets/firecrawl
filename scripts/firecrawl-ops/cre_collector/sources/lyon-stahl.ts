@@ -633,7 +633,7 @@ export function parseLyonStahlDetail(
 
 type FetchKind = "html" | "xml" | "search" | "sample_detail";
 
-class LyonStahlRetryableFetchError extends Error {
+export class LyonStahlRetryableFetchError extends Error {
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);
     this.name = "LyonStahlRetryableFetchError";

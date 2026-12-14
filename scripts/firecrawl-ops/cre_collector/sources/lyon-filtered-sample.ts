@@ -5,11 +5,14 @@ import type { SourceResult, Tx } from "../types.js";
 import { LyonSearchAccessError, LyonSearchHttpError } from "./lyon-search-headers.js";
 import { projectLyonSearch } from "./lyon-search-observation.js";
 import {
-  LYON_SEARCH_URLS, lyonStahlFetchText, lyonStahlPacedFetch, lyonStahlProviderIdentity, parseLyonStahlDetail,
+  LYON_SEARCH_URLS, LyonStahlRetryableFetchError, lyonStahlFetchText, lyonStahlPacedFetch, lyonStahlProviderIdentity, parseLyonStahlDetail,
 } from "./lyon-stahl.js";
 
 const DETAIL_LIMIT_PER_FILTER = 6;
-const REQUEST_DEADLINE_MS = 15_000;
+// Includes up to ten seconds waiting for the next permitted request start.
+// Leave time to settle the last response and serialize before the CLI cutoff.
+const REQUEST_DEADLINE_MS = 25_000;
+const LAST_START_MS = 205_000;
 
 function observedCardFields(row: Record<string, unknown>) {
   return Object.fromEntries(
@@ -81,6 +84,7 @@ function observeVisibleDetail(html: string, url: string, transaction: Tx, lyonSt
 
 /** Compare bounded public filter results with detail evidence without claiming inventory or status. */
 export async function sampleLyonStahl(max: number) {
+  const lastStart = performance.now() + LAST_START_MS;
   const paced = lyonStahlPacedFetch();
   const results = [];
   const details = [];
@@ -97,7 +101,7 @@ export async function sampleLyonStahl(max: number) {
         transaction: tx, reason: "filter_not_observed",
         ...(error instanceof LyonSearchHttpError || error instanceof LyonSearchAccessError ? { status: error.status } : {}),
       });
-      if (error instanceof LyonSearchHttpError) continue;
+      if (error instanceof LyonSearchHttpError || error instanceof LyonStahlRetryableFetchError) continue;
       // Do not try another route after a refusal or unknown settlement.
       stopped = true;
       break;
@@ -138,7 +142,7 @@ export async function sampleLyonStahl(max: number) {
   const work = details.flat().sort((a, b) => a.index - b.index);
   for (const { tx, candidate, card, observedAt, listings, detailObservations } of work) {
     const row = { transaction: tx, url: candidate.url };
-    if (stopped) {
+    if (stopped || performance.now() >= lastStart) {
       held.push({ ...row, reason: "detail_not_attempted" });
       continue;
     }
@@ -152,7 +156,10 @@ export async function sampleLyonStahl(max: number) {
     } catch (error) {
       const status = error instanceof LyonSearchHttpError || error instanceof LyonSearchAccessError ? error.status : undefined;
       held.push({ ...row, reason: "detail_request_failed", ...(status === undefined ? {} : { status }) });
-      stopped = !(error instanceof LyonSearchHttpError && [404, 410].includes(error.status));
+      // Only advance after the transport has confirmed settlement. A
+      // declined request or unresolved cancellation still stops this host.
+      stopped = !(error instanceof LyonStahlRetryableFetchError ||
+        (error instanceof LyonSearchHttpError && [404, 410].includes(error.status)));
       continue;
     }
     if (isSourceChallengeShell(html)) {
