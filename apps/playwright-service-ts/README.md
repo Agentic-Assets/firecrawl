@@ -153,3 +153,36 @@ not forwarded to `playwright-service`; add it under that service's
 `environment` to use it. The batch endpoint and the C10 listener are
 unaffected. Choose any nonzero interval from measured provider behavior and
 resource limits before deploying it.
+
+## Check a container restart without network access
+
+The image runs the compiled service directly as the `node` user. Only the
+build needs the package manager. After a Dockerfile or entrypoint change,
+run this from the service directory to verify Chromium starts offline and
+the normal Docker stop signal closes it cleanly on both boots.
+
+```sh
+(
+  set -eu
+  image=$(docker build -q .)
+  id=$(docker run -d --network none -e PORT=3000 "$image")
+  trap 'docker rm -f "$id" >/dev/null' EXIT
+  for boot in 1 2; do
+    if [ "$boot" = 2 ]; then docker start "$id" >/dev/null; fi
+    docker exec "$id" node -e '
+      if (process.getuid() === 0) process.exit(1);
+      (async () => {
+        for (let i = 0; i < 20; i++) {
+          try {
+            const r = await fetch("http://127.0.0.1:3000/health", {signal: AbortSignal.timeout(3000)})
+            if (r.ok && (await r.json()).status === "healthy") return
+          } catch {}
+          await new Promise(resolve => setTimeout(resolve, 500))
+        }
+        process.exit(1)
+      })()'
+    docker stop -t 10 "$id" >/dev/null
+    test "$(docker inspect -f '{{.State.ExitCode}}' "$id")" = 0
+  done
+)
+```

@@ -278,12 +278,14 @@ function runService(): void {
     process.exit(1);
   });
 
-  process.on("SIGINT", () => {
+  const shutdown = () => {
     (browsers ? browsers.close() : Promise.resolve()).then(() => {
       console.log("Browser closed");
       process.exit(0);
     });
-  });
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
 }
 
 // Importing this module (tests, tooling) builds nothing and binds no ports.
