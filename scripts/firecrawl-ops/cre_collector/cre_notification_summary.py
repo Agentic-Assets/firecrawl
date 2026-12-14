@@ -1,4 +1,4 @@
-"""Read settled, owner-bound series evidence for a small Windows Slack summary.
+"""Read settled, owner-bound series evidence for a Windows or Linux Slack summary.
 
 No database, provider, credential, lock mutation or recovery is performed. An
 observed stdout path is only a locator; unavailable proof yields no counts.
@@ -7,7 +7,6 @@ observed stdout path is only a locator; unavailable proof yields no counts.
 from __future__ import annotations
 
 import argparse
-import cre_current_inventory_admission as current_inventory
 import hashlib
 import json
 import os
@@ -18,6 +17,7 @@ from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 
+import cre_current_inventory_admission as current_inventory
 import cre_stop_guarded_tier as safe
 from source_fields.buildout_partition_policy import PILOT_SOURCES
 
@@ -44,6 +44,58 @@ class SummaryUnavailable(ValueError):
 def require(condition):
     if not condition:
         raise SummaryUnavailable("verified summary unavailable")
+
+
+def _dispatch_floor(windows_admission_ms, linux_owner, linux_dispatch_ms):
+    """Require exactly one launcher binding before opening evidence."""
+    if linux_owner is None:
+        require(linux_dispatch_ms is None)
+        require(type(windows_admission_ms) is int and windows_admission_ms > 0)
+        return windows_admission_ms
+    require(windows_admission_ms is None and isinstance(linux_owner, dict))
+    require(type(linux_dispatch_ms) is int and linux_dispatch_ms > 0)
+    return linux_dispatch_ms
+
+
+def _collector_root(stack, linux_owner):
+    descriptor = os.open(COLLECTOR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    stack.callback(os.close, descriptor)
+    observed = os.fstat(descriptor)
+    # Provisioning protects the Linux checkout as root. All evidence below
+    # this one directory must still be owned by the unprivileged runner.
+    if linux_owner is not None and observed.st_uid == 0:
+        require(not observed.st_mode & 0o022)
+    else:
+        safe._safe_stat(descriptor, directory=True)
+    return descriptor
+
+
+def _linux_identity(owner):
+    """Validate the full birth identity captured by safe._process_identity."""
+    require(isinstance(owner, dict))
+    pid, ticks, uid = owner.get("pid"), owner.get("start_ticks"), owner.get("uid")
+    boot = owner.get("boot_id")
+    namespace = owner.get("pid_namespace_identity")
+    require(
+        type(pid) is int and 1 < pid <= 2147483647
+        and type(ticks) is int and ticks > 0
+        and type(uid) is int and uid == os.geteuid()
+        and isinstance(boot, str)
+        and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", boot)
+        and isinstance(namespace, list) and len(namespace) == 2
+        and all(type(item) is int for item in namespace)
+        and namespace[0] >= 0 and namespace[1] > 0
+    )
+    return pid, ticks, uid, boot, namespace
+
+
+def _require_linux_binding(parent, owner, linux_owner, dispatch_ms):
+    if linux_owner is not None:
+        admission = parent["latest_invocation_admission"]
+        require(admission.get("windows_scope") == "not_supplied")
+        require("windows_admission_unix_ms" in admission)
+        require(dispatch_ms / 1000 <= timestamp(parent["started_at"]))
+        require(_linux_identity(owner) == _linux_identity(linux_owner))
 
 
 def _verified_inventory_only(source, artifact, readback, started_at):
@@ -410,7 +462,10 @@ def _breakdown_status(breakdown, basis, reason, started):
     }
 
 
-def verified_summary(series_directory, source, expected_sha, windows_admission_ms):
+def verified_summary(
+    series_directory, source, expected_sha, windows_admission_ms,
+    *, linux_owner=None, linux_dispatch_ms=None,
+):
     """Return only a completed single-source generation; never infer success."""
     summary_started = time.monotonic()
     require(
@@ -419,7 +474,7 @@ def verified_summary(series_directory, source, expected_sha, windows_admission_m
     require(
         isinstance(expected_sha, str) and re.fullmatch(r"[0-9a-f]{40}", expected_sha)
     )
-    require(type(windows_admission_ms) is int and windows_admission_ms > 0)
+    dispatch_ms = _dispatch_floor(windows_admission_ms, linux_owner, linux_dispatch_ms)
     selected = Path(series_directory)
     require(selected.parent == COLLECTOR / "out/checkpoint-series")
     require(SERIES_ID.fullmatch(selected.name))
@@ -441,7 +496,7 @@ def verified_summary(series_directory, source, expected_sha, windows_admission_m
             snapshots.append((parent, name, limit, raw))
             return value
 
-        root = directory(None, str(COLLECTOR))
+        root = _collector_root(stack, linux_owner)
         output = directory(root, "out")
         series_root = directory(output, "checkpoint-series")
         series_fd = directory(series_root, selected.name)
@@ -472,6 +527,7 @@ def verified_summary(series_directory, source, expected_sha, windows_admission_m
         safe._safe_stat(private, directory=True, private=True)
         control = read(private, invocation + ".json", 16384)
         owner = control["stop_owner"]
+        _require_linux_binding(parent, owner, linux_owner, dispatch_ms)
         require(
             type(owner.get("schema_version")) is int and owner["schema_version"] == 1
         )
@@ -492,7 +548,7 @@ def verified_summary(series_directory, source, expected_sha, windows_admission_m
         started, finished = control["started_unix_ms"], control["finished_unix_ms"]
         require(type(started) is int and type(finished) is int)
         require(
-            windows_admission_ms
+            dispatch_ms
             <= started
             <= finished
             <= int(time.time() * 1000) + 60000
@@ -833,7 +889,8 @@ def verified_summary(series_directory, source, expected_sha, windows_admission_m
 
 
 def verified_pipeline_summary(
-    series_directory, source_keys, expected_sha, windows_admission_ms
+    series_directory, source_keys, expected_sha, windows_admission_ms,
+    *, linux_owner=None, linux_dispatch_ms=None,
 ):
     """Return independently qualified source rows from one settled pipeline child.
 
@@ -851,7 +908,7 @@ def verified_pipeline_summary(
     require(
         isinstance(expected_sha, str) and re.fullmatch(r"[0-9a-f]{40}", expected_sha)
     )
-    require(type(windows_admission_ms) is int and windows_admission_ms > 0)
+    dispatch_ms = _dispatch_floor(windows_admission_ms, linux_owner, linux_dispatch_ms)
     selected = Path(series_directory)
     require(selected.parent == COLLECTOR / "out/checkpoint-series")
     require(SERIES_ID.fullmatch(selected.name))
@@ -873,7 +930,7 @@ def verified_pipeline_summary(
             snapshots.append((parent, name, limit, raw))
             return value
 
-        root = directory(None, str(COLLECTOR))
+        root = _collector_root(stack, linux_owner)
         output = directory(root, "out")
         series_root = directory(output, "checkpoint-series")
         series_fd = directory(series_root, selected.name)
@@ -919,6 +976,7 @@ def verified_pipeline_summary(
                 else "operator interruption"
             ))
         owner = control["stop_owner"]
+        _require_linux_binding(parent, owner, linux_owner, dispatch_ms)
         require(
             type(owner.get("schema_version")) is int
             and owner["schema_version"] == 1
@@ -940,7 +998,7 @@ def verified_pipeline_summary(
         started, finished = control["started_unix_ms"], control["finished_unix_ms"]
         require(type(started) is int and type(finished) is int)
         now_ms = int(time.time() * 1000)
-        require(windows_admission_ms <= started <= finished <= now_ms + 60000)
+        require(dispatch_ms <= started <= finished <= now_ms + 60000)
         require(0 <= now_ms - finished <= 300000)
         parent_start, parent_finish = (
             timestamp(parent["started_at"]),

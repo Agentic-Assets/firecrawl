@@ -6,9 +6,9 @@ files for review. ``--install`` copies them create-only into the systemd
 directory and reloads systemd; it still enables and starts nothing.
 ``--enable`` (only with ``--install``) runs ``systemctl enable --now`` on the
 timer. Activation needs the approvals in linux/README.md.
-``--notify-env-file`` (optional) adds a failure alert: both services gain
-``OnFailure=cre-notify@%n.service`` and the template below is rendered and
-installed, never enabled.
+``--notify-env-file`` (optional) reports series outcomes and data-age failures.
+Both services gain OnFailure and only the series gains OnSuccess. The
+notification template is installed, never enabled.
 
 Units:
   cre-series-<name>.service   Type=oneshot launcher run, no Restart= loop,
@@ -16,8 +16,7 @@ Units:
   cre-series-<name>.timer     OnCalendar schedule, Persistent= catch-up
   cre-data-age-<name>.service read-only series artifact age check
   cre-data-age-<name>.timer   its schedule
-  cre-notify@.service         only with --notify-env-file: oneshot Slack alert
-                              that systemd starts when either service fails
+  cre-notify@.service         only with --notify-env-file: oneshot Slack notice
 """
 
 from __future__ import annotations
@@ -150,7 +149,14 @@ def _service(
     plan: UnitPlan,
     command: list[str],
     timeout_start: int,
+    *,
+    notify_success: bool = False,
 ) -> str:
+    hooks = []
+    if plan.notify_env_file:
+        hooks.append(f"OnFailure={NOTIFY_TEMPLATE}%n.service")
+        if notify_success:
+            hooks.append(f"OnSuccess={NOTIFY_TEMPLATE}%n.service")
     lines = [
         "[Unit]",
         f"Description={description}",
@@ -158,8 +164,7 @@ def _service(
         # restarts or requires Docker.
         "After=network-online.target docker.service",
         "Wants=network-online.target",
-        # The instance is this unit's full name, so the alert names it.
-        *([f"OnFailure={NOTIFY_TEMPLATE}%n.service"] if plan.notify_env_file else []),
+        *hooks,
         "",
         "[Service]",
         "Type=oneshot",
@@ -185,13 +190,13 @@ def _service(
 
 
 def _notify_template(plan: UnitPlan) -> str:
-    # Started only through OnFailure=; it has no [Install] section, so nothing
+    # Started by the service hooks; it has no [Install] section, so nothing
     # can enable it. EnvironmentFile= has no "-" prefix: a missing webhook file
     # fails this unit loudly instead of skipping the alert.
     command = " ".join(systemd_quote(word) for word in (plan.python, str(FAILURE_NOTIFY), "--unit"))
     lines = [
         "[Unit]",
-        "Description=CRE collector failure alert for %i",
+        "Description=CRE collector notification for %i",
         "",
         "[Service]",
         "Type=oneshot",
@@ -201,7 +206,7 @@ def _notify_template(plan: UnitPlan) -> str:
         f"EnvironmentFile={plan.notify_env_file}",
         "Environment=PYTHONUNBUFFERED=1",
         # "%i" is the one word not passed through systemd_quote: the specifier
-        # must expand to the failed unit's name.
+        # must expand to the triggering unit's name.
         f'ExecStart={command} "%i"',
         f"TimeoutStartSec={NOTIFY_TIMEOUT_SECONDS}",
         "Restart=no",
@@ -221,6 +226,7 @@ def render_units(plan: UnitPlan) -> dict[str, str]:
             plan,
             series_command,
             plan.work_deadline_seconds + plan.settle_margin_seconds,
+            notify_success=True,
         ),
         f"{plan.series_unit}.timer": _timer(
             f"CRE checkpoint series schedule ({plan.name})",
@@ -276,7 +282,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data-age-max-hours", type=int, default=cre_data_age_check.DEFAULT_MAX_AGE_HOURS)
     parser.add_argument("--notify-env-file",
                         help="absolute path of a root-readable file holding SLACK_WEBHOOK_URL; "
-                             "adds an OnFailure Slack alert to both services")
+                             "reports series results and data-age failures to Slack")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--output-dir", type=Path, help="write rendered files here for review")
     mode.add_argument("--install", action="store_true",
@@ -396,8 +402,7 @@ def write_create_only(directory: Path, units: dict[str, str]) -> list[Path]:
 
 
 def _check_notify_env_file(path: str) -> None:
-    """Metadata only, never read: a missing alert file would otherwise surface
-    only when a failure needs the alert."""
+    """Check metadata without reading the webhook before enabling notices."""
     try:
         info = os.lstat(path)
     except OSError:

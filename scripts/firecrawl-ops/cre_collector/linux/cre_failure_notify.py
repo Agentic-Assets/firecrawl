@@ -1,17 +1,8 @@
 #!/usr/bin/env python3
-"""Post one Slack alert that a CRE collector systemd unit failed.
+"""Send one terminal Slack result from the isolated Linux notifier.
 
-systemd starts this through ``cre-notify@<unit>.service`` (an ``OnFailure=``
-target rendered by ``install_systemd.py --notify-env-file``). The webhook comes
-from ``SLACK_WEBHOOK_URL``, which systemd loads from that unit's
-``EnvironmentFile=``. Standard library only.
-
-The alert names the host, the failed unit and the time, and points at the
-journal. It never prints or logs the webhook URL, environment values, journal
-lines or collector output.
-
-Exit codes: 0 Slack accepted the post (2xx); 1 missing or invalid webhook, or
-the post failed; 2 invalid arguments or unit name.
+systemd supplies the triggering unit and invocation. For supervised reviews,
+--audit selects a specific private launcher record. Never relay raw output.
 """
 
 from __future__ import annotations
@@ -20,12 +11,12 @@ import argparse
 import json
 import os
 import re
-import socket
 import sys
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
 from urllib.parse import urlsplit
+
+from cre_run_result import AUDIT_NAME, message
 
 # Notifier policy.
 WEBHOOK_ENV = "SLACK_WEBHOOK_URL"
@@ -36,7 +27,6 @@ REPLY_READ_LIMIT_BYTES = 64 * 1024
 # Plain unit names only (no backslash escapes), so the name is safe to echo into
 # the Slack text and the journalctl hint.
 UNIT_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9:_.@-]{0,200}\.(?:service|timer)")
-HOSTNAME_PATTERN = re.compile(r"[A-Za-z0-9.-]{1,253}")
 
 
 class NotifyError(Exception):
@@ -73,28 +63,19 @@ def validate_webhook(value: str | None) -> str:
     return value
 
 
-def _hostname() -> str:
-    name = socket.gethostname()
-    return name if HOSTNAME_PATTERN.fullmatch(name) else "unknown"
-
-
-def build_message(unit: str, now: datetime | None = None) -> str:
-    moment = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
-    stamp = moment.isoformat().replace("+00:00", "Z")
-    return f"CRE listings host {_hostname()}: {unit} failed at {stamp}. Check: journalctl -u {unit}"
-
-
-def send(webhook: str, text: str) -> int:
+def send(webhook: str, payload: dict) -> int:
     """POST once; return the HTTP status. Raises NotifyError on transport failure."""
     request = urllib.request.Request(
         webhook,
-        data=json.dumps({"text": text}).encode("utf-8"),
+        data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
     try:
         with _build_opener().open(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
-            response.read(REPLY_READ_LIMIT_BYTES)
+            body = response.read(REPLY_READ_LIMIT_BYTES)
+            if response.status == 200 and body.strip() != b"ok":
+                raise NotifyError("Slack did not acknowledge the message")
             return response.status
     except urllib.error.HTTPError as exc:
         exc.close()
@@ -105,24 +86,41 @@ def send(webhook: str, text: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="cre_failure_notify.py", description=__doc__.split("\n\n")[0])
-    parser.add_argument("--unit", required=True, help="the failed systemd unit, e.g. cre-series-daily.service")
-    parser.add_argument("--dry-run", action="store_true", help="print the alert text; send nothing")
+    parser = argparse.ArgumentParser(
+        prog="cre_failure_notify.py", description=__doc__.split("\n\n")[0]
+    )
+    parser.add_argument(
+        "--unit",
+        required=True,
+        help="the monitored systemd unit, e.g. cre-series-daily.service",
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="print the alert text; send nothing"
+    )
+    parser.add_argument(
+        "--audit", help="exact launcher audit filename for a supervised run"
+    )
     args = parser.parse_args(argv)
     if not UNIT_PATTERN.fullmatch(args.unit):
-        print("cre_failure_notify: --unit is not a plain systemd unit name", file=sys.stderr)
+        print(
+            "cre_failure_notify: --unit is not a plain systemd unit name",
+            file=sys.stderr,
+        )
         return 2
-    text = build_message(args.unit)
+    if args.audit is not None and not AUDIT_NAME.fullmatch(args.audit):
+        print("cre_failure_notify: expected an audit filename", file=sys.stderr)
+        return 2
+    payload = message(args.unit, args.audit)
     if args.dry_run:
-        print(text)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     try:
-        status = send(validate_webhook(os.environ.get(WEBHOOK_ENV)), text)
+        status = send(validate_webhook(os.environ.get(WEBHOOK_ENV)), payload)
     except NotifyError as exc:
         print(f"cre_failure_notify: {exc}", file=sys.stderr)
         return 1
-    if 200 <= status < 300:
-        print(f"cre_failure_notify: alert sent for {args.unit}")
+    if status == 200:
+        print(f"cre_failure_notify: Slack accepted result for {args.unit}")
         return 0
     print(f"cre_failure_notify: Slack answered HTTP {status}", file=sys.stderr)
     return 1

@@ -28,6 +28,8 @@ LINUX_DIR = COLLECTOR_DIR / "linux"
 sys.path.insert(0, str(LINUX_DIR))
 
 import cre_series_launcher as launcher
+
+import cre_stop_guarded_tier as safe
 from cre_ingest import SOURCE_TO_BROKERAGE
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
@@ -282,10 +284,11 @@ def test_invalid_probe_refuses_before_network(monkeypatch, endpoint, budget, tim
 WORKER = textwrap.dedent(
     """
     import json, os, signal, sys, time
-    record = {"argv": sys.argv[1:], "env": {k: v for k, v in os.environ.items()
+    record = {"argv": sys.argv[1:], "pid": os.getpid(), "started": time.time_ns() // 1_000_000,
+              "env": {k: v for k, v in os.environ.items()
               if k.endswith(("_CONCURRENCY", "_MS", "_ENABLE")) or k in
               ("FIRECRAWL_API_URL", "FIRECRAWL_HEALTHCHECK_DOCKER", "POSTGRES_URL", "POSTGRES_URL_NON_POOLING",
-               "CRE_ENV_FILE")}}
+               "CRE_ENV_FILE", "SLACK_WEBHOOK_URL")}}
     path = os.environ["SYNTHETIC_RECORD"]
     with open(path, "w") as handle:
         json.dump(record, handle)
@@ -374,6 +377,9 @@ def _point_at(monkeypatch, fixture: _Fixture | None, budget: float = 0.4):
 def test_admitted_series_dispatches_pinned_runner_and_propagates_exit(api, collector, monkeypatch, code):
     _point_at(monkeypatch, api("healthy"))
     monkeypatch.setenv("SYNTHETIC_EXIT", str(code))
+    monkeypatch.setenv("INVOCATION_ID", "a" * 32)
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", "inherited-secret-notifier")
+    monkeypatch.setattr(safe, "_process_identity", lambda pid: {"pid": pid, "start_ticks": 123})
     argv = _series_argv(str(collector.env_file), "--sources", "svn,srs", "--pipeline", "--concurrency", "4")
     assert launcher.main(argv) == code
     worker = json.loads(collector.record.read_text())
@@ -383,25 +389,48 @@ def test_admitted_series_dispatches_pinned_runner_and_propagates_exit(api, colle
     assert {k: worker["env"][k] for k in launcher.pinned_series_environment(4)} == {
         **launcher.pinned_series_environment(4), "FIRECRAWL_API_URL": launcher.LOCAL_API_URL.rstrip("/"),
     }
-    assert not {"POSTGRES_URL", "POSTGRES_URL_NON_POOLING", "CRE_ENV_FILE"} & set(worker["env"])
+    assert not {"POSTGRES_URL", "POSTGRES_URL_NON_POOLING", "CRE_ENV_FILE", "SLACK_WEBHOOK_URL"} & set(worker["env"])
     # The service user has no Docker access, so the per-child healthcheck runs
     # with its Docker diagnostics skipped (API root and scrape smoke still gate).
     assert worker["env"]["FIRECRAWL_HEALTHCHECK_DOCKER"] == "skip"
     assert "FIRECRAWL_HEALTHCHECK_DOCKER" not in launcher.pinned_series_environment(4)
     [audit] = collector.audits()
     assert (audit["status"], audit["nativeExitCode"], audit["wrapperExitCode"]) == ("returned", code, code)
+    assert audit["systemdInvocationId"] == "a" * 32
+    assert audit["runnerOwner"] == {"pid": worker["pid"], "start_ticks": 123}
+    assert 0 < audit["dispatchUnixMs"] <= worker["started"]
     serialized = json.dumps(audit)
     assert "synthetic-secret-value" not in serialized and "inherited-secret" not in serialized
     assert collector.audit_dir.stat().st_mode & 0o077 == 0
 
 
 @NON_ROOT
+def test_missing_runner_identity_does_not_change_exit_or_log_errors(collector, monkeypatch, capsys):
+    def unavailable(_pid):
+        raise safe.StopRefused("sensitive process details")
+
+    monkeypatch.setattr(safe, "_process_identity", unavailable)
+    monkeypatch.setenv("INVOCATION_ID", "unsafe-value")
+    monkeypatch.setenv("SYNTHETIC_EXIT", "124")
+    assert launcher.main(_series_argv(str(collector.env_file), "--sources", "matthews")) == 124
+    [audit] = collector.audits()
+    assert "systemdInvocationId" not in audit and "runnerOwner" not in audit
+    assert audit["nativeExitCode"] == audit["wrapperExitCode"] == 124
+    captured = capsys.readouterr()
+    output = json.dumps(audit) + captured.out + captured.err
+    assert "sensitive process details" not in output and "unsafe-value" not in output
+
+
+@NON_ROOT
 def test_unready_api_refuses_without_dispatch(collector, monkeypatch):
     _point_at(monkeypatch, None, budget=0.3)
+    monkeypatch.setenv("INVOCATION_ID", "f" * 32)
     assert launcher.main(_series_argv(str(collector.env_file), "--sources", "svn")) == 1
     assert not collector.record.exists()
     [audit] = collector.audits()
     assert (audit["status"], audit["dispatch"]) == ("local_api_not_ready_no_dispatch", "not_attempted")
+    assert audit["systemdInvocationId"] == "f" * 32
+    assert "dispatchUnixMs" not in audit and "runnerOwner" not in audit
     assert audit["startupAdmission"]["reason"] == "api_not_ready"
 
 

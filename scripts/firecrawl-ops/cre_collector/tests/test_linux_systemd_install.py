@@ -148,6 +148,7 @@ def test_install_reloads_and_enables_only_on_request(no_host_systemd, tmp_path, 
 
 NOTIFY_ENV = "/home/cre/.config/cre/notify.env"
 ON_FAILURE = "OnFailure=cre-notify@%n.service"
+ON_SUCCESS = "OnSuccess=cre-notify@%n.service"
 
 
 def _section(text: str, name: str) -> list[str]:
@@ -160,15 +161,17 @@ def _section(text: str, name: str) -> list[str]:
     return lines
 
 
-def test_notify_flag_only_adds_on_failure_and_the_template():
+def test_notify_flag_reports_series_results_and_only_failed_age_checks():
     plain = _units()
     alerted = _units("--notify-env-file", NOTIFY_ENV)
     assert "cre-notify@.service" not in plain
-    assert not any("OnFailure" in text for text in plain.values())
+    assert not any("OnFailure" in text or "OnSuccess" in text for text in plain.values())
     assert set(alerted) == set(plain) | {"cre-notify@.service"}
     for unit in ("cre-series-daily.service", "cre-data-age-daily.service"):
-        assert ON_FAILURE in _section(alerted[unit], "Unit")
-        assert alerted[unit].replace(ON_FAILURE + "\n", "") == plain[unit]
+        headers = _section(alerted[unit], "Unit")
+        assert headers.count(ON_FAILURE) == 1
+        assert headers.count(ON_SUCCESS) == (1 if unit == "cre-series-daily.service" else 0)
+        assert alerted[unit].replace(ON_FAILURE + "\n", "").replace(ON_SUCCESS + "\n", "") == plain[unit]
     for unit in ("cre-series-daily.timer", "cre-data-age-daily.timer"):
         assert alerted[unit] == plain[unit]
 
@@ -181,7 +184,7 @@ def test_notify_template_is_a_bounded_oneshot_that_loads_the_webhook_file():
     assert [line for line in service if line.startswith("Restart=")] in ([], ["Restart=no"])
     exec_start = next(line for line in service if line.startswith("ExecStart="))
     assert exec_start.endswith(f'"{installer.FAILURE_NOTIFY}" "--unit" "%i"')
-    assert "[Install]" not in template and "OnFailure" not in template
+    assert "[Install]" not in template and "OnFailure" not in template and "OnSuccess" not in template
     assert "equire.env" not in template
 
 

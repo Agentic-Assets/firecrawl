@@ -9,6 +9,17 @@ success/failure message per scheduled invocation, with no per-listing chatter
 or continuous ChatGPT monitor. Channel existence and a working webhook do not
 by themselves prove that a scheduled task is configured or enabled.
 
+## Linux cloud results
+
+See the [Linux runbook](linux/README.md#slack-results) for service hooks,
+preview commands and the evidence required for counts. Use a separate file
+outside the checkout at `/srv/cre/.config/cre/notify.env`, mode `0600`,
+owned by root or the service account. Its only line is
+`SLACK_WEBHOOK_URL=<incoming webhook for the intended channel>`.
+Only the notifier loads it. Keep it separate from database credentials,
+the Docker environment and the URL-only files below. Check the exact
+channel for a distinct, labeled delivery test before relying on the route.
+
 ## Private credential file
 
 Save **only the Incoming Webhook URL** on the first line of this file:

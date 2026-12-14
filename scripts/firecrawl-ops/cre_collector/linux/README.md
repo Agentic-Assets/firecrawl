@@ -20,7 +20,7 @@ steps before Windows resumes.
 | `cre_series_launcher.py` | Admits one foreground series and dispatches `cre_checkpoint_series.py` |
 | `install_systemd.py` | Renders the oneshot service and timer; installs or enables only on request |
 | `cre_data_age_check.py` | Read-only age of the newest successful series result per source |
-| `cre_failure_notify.py` | Optional Slack alert started by `OnFailure=` when a series or data-age run fails |
+| `cre_failure_notify.py` | Optional Slack summary after a series ends or the freshness check fails |
 | `provision_host.sh` | Prepares a fresh Ubuntu 24.04 server; stops short of activation |
 | `verify_host.sh` | Read-only readiness check of a provisioned server |
 
@@ -138,7 +138,7 @@ python3 linux/cre_series_launcher.py --check-only
 python3 linux/cre_series_launcher.py --expected-sha <full-reviewed-sha> \
   --work-deadline-seconds 21600 --acknowledge-database-writes \
   --env-file /srv/cre/.config/cre/equire.env \
-  --sources cushman-wakefield,lee-associates,marcus-millichap,svn --pipeline
+  --sources cushman-wakefield,lee-associates,svn --pipeline
 ```
 
 Pipeline options match Windows: `--pipeline`, `--source-workers 1-4` (default
@@ -153,7 +153,7 @@ Savills-only `--admit-baseline-hold-additively`.
 python3 linux/install_systemd.py --name daily --user cre --on-calendar '*-*-* 07:30:00 UTC' \
   -- --expected-sha <sha> --work-deadline-seconds 21600 --acknowledge-database-writes \
   --env-file /srv/cre/.config/cre/equire.env \
-  --sources cushman-wakefield,lee-associates,marcus-millichap,svn --pipeline
+  --sources cushman-wakefield,lee-associates,svn --pipeline
 # Review copy, then after approval: --install (copies + daemon-reload only),
 # and --install --enable to enable and start both timers.
 ```
@@ -178,20 +178,36 @@ runner's stop helper using the `series_dir` and `invocation_id` it printed to
 the journal (`journalctl -u cre-series-<name>`):
 `python3 cre_stop_checkpoint_series.py --series-dir <dir> --invocation-id <id> --wait-seconds 300`.
 
-Failure alert (optional): pass `--notify-env-file /srv/cre/.config/cre/notify.env`
-to the installer. Both services then get `OnFailure=cre-notify@%n.service`, and
-the installer also installs the `cre-notify@.service` template, which is never
-enabled. When the series or data-age service fails, `linux/cre_failure_notify.py`
-posts one Slack message naming the host, the failed unit and the UTC time, with
-a `journalctl -u <unit>` hint. It never sends the webhook URL, environment
-values or any journal or collector output. The file holds one key,
-`SLACK_WEBHOOK_URL=https://hooks.slack.com/services/...`, must be mode 0600
-(owner root or `cre`), and must not be the database credential file. A missing
-file makes the alert unit fail rather than skip the alert. Check the wording
-with `python3 linux/cre_failure_notify.py --unit cre-series-daily.service --dry-run`;
-after `--install`, test delivery with
-`sudo systemctl start cre-notify@cre-series-daily.service`. Without the flag,
-the journal and the data-age unit's failed state are the only visible signal.
+## Slack results
+
+For `#cre-pipeline`, include `--notify-env-file /srv/cre/.config/cre/notify.env`
+before the installer's `--` separator. Use `--pipeline` after the separator for
+multiple feeds. See [Slack setup](../slack-setup.md#linux-cloud-results).
+The rendered series service calls a separate notifier on success or failure.
+The data-age service reports failures only. No start messages, individual
+listings, raw errors or webhook URLs go to the channel. Notification failure
+leaves the collector exit unchanged. Without this option no Slack message is sent.
+
+The notifier matches the triggering systemd invocation to the launcher audit
+and the exact child process, then checks its settled receipt and database
+readback evidence. Exit zero alone cannot produce a green result. A verified
+subset stays partial. Counts are per brokerage and cannot be summed as unique
+properties. An interrupted, failed or unsupported run can leave valid writes.
+Reconcile the specific run before retrying. Serial mode supports counts for
+one feed only. Use the series report for other serial runs.
+
+Preview a specific supervised result within five minutes of completion. Pass
+the basename from `out/linux-launcher/` and never select a file by recency.
+The preview needs no credential. Manual reviews are labeled separately.
+
+```bash
+python3 linux/cre_failure_notify.py --unit cre-series-daily.service --audit "$AUDIT_NAME" --dry-run
+```
+
+For a missing post inspect `journalctl -u cre-notify@cre-series-daily.service`
+and the matching collector service. A missing credential causes a notifier
+failure. Check the intended channel after transport acceptance. A machine
+that never starts cannot alert on its own outage.
 
 ## Rollback and writer handoff
 
@@ -261,8 +277,6 @@ only the selected sales. Check leases, coverage and host capacity separately.
 
 ## Not ported
 
-- The Windows Slack sender and its admission binding: Linux uses the optional
-  `OnFailure=` alert above instead.
 - DAUM verified-subset admission: `daum-commercial` is cloud-blocked.
 - Monitor and enrich incremental tiers: series only.
 - Windows stdout/stderr capture files: journald captures the runner output.

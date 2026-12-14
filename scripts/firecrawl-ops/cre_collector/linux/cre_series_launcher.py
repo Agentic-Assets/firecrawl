@@ -107,6 +107,7 @@ STRIPPED_ENVIRONMENT = (
     "POSTGRES_URL_NON_POOLING",
     "CRE_ENV_FILE",
     "FIRECRAWL_API_URL",
+    "SLACK_WEBHOOK_URL",
 )
 AUDIT_BYTE_LIMIT = 65536
 
@@ -587,6 +588,18 @@ def _child_environment(concurrency: int) -> dict[str, str]:
     return environment
 
 
+def _record_runner_owner(record: dict, pid: int) -> None:
+    """Bind optional reporting to this child without changing its supervision."""
+    try:
+        import cre_stop_guarded_tier as safe
+
+        record["runnerOwner"] = safe._process_identity(pid)
+    except (ImportError, OSError, RuntimeError, ValueError):
+        # The runner may already have exited. Missing identity means unverified
+        # results, never a reason to skip wait() or log process details.
+        return
+
+
 class _SignalRelay:
     """Before dispatch, record the stop; afterwards forward it to the runner once."""
 
@@ -718,6 +731,9 @@ def main(argv: list[str] | None = None) -> int:
         "wrapperExitCode": None,
         "settlement": "owned_by_series_runner_not_verified_by_launcher",
     }
+    invocation_id = os.environ.get("INVOCATION_ID", "")
+    if re.fullmatch(r"[0-9a-f]{32}", invocation_id):
+        record["systemdInvocationId"] = invocation_id
     relay = _SignalRelay()
     relay.install()
     lock_descriptor = None
@@ -739,6 +755,7 @@ def main(argv: list[str] | None = None) -> int:
         record["dispatch"] = "pending"
         write_audit(audit_path, record)
         command = invocation.series_command(sys.executable, COLLECTOR_DIR)
+        record["dispatchUnixMs"] = time.time_ns() // 1_000_000
         # Own session: a terminal Ctrl+C reaches the runner once, via the relay.
         relay.child = subprocess.Popen(
             command,
@@ -751,6 +768,7 @@ def main(argv: list[str] | None = None) -> int:
         if relay.received is not None and not relay.forwarded and relay.child.poll() is None:
             relay.forwarded = True
             relay.child.send_signal(signal.SIGTERM if relay.received == signal.SIGHUP else relay.received)
+        _record_runner_owner(record, relay.child.pid)
         code = relay.child.wait()
         native = code if code >= 0 else 128 - code
         record.update(

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import io
 import json
-import re
 import sys
 import urllib.error
 import urllib.request
@@ -54,7 +53,7 @@ class RecordingHttps(urllib.request.BaseHandler):
 def wire(monkeypatch):
     for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(notify.socket, "gethostname", lambda: "vps-1")
+    monkeypatch.delenv("MONITOR_INVOCATION_ID", raising=False)
     real_build = notify._build_opener
 
     def install(**kwargs):
@@ -92,12 +91,9 @@ def test_success_posts_one_json_alert(monkeypatch, capsys, wire):
     assert request.get_method() == "POST" and request.full_url == WEBHOOK
     assert request.timeout == notify.REQUEST_TIMEOUT_SECONDS
     assert request.get_header("Content-type") == "application/json"
-    text = json.loads(request.data)["text"]
-    assert re.fullmatch(
-        rf"CRE listings host vps-1: {re.escape(UNIT)} failed at \d{{4}}-\d\d-\d\dT\d\d:\d\d:\d\dZ\. "
-        rf"Check: journalctl -u {re.escape(UNIT)}",
-        text,
-    )
+    data = json.loads(request.data)
+    assert "Unverified" in data["text"] and UNIT in data["text"]
+    assert [b["type"] for b in data["blocks"]] == ["header", "section", "context"]
 
 
 @pytest.mark.parametrize("status", [404, 500])
@@ -165,9 +161,9 @@ def test_dry_run_prints_the_alert_and_sends_nothing(monkeypatch, capsys, wire):
     handler = wire()
     code, captured = _run(monkeypatch, capsys, ["--unit", "cre-data-age-daily.service", "--dry-run"])
     assert code == 0 and handler.requests == []
-    assert captured.out.startswith("CRE listings host vps-1: cre-data-age-daily.service failed at ")
+    assert "Freshness check failed" in json.loads(captured.out)["text"]
 
 
 def test_message_time_is_utc():
     moment = datetime(2026, 11, 28, 7, 30, 5, 123, tzinfo=timezone.utc)
-    assert "failed at 2026-11-28T07:30:05Z." in notify.build_message(UNIT, now=moment)
+    assert "Nov 28 07:30 UTC" in notify.message(UNIT, now=moment)["text"]
