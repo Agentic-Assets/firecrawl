@@ -76,6 +76,7 @@ RUN set -eu; \
 # install script builds the Rust package; API TypeScript source is copied after
 # dependency install so source-only changes do not invalidate this layer.
 COPY pnpm-lock.yaml pnpm-workspace.yaml package.json ./
+COPY patches ./patches
 COPY native ./native
 
 # Install dependencies

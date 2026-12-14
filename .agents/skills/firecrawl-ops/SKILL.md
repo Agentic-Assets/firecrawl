@@ -97,8 +97,8 @@ Core stack verified after syncing `firecrawl/firecrawl:main` and rebuilding with
 
 - Core stack works: `api`, `playwright-service`, `redis`, `rabbitmq`, and `nuq-postgres`.
 - NuQ Postgres must have schema table `nuq.queue_scrape`; compose now waits for it via healthcheck.
-- Local auth is disabled when `USE_DB_AUTHENTICATION=false`; no bearer token is required.
-- Root `.env` is gitignored and may not exist. Non-AI scrape/map/search/parse work without it; AI-backed summary/json/query/extract need provider env.
+- The standalone entry point uses open local authentication and refuses to start with `USE_DB_AUTHENTICATION=true`.
+- Root `.env` is gitignored and may not exist. Non-AI scrape/map/search/parse work without it; AI-backed summary, JSON, and query need provider env.
 - The local Firecrawl CLI path works through `scripts/firecrawl-ops/firecrawl_cli.sh`; its normal pin is the checked-in compatibility-manifest value (`firecrawl-cli@1.20.0`).
 - The upstream CLI is the default for broad command coverage. Use `scripts/firecrawl-ops/firecrawl_request.py` only when an agent needs dependency-free direct HTTP, advanced `/v2/parse` PDF parser options, or split saved artifacts such as markdown/html/metadata files.
 - User-level installed helper scripts also work from other repos at `~/.agents/skills/firecrawl-ops/scripts/`. Set `FC_DIR=/path/to/firecrawl` if the repo is not in the usual local checkout path.
@@ -111,15 +111,14 @@ Model routing:
 - Agent surfaces may request only a dry-run plan, for example `scripts/firecrawl-ops/firecrawl_operator_handoff.py model --profile gateway`. It performs bounded loopback idleness checks and writes a body-free receipt, but does not apply a transition.
 - A human operator may apply only after reviewing that plan and supplying the exact attestation required by `firecrawl_operator_handoff.py`; agents must never pass `--apply`.
 - For OpenRouter and Vercel AI Gateway profiles, put the provider key in `OPENAI_API_KEY`; these profiles use OpenAI-compatible base URLs.
-- `OPENROUTER_API_KEY` exists in API config but is not the default path for these local profiles.
 - Use model IDs exactly as provider IDs, without an extra `openrouter/` prefix.
 
 Known local gaps:
 
-- `POST /v2/browser` and `/v2/browser/:sessionId/execute` (and their `/v2/interact` aliases) are registered but need `HANGAR_URL` (upstream replaced `BROWSER_SERVICE_*`). Compose does not pass `HANGAR_URL` to `api`, so root `.env` alone is not enough; it must also be added to `x-common-env`.
-- `POST /v2/agent` is registered but needs `EXTRACT_V3_BETA_URL`.
-- Scrape `actions` and screenshot formats need Fire Engine (the bundled playwright engine does not support them); scrape interact and the browser routes need Hangar.
-- AI-backed parse/scrape summary and JSON fail until `OPENAI_API_KEY`, `OPENAI_BASE_URL`, and `MODEL_NAME` are valid.
+- The standalone service after upstream `e60c2bec8` returns HTTP 404 for legacy v0/v1, `/v2/extract`, `/v2/agent`, browser, and interact routes. CLI and SDK commands can exist when the local API lacks their routes.
+- The bundled engines lack scrape actions, screenshots, and raster image OCR. The Playwright sidecar still supplies page scrapes.
+- The standalone service has no URL index. Existing `maxAge: 0` and `storeInCache: false` requests remain valid. TLS verification is on by default.
+- Summary, JSON, and query require model configuration. Use an explicit schema for one-page JSON extraction.
 
 ## Local CLI
 
@@ -211,10 +210,9 @@ Read `references/tools-capabilities.md` when choosing an endpoint. The short ver
 - Batch pages: `POST /v2/batch/scrape` then poll `GET /v2/batch/scrape/:id`
 - Local files: `POST /v2/parse` multipart upload
 - One-page structured fields: `POST /v2/scrape` with a `json` format
-- Multi-page structured fields: `POST /v2/extract` with an explicit schema, then poll `GET /v2/extract/:id`
 - Runtime visibility: `GET /v2/team/queue-status`, `GET /v2/crawl/active`
 
-For a JS/news hub, map first and then scrape the selected articles. For RSS or Atom, use native HTTP plus an XML feed parser rather than generic scrape. Search is URL discovery only: local selection is Fire Engine when configured, then SearxNG when configured, then DuckDuckGo HTML; do not treat changing hit rank as source evidence. These generic routing rules never replace the CRE collector's source-specific API and SDK contracts.
+For a JS/news hub, map first and then scrape the selected articles. For RSS or Atom, use native HTTP plus an XML feed parser rather than generic scrape. Search is URL discovery only: local selection is SearXNG when configured, then DuckDuckGo HTML; do not treat changing hit rank as source evidence. These generic routing rules never replace the CRE collector's source-specific API and SDK contracts.
 
 ## PDF Parse Notes
 

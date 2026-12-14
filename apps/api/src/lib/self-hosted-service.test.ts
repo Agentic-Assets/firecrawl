@@ -47,6 +47,7 @@ describe("fork self-hosted service configuration", () => {
     });
     const body = {
       url: "https://example.com",
+      proxy: "stealth",
       maxAge: 0,
       storeInCache: false,
     };
