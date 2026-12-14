@@ -93,3 +93,43 @@ test("Buildout sample honors a short Retry-After and bounds long delays", async 
   await assert.rejects(sampleBuildout("svn", 1), /direct GET 429/);
   assert.equal(request.mock.callCount(), 3);
 });
+
+test("Buildout retries one settled connect timeout, without retrying unrelated errors", async t => {
+  const timeout = new TypeError("fetch failed", { cause: { code: "UND_ERR_CONNECT_TIMEOUT" } });
+  const fetch = t.mock.method(globalThis, "fetch", async (): Promise<Response> => {
+    throw timeout;
+  });
+  fetch.mock.mockImplementationOnce(async () => Response.json({
+    inventory: [row(1, true)], meta: { total: 1, limit: 1 },
+  }), 1);
+  const results = await sampleBuildout("svn", 1);
+  assert.equal(results[0].listings.length, 1);
+  assert.equal(fetch.mock.callCount(), 2);
+  await assert.rejects(sampleBuildout("svn", 1), timeout);
+  assert.equal(fetch.mock.callCount(), 4);
+  fetch.mock.mockImplementation(async () => { throw new TypeError("fetch failed"); });
+  await assert.rejects(sampleBuildout("svn", 1), /fetch failed/);
+  assert.equal(fetch.mock.callCount(), 5);
+});
+
+test("a connect timeout does not consume the initial 429 backoff", async t => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const request = t.mock.method(globalThis, "fetch", async (): Promise<Response> => {
+    return Response.json({ inventory: [row(1, true)], meta: { total: 1, limit: 1 } });
+  });
+  request.mock.mockImplementationOnce(async () => {
+    now = 10_000;
+    throw new TypeError("fetch failed", { cause: { code: "UND_ERR_CONNECT_TIMEOUT" } });
+  }, 0);
+  request.mock.mockImplementationOnce(async () => new Response(null, { status: 429 }), 1);
+  t.mock.method(globalThis, "setTimeout", (resolve: () => void, ms: number) => {
+    if (ms === 3000) {
+      now += ms;
+      resolve();
+    }
+  });
+  await sampleBuildout("svn", 1);
+  assert.equal(now, 13_000);
+  assert.equal(request.mock.callCount(), 3);
+});

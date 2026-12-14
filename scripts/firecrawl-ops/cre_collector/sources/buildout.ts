@@ -515,22 +515,33 @@ export async function directBuildoutJson(
 async function directBuildoutInventoryPage(url: string, referer: string, control: BuildoutRequestControl): Promise<any> {
   const deadline = performance.now() + BUILDOUT_DIRECT_BUDGET_MS;
   let pressure: BuildoutDirectBackpressure | undefined;
-  for (let attempt = 1; ; attempt++) {
+  let connectTimeout: TypeError | undefined;
+  let pressureCount = 0;
+  for (;;) {
     await awaitBuildoutRequestWindow(control, deadline);
     if (control.hold) throw control.hold;
     const remaining = Math.floor(deadline - performance.now());
-    if (remaining <= 0 && pressure) {
-      control.hold = pressure;
-      throw control.hold;
+    if (remaining <= 0) {
+      if (pressure) control.hold = pressure;
+      throw pressure ?? connectTimeout ?? new Error("Buildout direct request budget exhausted");
     }
     try {
-      return await directBuildoutJson(url, referer, Math.max(1, remaining));
+      return await directBuildoutJson(url, referer, remaining);
     } catch (error) {
       if (error instanceof ProviderCleanupUnknown) control.hold = error;
       if (control.hold) throw control.hold;
+      // Node can time out before connecting. Retry only that GET, inside the
+      // original deadline. Never retry an ambiguous body read or a refusal.
+      if (!pressure && !connectTimeout && error instanceof TypeError &&
+          (error.cause as NodeJS.ErrnoException | undefined)?.code === "UND_ERR_CONNECT_TIMEOUT" &&
+          performance.now() < deadline) {
+        connectTimeout = error;
+        console.error("Buildout connection timed out, retrying once");
+        continue;
+      }
       if (error instanceof BuildoutDirectBackpressure) {
         pressure = error;
-        const delayMs = providerRetryDelayMs(error.headers, error.status, deadline - performance.now(), attempt);
+        const delayMs = providerRetryDelayMs(error.headers, error.status, deadline - performance.now(), ++pressureCount);
         if (delayMs !== null) {
           control.notBefore = Math.max(control.notBefore, performance.now() + delayMs);
           await sleepBuildoutJitter();

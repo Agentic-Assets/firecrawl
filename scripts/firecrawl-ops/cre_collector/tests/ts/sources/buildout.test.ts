@@ -421,6 +421,55 @@ test("complete Buildout inventory rejects repeated pinned rows instead of dedupi
   }
 });
 
+test("strict SVN inventory retries a connect timeout on the same page and shares the complete proof", async t => {
+  const feed = buildoutFeedFor("svn")!;
+  const options = { ...strictBuildoutInventoryOpts(feed), recoveryPasses: 0 };
+  const cacheDir = mkdtempSync(join(tmpdir(), "buildout-connect-retry-"));
+  const environment = [
+    ...ENV_KEYS, "BUILDOUT_PAGE_JITTER_MS", "CRE_REQUIRE_FRESH_DETAILS", "CRE_REFRESH_GENERATION",
+  ];
+  const previous = environment.map(key => [key, process.env[key]] as const);
+  t.after(() => {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    buildoutCache.clear();
+    buildoutFailureCache.clear();
+    rmSync(cacheDir, { recursive: true, force: true });
+  });
+  clearEnv(environment);
+  process.env.BUILDOUT_CACHE_DIR = cacheDir;
+  process.env.CRE_REQUIRE_FRESH_DETAILS = "1";
+  process.env.CRE_REFRESH_GENERATION = "svn-connect-retry";
+
+  const requested: number[] = [];
+  t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0]) => {
+    const page = Number(new URL(String(input)).searchParams.get("page"));
+    requested.push(page);
+    if (page === 1 && requested.length === 2) {
+      throw new TypeError("fetch failed", { cause: { code: "UND_ERR_CONNECT_TIMEOUT" } });
+    }
+    const sale = page === 0;
+    return Response.json({
+      inventory: [{ id: page + 1, sale, closed: false, under_contract: false, also_for_sale_or_lease: false,
+        show_link: `${feed.listingsPage}?propertyId=${page + 1}-${sale ? "sale" : "lease"}` }],
+      meta: { total: 2, limit: 1 },
+    });
+  });
+  const fallback = t.mock.method(firecrawl, "scrape", async () => { throw new Error("unexpected Firecrawl call"); });
+  for (const [transaction, id] of [["sale", "1"], ["lease", "2"]] as const) {
+    const result = await srcBuildout(feed.company, feed.pluginKey, feed.listingsPage, transaction, Infinity, false, options);
+    assert.deepEqual(result.listings.map(row => row.id), [id]);
+    assert.equal(result.truncated, false);
+    const proof = result.currentInventoryProof;
+    assert.ok(proof?.schema === "buildout-current-inventory-v1");
+    assert.deepEqual(proof.pages.map(page => [page.index, page.transport]), [[0, "direct_json"], [1, "direct_json"]]);
+  }
+  assert.deepEqual(requested, [0, 1, 1]);
+  assert.equal(fallback.mock.callCount(), 0);
+});
+
 test("complete Buildout inventory rejects an oversized page declaration early", async () => {
   const oldFetch = globalThis.fetch;
   const pluginKey = "oversized-page-plugin";
