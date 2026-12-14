@@ -44,6 +44,7 @@ from cre_linux_telemetry import (
     cpu_percent,
     read_cpu_ticks,
 )
+from scheduling.source_dependencies import requires_scraping_stack
 
 SERIES_ENTRYPOINT = "cre_checkpoint_series.py"
 SOURCE_POLICY_RELATIVE = Path("data") / "cre-source-policy.json"
@@ -629,15 +630,27 @@ def _startup_admission(invocation: Invocation, record: dict, audit_path: Path, r
     record["status"] = "startup_admission_pending"
     write_audit(audit_path, record)
     try:
-        readiness = wait_local_api(
-            STARTUP_BUDGET_SECONDS,
-            endpoint=LOCAL_API_URL,
-            stop_requested=lambda: relay.received is not None,
-        )
+        required_sources = [source for source in invocation.sources if requires_scraping_stack(source)]
+        defer_api = bool(invocation.sources) and len(required_sources) < len(invocation.sources)
+        if defer_api:
+            # The child owns exact source holds and write settlement.
+            # Preserve the requested scope rather than filtering to direct feeds.
+            readiness = {
+                "ready": None,
+                "status": "per_source" if required_sources else "not_required",
+                "scope": "source_dependency_policy",
+                "requiredSources": required_sources,
+            }
+        else:
+            readiness = wait_local_api(
+                STARTUP_BUDGET_SECONDS,
+                endpoint=LOCAL_API_URL,
+                stop_requested=lambda: relay.received is not None,
+            )
         record["localApiReadiness"] = readiness
         if relay.received is not None:
             raise LauncherRefusal("interrupted_no_dispatch", "interrupted before dispatch")
-        if not readiness["ready"]:
+        if not defer_api and not readiness["ready"]:
             startup["reason"] = "api_not_ready"
             raise LauncherRefusal(
                 "local_api_not_ready_no_dispatch",

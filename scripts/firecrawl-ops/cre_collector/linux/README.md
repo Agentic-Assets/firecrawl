@@ -31,7 +31,7 @@ keeps every guard it already owns.
 
 | Behavior | Linux implementation |
 |---|---|
-| Startup budget | One 90-second budget for API readiness and host admission |
+| Startup budget | One 90-second budget for API readiness and host admission. Direct scopes skip the API wait; mixed scopes defer source readiness to the child. |
 | Readiness | Anonymous `GET http://127.0.0.1:3002/`, 2-second request limit, 1-second retry, no redirect, proxy, cookie or credential. Failure records `local_api_not_ready_no_dispatch`. Docker is never started or restarted |
 | Resource admission | Start-time `MemAvailable` floor (default 4 GiB, `--min-available-memory-gib` 1 to 64); CPU is sampled as a diagnostic only. The runner enforces `--max-host-cpu-percent 90` and memory pressure for the whole run |
 | Runner guards | Same pins as Windows: `--nice 15`, no resource recoveries, CPU 90% over 30 s sampled every 2 s, memory sustain 20 s sampled every 2 s |
@@ -42,6 +42,14 @@ keeps every guard it already owns.
 | Overlap | A non-blocking `flock` refuses a second launcher with exit 73 (IgnoreNew). systemd also skips a timer trigger while the service is active |
 | Exit codes | The runner's code is returned unchanged (124 deadline, 130 interrupt, 73 owner busy, 75 resource). Refusal before dispatch is 1, bad arguments 2 |
 | Audit | `out/linux-launcher/<utc>-<id>.json`, mode 0600, atomic, at most 64 KiB, no environment values |
+
+Source dependency policy is shared with the checkpoint runner. An all-direct
+scope records API readiness as `not_required`; a mixed scope records `per_source`
+and dispatches the complete requested scope. The child holds feeds that need an
+unavailable scraper while eligible peers continue. Stack-only scopes retain the
+90-second API wait. Host, credential and settlement controls still apply. This
+requires the matching shared runner release and does not establish scheduled Linux
+acceptance or activate a host.
 
 `--check-only` takes one memory and CPU sample with no API request, audit or
 dispatch, and exits 75 when the floor is not met. The launcher refuses to run

@@ -497,3 +497,39 @@ def test_sigterm_is_forwarded_once_and_runner_code_returned(api, collector, tmp_
     assert process.wait(timeout=20) == 130
     [audit] = collector.audits()
     assert audit["signalForwarded"] is True and audit["nativeExitCode"] == 130
+
+
+@NON_ROOT
+@pytest.mark.parametrize("sources,status,required", [
+    ("matthews,essex-realty,foundry-commercial,cbre-dealflow", "not_required", []),
+    ("svn,matthews", "per_source", ["svn"]),
+])
+def test_direct_scope_defers_api_readiness_without_changing_dispatch(
+    collector, monkeypatch, sources, status, required,
+):
+    _point_at(monkeypatch, None)
+    monkeypatch.setattr(launcher, "wait_local_api", lambda *a, **k: pytest.fail("API probe"))
+    argv = _series_argv(str(collector.env_file), "--sources", sources)
+    invocation = launcher.parse_invocation(argv)
+    assert launcher.main(argv) == 0
+    worker = json.loads(collector.record.read_text())
+    assert worker["argv"] == invocation.series_command(sys.executable, collector.root)[2:]
+    [audit] = collector.audits()
+    assert audit["localApiReadiness"] == {
+        "ready": None, "status": status, "scope": "source_dependency_policy",
+        "requiredSources": required,
+    }
+    assert audit["hostAdmission"]["admitted"] is True
+
+
+@NON_ROOT
+@pytest.mark.parametrize("sources", ["matthews", "svn,matthews"])
+def test_direct_scope_keeps_memory_pressure_fence(collector, monkeypatch, sources):
+    _point_at(monkeypatch, None)
+    collector.set_memory(2)
+    monkeypatch.setattr(launcher, "wait_local_api", lambda *a, **k: pytest.fail("API probe"))
+    assert launcher.main(_series_argv(str(collector.env_file), "--sources", sources)) == 1
+    assert not collector.record.exists()
+    [audit] = collector.audits()
+    assert audit["status"] == "admission_refused"
+    assert audit["hostAdmission"]["admissionReason"] == "memory_pressure"

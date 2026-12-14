@@ -23,6 +23,10 @@ override needs the exact key plus a recorded reason.
 - Series only. The runner (`../cre_checkpoint_series.py`) owns the lock,
   checkout identity, CPU/memory watchdogs, work deadline and settlement; the
   launcher admits the start, pins the environment and propagates the exit.
+- Use `scheduling.source_dependencies` for API admission. All-direct scopes record
+  `not_required`; mixed scopes record `per_source` and leave holds to the matching
+  shared runner. Preserve requested scope and every host, writer and settlement
+  control. Stack-only scopes retain the bounded API wait.
 - Pins and guard arguments mirror `../windows/Invoke-CreGuardedTier.ps1`;
   `tests/test_linux_series_launcher.py` fails when they drift apart.
 - Never start, restart or require Docker; never read or print the env file;
