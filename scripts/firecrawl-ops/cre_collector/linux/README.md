@@ -155,10 +155,29 @@ Pipeline options match Windows: `--pipeline`, `--source-workers 1-4` (default
 (default 3), repeatable `--admit-current-inventory-source KEY` and the
 Savills-only `--admit-baseline-hold-additively`.
 
+### Keeping long feeds off the end of the queue
+
+Workers pull from one queue. When a slot opens, the dispatcher picks the next
+eligible feed. Shared providers can make more workers idle. For example, Lee
+and SVN both use Buildout, so the three-feed pilot can occupy at most two
+collection slots. Writes stay serial.
+
+For a fresh comparison, keep exactly the approved keys in `--sources`. Put a
+known slow feed first, a short independent feed second, then the next long
+independent feed. This also works when historical timing is missing or a
+previous job failed. Never alter an in-progress generation or replay a
+committed job to change its position.
+
 For a supervised dispatch comparison on the approved disposable target, add
 `--duration-priority` to a fresh `--pipeline` run with two workers and no page
 cap. The launcher records the choice as `durationPriority` in its audit. The
-runner uses matching settled history when available. Deadline recovery still
+runner moves the longest measured feed forward and favors short work next.
+It uses only matching settled history with verified, single-attempt timings.
+Unknown feeds keep their positions, so a failed slow feed at the end can
+still finish last. Check the parent manifest's `pipeline_dispatch.order` and
+`duration_history` to verify a reorder. A true audit flag alone only records
+the request. Compare first and last verified writes, coverage, resource use
+and provider refusals with the same inputs before promotion. Deadline recovery still
 takes precedence, and provider pacing, host guards, source admission and
 serial writes with exact readback still apply. Omit the flag on the next run
 to restore the usual dispatch policy.
