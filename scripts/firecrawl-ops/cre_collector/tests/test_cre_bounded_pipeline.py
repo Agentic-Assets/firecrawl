@@ -1417,12 +1417,12 @@ def test_cursor_publication_uncertainty_stays_recorded_in_pipeline(tmp_path, mon
     assert manifest["pipeline"]["cursor_recovery_outcome_unknown"] is True
 
 
-@pytest.mark.parametrize("source", ["daum-commercial", "gibson-commercial"])
+@pytest.mark.parametrize("source", ["daum-commercial", "gibson-commercial", "avison-young"])
 @pytest.mark.parametrize("valid", [True, False])
 def test_settled_ingest_failure_is_singleton_and_peer_continues(tmp_path, monkeypatch, valid, source):
     kwargs = dict(sources=("savills", source, "hanley"),
                   settled_ingest_failure=source, atomic_rollback_valid=valid,
-                  buildout_partition=source if source != "daum-commercial" else None)
+                  buildout_partition=source if source == "gibson-commercial" else None)
     if not valid:
         with pytest.raises(refresh.GlobalStageError, match="rollback evidence changed"):
             run_schedule(tmp_path, monkeypatch, 2, **kwargs)

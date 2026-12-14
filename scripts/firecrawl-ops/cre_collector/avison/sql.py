@@ -278,7 +278,10 @@ BEGIN;
 SET LOCAL TIME ZONE 'UTC';
 SET LOCAL extra_float_digits=3;
 {lifecycle_transaction_lock_sql()}
-WITH job AS (
+WITH occupied AS (
+  SELECT count(*) AS hits FROM credeals.cre_scrape_jobs
+  WHERE id={sql_lit(job_id)}::uuid OR artifact_run_key={sql_lit("avison-partial:" + attempt_id)}
+), job AS (
   SELECT j.notes::jsonb AS receipt,j.listings_saved
   FROM credeals.cre_scrape_jobs j
   JOIN credeals.cre_brokerages b ON b.id=j.brokerage_id AND b.slug='avison-young'
@@ -293,6 +296,7 @@ WITH job AS (
     AND l.external_id=e.entry->>'external_id' AND l.status='active' AND l.deleted_at IS NULL
 )
 SELECT jsonb_build_object(
+  'occupied',(SELECT hits FROM occupied),
   'receipt',(SELECT receipt FROM job),'saved',(SELECT listings_saved FROM job),
   'mismatches',(SELECT count(*) FROM current WHERE id IS NULL
        OR digest IS DISTINCT FROM entry->>'digest'

@@ -249,7 +249,7 @@ def check_result(data, binding, receipt):
             "artifact_sha256": binding["artifact_sha256"]}
 
 
-def run_readback(artifact, envelope, *, target, attempt_id, env_file):
+def run_readback(artifact, envelope, *, target, attempt_id, env_file, allow_exact_rollback=False):
     from cre_checkpoint_refresh import git_identity
     from cre_ingest import (
         assert_expected_database_target,
@@ -279,5 +279,18 @@ def run_readback(artifact, envelope, *, target, attempt_id, env_file):
     code_sha, dirty = git_identity()
     if context(artifact, envelope, code_sha=code_sha, dirty=dirty, target=target, attempt_id=attempt_id) != data:
         raise ValueError("Avison positive readback artifact changed")
-    return {**check_result(data, binding, json.loads(lines[0])),
-            "database_target_sha256": target, "attempt_id": attempt_id}
+    result = json.loads(lines[0])
+    identity = {"database_target_sha256": target, "attempt_id": attempt_id}
+    if allow_exact_rollback:
+        # The job insert shares the listings transaction. After the process exits
+        # and the lifecycle lock is acquired, absence of BOTH unique keys proves
+        # rollback. A mismatched/occupied key is never evidence of absence.
+        if type(result.get("occupied")) is not int or type(result.get("mismatches")) is not int:
+            raise ValueError("Avison settlement counts missing")
+        if result == {"occupied": 0, "receipt": None, "saved": None, "mismatches": 0}:
+            return {**identity, "ok": False, "outcome": "exact_rollback", "kind": SCOPE,
+                    "whole_source_coverage": False, "generation_id": binding["generation_id"],
+                    "artifact_sha256": binding["artifact_sha256"]}
+        if result["occupied"] != 1:
+            raise ValueError("Avison attempt identity is ambiguous")
+    return {**check_result(data, binding, result), **identity, **({"outcome": "exact_commit"} if allow_exact_rollback else {})}
