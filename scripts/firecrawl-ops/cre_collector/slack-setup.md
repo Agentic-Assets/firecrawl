@@ -37,17 +37,19 @@ with [chat.update](https://docs.slack.dev/reference/methods/chat.update/).
 The bot uses the same `chat:write` scope. There is no progress timer to install.
 
 ```text
-CRE listings | Running
-█████████░░░░░░░   28 of 48 selected feeds finished
+☁️ CRE listings | Running 🔄
+██████████████░░░░░░░░░░   58%
+28 of 48 selected feeds finished
 24 complete  ·  3 partial  ·  1 failed
 Last verified  ·  SVN (partial)
 Collecting  ·  Cushman & Wakefield
 Checking  ·  Lee & Associates
-Cloud  ·  30 min elapsed  ·  Checked 15:51 UTC
+30 min elapsed  ·  Checked 15:51 UTC
 ```
 
-The denominator is the run's selection. Partial and failed outcomes advance
-the bar. It measures feed outcomes, not listing totals or time remaining.
+The percentage rounds down and reaches 100% only when every selected feed
+has an outcome. Partial and failed outcomes advance the bar. It measures
+feed outcomes, not listing totals or time remaining.
 The observer checks local run records once a minute and combines changes
 into one edit. It refreshes the check time after 15 quiet minutes. The time
 shows when the observer checked, not when the last listing was saved.
