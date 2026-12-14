@@ -689,9 +689,12 @@ def verified_summary(
 
         ingest = checkpoint["ingest"]
         recovery = checkpoint.get("ingest_recovery") or {}
+        from avison.reporting import avison_positive_candidate, avison_positive_summary
+
+        avison_peer = source == "avison-young" and avison_positive_candidate(checkpoint)
         require(
             type(ingest.get("rc")) is int
-            and (ingest["rc"] == 0 or (
+            and (ingest["rc"] == 0 or avison_peer or (
                 source == "interra-realty" and interra_partial_child(child)
                 and ingest.get("recovered_from_exact_readback") is True
                 and recovery.get("artifact_run_job_match_ok") is True
@@ -699,12 +702,9 @@ def verified_summary(
             ))
         )
         readback, artifact = checkpoint["readback"], checkpoint["artifact"]
-        from avison.reporting import avison_positive_candidate, avison_positive_summary
-
         from foundry.reporting import foundry_active_peers_candidate, foundry_active_peers_summary
 
         active_peer_summary = None
-        avison_peer = source == "avison-young" and avison_positive_candidate(checkpoint)
         foundry_peer = source == "foundry-commercial" and foundry_active_peers_candidate(checkpoint)
         if avison_peer or foundry_peer:
             summarize = avison_positive_summary if avison_peer else foundry_active_peers_summary

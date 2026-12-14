@@ -8,8 +8,14 @@ from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 
+from cre_ingest import (
+    merge_rows,
+    parse_strict_freshness_timestamp,
+    stage_json_row,
+    to_row,
+)
+
 from avison.settled_rate_limit import RATE_LIMIT_EXITS, recover_capture
-from cre_ingest import merge_rows, parse_strict_freshness_timestamp, to_row
 
 SOURCE = "avison-young"
 SCHEMA = "avison-young-verified-peers-v1"
@@ -243,6 +249,7 @@ def stage(data):
                 or not _owned_url(mapped.get("source_url")) or not _owned_url(mapped.get("canonical_url"))
                 or mapped.get("transaction_type") not in {"sale", "lease", "sale_or_lease"}):
             raise ValueError("Avison staging identity changed")
+        mapped = stage_json_row(mapped)
         current = staged.get(native)
         if current is not None:
             if current["source_url"] != mapped["source_url"] or current["canonical_url"] != mapped["canonical_url"]:

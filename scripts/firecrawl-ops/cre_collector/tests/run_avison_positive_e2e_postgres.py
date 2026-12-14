@@ -7,6 +7,7 @@ import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import quote
 
 HERE = Path(__file__).resolve().parent
@@ -17,7 +18,7 @@ import cre_checkpoint_refresh as refresh
 from avison.admission import check_result
 from avison.partition import project, stage
 from avison.sql import build_sql, readback_sql
-from cre_ingest import database_target_fingerprint_from_url, sql_lit
+from cre_ingest import database_target_fingerprint_from_url, find_psql, sql_lit
 from run_franklin_partial_e2e_postgres import disposable_cluster
 from test_avison_property_mode_contract import collect
 from test_avison_settled_rate_limit import bind_capture, spool_from_fixture
@@ -25,7 +26,7 @@ from test_avison_settled_rate_limit import bind_capture, spool_from_fixture
 
 def psql(socket, sql, *, port="5432"):
     result = subprocess.run(
-        ["/usr/lib/postgresql/16/bin/psql", "-XqAt", "-U", "postgres", "-h", str(socket), "-p", port,
+        [find_psql(), "-XqAt", "-U", "postgres", "-h", str(socket), "-p", port,
          "-v", "ON_ERROR_STOP=1", "-d", "postgres"],
         input=sql, text=True, capture_output=True, timeout=45, check=False,
     )
@@ -73,7 +74,7 @@ def produce(run, attempt_number=1):
 
 
 
-def guarded_path(root, *, pipeline, rate_limited=False):
+def guarded_path(root, *, pipeline, rate_limited=False, reject_write=False, lost_ack=False):
     uri = f"postgresql://postgres@{quote(str(root), safe='')}:5432/postgres"
     env_file = root / "synthetic.env"
     if not env_file.exists():
@@ -81,6 +82,10 @@ def guarded_path(root, *, pipeline, rate_limited=False):
         env_file.chmod(0o600)
     target = database_target_fingerprint_from_url(uri)["value"]
     name = "guarded-pipeline" if pipeline else "guarded-serial"
+    if reject_write:
+        name += "-reject-write"
+    if lost_ack:
+        name += "-lost-ack"
     run = root / (name + "-after-429" if rate_limited else name)
     run.mkdir(mode=0o700)
     result, original, started, _calls = collect(run, "identity-holds")
@@ -128,8 +133,38 @@ def guarded_path(root, *, pipeline, rate_limited=False):
             cwd=ROOT, capture_output=True, text=True, timeout=10, check=False,
         )
         assert unguarded.returncode and "without guarded checkpoint admission" in unguarded.stderr
+        if reject_write:
+            from recovery.atomic_ingest_rollback import verified_rollback
+
+            # Inject a database rejection AFTER listing DML, before COMMIT.
+            before = psql(root, "SELECT md5(string_agg(to_jsonb(l)::text, ',' ORDER BY id)) FROM credeals.cre_listings l")
+            psql(root, """CREATE FUNCTION reject_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+              BEGIN RAISE EXCEPTION 'test receipt refused'; END $$;
+              CREATE TRIGGER reject_job BEFORE INSERT ON credeals.cre_scrape_jobs
+              FOR EACH ROW EXECUTE FUNCTION reject_receipt();""")
+            try:
+                refresh.ingest_source(run, manifest, "avison-young", artifact, str(env_file))
+            except refresh.SettledIngestFailure:
+                assert verified_rollback(run, manifest, "avison-young")
+                assert "test receipt refused" in (run / checkpoint["ingest"]["log"]).read_text()
+                assert psql(root, "SELECT md5(string_agg(to_jsonb(l)::text, ',' ORDER BY id)) FROM credeals.cre_listings l") == before
+                proof = run / checkpoint["ingest_recovery"]["validation_path"]
+                proof.write_text("{}")
+                assert not verified_rollback(run, manifest, "avison-young")
+                return
+            finally:
+                psql(root, "DROP TRIGGER reject_job ON credeals.cre_scrape_jobs; DROP FUNCTION reject_receipt();")
+            raise AssertionError("database rejection did not become a verified source hold")
+        original_command = refresh._run_checkpoint_owned_command
+
+        def write_then_fail(*args, **kwargs):
+            assert original_command(*args, **kwargs) == 0
+            return 1
+
         try:
-            refresh.ingest_source(run, manifest, "avison-young", artifact, str(env_file))
+            command = write_then_fail if lost_ack else original_command
+            with patch.object(refresh, "_run_checkpoint_owned_command", command):
+                refresh.ingest_source(run, manifest, "avison-young", artifact, str(env_file))
         except Exception:
             for log in (run / "logs").glob("avison-young-ingest*.log"):
                 print(log.name, log.read_text()[-2000:], file=sys.stderr)
@@ -145,7 +180,10 @@ def guarded_path(root, *, pipeline, rate_limited=False):
         assert checkpoint["gate"]["mark_missing_safe"] is False
         assert checkpoint["ingest"]["mark_missing"] is False
         assert checkpoint["ingest"]["status_activation"] is False
-        assert checkpoint["ingest"].get("rc") == 0
+        assert checkpoint["ingest"].get("rc") == int(lost_ack)
+        if lost_ack:
+            assert checkpoint["ingest"]["recovered_from_exact_readback"] is True
+            assert checkpoint["ingest_recovery"]["outcome"] == "exact_commit"
         report = {"queries": {"freshness_generations": [], "inventory_only_index": []},
                   "avison_positive_readback": observed}
         readback = refresh.verify_validation_readback(
@@ -157,6 +195,14 @@ def guarded_path(root, *, pipeline, rate_limited=False):
 
         assert _pipeline_member_report_matches(report, checkpoint, "avison-young", run.name)
         summary = avison_positive_summary(checkpoint, run.name)
+        if lost_ack:
+            checkpoint["ingest_recovery"]["validation_sha256"] = "0" * 64
+            assert avison_positive_summary(checkpoint, run.name) is None
+            tampered = refresh.verify_validation_readback(
+                run, manifest, report, sources=("avison-young",), persist_manifest=False,
+            )
+            assert tampered == {"ok": False, "failed_sources": ["avison-young"]}
+            assert checkpoint["readback"]["ok"] is False
         assert summary["emitted_count"] == 1
         assert summary["held_count"] == observed["held_count"] == checkpoint["gate"]["current_inventory_proof"]["held_count"]
         assert summary["database_held_count"] == 1
@@ -183,6 +229,20 @@ SELECT id,'https://example.test/prior.pdf','Historic PDF' FROM credeals.cre_list
         psql(root, build_sql(data, binding, first))
         result = check_result(data, binding, json.loads(psql(root, readback_sql(data, binding, first))[-1]))
         assert result["active_count"] == 2, result
+        # Either occupied key alone means ambiguous ownership, never rollback.
+        from avison.admission import _settlement
+
+        for field, replacement in (("artifact_run_key", "'other'"), ("id", "gen_random_uuid()")):
+            psql(root, f"UPDATE credeals.cre_scrape_jobs SET {field}={replacement} RETURNING id;")
+            receipt = json.loads(psql(root, readback_sql(data, binding, first))[-1])
+            assert receipt["occupied"] == 1 and receipt["receipt"] is None
+            try:
+                _settlement(data, binding, receipt, "test", first, True)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("conflicting receipt accepted as rollback")
+            psql(root, f"UPDATE credeals.cre_scrape_jobs SET id='{first}',artifact_run_key='avison-partial:{first}';")
         assert result["sale_count"] == 1 and result["lease_count"] == 1 and result["both_count"] == 0
         kept = psql(root, "SELECT title,raw_data->>'historicalFact' FROM credeals.cre_listings WHERE external_id='9003';")
         assert kept == ["Existing sale title|survives"], kept
@@ -207,6 +267,8 @@ SELECT id,'historic-other','avison-young',{lease},true FROM credeals.cre_brokera
         for pipeline in (False, True):
             guarded_path(root, pipeline=pipeline)
         guarded_path(root, pipeline=True, rate_limited=True)
+        guarded_path(root, pipeline=True, reject_write=True)
+        guarded_path(root, pipeline=True, lost_ack=True)
         print("Avison real source/aggregate gates, direct inherited authority, partial SQL and exact readback verified.")
         full_data = dict(data)
         for key in ("schema", "sourceArtifactSha256", "sourceHeldOccurrences", "heldProviderIds"):
@@ -225,7 +287,7 @@ SELECT id,'historic-other','avison-young',{lease},true FROM credeals.cre_brokera
             cwd=ROOT, capture_output=True, text=True, timeout=45, check=False,
         )
         assert run.returncode == 0, run.stderr
-        assert psql(root, "SELECT jsonb_array_length(raw_data->'avisonPositiveObservations') FROM credeals.cre_listings WHERE external_id='9003'") == ["5"]
+        assert psql(root, "SELECT jsonb_array_length(raw_data->'avisonPositiveObservations') FROM credeals.cre_listings WHERE external_id='9003'") == ["6"]
         print("The ordinary full writer preserves every prior Avison partial observation.")
 
 

@@ -4038,6 +4038,15 @@ def stage_json_value(column, value):
         return int(value)
     return value
 
+
+def stage_json_row(row):
+    """Return a staged row with domain fields ready for PostgreSQL JSON casts."""
+    return {
+        column: stage_json_value(column, value) if column in STAGE_VALUE_DOMAINS else value
+        for column, value in row.items()
+    }
+
+
 INVENTORY_ONLY_COLS = [
     "slug",
     "external_id",

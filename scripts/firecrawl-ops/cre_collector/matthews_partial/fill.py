@@ -14,6 +14,7 @@ from cre_ingest import (
     lifecycle_transaction_lock_sql,
     parse_strict_freshness_timestamp,
     sql_lit,
+    stage_json_row,
     to_row,
 )
 
@@ -75,7 +76,7 @@ def stage_observations(observations, generation, started_at, finished_at):
             staged[column] = value
         ids.add(identity)
         urls.add(url)
-        rows.append(staged)
+        rows.append(stage_json_row(staged))
     return rows
 
 
