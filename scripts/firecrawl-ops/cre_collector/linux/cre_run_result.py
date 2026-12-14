@@ -6,17 +6,19 @@ import json
 import os
 import re
 import sys
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 COLLECTOR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(COLLECTOR))
 
-from cre_run_metrics import metric_lines
-from cre_run_notes import broker_note, performance_lines
-
 import cre_notification_summary as proof
 import cre_stop_guarded_tier as safe
+from cre_source_policy import load_source_policy
+from linux.cre_run_chart import ChartError, build_chart_rows, render_png
+from linux.cre_run_metrics import metric_lines
+from linux.cre_run_notes import broker_note, performance_lines
 from reporting.fleet_watch import FEED_KEY, Feed
 
 AUDIT_NAME = re.compile(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{32}\.json")
@@ -191,16 +193,57 @@ def payload(title, lines, context):
     }
 
 
+def _partial(row):
+    return (
+        row.get("partial")
+        or row.get("whole_source_coverage") is False
+        or row.get("baseline_hold_retained")
+    )
+
+
+def verified_chart_counts(result):
+    """Return disjoint counts and partial keys from this already-verified result."""
+    rows = result["per_source_summaries"]
+    counts = {row["source_key"]: _types(row) for row in rows}
+    if len(counts) != len(rows):
+        raise ChartError("Duplicate verified chart source")
+    return counts, {row["source_key"] for row in rows if _partial(row)}
+
+
+def _chart_rows(audit, result):
+    counts, partial = verified_chart_counts(result)
+    failed = set(result["failed_source_keys"])
+    pending = result["pending_source_keys"]
+    selected = audit["sources"]
+    unverified = set(result.get("unverifiable_source_keys", ()))
+    if (
+        set(selected) != set(counts).union(failed, pending)
+        or len(selected) != len(set(selected))
+        or not unverified <= failed
+    ):
+        raise ChartError("Chart rows do not match the verified run scope")
+    return build_chart_rows(
+        set(load_source_policy()).union(selected),
+        counts,
+        partial=partial,
+        failed=failed - unverified,
+        pending=pending,
+        unverified=unverified,
+    )
+
+
+@dataclass(frozen=True)
+class ChartNotification:
+    cards: list[dict]
+    png: bytes
+
+
 def _result(audit, result, failed, context, *, threaded=False):
     rows = result["per_source_summaries"]
     full, partial = [], []
     totals = [0, 0, 0, 0]
     for row in rows:
-        limited = (
-            row.get("partial")
-            or row.get("whole_source_coverage") is False
-            or row.get("baseline_hold_retained")
-        )
+        limited = _partial(row)
         counts = _types(row)
         for i, count in enumerate(counts):
             totals[i] += count
@@ -269,7 +312,7 @@ def start_message(unit):
     )
 
 
-def message(unit, filename=None, now=None, *, threaded=False):
+def message(unit, filename=None, now=None, *, threaded=False, chart=False):
     stamp = (
         (now or datetime.now(timezone.utc))
         .astimezone(timezone.utc)
@@ -329,7 +372,19 @@ def message(unit, filename=None, now=None, *, threaded=False):
                 f"{reason} Serial runs with multiple feeds require individual readback."
             ]
             raise proof.SummaryUnavailable()
-        return _result(audit, verify(audit), failed, context, threaded=threaded)
+        result = verify(audit)
+        cards = _result(audit, result, failed, context, threaded=threaded or chart)
+        if chart and result["per_source_summaries"]:
+            try:
+                rows = _chart_rows(audit, result)
+                png = render_png(rows, caption=context)
+            except (OSError, ValueError):
+                return cards
+            outside = [f"• {row.name}" for row in rows if row.state == "Not selected"]
+            if outside:
+                cards.append(payload("Feeds outside this run", outside, context))
+            return ChartNotification(cards, png)
+        return cards
     except (
         OSError,
         ValueError,

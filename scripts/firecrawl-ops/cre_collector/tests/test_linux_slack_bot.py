@@ -3,9 +3,9 @@
 import http.client
 import json
 from unittest.mock import Mock
+from urllib.parse import parse_qs
 
 import pytest
-
 from linux import cre_slack_bot as bot
 
 TOKEN = "xoxb-" + "synthetic" * 3
@@ -21,8 +21,12 @@ def wire(monkeypatch):
     responses = []
 
     def connect(host, timeout):
-        assert host == "slack.com" and 0 < timeout <= bot.REQUEST_SECONDS
+        assert (
+            host in {"slack.com", "files.slack.com"}
+            and 0 < timeout <= bot.REQUEST_SECONDS
+        )
         connection = Mock()
+        connection.hostname = host
         requests.append(connection)
         value = responses.pop(0)
         if isinstance(value, Exception):
@@ -140,3 +144,124 @@ def test_failed_reply_reports_failure_without_reposting_parent(wire):
     ):
         bot.send_thread(TOKEN, CARDS)
     assert len(requests) == 3
+
+
+IMAGE = bot.PNG_SIGNATURE + b"synthetic"
+FILE_ID = "FTEST1234"
+TICKET = {
+    "ok": True,
+    "file_id": FILE_ID,
+    "upload_url": "https://files.slack.com/upload/v1/token-example?part=xyz",
+}
+COMPLETE = {"ok": True, "files": [{"id": FILE_ID}]}
+
+
+def test_chart_is_completed_privately_then_attached_to_regular_parent(wire):
+    requests, _, responses = wire
+    responses.extend([AUTH, TICKET, 200, COMPLETE, POST, dict(POST, ts="2.000000")])
+    assert bot.send_thread(TOKEN, CARDS[:2], chart_png=IMAGE) == POST["ts"]
+    assert [item.hostname for item in requests] == [
+        "slack.com",
+        "slack.com",
+        "files.slack.com",
+        "slack.com",
+        "slack.com",
+        "slack.com",
+    ]
+    assert [item.request.call_args.args[1] for item in requests] == [
+        "/api/auth.test",
+        "/api/files.getUploadURLExternal",
+        "/upload/v1/token-example?part=xyz",
+        "/api/files.completeUploadExternal",
+        "/api/chat.postMessage",
+        "/api/chat.postMessage",
+    ]
+    _, _, form, ticket_headers = requests[1].request.call_args.args
+    assert parse_qs(form.decode()) == {
+        "filename": ["cre-listing-counts.png"],
+        "length": [str(len(IMAGE))],
+    }
+    assert ticket_headers["Content-Type"] == "application/x-www-form-urlencoded"
+    assert requests[2].request.call_args.args[2:] == (
+        IMAGE,
+        {"Content-Type": "application/octet-stream"},
+    )
+    complete = json.loads(requests[3].request.call_args.args[2])
+    assert complete == {"files": [{"id": FILE_ID, "title": bot.CHART_TITLE}]}
+    parent, reply = (
+        json.loads(request.request.call_args.args[2]) for request in requests[-2:]
+    )
+    [image] = parent["blocks"]
+    assert image["type"] == "image" and image["slack_file"] == {"id": FILE_ID}
+    assert image["alt_text"] and parent["text"] == CARDS[0]["text"]
+    assert reply["thread_ts"] == POST["ts"]
+    assert not CARDS[0]["blocks"]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://files.slack.com/upload",
+        "https://files.slack.com:443/upload",
+        "https://files.slack.com.evil.test/upload",
+        "https://other.test@files.slack.com/upload",
+        "https://files.slack.com//other.test/upload",
+        "https://files.slack.com/upload#fragment",
+        "https://files.slack.com/upload\n",
+    ],
+)
+def test_untrusted_upload_location_falls_back_without_transmitting_image(wire, url):
+    requests, _, responses = wire
+    responses.extend([AUTH, dict(TICKET, upload_url=url), POST])
+    assert bot.send_thread(TOKEN, CARDS[:1], chart_png=IMAGE) == POST["ts"]
+    assert all(item.hostname == "slack.com" for item in requests)
+    assert json.loads(requests[-1].request.call_args.args[2])["blocks"] == []
+
+
+@pytest.mark.parametrize(
+    "upload_responses",
+    [
+        [302],
+        [TimeoutError("private upload URL")],
+        [200, {"ok": True, "files": [{"id": "FWRONG"}]}],
+    ],
+)
+def test_upload_refusal_or_ambiguity_only_sends_one_text_parent(wire, upload_responses):
+    requests, _, responses = wire
+    responses.extend([AUTH, TICKET, *upload_responses, POST])
+    assert bot.send_thread(TOKEN, CARDS[:1], chart_png=IMAGE) == POST["ts"]
+    assert [r.hostname for r in requests].count("files.slack.com") == 1
+    messages = [
+        r for r in requests if r.request.call_args.args[1] == "/api/chat.postMessage"
+    ]
+    assert [json.loads(r.request.call_args.args[2])["blocks"] for r in messages] == [[]]
+
+
+def test_explicit_invalid_image_block_waits_once_and_sends_text_parent(wire):
+    requests, sleeps, responses = wire
+    responses.extend(
+        [AUTH, TICKET, 200, COMPLETE, {"ok": False, "error": "invalid_blocks"}, POST]
+    )
+    assert bot.send_thread(TOKEN, CARDS[:1], chart_png=IMAGE) == POST["ts"]
+    assert sleeps == [1]
+    blocked, fallback = (json.loads(r.request.call_args.args[2]) for r in requests[-2:])
+    assert blocked["blocks"][0]["slack_file"] == {"id": FILE_ID}
+    assert fallback["blocks"] == CARDS[0]["blocks"]
+    assert blocked["channel"] == fallback["channel"] == bot.CHANNEL_ID
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        TimeoutError("private"),
+        {"ok": False, "error": "internal_error"},
+        {"error": "invalid_blocks"},
+    ],
+)
+def test_ambiguous_image_parent_has_no_text_repost(wire, result):
+    requests, _, responses = wire
+    responses.extend([AUTH, TICKET, 200, COMPLETE, result])
+    with pytest.raises(bot.BotError):
+        bot.send_thread(TOKEN, CARDS, chart_png=IMAGE)
+    assert len(requests) == 5
+    assert requests[-1].request.call_args.args[1] == "/api/chat.postMessage"
