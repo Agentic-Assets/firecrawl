@@ -784,7 +784,7 @@ export async function lyonStahlFetchText(
             ? await lyonSearchHeaders(fetchImpl, allowed, request, controller.signal)
             : await fetchImpl(allowed, request);
         } catch (error) {
-          if (error instanceof NativeEvidenceTerminalError) throw error;
+          if (error instanceof NativeEvidenceTerminalError || error instanceof LyonSearchAccessError) throw error;
           if (lyonStahlIsTransientTransportFailure(error, controller.signal.aborted)) {
             const message = error instanceof Error ? error.message : String(error);
             throw new LyonStahlRetryableFetchError(`Lyon Stahl fetch failed: ${message}`, { cause: error });

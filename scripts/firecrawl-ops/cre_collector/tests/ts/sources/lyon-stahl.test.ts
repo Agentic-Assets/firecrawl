@@ -1170,3 +1170,31 @@ test("Lyon continues past a settled transient detail failure without repeating t
   assert.equal(page.samples.length, 1);
   assert.deepEqual(page.heldOccurrences, [{ transaction: "sale", url: first, reason: "detail_request_failed" }]);
 });
+
+for (const [status, headers] of [
+  [429, { "retry-after": "60" }], [403, {}], [302, {}],
+  [503, { "retry-after": "60" }], [200, { "cf-mitigated": "challenge" }],
+] as const) {
+  test(`Lyon preserves a late HTTP ${status} and stops after cancelling its body`, async t => {
+    const { sampleFirstPage } = await import("../../../sources/first-page-sample.js");
+    const first = "https://lyonstahl.com/properties/one/";
+    const peer = "https://lyonstahl.com/properties/two/";
+    let cancelled = 0;
+    const request = t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === LYON_SEARCH_URLS.sale) return Response.json([{ permalink: first }, { permalink: peer }]);
+      if (url === LYON_SEARCH_URLS.lease) return Response.json([]);
+      if (url !== first) return new Response(null, { status: 404 });
+      return new Promise<Response>(resolve => init?.signal?.addEventListener("abort", () => {
+        const body = new ReadableStream({ cancel() { cancelled++; } });
+        resolve(new Response(body, { status, headers }));
+      }, { once: true }));
+    });
+    const result = await withLyonClock(t, () => sampleFirstPage("lyon-stahl", 2));
+    assert.equal(cancelled, 1);
+    assert.equal(request.mock.callCount(), 3);
+    assert.deepEqual(result.sources[0].retainedObservations[0].heldOccurrences, [
+      { transaction: "sale", url: first, reason: "detail_request_failed", status },
+      { transaction: "sale", url: peer, reason: "detail_not_attempted" },
+    ]);
+  });
+}
