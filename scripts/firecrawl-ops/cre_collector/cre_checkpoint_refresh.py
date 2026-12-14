@@ -80,6 +80,7 @@ from cre_memory_guard import (
 )
 from cre_linux_telemetry import LinuxTelemetryError, cpu_percent as linux_cpu_percent
 from cre_linux_telemetry import read_cpu_ticks as read_linux_cpu_ticks
+from cre_platform import windows_wsl
 from cre_owned_processes import (
     OwnedProcessGroup,
     _defer_cleanup_signals,
@@ -628,11 +629,6 @@ def read_host_cpu_percent() -> float:
     return host_cpu_sampler()()
 
 
-def windows_wsl() -> bool:
-    """WSL uses the Windows host resource policy, not the shared-host veto."""
-    return sys.platform.startswith("linux") and "microsoft" in os.uname().release.lower()
-
-
 def cpu_guard_actions() -> dict[str, str]:
     action = "diagnostic_only" if windows_wsl() else "interrupt_and_checkpoint"
     return {"action": action, "telemetry_failure_action": action}
@@ -665,6 +661,7 @@ class HostCpuGuard:
     last_incident_snapshot: dict[str, Any] | None = field(default=None, init=False)
     gap_resampled: bool = field(default=False, init=False)
     gap_low_since: float | None = field(default=None, init=False)
+    dispatch_cpu: tuple[float, float] | None = field(default=None, init=False)
     stop_event: threading.Event = field(default_factory=threading.Event, init=False)
     thread: threading.Thread | None = field(default=None, init=False)
 
@@ -820,6 +817,8 @@ class HostCpuGuard:
             self._write_record(state="gap_recovered", percent=percent,
                                reason="fresh below-threshold sample after bounded gap")
         reason = self.observe(percent, observed_monotonic=observed)
+        if self.high_since is not None or self.gap_resampled:
+            self.dispatch_cpu = None
         if (
             not was_high
             and self.high_since is not None
@@ -857,6 +856,8 @@ class HostCpuGuard:
                 self.gap_low_since = None
         if reason is not None:
             self._trip(reason, percent=percent)
+        elif self.high_since is None and not self.gap_resampled:
+            self.dispatch_cpu = observed, percent
         return percent
 
     def _trip(
@@ -869,6 +870,7 @@ class HostCpuGuard:
         evidence_valid: bool = True,
         signal_coordinator: bool = True,
     ) -> None:
+        self.dispatch_cpu = None
         should_signal = signal_coordinator and _claim_resource_guard_signal()
         _set_cpu_guard_trip(
             reason,
@@ -941,6 +943,32 @@ class HostCpuGuard:
         self.stop_event.set()
         if self.thread is not None and self.thread is not threading.current_thread():
             self.thread.join(timeout=max(1.0, self.sample_seconds + 1.0))
+
+
+def collection_limit(
+    workers: int, cpu: HostCpuGuard, memory: HostMemoryGuard,
+) -> Callable[[], int] | None:
+    """Use completed guard observations for extra slots, never poll the host here."""
+    if workers <= 2 or not sys.platform.startswith("linux") or windows_wsl():
+        return None
+    if str(COLLECTOR_DIR.parent) not in sys.path:
+        sys.path.insert(0, str(COLLECTOR_DIR.parent))
+    from limits_and_budgets import CRE_EXTRA_SLOT_RESERVES
+
+    def available_slots() -> int:
+        cpu_sample, memory_sample = cpu.dispatch_cpu, memory.dispatch_memory
+        if cpu_sample is None or memory_sample is None:
+            return 2
+        now = time.monotonic()
+        if not (0 <= now - cpu_sample[0] <= 1.5 * cpu.sample_seconds
+                and 0 <= now - memory_sample[0] <= 1.5 * memory.sample_seconds):
+            return 2
+        for slots, reserve, margin in CRE_EXTRA_SLOT_RESERVES:
+            if memory_sample[1] >= reserve and cpu_sample[1] < cpu.max_percent - margin:
+                return min(workers, slots)
+        return 2
+
+    return available_slots
 
 
 def run_cpu_guard_preflight(cpu_guard: HostCpuGuard) -> float:
@@ -9863,7 +9891,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=int,
         default=None,
         help=(
-            "bounded source collection workers (default: 2 with --pipeline, 1 otherwise; maximum: 4). "
+            "collection slots (1 serial, up to 4 native Linux pipeline, 2 macOS/WSL by default). "
             "Provider lanes and coordinator-only checkpoint finalization apply."
         ),
     )
@@ -10476,6 +10504,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     page_cap=args.page_cap, concurrency=args.concurrency,
                     attempts_this_run=args.attempts_per_source, env_file=args.env_file,
                     source_workers=args.source_workers,
+                    collection_limit=collection_limit(args.source_workers, cpu_guard, memory_guard),
                     owner_check=lock._require_authority,
                     **({"work_deadline_ns": args.series_control_work_deadline_ns}
                        if args.series_control_work_deadline_ns is not None else {}),

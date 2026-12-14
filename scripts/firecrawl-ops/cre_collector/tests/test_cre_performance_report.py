@@ -1197,10 +1197,16 @@ def test_pipeline_text_report_renders_shared_checkpoint_resources_once():
     second = "2026-10-18T045740Z-bbbbbbbbbbbb"
     missing = "2026-10-18T045741Z-cccccccccccc"
 
-    def resource_session(sample_count, cpu_mean=None):
+    def resource_session(sample_count, cpu_mean=None, *, minimum=None):
         metrics = {"host_cpu_percent": {"mean": cpu_mean}} if cpu_mean else {}
+        valid = 1 if minimum is not None else 0
         return {
             "sample_count": sample_count,
+            "effective_memory_available_bytes": {
+                "sampled_min": minimum,
+                "sample_count": valid,
+                "unavailable_samples": sample_count - valid,
+            },
             "memory_pressure_samples": {},
             "runtime_availability_samples": {},
             "runtime_gap_code_samples": {},
@@ -1237,7 +1243,7 @@ def test_pipeline_text_report_renders_shared_checkpoint_resources_once():
                 "run_id": shared,
                 "resources": {
                     "state": "observed",
-                    "sessions": [resource_session(29, 11.5)],
+                    "sessions": [resource_session(29, 11.5, minimum=2 * 1024**3)],
                 },
             },
             {
@@ -1259,5 +1265,13 @@ def test_pipeline_text_report_renders_shared_checkpoint_resources_once():
     assert "mean/p50/p95=11.5/unknown/unknown%" in rendered
     assert f"Shared checkpoint resources ({second})" in rendered
     assert "7 observations" in rendered
+    assert rendered.count(
+        "Minimum sampled effective available memory 2.00 GiB "
+        "(valid samples 1, unavailable 28)."
+    ) == 1
+    assert (
+        "Minimum sampled effective available memory unknown (valid samples 0, unavailable 7)."
+        in rendered
+    )
     assert f"Shared checkpoint resources ({missing})" in rendered
     assert rendered.count("Resource usage unknown: saved telemetry unavailable.") == 2

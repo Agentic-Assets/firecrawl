@@ -58,6 +58,8 @@ from cre_owned_processes import (
     settle_owned_groups,
 )
 from cre_performance_report import save_report
+from cre_platform import default_pipeline_workers
+from cre_refresh_pipeline import resolve_source_workers
 from scheduling.source_holds import REFUSAL_ERRORS, settled_dependency_hold, verified_serial_refusal
 from cre_resource_recovery import (
     DEFAULT_LOW_CPU_PERCENT,
@@ -198,8 +200,8 @@ def series_config(
     current_inventory.validate_options(admissions, sources, ("sale", "lease"), pipeline=pipeline, daum_verified_subset=admit_daum_verified_subset, daum_subset_policy=daum_subset_policy)
     if admit_baseline_hold_additively and (list(sources) != ["savills"] or pipeline or admissions):
         raise ValueError("baseline-hold admission requires a Savills-only serial series without other admissions")
-    workers = (2 if pipeline else 1) if source_workers is None else source_workers
-    if type(workers) is not int or not 1 <= workers <= 4 or (not pipeline and workers != 1):
+    workers = resolve_source_workers(pipeline, source_workers)
+    if not pipeline and workers != 1:
         raise ValueError("source-workers must be 1–4 in pipeline mode; serial series requires 1")
 
     recovery_config = recovery or RecoveryConfig()
@@ -3774,7 +3776,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--pipeline", action="store_true")
     parser.add_argument("--duration-priority", action="store_true",
                         help="Compare mixed ordering on a fresh two-worker uncapped series using local history")
-    parser.add_argument("--source-workers", type=int, default=None)
+    parser.add_argument("--source-workers", type=int, default=None,
+                        help="collection ceiling (pipeline default 4 on native Linux, 2 on macOS/WSL or with --duration-priority)")
     parser.add_argument("--page-cap", type=int, default=0)
     parser.add_argument("--concurrency", type=int, default=3)
     parser.add_argument("--attempts-per-source", type=int, default=3)
@@ -3875,8 +3878,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if args.admit_baseline_hold_additively and (sources != ("savills",) or args.pipeline or args.admit_current_inventory_source):
             raise ValueError("baseline-hold admission requires a Savills-only serial series without other admissions")
+        if args.duration_priority and args.source_workers is None:
+            args.source_workers = default_pipeline_workers(duration_priority=True)
         if args.duration_priority and (args.resume or not args.pipeline or args.page_cap
-                                       or args.source_workers not in (None, 2)):
+                                       or args.source_workers != 2):
             raise ValueError("duration-priority requires a fresh uncapped two-worker pipeline")
         if args.source_workers is not None and (not 1 <= args.source_workers <= 4 or
                 (not args.pipeline and args.source_workers != 1)):

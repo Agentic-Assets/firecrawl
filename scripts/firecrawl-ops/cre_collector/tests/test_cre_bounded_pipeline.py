@@ -40,6 +40,7 @@ def run_schedule(
     *,
     sources=SOURCES,
     dispatch_sources=None,
+    collection_limit=None,
     failure=None,
     artifact_failure=None,
     oversized_source=None,
@@ -447,6 +448,7 @@ def run_schedule(
         attempts_this_run=attempts_this_run,
         env_file=None,
         source_workers=workers,
+        collection_limit=collection_limit,
         owner_check=owner_check,
         work_deadline_ns=(None if colliers_work_deadline_seconds is None
                           else colliers_work_deadline_seconds * 1_000_000_000),
@@ -549,6 +551,31 @@ def test_pipeline_lyon_partial_keeps_peer_running(tmp_path, monkeypatch, outcome
         assert not any(event[0] == "db_start" and "lyon-stahl" in event[1] for event in events)
         if outcome in {"interrupted", "clock_refused"}:
             assert not manifest["sources"]["lyon-stahl"].get("partial_attempted")
+
+
+@pytest.mark.parametrize("starts_before_pressure", [2, 4])
+def test_pressure_between_starts_and_during_refill(tmp_path, monkeypatch, starts_before_pressure):
+    # A guard update arrives during the disk check before the next spawn.
+    checks = 0
+
+    def disk(_now):
+        nonlocal checks
+        checks += 1
+        return 10 * 1024**3
+
+    manifest, events, failures = run_schedule(
+        tmp_path, monkeypatch, 4, free_bytes=disk,
+        collection_limit=lambda: 4 if checks <= starts_before_pressure else 2,
+    )
+    starts = [event for event in events if event[0] == "start"]
+    assert len([event for event in starts if event[2] == 0]) == starts_before_pressure
+    # Under pressure, wait for at least three of four collectors to drain.
+    if starts_before_pressure == 4:
+        assert starts[4][2] >= 0.5
+    assert [event[1] for event in starts] == list(SOURCES)
+    assert not failures and manifest["pipeline"]["source_workers"] == 4
+    assert all(manifest["pipeline"]["source_results"][source]["state"] == "verified"
+               for source in SOURCES)
 
 
 @pytest.mark.parametrize("workers", [1, 2, 3, 4])

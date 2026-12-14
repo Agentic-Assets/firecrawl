@@ -78,7 +78,6 @@ def test_pipeline_resolves_one_portable_worker_setting(workers):
 
     assert resolve_source_workers(True, workers) == workers
     assert resolve_source_workers(False, workers) == workers
-    assert resolve_source_workers(True, None) == 2
     assert resolve_source_workers(False, None) == 1
     with pytest.raises(ValueError):
         resolve_source_workers(True, 5)

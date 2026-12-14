@@ -45,7 +45,7 @@ def test_explicit_workers_reach_single_portable_owner(workers, tmp_path):
 def test_defaults_preserve_serial_on_every_host():
     assert config()["source_workers"] == 1
     assert "pipeline" not in config()
-    assert config(pipeline=True)["source_workers"] == 2
+    assert config(pipeline=True)["source_workers"] == series.default_pipeline_workers()
 
 
 @pytest.mark.parametrize("workers", [0, 5, True, 1.5])
@@ -310,7 +310,7 @@ def test_status_reads_shared_pipeline_owner_once(tmp_path):
     child["sources"]["jll"] = {"state": "collecting"}
     (run / "manifest.json").write_text(json.dumps(child))
     counts = status.pipeline_progress(manifest, directory / "manifest.json")
-    assert counts["source_workers"] == 2
+    assert counts["source_workers"] == settings["source_workers"]
     assert counts["fetching"] == 1
     assert counts["verified"] == 1
     child.update(status="running", finished_at=None)

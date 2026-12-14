@@ -104,6 +104,35 @@ def test_resources_keep_resume_sessions_separate_and_normalize_verified_quota(tm
     assert "private-secret" not in json.dumps(result)
 
 
+def test_effective_memory_separates_valid_readings_gaps_and_sessions(tmp_path):
+    records = [
+        resource_record(tmp_path, clock, 10)
+        for clock in (0, 5, 10, 15, 20, 25, 25, 30, 35)
+    ]
+    for record, available in zip(
+        records[:6], (2 * 1024**3, 0, None, True, -1, 1.25), strict=True
+    ):
+        record["host"]["effective_memory_available_bytes"] = available
+    records[6]["host"]["effective_memory_available_bytes"] = 1024**3
+    records[7]["host"]["memory_available_bytes"] = 4 * 1024**3
+    records[8]["host"]["effective_memory_available_bytes"] = float("nan")
+    records.append(resource_record(tmp_path, 0, 10, session="c" * 32))
+    write_records(tmp_path / "resource-usage.jsonl", records)
+
+    observed, legacy = insights.resource_report(tmp_path)["sessions"]
+    assert observed["invalid_samples"] == 1
+    assert observed["effective_memory_available_bytes"] == {
+        "sampled_min": 0,
+        "sample_count": 2,
+        "unavailable_samples": 6,
+    }
+    assert legacy["effective_memory_available_bytes"] == {
+        "sampled_min": None,
+        "sample_count": 0,
+        "unavailable_samples": 1,
+    }
+
+
 @pytest.mark.parametrize(
     "mutation", ["wrong_run", "bad_session", "future", "wrong_schema"]
 )

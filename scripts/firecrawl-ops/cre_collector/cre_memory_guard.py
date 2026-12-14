@@ -8,7 +8,6 @@ old swap usage and Docker's cache-adjusted memory display are not stop signals.
 from __future__ import annotations
 
 import math
-import os
 import subprocess
 import sys
 import threading
@@ -18,8 +17,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from cre_linux_telemetry import LinuxMemorySampler, LinuxTelemetryError, memory_policy
+from cre_linux_telemetry import (
+    LinuxMemorySampler,
+    LinuxTelemetryError,
+    effective_available_bytes,
+    memory_policy,
+)
 from cre_performance import utc_now
+from cre_platform import windows_wsl
 from cre_resource_usage import _append_record
 from cre_runtime_observability import sanitize_context
 
@@ -36,10 +41,6 @@ class MemoryTelemetryError(RuntimeError):
 
 class MemoryEvidenceError(MemoryTelemetryError):
     """A required memory safety journal record could not be saved."""
-
-
-def windows_wsl() -> bool:
-    return sys.platform.startswith("linux") and "microsoft" in os.uname().release.lower()
 
 
 def memory_guard_config(
@@ -131,6 +132,7 @@ class HostMemoryGuard:
     thread: threading.Thread | None = field(default=None, init=False)
     linux_sampler: LinuxMemorySampler = field(default_factory=LinuxMemorySampler, init=False)
     linux_sample_evidence: dict[str, object] | None = field(default=None, init=False)
+    dispatch_memory: tuple[float, int] | None = field(default=None, init=False)
 
     telemetry_failure: dict[str, Any] | None = field(default=None, init=False)
     sample_read_seconds: float | None = field(default=None, init=False)
@@ -258,6 +260,7 @@ class HostMemoryGuard:
         # decision already observed by an in-flight sample during quiescence.
         if self.tripped:
             return
+        self.dispatch_memory = None
         self.tripped = True
         try:
             self._write(pressure=pressure, reason_code=code)
@@ -325,6 +328,8 @@ class HostMemoryGuard:
         )
         if linux_sample:
             self.linux_sample_evidence = self.linux_sampler.last_sample
+        if pressure != PRESSURE_NORMAL:
+            self.dispatch_memory = None
         if admission and pressure != PRESSURE_NORMAL:
             code = "host_memory_start_blocked"
         if code:
@@ -336,6 +341,8 @@ class HostMemoryGuard:
                 raise MemoryEvidenceError(
                     "host memory guard evidence unavailable"
                 ) from exc
+            if pressure == PRESSURE_NORMAL and self.linux_sample_evidence is not None:
+                self.dispatch_memory = observed, effective_available_bytes(self.linux_sample_evidence)
         return pressure
 
     def _record_failure(self, error: Exception) -> None:
