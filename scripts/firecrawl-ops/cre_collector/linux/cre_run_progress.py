@@ -10,7 +10,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
-from cre_run_result import payload
+from cre_run_result import _label, payload
 from cre_slack_bot import BotError, EditLimited, update_start
 from limits_and_budgets import (
     CRE_PROGRESS_BIND_ATTEMPTS,
@@ -18,6 +18,7 @@ from limits_and_budgets import (
     CRE_PROGRESS_CHECKIN_SECONDS,
     CRE_PROGRESS_POLL_SECONDS,
     CRE_PROGRESS_UNIT_QUERY_SECONDS,
+    CRE_PROGRESS_VISIBLE_FEEDS,
 )
 
 
@@ -79,15 +80,26 @@ def card(counts, elapsed, *, ended=False):
             ["Feed progress unavailable at this check."],
             context,
         )
-    total, full, partial, failed = counts
+    total, full, partial, failed, latest, active = counts
     done = full + partial + failed
     filled = done * 16 // total
     bar = "█" * filled + "░" * (16 - filled)
+    activity = []
+    if latest:
+        key, limited = latest
+        activity.append(
+            f"Last verified  ·  {_label(key)}" + (" (partial)" if limited else "")
+        )
+    for key, stage in active[:CRE_PROGRESS_VISIBLE_FEEDS]:
+        activity.append(f"{stage}  ·  {_label(key)}")
+    if len(active) > CRE_PROGRESS_VISIBLE_FEEDS:
+        activity.append(f"+{len(active) - CRE_PROGRESS_VISIBLE_FEEDS} more active")
     result = payload(
         "CRE listings | Final checks" if done == total else "CRE listings | Running",
         [
             f"{done} of {total} selected feeds finished",
             f"{full} complete  ·  {partial} partial  ·  {failed} failed",
+            *activity,
         ],
         context,
     )
@@ -117,7 +129,7 @@ def follow(binding, token, parent):
         now = time.monotonic()
         if (
             not ended
-            and (counts is None or counts == previous)
+            and counts == previous
             and now - last_edit < CRE_PROGRESS_CHECKIN_SECONDS
         ):
             continue

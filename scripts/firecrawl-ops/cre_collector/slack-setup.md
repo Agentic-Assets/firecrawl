@@ -40,6 +40,9 @@ The bot uses the same `chat:write` scope. There is no progress timer to install.
 CRE listings | Running
 █████████░░░░░░░   28 of 48 selected feeds finished
 24 complete  ·  3 partial  ·  1 failed
+Last verified  ·  SVN (partial)
+Collecting  ·  Cushman & Wakefield
+Checking  ·  Lee & Associates
 Cloud  ·  30 min elapsed  ·  Checked 15:51 UTC
 ```
 
@@ -48,6 +51,10 @@ the bar. It measures feed outcomes, not listing totals or time remaining.
 The observer checks local run records once a minute and combines changes
 into one edit. It refreshes the check time after 15 quiet minutes. The time
 shows when the observer checked, not when the last listing was saved.
+The last verified feed is the latest successful readback, including labeled
+partial results. A failure advances the counts without replacing that name.
+Missing or tied completion times hide the name. Up to two feeds appear on
+separate lines with their current stages, plus a count of any others.
 Missing evidence is reported as unavailable. On exit, look for the separate
 chart or warning and the verified breakdown in its thread.
 
@@ -68,7 +75,7 @@ through edits and that the final result has its own thread. Preview offline
 from the collector directory with synthetic counts.
 
 ```sh
-PYTHONPATH=linux:.. python3 -c 'from cre_run_progress import card; print(card((48,24,3,1), 1800)["text"])'
+PYTHONPATH=linux:.. python3 -c 'from cre_run_progress import card; from cre_progress_evidence import Progress; print(card(Progress(48,24,3,1,("svn",True),(("cushman-wakefield","Collecting"),("lee-associates","Checking"))), 1800)["text"])'
 ```
 
 ### Delivery fallbacks
