@@ -373,18 +373,22 @@ async function main() {
           }
           break;
         }
-        if (key === "kidder-mathews" && err instanceof KidderInventoryCleanupUnknown) {
-          console.error(`  ${key}/${tx} FAILED: inventory response cleanup unknown`);
-          process.exitCode = KIDDER_CLEANUP_UNKNOWN_EXIT;
-          return;
-        }
-        if (key === "kidder-mathews" && err instanceof KidderSettledInventoryDenial) {
-          console.error(`  ${key}/${tx} FAILED: inventory HTTP ${err.status}`);
-          if (requestedSources.length === 1) {
-            process.exitCode = KIDDER_INVENTORY_TERMINAL_EXIT[err.status];
-            return;
+        if (key === "kidder-mathews" &&
+            (err instanceof KidderInventoryCleanupUnknown || err instanceof KidderSettledInventoryDenial)) {
+          const unknown = err instanceof KidderInventoryCleanupUnknown;
+          const message = unknown ? "inventory response cleanup unknown" : `inventory HTTP ${err.status}`;
+          console.error(`  ${key}/${tx} FAILED: ${message}`);
+          sources.push({ sourceKey: key, transaction: tx, supported: true, error: message,
+            ...(err.retainedObservations ? { retainedObservations: err.retainedObservations } : {}) });
+          if (unknown || requestedSources.length === 1) {
+            providerExit = unknown ? KIDDER_CLEANUP_UNKNOWN_EXIT : KIDDER_INVENTORY_TERMINAL_EXIT[err.status];
+            if (!err.retainedObservations) {
+              process.exitCode = providerExit;
+              return;
+            }
+            terminalCaptureFailure = unknown;
+            break sourceLoop;
           }
-          sources.push({ sourceKey: key, transaction: tx, supported: true, error: `inventory HTTP ${err.status}` });
           break;
         }
         if (key === "matthews" && (err instanceof MatthewsRedirectCleanupUnknown ||

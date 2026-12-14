@@ -250,9 +250,11 @@ closed/missing lifecycle changes.
 Berger Commercial's public `/property-search/` page publishes an IntellCRE
 renderer, with separate public index identifiers and rendered cards.
 `collect.ts --observe-input` can retain them for the exact owned search or
-detail link. The projection uses the broker site's canonical path, the
-IntellCRE UUID, index and card occurrences, and separate publisher search and
-detail labels. Berger page observations retain this projection and a numeric
+detail link. The renderer's public `?pg=N` links bind the requested page
+number and publisher page size to the corresponding UUID slice. The
+projection keeps corroborated cards and records whether their order and count
+match the slice. Evidence carries the broker site's canonical path, the
+IntellCRE UUID, index and card occurrences, and separate search and detail labels. Berger page observations retain this projection and a numeric
 HTTP status when available. They omit the scraped document and page context
 because the public renderer embeds bootstrap credentials. The observation
 leaves the writer on its governed legacy contract. An index-page or detail observation grants no inventory coverage,
@@ -1405,11 +1407,13 @@ total, returned count and unique `listing_key` set must agree within the
 8000-row ceiling. A provider cap, duplicate identity, malformed body or larger
 inventory fails closed. The transport disables redirects and bounds the whole
 request/body read to 30 seconds and decoded content to 32 MiB. Generation-bound
-caching preserves the actual observation clock, and non-strict pagination is
-unchanged. Strict transaction passes share the exact complete-inventory request
-in flight. A settled 401, 403 or 429 stops that source's remaining attempts in
+caching preserves the actual observation clock. Strict transaction passes share
+the exact complete-inventory request in flight. A settled 401, 403 or 429 stops that source's remaining attempts in
 the same checkpoint; unconfirmed response cleanup retains the global recovery
-fence. Other failures remain retryable. A later separately scheduled run does
+fence. Ordinary paginated requests also stop on these statuses, drain started
+workers, and preserve the cleanup fence across concurrent page outcomes.
+A later denial retains previously completed pages as private, bounded observations
+with offsets and omission counts. Other failures remain retryable. A later separately scheduled run does
 not inherit the terminal response. Provider evidence and the guarded live acceptance are tracked by
 [AGENTIC-4269](https://linear.app/agenticassets/issue/AGENTIC-4269); transport
 success alone does not prove source-gate or database acceptance.

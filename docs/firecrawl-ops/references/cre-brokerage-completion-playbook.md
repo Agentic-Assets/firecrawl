@@ -238,6 +238,39 @@ source issue and [performance learning log](https://linear.app/agenticassets/iss
 Offline replay produces no collector artifact or ingestion authority. A later
 fresh, normally guarded source run and exact database readback remain separate.
 
+### Review JLL corporate location cards
+
+When Main SearchResults is unavailable, JLL's corporate location pages may
+display public Main and Investor cards in one component. For a bounded sample,
+use the ordinary location page and save only the matching successful browser
+request and JSON response from its published `jll_property_search_template_v2`
+operation. Do not save browser headers, cookies, or the full network log. Keep
+the source-page URL and capture time with the private files.
+
+For browser captures obtained through agent-browser, project each observed
+request to the supported file shape, then create a private review artifact
+from the collector directory. Review the resulting index locally.
+
+```sh
+umask 077
+agent-browser --session "$session" --json network request "$request_id" \
+  | jq '.data | {method,url,status,postData:(.postData|fromjson),responseBody:(.responseBody|fromjson)}' \
+  > location-page-1.json
+python3 cre_jll_region_observation.py --market Columbus --state OH \
+  --out jll-columbus-observations.json location-page-1.json
+python3 -m reporting.review_index jll-columbus-observations.json
+```
+
+Pass another captured file as an additional argument to review aliases across
+the sample. Use the exact numeric OLM ID and Main URL to check for a unique
+active historical parent, a matching source-index row, and competing historical
+identities. Review the held positions against the original capture. A
+location's input label does not prove geography. The projector holds a card
+whose published state differs from the selected state, unsupported cards and
+conflicting identities. It preserves reported counts as evidence, with no
+complete inventory, staging, lifecycle, or refreshed database claim.
+[AGENTIC-5276](https://linear.app/agenticassets/issue/AGENTIC-5276)
+
 ## Comprehensive listing fidelity
 
 Collect all useful listing information the permitted public source provides.

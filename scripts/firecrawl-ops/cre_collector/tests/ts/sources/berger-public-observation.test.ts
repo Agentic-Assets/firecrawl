@@ -120,3 +120,42 @@ test("Berger pages cannot enter generic capture under another broker or after a 
     assert.match(JSON.stringify(result), /source_projection_only/);
   }
 });
+
+test("Berger observes a later public page against its ordered UUID slice", async () => {
+  const url = origin + path + "/?pg=2";
+  const doc = page(path, [second]);
+  const rawHtml = doc.rawHtml.replace('"page":1', '"page":2')
+    .replace(first.url, second.url)
+    .replace("<a data-listing-card-media-link", '<section data-listings-page-size="1"></section><a data-listing-card-media-link');
+  const laterPage = { ...doc, rawHtml, metadata: { ...doc.metadata, url } };
+  const result = await observePages([{ sourceKey: "berger-commercial", url }],
+    async () => laterPage, captureBergerObservationForCaller);
+  const evidence = (result.parts[0].sources[0].retainedObservations[0] as any).evidence;
+  assert.equal(evidence.sourceObservation.indexPage, 2);
+  assert.equal(evidence.sourceObservation.indexPageSize, 1);
+  assert.equal(evidence.sourceObservation.renderedMatchesOrderedPage, true);
+  assert.deepEqual(evidence.sourceObservation.renderedCards.map((row: any) => row.providerListingId), [secondId]);
+  assert.equal(evidence.sourceObservation.coverage, "public_index_page_only");
+  assert.deepEqual(result.parts[0].listings, []);
+  assert.doesNotMatch(JSON.stringify(result), /fixture-.*credential/);
+
+  const wrongSlice = { ...laterPage, rawHtml: rawHtml.replaceAll(second.url, first.url)
+    .replace(`"listingId":"${secondId}"`, `"listingId":"${firstId}"`) };
+  const captured = captureBergerObservationForCaller("berger-commercial", url, wrongSlice)!;
+  assert.equal(captured.value.renderedMatchesOrderedPage, false);
+  assert.deepEqual(captured.value.heldOccurrences, [0]);
+});
+
+test("Berger rejects pagination redirects, mismatched hydration and unverified queries", () => {
+  const requested = origin + path + "/?pg=2";
+  const doc = page();
+  assert.equal(captureBergerObservationForCaller("berger-commercial", requested, doc), undefined);
+  const sameUrl = { ...doc, metadata: { url: requested } };
+  assert.throws(() => captureBergerObservationForCaller("berger-commercial", requested, sameUrl), /index page is invalid/);
+  assert.throws(() => captureBergerObservationForCaller("berger-commercial", requested, {
+    ...sameUrl, rawHtml: sameUrl.rawHtml.replace('"page":1', '"page":2'),
+  }), /page size is unverified/);
+  for (const suffix of ["?pg=02", "?pg=0", "?pg=2&pg=2", "?pg=2&signature=fixture", "/plaza?pg=2"]) {
+    assert.equal(captureBergerObservationForCaller("berger-commercial", origin + path + suffix, doc), undefined);
+  }
+});

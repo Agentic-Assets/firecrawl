@@ -13,6 +13,14 @@ function propertyPath(value: unknown): string | null {
   return path.replace(/\/$/, "");
 }
 
+function requestedPropertyPage(value: unknown): { path: string; indexPage: number | null } | null {
+  if (typeof value !== "string" || !value.startsWith(ORIGIN + "/")) return null;
+  const match = /^(.*)\?pg=([1-9]\d{0,3})$/.exec(value);
+  const path = propertyPath(match ? match[1] : value);
+  if (!path || (match && path !== INDEX_PATH)) return null;
+  return { path, indexPage: path === INDEX_PATH ? Number(match?.[2] ?? 1) : null };
+}
+
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown> : undefined;
@@ -24,13 +32,17 @@ function sourceLabel(value: unknown): string | null {
 
 /** Project the public renderer's identity and status labels for private inspection. */
 export function captureBergerObservationForCaller(sourceKey: string, url: string, doc: ScrapedDoc) {
-  if (sourceKey !== "berger-commercial" || !url.startsWith(ORIGIN + "/")) return undefined;
-  const path = propertyPath(url);
-  if (!path) return undefined;
+  if (sourceKey !== "berger-commercial") return undefined;
+  const requested = requestedPropertyPage(url);
+  if (!requested) return undefined;
+  const { path } = requested;
   const meta = doc.metadata;
   const finalUrl = meta?.url ?? meta?.sourceURL ?? meta?.sourceUrl;
   if (meta?.statusCode !== undefined && meta.statusCode !== 200) return undefined;
-  if (finalUrl !== undefined && propertyPath(finalUrl) !== path) return undefined;
+  if (finalUrl !== undefined) {
+    const finalPage = requestedPropertyPage(finalUrl);
+    if (finalPage?.path !== path || finalPage.indexPage !== requested.indexPage) return undefined;
+  }
   if (Buffer.byteLength(doc.rawHtml, "utf8") > 2_000_000) throw new Error("Berger public page exceeds observation bound");
 
   const $ = cheerio.load(doc.rawHtml);
@@ -49,9 +61,11 @@ export function captureBergerObservationForCaller(sourceKey: string, url: string
   const indexPage = record(payload.indexPage);
   const ids: unknown = indexPage?.ids;
   const indexIds = new Set<string>();
+  let pageSize: number | null = null;
+  let pageIds: string[] | null = null;
   if (isIndex) {
-    if (view.listingSlug !== undefined || !Number.isSafeInteger(indexPage?.page) ||
-        Number(indexPage?.page) < 1 || !Array.isArray(ids) || ids.length > 2000) {
+    if (view.listingSlug !== undefined || indexPage?.page !== requested.indexPage ||
+        !Array.isArray(ids) || ids.length > 2000) {
       throw new Error("Berger public index page is invalid");
     }
     for (const id of ids) {
@@ -60,18 +74,29 @@ export function captureBergerObservationForCaller(sourceKey: string, url: string
       }
       indexIds.add(id.toLowerCase());
     }
+    const viewports = $("[data-listings-page-size]");
+    const size = viewports.attr("data-listings-page-size");
+    if (viewports.length === 1 && size && /^[1-9]\d{0,2}$/.test(size)) {
+      pageSize = Number(size);
+      const from = (Number(indexPage.page) - 1) * pageSize;
+      if (from > 0 && from >= indexIds.size) throw new Error("Berger public page is outside the index");
+      pageIds = [...indexIds].slice(from, from + pageSize);
+    } else if (requested.indexPage !== 1) {
+      throw new Error("Berger public page size is unverified");
+    }
   } else if (path !== `${INDEX_PATH}/${view.listingSlug}` || payload.listings.length !== 1) {
     throw new Error("Berger public detail does not identify one listing");
   }
   const links = new Set($("a[data-listing-card-media-link]").toArray()
     .map(node => propertyPath($(node).attr("href"))).filter(Boolean));
+  const applicableIds = pageIds === null ? indexIds : new Set(pageIds);
   const held: number[] = [];
   const observed = payload.listings.flatMap((value, occurrence) => {
     const row = record(value);
     const id = row?.listingId;
     const listingPath = propertyPath(row?.url);
     if (typeof id !== "string" || !UUID.test(id) || !listingPath || listingPath === INDEX_PATH ||
-        (isIndex ? !indexIds.has(id.toLowerCase()) || !links.has(listingPath) : listingPath !== path)) {
+        (isIndex ? !applicableIds.has(id.toLowerCase()) || !links.has(listingPath) : listingPath !== path)) {
       held.push(occurrence);
       return [];
     }
@@ -98,7 +123,10 @@ export function captureBergerObservationForCaller(sourceKey: string, url: string
       rendererVersion: typeof payload.version === "string" && /^\d+\.\d+\.\d+$/.test(payload.version)
         ? payload.version : null,
       responseTextSha256: createHash("sha256").update(doc.rawHtml, "utf8").digest("hex"),
-      indexPage: isIndex ? indexPage?.page : null,
+      indexPage: requested.indexPage,
+      indexPageSize: pageSize,
+      renderedMatchesOrderedPage: pageIds === null ? null : held.length === 0
+        && cards.length === pageIds.length && cards.every((card, index) => card.providerListingId.toLowerCase() === pageIds[index]),
       publicIndexIds: [...indexIds],
       renderedCards: cards,
       heldOccurrences: held,
