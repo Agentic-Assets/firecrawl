@@ -386,6 +386,8 @@ test("DAUM defers queued peers after an access wall, including a successful HTTP
     new Response(null, { status: 403 }),
     new Response(null, { status: 429 }),
     new Response("<title>Just a moment...</title>"),
+    new Response("<h1>Access Denied</h1>"),
+    new Response('<h1 class="alert">CAPTCHA</h1>'),
     new Response("hold", { headers: { "cf-mitigated": "challenge" } }),
     new Response("hold", { headers: { "Retry-After": "90" } }),
   ]) {

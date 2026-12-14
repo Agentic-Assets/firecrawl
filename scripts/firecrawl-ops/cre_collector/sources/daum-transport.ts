@@ -167,7 +167,10 @@ export class DaumPoliteTransport {
             throw new Error(`HTTP ${response.status}`);
           }
           const body = await daumBoundedResponseText(response, this.maxResponseBytes, controller, deadlineAt);
-          if (isProviderAccessWall(body)) throw new ProviderDeferred("DAUM returned an access challenge");
+          if (isProviderAccessWall(body) ||
+              /<h1\b[^>]*>\s*(?:access denied|forbidden|captcha|just a moment|attention required)\b/i.test(body)) {
+            throw new ProviderDeferred("DAUM returned an access challenge");
+          }
           return body;
         } catch (error) {
           lastError = error;
