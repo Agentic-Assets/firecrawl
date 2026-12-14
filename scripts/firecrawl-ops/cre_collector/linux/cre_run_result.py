@@ -120,9 +120,21 @@ def _label(key):
     return Feed(key, "", None, None, "").name
 
 
-def _list(items):
-    extra = len(items) - 8
-    return "  •  ".join(items[:8]) + (f"  +{extra} more" if extra > 0 else "")
+def listing_line(key, count, *, partial=False):
+    noun = "listing" if count == 1 else "listings"
+    suffix = " (partial inventory)" if partial else ""
+    return f"• {_label(key)}  ·  {count:,} {noun}{suffix}"
+
+
+def _sections(lines):
+    # Keep each feed on its own line even across Slack's 3,000-character boundary.
+    body = ""
+    for line in lines:
+        if len(body) + len(line) + 1 > 3000:
+            yield {"type": "section", "text": {"type": "plain_text", "text": body}}
+            body = ""
+        body = f"{body}\n{line}" if body else line
+    yield {"type": "section", "text": {"type": "plain_text", "text": body}}
 
 
 def payload(title, lines, context):
@@ -134,10 +146,7 @@ def payload(title, lines, context):
         "text": "\n".join([title, *lines, context]),
         "blocks": [
             {"type": "header", "text": {"type": "plain_text", "text": title}},
-            {
-                "type": "section",
-                "text": {"type": "plain_text", "text": "\n".join(lines)},
-            },
+            *_sections(lines),
             {"type": "context", "elements": [{"type": "plain_text", "text": context}]},
         ],
     }
@@ -147,11 +156,13 @@ def _result(audit, result, failed, context):
     rows = result["per_source_summaries"]
     full, partial = [], []
     for row in rows:
-        item = f"{_label(row['source_key'])} {row['verified_listings']:,}"
         limited = (
             row.get("partial")
             or row.get("whole_source_coverage") is False
             or row.get("baseline_hold_retained")
+        )
+        item = listing_line(
+            row["source_key"], row["verified_listings"], partial=limited
         )
         (partial if limited else full).append(item)
     missing = [_label(k) for k in result["failed_source_keys"]]
@@ -169,14 +180,10 @@ def _result(audit, result, failed, context):
         lines.append(
             EXITS.get(audit["wrapperExitCode"], "The run ended with an error.")
         )
-    if missing:
-        lines.append("Unverified  ·  " + _list(missing))
-    if pending:
-        lines.append("Pending  ·  " + _list(pending))
-    if partial:
-        lines.append("Partial inventory  ·  " + _list(partial))
-    if full:
-        lines.append("Verified listings  ·  " + _list(full))
+    lines.extend(f"• {name}  ·  Unverified" for name in missing)
+    lines.extend(f"• {name}  ·  Pending" for name in pending)
+    lines.extend(partial)
+    lines.extend(full)
     if not done:
         lines.append(
             "Review the series report before retrying. Counts cover verified rows only."

@@ -148,7 +148,7 @@ def test_install_reloads_and_enables_only_on_request(no_host_systemd, tmp_path, 
 
 NOTIFY_ENV = "/home/cre/.config/cre/notify.env"
 ON_FAILURE = "OnFailure=cre-notify@%n.service"
-ON_SUCCESS = "OnSuccess=cre-notify@%n.service"
+ON_SUCCESS = "OnSuccess=cre-result@%n.service"
 
 
 def _section(text: str, name: str) -> list[str]:
@@ -166,7 +166,8 @@ def test_notify_flag_reports_series_results_and_only_failed_age_checks():
     alerted = _units("--notify-env-file", NOTIFY_ENV)
     assert "cre-notify@.service" not in plain
     assert not any("OnFailure" in text or "OnSuccess" in text for text in plain.values())
-    assert set(alerted) == set(plain) | {"cre-notify@.service"}
+    assert set(alerted) == set(plain) | {"cre-notify@.service", "cre-result@.service"}
+    assert alerted["cre-notify@.service"] == alerted["cre-result@.service"]
     for unit in ("cre-series-daily.service", "cre-data-age-daily.service"):
         headers = _section(alerted[unit], "Unit")
         assert headers.count(ON_FAILURE) == 1

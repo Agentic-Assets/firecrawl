@@ -9,6 +9,10 @@ success/failure message per scheduled invocation, with no per-listing chatter
 or continuous ChatGPT monitor. Channel existence and a working webhook do not
 by themselves prove that a scheduled task is configured or enabled.
 
+In Slack and chat run reports, give each brokerage its own bullet or table
+row with its count, coverage or failure. Never group several brokerages on
+one line. Keep unknown counts distinct from a verified zero.
+
 ## Linux cloud results
 
 See the [Linux runbook](linux/README.md#slack-results) for service hooks,

@@ -64,7 +64,7 @@ def test_good_peer_survives_failure(record, evidence, monkeypatch):
     support.pipeline_evidence(evidence)
     monkeypatch.setenv("MONITOR_SERVICE_RESULT", "exit-code")
     message = report.message(UNIT)
-    assert "1 of 2" in message["text"] and "Unverified  ·  CBRE" in message["text"]
+    assert "1 of 2" in message["text"] and "• CBRE  ·  Unverified" in message["text"]
     assert "Complete" not in message["text"]
 
 
@@ -117,7 +117,7 @@ def test_held_inventory_is_never_green(flags):
         "complete": True,
     }
     card = report._result({"sources": ["savills"]}, result, False, "Cloud")
-    assert "Partial inventory" in card["text"] and "Complete" not in card["text"]
+    assert "partial inventory" in card["text"] and "Complete" not in card["text"]
 
 
 def test_serial_multi_source_is_explicit(record):
@@ -125,3 +125,27 @@ def test_serial_multi_source_is_explicit(record):
     data["pipeline"] = False
     record.write_text(json.dumps(data))
     assert "individual readback" in report.message(UNIT)["text"]
+
+
+def test_full_fleet_has_one_bullet_per_feed_in_blocks_and_fallback():
+    keys = [f"feed-{i:02}-" + "a" * 65 for i in range(52)]
+    result = {
+        "per_source_summaries": [
+            {"source_key": key, "verified_listings": i, "partial": i == 1}
+            for i, key in enumerate(keys[:50])
+        ],
+        "failed_source_keys": [keys[50]],
+        "pending_source_keys": [keys[51]],
+        "complete": False,
+    }
+    card = report._result({"sources": keys}, result, False, "Cloud")
+    sections = [b["text"]["text"] for b in card["blocks"] if b["type"] == "section"]
+    assert len(sections) > 1 and all(len(body) <= 3000 for body in sections)
+    for text in ("\n".join(sections), card["text"]):
+        bullets = [line for line in text.splitlines() if line.startswith("• ")]
+        assert len(bullets) == 52
+        assert all(line.count("•") == 1 for line in bullets)
+        assert len({line.split("  ·  ")[0] for line in bullets}) == 52
+        assert bullets[0].endswith("Unverified") and bullets[1].endswith("Pending")
+        assert bullets[2].endswith("1 listing (partial inventory)")
+        assert bullets[3].endswith("0 listings")

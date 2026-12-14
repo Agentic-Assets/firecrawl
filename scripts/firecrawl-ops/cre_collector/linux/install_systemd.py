@@ -16,7 +16,8 @@ Units:
   cre-series-<name>.timer     OnCalendar schedule, Persistent= catch-up
   cre-data-age-<name>.service read-only series artifact age check
   cre-data-age-<name>.timer   its schedule
-  cre-notify@.service         only with --notify-env-file: oneshot Slack notice
+  cre-notify@.service         optional failure notice
+  cre-result@.service         optional terminal series result
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ LAUNCHER = LINUX_DIR / "cre_series_launcher.py"
 DATA_AGE_CHECK = LINUX_DIR / "cre_data_age_check.py"
 FAILURE_NOTIFY = LINUX_DIR / "cre_failure_notify.py"
 NOTIFY_TEMPLATE = "cre-notify@"
+RESULT_TEMPLATE = "cre-result@"
 SYSTEMCTL = "systemctl"
 SYSTEMD_ANALYZE = "systemd-analyze"
 DEFAULT_SYSTEMD_DIR = Path("/etc/systemd/system")
@@ -156,7 +158,7 @@ def _service(
     if plan.notify_env_file:
         hooks.append(f"OnFailure={NOTIFY_TEMPLATE}%n.service")
         if notify_success:
-            hooks.append(f"OnSuccess={NOTIFY_TEMPLATE}%n.service")
+            hooks.append(f"OnSuccess={RESULT_TEMPLATE}%n.service")
     lines = [
         "[Unit]",
         f"Description={description}",
@@ -248,7 +250,11 @@ def render_units(plan: UnitPlan) -> dict[str, str]:
         ),
     }
     if plan.notify_env_file:
-        units[f"{NOTIFY_TEMPLATE}.service"] = _notify_template(plan)
+        # With the same target for both hooks, systemd 255 omits MONITOR_*
+        # and the notifier cannot bind a result to its triggering invocation.
+        template = _notify_template(plan)
+        units[f"{NOTIFY_TEMPLATE}.service"] = template
+        units[f"{RESULT_TEMPLATE}.service"] = template
     return units
 
 

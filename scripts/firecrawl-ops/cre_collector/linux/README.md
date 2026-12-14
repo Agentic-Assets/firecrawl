@@ -184,6 +184,9 @@ For `#cre-pipeline`, include `--notify-env-file /srv/cre/.config/cre/notify.env`
 before the installer's `--` separator. Use `--pipeline` after the separator for
 multiple feeds. See [Slack setup](../slack-setup.md#linux-cloud-results).
 The rendered series service calls a separate notifier on success or failure.
+List every brokerage on its own bullet with its count or status. Show
+unverified, pending and partial feeds first. Never combine multiple brokerages
+on a line or omit a feed to shorten a long summary.
 The data-age service reports failures only. No start messages, individual
 listings, raw errors or webhook URLs go to the channel. Notification failure
 leaves the collector exit unchanged. Without this option no Slack message is sent.
@@ -204,8 +207,11 @@ The preview needs no credential. Manual reviews are labeled separately.
 python3 linux/cre_failure_notify.py --unit cre-series-daily.service --audit "$AUDIT_NAME" --dry-run
 ```
 
-For a missing post inspect `journalctl -u cre-notify@cre-series-daily.service`
-and the matching collector service. A missing credential causes a notifier
+For a missing post inspect the collector journal and both hook logs with
+`journalctl -u cre-result@cre-series-daily.service.service -u cre-notify@cre-series-daily.service.service`.
+The repeated suffix comes from passing the full service name as the instance.
+Keep the two templates distinct. On systemd 255 a shared target for both
+outcomes lost the triggering invocation ID in the host test. A missing credential causes a notifier
 failure. Check the intended channel after transport acceptance. A machine
 that never starts cannot alert on its own outage.
 
