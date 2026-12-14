@@ -122,3 +122,35 @@ def test_summary_can_appear_and_be_replaced(tmp_path):
     assert read_summary(tmp_path)[0].state == "Running"
     _publish(tmp_path, [_feed("svn", "Sample", rows=3)])
     assert read_summary(tmp_path)[0].rows == 3
+
+
+def test_board_counts_only_this_run_and_distinguishes_rows_from_flags(tmp_path):
+    _publish(
+        tmp_path,
+        [
+            *[_feed(f"source-{i}", "Sample", rows=2) for i in range(44)],
+            *[_feed(f"held-{i}", "Review", rows=1) for i in range(5)],
+            _feed("marcus-millichap", "Check", rows=0),
+            _feed("jll", "Check", earlier=True),
+            _feed("kidder-mathews", "Check", earlier=True),
+        ],
+    )
+    lines = [text for text, _ in render(read_summary(tmp_path), 90, 24)[0]]
+    assert "52 feeds" in lines[0]
+    assert "50/50 checked   49 returned rows" in lines[1]
+    assert lines[2] == "44 unflagged   5 review   1 issue"
+    assert "2 earlier" in lines[3] and "JLL Main, Kidder Mathews" in lines[3]
+
+
+def test_review_without_rows_does_not_count_as_returned(tmp_path):
+    _publish(
+        tmp_path,
+        [
+            _feed("a", "Review", rows=0),
+            _feed("b", "Running"),
+            _feed("c", "Sample", rows=3, earlier=True),
+        ],
+    )
+    lines = [text for text, _ in render(read_summary(tmp_path), 80)[0]]
+    assert "1/2 checked   0 returned rows" in lines[1]
+    assert "1 review" in lines[2] and "1 running" in lines[2]

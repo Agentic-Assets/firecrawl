@@ -12,8 +12,9 @@ python3 -m reporting.fleet_watch
 
 The display follows new local sample runs in this checkout. It waits when idle.
 Use **n** and **p** for pages, **q** to leave, or add `--once` for a snapshot.
-The progress bar covers the latest run. Counts include earlier results marked
-with `*`. Pass a specific run directory to pin the display to it.
+The progress bar and counts cover only the latest run. “Returned rows” includes
+flagged samples with data. Earlier results marked with `*` are listed separately.
+Pass a specific run directory to pin the display to it.
 
 To start a check, follow [local setup](SETUP.md) in a standalone test clone.
 Use the local Firecrawl stack for adapters that need it. In a second terminal
