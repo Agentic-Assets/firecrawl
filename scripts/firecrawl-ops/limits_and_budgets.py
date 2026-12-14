@@ -36,6 +36,11 @@ DOCUMENT_BENCH_MAX_ID_CHARS = 80
 # their own existing read bounds.
 CRE_NOTIFICATION_PIPELINE_CHILD_MANIFEST_MAX_BYTES = 4 * 1024 * 1024
 
+# Scope watch-mode reads and limit the age of host samples shown as current.
+CRE_SERIES_ACTIVITY_FILE_MAX_BYTES = 16 * 1024 * 1024
+CRE_SERIES_ACTIVITY_LOG_TAIL_BYTES = 64 * 1024
+CRE_SERIES_HOST_SAMPLE_MAX_AGE_SECONDS = 60
+
 # Jev handles one short advisory decision at a time. Leave room for Gateway
 # latency, never replay a potentially billed call, and reject oversized input
 # explicitly. The byte bound is a local safety ceiling, not a token estimate.

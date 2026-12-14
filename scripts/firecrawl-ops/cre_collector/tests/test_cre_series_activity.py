@@ -335,32 +335,55 @@ def test_watch_prints_current_rows_and_uses_same_read_only_snapshot(
     assert "0/4 qualified by audit/readback" in output
 
 
-def test_serial_separates_active_pass_from_previous_attempt(active_pipeline):
-    directory, run, parent, child, _ = active_pipeline
+@pytest.mark.parametrize(
+    "drift", ["none", "next-attempt", "stale-mtime", "unterminated", "unbound-owner"]
+)
+def test_serial_detail_pass_requires_current_attempt_and_complete_counter(
+    active_pipeline, drift
+):
+    directory, run, parent, child, now = active_pipeline
     source = "transwestern"
     parent["sources"] = {source: parent["sources"][source]}
     parent["config"] = {"sources": [source]}
-    write_json(directory / "manifest.json", parent)
     child["sources"] = {source: child["sources"][source]}
     attempts = child["sources"][source]["attempts"]
-    attempts[0]["finished_at"] = attempts[0]["started_at"]
-    attempts.append(
-        dict(
-            attempts[0],
-            number=2,
-            finished_at=None,
-            log="logs/transwestern-collect-attempt-2.log",
+    log = run / attempts[0]["log"]
+    if drift == "next-attempt":
+        attempts[0]["finished_at"] = attempts[0]["started_at"]
+        attempts.append(
+            dict(
+                attempts[0],
+                number=2,
+                finished_at=None,
+                log="logs/transwestern-collect-attempt-2.log",
+            )
         )
-    )
+    elif drift == "stale-mtime":
+        stale = (now - timedelta(minutes=2)).timestamp()
+        os.utime(log, (stale, stale))
+    elif drift == "unterminated":
+        log.write_text("  transwestern/sale: detail enriched 534/534", encoding="utf-8")
+    elif drift == "unbound-owner":
+        parent["sources"][source]["attempts"][-1]["checkpoint_run"] = "runs/old"
+    write_json(directory / "manifest.json", parent)
     write_json(run / "manifest.json", child)
 
     result = snapshot(active_pipeline)
     assert result["pipeline_progress"] is None
-    assert result["child_progress"]["detail_pass"]["attempt"] == 1
     rendered = status.render(result, color=False)
-    assert "Fetching               transwestern (attempt 2)" in rendered
-    assert "detail 534/534" not in rendered
     assert "Reported detail pass" not in rendered
+    if drift == "none":
+        assert result["child_progress"]["detail_pass"] == {
+            "transaction": "lease",
+            "completed": 39,
+            "total": 1120,
+            "attempt": 1,
+        }
+        assert "sale detail 534/534 / lease detail 39/1,120" in rendered
+        assert "lease detail 400/" not in rendered
+    else:
+        assert result["child_progress"]["detail_pass"] is None
+        assert "534/534" not in rendered
 
 
 def test_completed_row_appended_after_snapshot_does_not_hide_previous_rows(
@@ -374,3 +397,81 @@ def test_completed_row_appended_after_snapshot_does_not_hide_previous_rows(
         handle.write(json.dumps(row) + "\n")
 
     assert activity(active_pipeline)["fetching_sources"][1]["observation_records"] == 2
+
+
+@pytest.mark.parametrize(
+    "field,value", [("pass", None), ("page", None), ("pass", 1.0), ("page", False)]
+)
+def test_rejects_valid_json_with_invalid_matthews_envelope(
+    active_pipeline, field, value
+):
+    _, run, _, _, _ = active_pipeline
+    partial = run / "matthews-partial/attempt-1.jsonl"
+    header, row, peer = [json.loads(line) for line in partial.read_bytes().splitlines()]
+    if value is None:
+        del row[field]
+    else:
+        row[field] = value
+    write_jsonl(partial, header, row, peer)
+
+    assert activity(active_pipeline)["fetching_sources"][1] == {
+        "source": "matthews",
+        "attempt": 1,
+    }
+
+
+def test_uses_latest_eligible_host_sample_independently_per_metric(active_pipeline):
+    _, run, _, _, now = active_pipeline
+    journal = run / "resource-usage.jsonl"
+    initial = json.loads(journal.read_bytes())
+    latest = (now - timedelta(milliseconds=200)).isoformat()
+    write_jsonl(
+        journal,
+        initial,
+        dict(initial, observed_at=latest, host={"memory_available_bytes": 5 * 1024**3}),
+        dict(
+            initial,
+            observed_at=(now + timedelta(milliseconds=20)).isoformat(),
+            host={"cpu_percent": 95, "memory_available_bytes": 1024},
+        ),
+    )
+
+    assert activity(active_pipeline)["host_resources"] == {
+        "cpu_percent": {"value": 30, "observed_at": initial["observed_at"]},
+        "memory_available_bytes": {"value": 5 * 1024**3, "observed_at": latest},
+    }
+
+
+def test_rejects_explicit_series_through_symlinked_ancestor(active_pipeline, capsys):
+    directory, _, _, _, _ = active_pipeline
+    ancestor = directory.parent / "ancestor-link"
+    ancestor.symlink_to(directory.parent, target_is_directory=True)
+    via_link = ancestor / directory.name
+    assert not via_link.is_symlink()
+    assert (via_link / "manifest.json").is_file()
+
+    with pytest.raises(OSError):
+        status.load_manifest(via_link / "manifest.json")
+    assert status.main([str(via_link), "--json"]) == 2
+    assert capsys.readouterr().out == ""
+
+
+def test_cli_pins_series_directory_across_parent_and_child_reads(
+    active_pipeline, capsys, monkeypatch
+):
+    directory, _, _, _, _ = active_pipeline
+    load = status.load_manifest
+
+    def load_and_swap(path, *, series_fd=None):
+        parent = load(path, series_fd=series_fd)
+        directory.rename(directory.with_name("original-series"))
+        directory.mkdir()
+        return parent
+
+    monkeypatch.setattr(status, "load_manifest", load_and_swap)
+    assert status.main([str(directory), "--json"]) == 0
+    progress = json.loads(capsys.readouterr().out)["pipeline_progress"]
+    assert progress["fetching"] == 3
+    assert (
+        progress["active_collection"]["fetching_sources"][0]["source"] == "transwestern"
+    )

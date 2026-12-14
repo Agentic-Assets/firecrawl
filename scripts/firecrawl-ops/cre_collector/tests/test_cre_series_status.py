@@ -556,7 +556,10 @@ def test_child_progress_reads_exact_source_detail_counter(
     manifest["sources"] = {source: {"state": "running"}}
     path.write_text(json.dumps(manifest), encoding="utf-8")
     manifest = status.load_manifest(path)
-    run_dir, _ = _child_fixture(path, manifest, source=source)
+    run_dir, child = _child_fixture(path, manifest, source=source)
+    # Historical, settled counters remain readable for legacy manifests.
+    child["sources"][source]["state"] = "collected"
+    (run_dir / "manifest.json").write_text(json.dumps(child), encoding="utf-8")
     (run_dir / "logs" / "collect.log").write_text(
         f"{source}/{transaction}: detail enriched {completed}/{total}\n",
         encoding="utf-8",
@@ -565,7 +568,7 @@ def test_child_progress_reads_exact_source_detail_counter(
     progress = status.child_progress(manifest, path, source)
 
     assert progress == {
-        "state": "collecting",
+        "state": "collected",
         "detail_pass": {
             "transaction": transaction,
             "completed": completed,

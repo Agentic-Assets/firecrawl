@@ -7,17 +7,25 @@ import math
 import os
 import re
 import stat
-from collections.abc import Mapping
-from contextlib import ExitStack
+import sys
+from collections.abc import Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from cre_partial_page_custody import expected_path
 
-MAX_ACTIVITY_BYTES = 16 * 1024 * 1024
-LOG_TAIL_BYTES = 64 * 1024
-HOST_SAMPLE_AGE = timedelta(seconds=60)
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from limits_and_budgets import (
+    CRE_SERIES_ACTIVITY_FILE_MAX_BYTES,
+    CRE_SERIES_ACTIVITY_LOG_TAIL_BYTES,
+    CRE_SERIES_HOST_SAMPLE_MAX_AGE_SECONDS,
+)
+
+MAX_ACTIVITY_BYTES = CRE_SERIES_ACTIVITY_FILE_MAX_BYTES
+LOG_TAIL_BYTES = CRE_SERIES_ACTIVITY_LOG_TAIL_BYTES
+HOST_SAMPLE_AGE = timedelta(seconds=CRE_SERIES_HOST_SAMPLE_MAX_AGE_SECONDS)
 SOURCE_KEY = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 DETAIL_PROGRESS = re.compile(
     r"^\s*([a-z0-9]+(?:-[a-z0-9]+)*)/(sale|lease): detail enriched "
@@ -26,8 +34,27 @@ DETAIL_PROGRESS = re.compile(
 FETCHING_STATES = {"collecting", "fetching"}
 
 
+DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+@contextmanager
+def open_series_directory(root: Path | int) -> Iterator[int]:
+    """Pin the series directory without following any component from the filesystem root."""
+    if isinstance(root, int):
+        yield root
+        return
+    absolute = root.absolute()
+    with ExitStack() as opened:
+        directory = os.open(absolute.anchor, DIRECTORY_FLAGS)
+        opened.callback(os.close, directory)
+        for part in absolute.parts[1:]:
+            directory = os.open(part, DIRECTORY_FLAGS, dir_fd=directory)
+            opened.callback(os.close, directory)
+        yield directory
+
+
 def read_local_file(
-    root: Path,
+    root: Path | int,
     relative: Path,
     *,
     limit: int,
@@ -37,12 +64,9 @@ def read_local_file(
     """Open a regular file beneath root, refusing links in every relative component."""
     if relative.is_absolute() or not relative.parts or ".." in relative.parts:
         raise ValueError("invalid activity path")
-    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    with ExitStack() as opened:
-        directory = os.open(root, directory_flags)
-        opened.callback(os.close, directory)
+    with open_series_directory(root) as directory, ExitStack() as opened:
         for part in relative.parts[:-1]:
-            directory = os.open(part, directory_flags, dir_fd=directory)
+            directory = os.open(part, DIRECTORY_FLAGS, dir_fd=directory)
             opened.callback(os.close, directory)
         fd = os.open(
             relative.name,
@@ -87,7 +111,7 @@ def _active_attempt(record: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def _transwestern_passes(
-    root: Path, run: Path, attempt: Mapping[str, Any], started_at: datetime
+    root: Path | int, run: Path, attempt: Mapping[str, Any], started_at: datetime
 ) -> dict[str, dict[str, int]]:
     log = Path("logs", f"transwestern-collect-attempt-{attempt['number']}.log")
     if attempt.get("log") != str(log):
@@ -118,7 +142,7 @@ def _reject_json_constant(value: str) -> None:
 
 
 def _matthews_observations(
-    root: Path,
+    root: Path | int,
     run: Path,
     attempt: Mapping[str, Any],
     started_at: datetime,
@@ -160,6 +184,10 @@ def _matthews_observations(
             if (
                 row.get("kind") != "matthews_detail_outcome"
                 or row.get("transaction") not in ("sale", "lease")
+                or type(row.get("pass")) is not int
+                or row["pass"] != 1
+                or type(row.get("page")) is not int
+                or row["page"] != 0
                 or observed_at is None
                 or observed_at < started_at
                 or not isinstance(documents, list)
@@ -174,78 +202,69 @@ def _matthews_observations(
         return None
 
 
-def _latest_record(root: Path, path: Path, since: datetime) -> Mapping[str, Any]:
+def _recent_records(
+    root: Path | int, path: Path, since: datetime, now: datetime
+) -> Iterator[tuple[datetime, Mapping[str, Any]]]:
     try:
         data = read_local_file(
-            root,
-            path,
-            limit=MAX_ACTIVITY_BYTES,
-            since=since,
-            tail=LOG_TAIL_BYTES,
+            root, path, limit=MAX_ACTIVITY_BYTES, since=since, tail=LOG_TAIL_BYTES
         )
-        record = json.loads(
-            data.rpartition(b"\n")[0].rpartition(b"\n")[2],
-            parse_constant=_reject_json_constant,
-        )
-        return record if isinstance(record, Mapping) else {}
-    except (OSError, ValueError, RecursionError):
-        return {}
+    except (OSError, ValueError):
+        return
+    for line in data.rpartition(b"\n")[0].split(b"\n"):
+        try:
+            record = json.loads(line, parse_constant=_reject_json_constant)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(record, Mapping):
+            observed_at = timestamp(record.get("observed_at"))
+            if observed_at is not None and since <= observed_at <= now:
+                yield observed_at, record
 
 
 def _metric(value: object, limit: int) -> bool:
     return type(value) in (int, float) and 0 <= value <= limit and math.isfinite(value)
 
 
+def _host_measurements(
+    journal: str, record: Mapping[str, Any], run_id: str
+) -> Mapping[str, Any]:
+    if journal == "logs/host-cpu-guard.jsonl":
+        return {"cpu_percent": record.get("host_cpu_percent")}
+    if type(record.get("schema_version")) is not int or record["schema_version"] != 1:
+        return {}
+    if journal == "resource-usage.jsonl":
+        if record.get("kind") != "cre_resource_usage" or record.get("run_id") != run_id:
+            return {}
+        host = record.get("host")
+        return host if isinstance(host, Mapping) else {}
+    if record.get("kind") == "cre_host_memory_guard":
+        memory = record.get("linux_memory_sample")
+        host = memory.get("host") if isinstance(memory, Mapping) else None
+        if isinstance(host, Mapping):
+            return {"memory_available_bytes": host.get("memory_available_bytes")}
+    return {}
+
+
 def _host_resources(
-    root: Path, run: Path, since: datetime, now: datetime
+    root: Path | int, run: Path, since: datetime, now: datetime
 ) -> dict[str, Any]:
     samples: dict[str, tuple[datetime, int | float]] = {}
     since = max(since, now - HOST_SAMPLE_AGE)
-    usage = _latest_record(root, run / "resource-usage.jsonl", since)
-    cpu = _latest_record(root, run / "logs/host-cpu-guard.jsonl", since)
-    memory = _latest_record(root, run / "logs/host-memory-guard.jsonl", since)
-    usage_host = usage.get("host")
-    if (
-        not isinstance(usage_host, Mapping)
-        or usage.get("kind") != "cre_resource_usage"
-        or usage.get("run_id") != run.name
-        or usage.get("schema_version") != 1
+    metrics = {"cpu_percent": 100, "memory_available_bytes": 2**63 - 1}
+    for journal in (
+        "resource-usage.jsonl",
+        "logs/host-cpu-guard.jsonl",
+        "logs/host-memory-guard.jsonl",
     ):
-        usage_host = {}
-    memory_sample = memory.get("linux_memory_sample")
-    memory_host = (
-        memory_sample.get("host") if isinstance(memory_sample, Mapping) else None
-    )
-    if (
-        not isinstance(memory_host, Mapping)
-        or memory.get("kind") != "cre_host_memory_guard"
-        or memory.get("schema_version") != 1
-    ):
-        memory_host = {}
-    for field, limit, record, value in (
-        ("cpu_percent", 100, usage, usage_host.get("cpu_percent")),
-        ("cpu_percent", 100, cpu, cpu.get("host_cpu_percent")),
-        (
-            "memory_available_bytes",
-            2**63 - 1,
-            usage,
-            usage_host.get("memory_available_bytes"),
-        ),
-        (
-            "memory_available_bytes",
-            2**63 - 1,
-            memory,
-            memory_host.get("memory_available_bytes"),
-        ),
-    ):
-        observed_at = timestamp(record.get("observed_at"))
-        if (
-            observed_at is not None
-            and since <= observed_at <= now
-            and _metric(value, limit)
-            and (field not in samples or observed_at > samples[field][0])
-        ):
-            samples[field] = (observed_at, value)
+        for observed_at, record in _recent_records(root, run / journal, since, now):
+            measurements = _host_measurements(journal, record, run.name)
+            for field, limit in metrics.items():
+                value = measurements.get(field)
+                if _metric(value, limit) and (
+                    field not in samples or observed_at > samples[field][0]
+                ):
+                    samples[field] = (observed_at, value)
     return {
         field: {"value": value, "observed_at": observed_at.isoformat()}
         for field, (observed_at, value) in samples.items()
@@ -253,7 +272,7 @@ def _host_resources(
 
 
 def active_collection(
-    root: Path,
+    root: Path | int,
     run: Path,
     parent: Mapping[str, Any],
     child: Mapping[str, Any],

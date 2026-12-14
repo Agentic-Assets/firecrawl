@@ -22,6 +22,7 @@ from reporting.series_activity import (
     LOG_TAIL_BYTES,
     MAX_ACTIVITY_BYTES,
     active_collection,
+    open_series_directory,
     read_local_file,
 )
 
@@ -130,16 +131,22 @@ def _checkpoint_run(value: object) -> Path | None:
 
 
 def child_progress(
-    manifest: Mapping[str, Any], path: Path, source: str, *, now: datetime | None = None
+    manifest: Mapping[str, Any],
+    path: Path,
+    source: str,
+    *,
+    now: datetime | None = None,
+    series_fd: int | None = None,
 ) -> dict[str, Any] | None:
     """Read bounded local evidence, never execute a child or query the database."""
     checkpoint = manifest["sources"][source]
     run = _checkpoint_run(checkpoint.get("checkpoint_run"))
     if run is None:
         return None
+    root = path.parent if series_fd is None else series_fd
     try:
         child = json.loads(
-            read_local_file(path.parent, run / "manifest.json", limit=4 * 1024 * 1024)
+            read_local_file(root, run / "manifest.json", limit=4 * 1024 * 1024)
         )
         if (
             not isinstance(child, Mapping)
@@ -154,12 +161,9 @@ def child_progress(
         if not isinstance(record, Mapping) or record.get("state") not in CHILD_STATES:
             return None
         progress = {"state": record["state"], "detail_pass": None}
-        if (
-            record["state"] in FETCHING_STATES
-            and manifest["config"].get("pipeline") is not True
-        ):
+        if record["state"] in FETCHING_STATES:
             activity = active_collection(
-                path.parent,
+                root,
                 run,
                 manifest,
                 child,
@@ -168,6 +172,19 @@ def child_progress(
             )
             if activity is not None:
                 progress["active_collection"] = activity
+            if source == "transwestern":
+                # The first retained pass is from the last valid, complete log line.
+                rows = activity["fetching_sources"] if activity else []
+                for row in rows:
+                    passes = row.get("detail_passes", {})
+                    if passes:
+                        transaction, counts = next(iter(passes.items()))
+                        progress["detail_pass"] = {
+                            "transaction": transaction,
+                            **counts,
+                            "attempt": row["attempt"],
+                        }
+                return progress
         attempts = record.get("attempts")
         if not isinstance(attempts, list) or not attempts:
             return progress
@@ -181,7 +198,7 @@ def child_progress(
             try:
                 lines = (
                     read_local_file(
-                        path.parent,
+                        root,
                         run / log,
                         limit=MAX_ACTIVITY_BYTES,
                         tail=LOG_TAIL_BYTES,
@@ -209,20 +226,25 @@ def child_progress(
 
 
 def pipeline_progress(
-    manifest: Mapping[str, Any], path: Path, *, now: datetime | None = None
+    manifest: Mapping[str, Any],
+    path: Path,
+    *,
+    now: datetime | None = None,
+    series_fd: int | None = None,
 ) -> dict | None:
     """Read one bounded original owner manifest for observational stage counts."""
     now = now or datetime.now(timezone.utc)
     config = manifest.get("config") or {}
     if config.get("pipeline") is not True:
         return None
+    root = path.parent if series_fd is None else series_fd
     try:
         references = {row.get("checkpoint_run") for row in manifest["sources"].values()}
         run = _checkpoint_run(next(iter(references))) if len(references) == 1 else None
         if run is None:
             return None
         child = json.loads(
-            read_local_file(path.parent, run / "manifest.json", limit=4 * 1024 * 1024)
+            read_local_file(root, run / "manifest.json", limit=4 * 1024 * 1024)
         )
         if not isinstance(child, Mapping):
             return None
@@ -301,7 +323,7 @@ def pipeline_progress(
             counts[phase] += 1
         progress = {"source_workers": config["source_workers"], **counts}
         if type(child.get("schema_version")) is int and child["schema_version"] == 2:
-            activity = active_collection(path.parent, run, manifest, child, fetching, now)
+            activity = active_collection(root, run, manifest, child, fetching, now)
             if activity is not None:
                 progress["active_collection"] = activity
         return progress
@@ -422,8 +444,11 @@ def resolve_series_path(value: str | None, root: Path = DEFAULT_SERIES_ROOT) -> 
     return max(candidates, key=lambda path: (path.stat().st_mtime_ns, path.parent.name))
 
 
-def load_manifest(path: Path) -> dict[str, Any]:
-    value = json.loads(_read_regular_file(path, limit=4 * 1024 * 1024).decode("utf-8"))
+def load_manifest(path: Path, *, series_fd: int | None = None) -> dict[str, Any]:
+    root = path.parent if series_fd is None else series_fd
+    value = json.loads(
+        read_local_file(root, Path(path.name), limit=4 * 1024 * 1024).decode("utf-8")
+    )
     if not isinstance(value, dict) or value.get("schema_version") != SCHEMA_VERSION:
         raise TypeError(f"unsupported checkpoint-series manifest: {path}")
     sources = value.get("sources")
@@ -489,6 +514,7 @@ def build_snapshot(
     manifest_path: Path,
     *,
     now: datetime | None = None,
+    series_fd: int | None = None,
 ) -> dict[str, Any]:
     now = now or datetime.now(timezone.utc)
     sources = manifest["sources"]
@@ -560,7 +586,9 @@ def build_snapshot(
         "series_path": str(manifest_path.parent.resolve()),
         "status": str(manifest.get("status", "unknown")),
         "collector_sha": manifest.get("collector_git_sha"),
-        "pipeline_progress": pipeline_progress(manifest, manifest_path, now=now),
+        "pipeline_progress": pipeline_progress(
+            manifest, manifest_path, now=now, series_fd=series_fd
+        ),
         "total": total,
         "complete": complete,
         "qualified_partial_subsets": qualified_partial_subsets,
@@ -585,7 +613,9 @@ def build_snapshot(
         "elapsed_seconds": (end - started).total_seconds() if started else None,
         "updated_age_seconds": (now - updated).total_seconds() if updated else None,
         "current_source": current_source,
-        "child_progress": child_progress(manifest, manifest_path, current_source, now=now)
+        "child_progress": child_progress(
+            manifest, manifest_path, current_source, now=now, series_fd=series_fd
+        )
         if current_source
         else None,
         "current_attempt": current_attempt,
@@ -842,21 +872,22 @@ def main(argv: list[str] | None = None) -> int:
         and "NO_COLOR" not in os.environ
     )
     try:
-        while True:
-            manifest = load_manifest(manifest_path)
-            snapshot = build_snapshot(manifest, manifest_path)
-            if args.json:
-                print(json.dumps(snapshot, sort_keys=True))
-                return 0
-            if args.watch is not None and ansi:
-                print("\033[2J\033[H", end="")
-            print(render(snapshot, color=ansi), flush=True)
-            if args.watch is None:
-                return 0
-            time.sleep(args.watch)
+        with open_series_directory(manifest_path.parent) as series_fd:
+            while True:
+                manifest = load_manifest(manifest_path, series_fd=series_fd)
+                snapshot = build_snapshot(manifest, manifest_path, series_fd=series_fd)
+                if args.json:
+                    print(json.dumps(snapshot, sort_keys=True))
+                    return 0
+                if args.watch is not None and ansi:
+                    print("\033[2J\033[H", end="")
+                print(render(snapshot, color=ansi), flush=True)
+                if args.watch is None:
+                    return 0
+                time.sleep(args.watch)
     except KeyboardInterrupt:
         return 0
-    except (OSError, TypeError, UnicodeError, json.JSONDecodeError) as exc:
+    except (OSError, TypeError, ValueError, RecursionError) as exc:
         print(f"cannot render series status: {exc}", file=sys.stderr)
         return 2
 
