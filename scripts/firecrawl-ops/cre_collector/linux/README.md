@@ -100,7 +100,9 @@ private fork, pass an explicit GitHub SSH URL via `--repo-url`. On exit 3,
 register only the printed public key for read-only repository access and
 rerun. The administrator controls the deployment files in `/etc/cre-provision`.
 
-Provisioning installs packages, Docker Engine, Compose and Node 24. It enables
+Provisioning installs Docker Engine, Compose, Node 24 and the Slack chart
+dependencies (`librsvg2-bin` and `fonts-dejavu-core`). Verification reports
+missing chart support without blocking collection or text delivery. Provisioning enables
 security updates, prepares swap, enables ufw for SSH and starts the five-service
 Firecrawl stack at boot with the API bound to loopback. Confirm the provider firewall allows
 SSH on TCP port 22 and test that port before provisioning. Never expose the API on the public network.

@@ -136,6 +136,13 @@ def test_provision_renders_units_into_review_folder_only() -> None:
     assert '--sources "$PILOT_SOURCES"' in render.group(1)
 
 
+def test_chart_dependencies_are_provisioned_and_optional_at_verification() -> None:
+    assert "librsvg2-bin fonts-dejavu-core" in PROVISION.read_text(encoding="utf-8")
+    check = VERIFY.read_text(encoding="utf-8").split('section "Slack chart support"', 1)[1].split('section "', 1)[0]
+    assert "as_user rsvg-convert --version" in check and "DejaVuSans.ttf" in check
+    assert 'info "Slack charts need' in check and "fail " not in check
+
+
 def test_stack_and_systemd_inputs_are_administrator_controlled() -> None:
     provision = PROVISION.read_text(encoding="utf-8")
     assert 'install -d -m 0750 -o root -g "$SERVICE_USER" "$SERVICE_HOME"' in provision

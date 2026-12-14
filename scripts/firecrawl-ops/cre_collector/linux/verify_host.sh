@@ -180,6 +180,14 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+section "Slack chart support"
+if as_user rsvg-convert --version >/dev/null 2>&1 &&
+   as_user test -r /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf; then
+  pass "Slack chart renderer and font available"
+else
+  info "Slack charts need librsvg2-bin and fonts-dejavu-core. Text notifications remain available."
+fi
+
 section "Credentials file (metadata only)"
 if [ -f "$CRED_FILE" ]; then
   meta=$(stat -c '%a %U' "$CRED_FILE")

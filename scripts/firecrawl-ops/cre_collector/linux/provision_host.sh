@@ -84,7 +84,7 @@ if [ "$PLAN" = 1 ]; then
   cat <<EOF
 Plan (nothing changed):
  1. Check Ubuntu 24.04, root, memory, disk
- 2. apt: base packages, unattended security upgrades
+ 2. apt: base packages, Slack chart renderer and fonts, unattended security upgrades
  3. Docker Engine + compose plugin from Docker's signed apt repo (key $DOCKER_KEY_FPR)
  4. Node $NODE_MAJOR from nodejs.org, SHA-256 checked, in /opt/node
  5. Swap file ${SWAP_GIB} GiB (0 skips)
@@ -167,7 +167,7 @@ ok "Ubuntu 24.04, $((mem_kib / 1024 / 1024)) GiB memory, $((disk_kib / 1024 / 10
 step "2. Base packages"
 apt-get update -q
 apt-get install -y -q ca-certificates curl git gnupg iproute2 python3 postgresql-client ufw \
-  unattended-upgrades xz-utils util-linux openssh-client
+  unattended-upgrades xz-utils util-linux openssh-client librsvg2-bin fonts-dejavu-core
 dpkg-reconfigure -f noninteractive unattended-upgrades >/dev/null
 ok "base packages and unattended security upgrades"
 

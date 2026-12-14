@@ -786,8 +786,9 @@ overlap refusal (exit 73) equivalent to `IgnoreNew`, the same per-source
 environment and guard pins, and the runner's exit code returned unchanged.
 Eight sources that block cloud IP ranges (`cbre`, `colliers`, `colliers-main`,
 `daum-commercial`, `jll`, `jll-investor`, `kidder-mathews`, `newmark`) are
-excluded by default; a blocked source stays excluded rather than being routed
-around its bot check.
+excluded by default. Never route around a bot check. The separate publisher
+hold on `marcus-millichap` also excludes it from the pilot and cannot be
+lifted by an IP exception.
 
 `linux/install_systemd.py` renders a oneshot service and timer (plus a data-age
 pair), previewing by default. `--install` copies them create-only and reloads
