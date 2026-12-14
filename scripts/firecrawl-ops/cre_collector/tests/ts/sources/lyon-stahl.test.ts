@@ -1015,7 +1015,15 @@ test("Lyon diagnostic preserves observed lease cards without treating their pric
         <h2>3062-3074 W 8th St, Los Angeles, CA 90005</h2><i class="fa fa-map-marker"></i><strong>Los Angeles, CA</strong>
       </div>
       <div class="description-text"><p>Fully leased. Long-term tenants on NNN leases.</p>
-        <p hidden>Available for lease</p></div></div>
+        <p hidden>Available for lease</p></div>
+      <section class="highlights"><h3>Investment Highlights</h3><ul>
+        <li>Fully occupied 8-tenant center.</li><li>Long-Term Tenants on NNN lease structure.</li>
+        <li hidden>In-place annual base rental income of $200,000.</li>
+      </ul></section>
+      <section class="description"><div><h3>Executive Summary</h3></div><div>
+        Example broker Alex Sample reports in-place annual base rental income of $321,000.25.
+      </div></section></div>
+      <aside><section class="description"><h3>Executive Summary</h3>In-place annual base rental income of $10,000.</section></aside>
       <ul class="property-features-sec"><li><strong>Sale Price:</strong> $5,300,000</li></ul></div>`, {
       headers: { "content-type": "text/html" },
     });
@@ -1034,6 +1042,11 @@ test("Lyon diagnostic preserves observed lease cards without treating their pric
   assert.equal(observation?.oppositeFilterEvidence, true);
   assert.deepEqual(observation?.visibleTransactionEvidence,
     [{ source: "property_features", transaction: "sale", text: "Sale Price: $5,300,000" }]);
+  assert.deepEqual(observation?.tenantIncomeEvidence, [
+    { source: "property_highlights", kind: "occupancy", text: "Fully occupied 8-tenant" },
+    { source: "property_highlights", kind: "existing_tenant_lease_structure", text: "Long-Term Tenants on NNN lease structure" },
+    { source: "property_description", kind: "in_place_rental_income", text: "in-place annual base rental income of $321,000.25" },
+  ]);
   assert.deepEqual(page.heldOccurrences, [{
     transaction: "lease", url: leaseCard, reason: "detail_not_qualified",
     detail: { kind: "rejected", reason: "missing RealEstateListing JSON-LD" },
