@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import json
 
-import cre_checkpoint_series as series
 import pytest
 
+import cre_checkpoint_refresh as refresh
+import cre_checkpoint_series as series
 
-def config(sources=("cbre", "jll")):
+
+def config(sources=("cbre", "jll"), *, page_cap=400):
     return series.series_config(
         sources=sources,
-        page_cap=400,
+        page_cap=page_cap,
         concurrency=3,
         attempts_per_source=3,
         max_resume_age_hours=24.0,
@@ -30,6 +32,47 @@ def test_parse_all_uses_current_complete_registry():
     assert parsed[0] == "cbre"
     assert "mcgraw-commercial" in parsed
     assert tuple(key for key in parsed if key != "mcgraw-commercial")[-1] == "nai-dominion"
+
+
+def test_weekly_full_series_repins_jll_cache_and_collects_unlimited(tmp_path):
+    # The weekly invocation is a fresh --sources all --page-cap 0 series.
+    sources = series.parse_sources("all")
+    argv = series.build_checkpoint_argv(
+        "jll",
+        child_out_root=tmp_path,
+        env_file=None,
+        config=config(sources, page_cap=0),
+    )
+    for flag, value in (
+        ("--sources", "jll"),
+        ("--page-cap", "0"),
+        ("--transactions", "both"),
+    ):
+        assert argv[argv.index(flag) + 1] == value
+    assert "--resume" not in argv
+    assert "--mark-missing" not in argv
+
+    previous_run = tmp_path / "2026-07-22T120000Z"
+    previous_env, _ = refresh.fresh_source_env(
+        "jll",
+        previous_run,
+        {},
+        generation_started_at="2026-07-22T12:00:00Z",
+    )
+    weekly_run = tmp_path / "2026-07-29T120000Z"
+    weekly_start = "2026-07-29T12:00:00Z"
+    current_env, _ = refresh.fresh_source_env(
+        "jll",
+        weekly_run,
+        previous_env,
+        generation_started_at=weekly_start,
+    )
+    assert current_env["CRE_REFRESH_GENERATION"] == weekly_run.name
+    assert current_env["CRE_REQUIRE_FRESH_DETAILS"] == "1"
+    assert current_env["JLL_DETAIL_CACHE_DIR"] == str(
+        weekly_run / "cache" / "jll-detail"
+    )
+    assert current_env["JLL_DETAIL_CACHE_MIN_CACHED_AT"] == weekly_start
 
 
 def test_historical_non_daum_readback_survives_admission_registry_drift(tmp_path):

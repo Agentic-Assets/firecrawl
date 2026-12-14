@@ -54,6 +54,15 @@ fingerprint changes can queue enrichment; revision-only, text/image/document-onl
 changes and reappearance alone do not automatically queue it. Full acquisition
 remains responsible for creating previously un-ingested listings.
 
+An unchanged monitor fingerprint covers the observed price and status fields.
+If detail age or a reliable change signal is unknown, use the existing guarded
+source refresh to obtain current detail evidence. A fresh `cre_checkpoint_series.py
+--sources all --page-cap 0` is the weekly full-scope path. A finite source scope
+can reverify a source between full runs. Both paths require their ordinary
+additive write and readback gates. Strict JLL can reuse a detail from the same
+generation only with a current detail observation timestamp. A stale, missing
+or malformed detail clock takes the ordinary uncached acquisition path.
+
 Unbound Matthews enrichment is refused before listing ingestion or claim
 completion. Its caller-bound targeted contract requires a current sitemap,
 genuine detail observations and the existing Linux/WSL guarded owner, with a

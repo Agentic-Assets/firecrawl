@@ -1796,6 +1796,76 @@ test("JLL detail cache is generation-specific and preserves observation time", (
   }
 });
 
+test("strict JLL cache reuse requires a current detail observation", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "jll-cache-observation-"));
+  const startedAt = "2026-07-29T12:00:00Z";
+  const observedAt = "2026-07-29T12:00:01Z";
+  const generation = "jll-cache-observation";
+  const env = {
+    CRE_REFRESH_GENERATION: generation,
+    CRE_REFRESH_STARTED_AT: startedAt,
+    CRE_REQUIRE_FRESH_DETAILS: "1",
+    JLL_DETAIL_CACHE_DIR: directory,
+    JLL_DETAIL_CACHE_MIN_CACHED_AT: startedAt,
+  };
+  const previous = Object.keys(env).map(
+    (key) => [key, process.env[key]] as const,
+  );
+  Object.assign(process.env, env);
+  t.after(() => {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  const url = "https://property.jll.com/listings/cache-observation";
+  t.mock.method(globalThis, "fetch", async () =>
+    assert.fail("unexpected network request"),
+  );
+  const detail = t.mock.method(
+    firecrawl,
+    "scrape",
+    async (requestedUrl: string, options?: { maxAge?: number }) => {
+      assert.equal(requestedUrl, url);
+      assert.equal(options?.maxAge, 0);
+      return { rawHtml: "<html>live fixture</html>" };
+    },
+  );
+
+  writeJllDetailCache(url, {
+    rawHtml: "<html>cached fixture</html>",
+    markdown: "",
+    links: [],
+    detailObservation: {
+      observedAt,
+      generationId: generation,
+      method: "jll_detail",
+      cacheDisposition: "live",
+    },
+  });
+  const path = jllDetailCachePath(url);
+  const original = JSON.parse(readFileSync(path, "utf8"));
+  const reused = await scrapeJllDetailDoc(url);
+  assert.equal(reused.detailObservation?.cacheDisposition, "generation_cache");
+  assert.equal(reused.detailObservation?.observedAt, observedAt);
+  assert.equal(detail.mock.callCount(), 0);
+
+  for (const [index, defect] of [
+    { detailObservedAt: "2026-07-28T12:00:00Z" },
+    { detailObservedAt: undefined },
+    { detailObservedAt: "unknown" },
+    { generationId: "previous-collection" },
+  ].entries()) {
+    writeFileSync(path, JSON.stringify({ ...original, ...defect }));
+    const fresh = await scrapeJllDetailDoc(url);
+    assert.equal(fresh.detailObservation?.cacheDisposition, "live");
+    assert.equal(fresh.rawHtml, "<html>live fixture</html>");
+    assert.equal(detail.mock.callCount(), index + 1);
+  }
+});
+
 test("JLL search uses an uncached GraphQL POST with exact page variables", async () => {
   const oldFetch = globalThis.fetch;
   const oldStrict = process.env.CRE_REQUIRE_FRESH_DETAILS;
