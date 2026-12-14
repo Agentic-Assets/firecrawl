@@ -326,8 +326,12 @@ python3 linux/lean_ab_trial.py                         # plan only
 python3 linux/lean_ab_trial.py --sources cushman-wakefield,interra-realty
 ```
 
-Add `--run` as administrator only on a supervised, idle trial host. The tool
-checks for active collectors, scheduled services and writer locks before
+Add `--run` as administrator only on a supervised, idle trial host. Use the
+default local Docker context and socket at `/var/run/docker.sock`. The trial
+pins that socket for all changes, inspections and restoration. It checks both
+resolved API port mappings before changing the stack and verifies the running
+API publishes only `127.0.0.1:3002` over TCP.
+The tool checks for active collectors, scheduled services and writer locks before
 changing the stack. It runs baseline, lean and baseline again, collecting
 bounded sales as the service user without database credentials. It attempts
 to restore the baseline while idle. SIGINT and SIGTERM let the current
@@ -363,11 +367,18 @@ A changed stack or missing telemetry invalidates the comparison. A failed
 container check can abort before a report is written. Check the terminal
 error and confirm restoration before trying again. A failed
 probe or nonmatching output produces `not_comparable` even if the raw peak
-figures look favorable. Check the per-source sample counts when a short
-request finishes before two complete memory polls. The peak
-of simultaneous service totals must fall below both baselines by more than
-their spread. The report preserves source data and ignores collector clocks
-only in comparisons. Baseline drift or an otherwise passing subset exits 3.
+figures look favorable.
+
+The trial reads Linux cgroup v2 `memory.current` for all five full container
+IDs and host `MemAvailable` at a nominal 100 ms interval. Use rootful Docker
+with the default cgroupfs or systemd parent. Missing or ambiguous paths
+invalidate the trial. Each source needs two or more complete sweeps while its
+collection command is running. Setup and artifact copying do not count. The report
+records the interval and metric. These are sampled charged bytes including
+file cache. Compare only within this run because older Docker CLI results
+discounted cache. The peak sum from a single sweep must fall below both
+baselines by more than their spread. The report preserves source data and
+ignores collector clocks only in comparisons. Baseline drift or an otherwise passing subset exits 3.
 Invalid evidence, mismatches or insufficient savings fail (exit 1). The
 report's `pilot_qualified` field covers only this bounded comparison of sales.
 Check leases, coverage and host capacity separately.

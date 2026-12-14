@@ -44,6 +44,11 @@ CRE_SERIES_HOST_SAMPLE_MAX_AGE_SECONDS = 60
 CRE_DISPATCH_HISTORY_DAYS = 14
 CRE_DISPATCH_HISTORY_RUNS = 3
 
+# Observe short Linux comparison runs without spawning a process per poll.
+CRE_TRIAL_SAMPLE_SECONDS = 0.1
+# A single instantaneous observation cannot qualify a source.
+CRE_TRIAL_MIN_MEMORY_SAMPLES = 2
+
 # Additional collection slots on native Linux only. Keep the 4 GiB trial
 # reserve plus 1 GiB and 10 CPU percentage points per extra slot.
 CRE_EXTRA_SLOT_RESERVES = ((4, 6 * 1024**3, 20), (3, 5 * 1024**3, 10))

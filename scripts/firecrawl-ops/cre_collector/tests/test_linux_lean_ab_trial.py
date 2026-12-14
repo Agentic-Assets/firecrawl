@@ -20,19 +20,6 @@ sys.path.insert(0, str(LINUX_DIR))
 import lean_ab_trial as ab
 
 
-@pytest.mark.parametrize(
-    ("cell", "expected"),
-    [("1.5GiB / 8GiB", int(1.5 * 2**30)), ("512MiB / 16GiB", 512 * 2**20), ("900kB / 1GB", 900_000), ("0B / 0B", 0)],
-)
-def test_parse_mem_usage(cell: str, expected: int) -> None:
-    assert ab.parse_mem_usage(cell) == expected
-
-
-def test_parse_mem_usage_rejects_garbage() -> None:
-    with pytest.raises(ValueError):
-        ab.parse_mem_usage("-- / --")
-
-
 def test_normalize_drops_only_run_specific_keys() -> None:
     row = {"address": "1 Main St", "price": 100, "inventoryObservedAt": "x", "detailObservedAt": "y",
            "freshnessProvenance": {"generationId": "g", "validatedAt": "z", "observedAt": "y",
@@ -80,6 +67,45 @@ def test_plan_only_touches_nothing(monkeypatch, capsys) -> None:
     out = capsys.readouterr().out
     assert "Plan only" in out and "docker-compose.lean.yaml" in out
     assert out.count("up -d --no-build api") == 3
+
+
+def test_trial_admits_default_docker_socket(monkeypatch):
+    monkeypatch.setenv("DOCKER_CONTEXT", "default")
+    monkeypatch.setenv("DOCKER_HOST", ab.LOCAL_DOCKER_HOST)
+
+    def inspect(argv, **kwargs):
+        assert kwargs["cwd"] == ab.REPO_ROOT
+        assert argv[:4] == ["docker", "context", "inspect", "--format"]
+        return f"default\t{ab.LOCAL_DOCKER_HOST}\n"
+
+    monkeypatch.setattr(subprocess, "check_output", inspect)
+    ab.require_local_docker()
+
+
+@pytest.mark.parametrize(("override", "context"), [
+    (("DOCKER_HOST", "ssh://trial.example"), None),
+    (("DOCKER_CONTEXT", "remote"), None),
+    (None, "other-context\tunix:///var/run/docker.sock"),
+    (None, "default\ttcp://127.0.0.1:2375"),
+])
+def test_trial_refuses_other_docker_endpoints_before_preflight(monkeypatch, override, context):
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+    if override is not None:
+        monkeypatch.setenv(*override)
+    monkeypatch.setattr(ab.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(ab, "_ids", lambda user: (123, 123))
+    monkeypatch.setattr(ab, "ensure_idle", lambda: pytest.fail("unsafe Docker target passed preflight"))
+
+    def inspect(argv, **kwargs):
+        assert context is not None
+        assert kwargs["cwd"] == ab.REPO_ROOT
+        assert argv[:4] == ["docker", "context", "inspect", "--format"]
+        return context
+
+    monkeypatch.setattr(subprocess, "check_output", inspect)
+    with pytest.raises(SystemExit, match="requires the default Docker context"):
+        ab.main(["--run"])
 
 
 def test_lean_overlay_keeps_to_reviewed_settings() -> None:
@@ -278,25 +304,64 @@ def test_savings_must_exceed_baseline_run_to_run_spread():
     assert ab.memory_comparison(profiles, results)["verdict"] == "savings_not_demonstrated"
 
 
-def test_sampler_peaks_use_simultaneous_container_usage_only():
-    containers = {f"test-{name}": name for name in ab.EXPECTED_SERVICES}
-    sampler = ab.Sampler(2, containers)
+@pytest.mark.parametrize("systemd", [True, False])
+def test_live_samples_exclude_post_exit_sweeps_and_keep_simultaneous_peaks(tmp_path, monkeypatch, systemd):
+    ids = {f"{n:064x}": name for n, name in enumerate(sorted(ab.EXPECTED_SERVICES))}
+    paths = {}
+    for container, service in ids.items():
+        group = (tmp_path / "system.slice" / f"docker-{container}.scope" if systemd
+                 else tmp_path / "docker" / container)
+        group.mkdir(parents=True)
+        paths[service] = group / "memory.current"
+        paths[service].write_text("100")
+    monkeypatch.setattr(ab, "CGROUP_ROOT", tmp_path)
+    sampler = ab.Sampler(ab.CRE_TRIAL_SAMPLE_SECONDS, ab.memory_files(ids))
+    available = iter([10, 20, 1])
+    monkeypatch.setattr(ab, "mem_available", lambda: next(available))
 
-    def sample(busy):
-        return "\n".join(f"{id_}\t{200 if name == busy else 100}B / 1GiB" for id_, name in containers.items())
+    class Worker:
+        count = 0
 
-    sampler.record(sample("api"), 10)
-    sampler.record(sample("playwright-service"), 20)
+        def poll(self):
+            return 0 if self.count == 3 else None
+
+        def wait(self, timeout):
+            assert timeout == ab.CRE_TRIAL_SAMPLE_SECONDS
+            self.count += 1
+            for name, path in paths.items():
+                busy = ("api", "playwright-service", "redis")[self.count - 1]
+                path.write_text("200" if name == busy else "100")
+            raise subprocess.TimeoutExpired([], timeout)
+
+    sampler.measure(Worker())
     assert sum(sampler.peaks.values()) == 700
     assert sampler.peak_total_bytes == 600
     assert sampler.min_available == 10
-    assert sampler.samples == 2
-    for invalid in ["test-api\t900B", sample("api") + "\nunrelated\t900B",
-                    sample("api") + "\ntest-api\t900B"]:
-        with pytest.raises(ValueError):
-            sampler.record(invalid, 1)
-        assert sampler.samples == 2
-        assert sampler.peak_total_bytes == 600
+    assert sampler.samples == 2 and sampler.errors == 0
+    paths["api"].unlink()
+    with pytest.raises(ValueError, match="cgroup"):
+        ab.memory_files(ids)
+
+
+def test_missing_or_failed_live_measurement_never_counts(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    ids = {f"{n:064x}": name for n, name in enumerate(sorted(ab.EXPECTED_SERVICES))}
+    monkeypatch.setattr(ab, "CGROUP_ROOT", tmp_path)
+    for container in ids:
+        path = tmp_path / "docker" / container
+        path.mkdir(parents=True)
+        (path / "memory.current").write_text("100")
+    sampler = ab.Sampler(ab.CRE_TRIAL_SAMPLE_SECONDS, ab.memory_files(ids))
+    (path / "memory.current").write_text("bad")
+    worker = Mock()
+    worker.wait.side_effect = [subprocess.TimeoutExpired([], 1), 0]
+    worker.poll.return_value = None
+    sampler.measure(worker)
+    assert sampler.errors == 1 and sampler.samples == 0 and sampler.peaks == {}
+    worker.wait.side_effect = [0]
+    sampler.measure(worker)
+    assert sampler.samples == 0
 
 
 @pytest.mark.parametrize(("profile", "workers", "accepted"), [
@@ -312,14 +377,17 @@ def test_container_inventory_reconciles_running_labels_and_worker_setting(monkey
         for container, name, image in zip(ids, names, images, strict=True)
     }
     api_hash = "a" * 64
+    published = '{"3002/tcp":null,"3003/tcp":[{"HostIp":"127.0.0.1","HostPort":"3002"}]}'
     inspected = [
-        f"{container}\t{name}\ttrue\t{api_hash}\t{started}\t{restarts}\tfalse\t{image}\t{setting}"
+        f"{container}\t{name}\ttrue\t{api_hash}\t{started}\t{restarts}\tfalse\t{image}"
+        f"\t{published if name == 'api' else '{}'}\t{setting}"
         for container, (name, started, restarts, image, setting) in expected.items()
     ]
     outputs = iter(["\n".join(ids), "\n".join(inspected), "\n".join(ids[:-1])])
     commands = []
 
     def command(argv, **kwargs):
+        assert kwargs["cwd"] == ab.REPO_ROOT
         commands.append(argv)
         return next(outputs)
 
@@ -330,8 +398,10 @@ def test_container_inventory_reconciles_running_labels_and_worker_setting(monkey
     else:
         with pytest.raises(ValueError):
             ab.running_containers(files, api_hash)
+    assert all(cmd[:3] == ["docker", "--host", ab.LOCAL_DOCKER_HOST] for cmd in commands)
     assert commands[0][-5:] == names
     assert commands[1][-5:] == ids
+    assert "json .NetworkSettings.Ports" in commands[1][-6]
     with pytest.raises(ValueError, match="five services"):
         ab.running_containers(files, api_hash)
 
@@ -341,15 +411,58 @@ def test_trial_rejects_changed_api_after_compose_ps(monkeypatch, fault):
     ids = [f"{i:064x}" for i in range(5)]
     running = "false" if fault == "stopped" else "true"
     config = "b" * 64 if fault == "changed-config" else "a" * 64
-    outputs = iter(["api " + "a" * 64, "\n".join(ids),
-                    f"{ids[0]}\tapi\t{running}\t{config}\tstarted\t0\tfalse\timage\t5"])
+    port = {"host_ip": "127.0.0.1", "published": "3002", "protocol": "tcp"}
+    config_json = json.dumps({"services": {"api": {"ports": [port]}}})
+    outputs = iter([config_json, "api " + "a" * 64, "\n".join(ids),
+                    f"{ids[0]}\tapi\t{running}\t{config}\tstarted\t0\tfalse\timage\t{{}}\t5"])
     monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: next(outputs))
     pinned = ab.api_config_hash(ab.BASE_FILES)
     with pytest.raises(ValueError, match="trial container failed|trial API configuration"):
         ab.running_containers(ab.BASE_FILES, pinned)
 
 
+def test_wrong_lean_port_stops_before_first_compose_up(monkeypatch, tmp_path):
+    monkeypatch.setattr(ab.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(ab, "_ids", lambda user: (123, 123))
+    monkeypatch.setattr(ab, "require_local_docker", lambda: None)
+    monkeypatch.setattr(ab, "ensure_idle", lambda: None)
+    monkeypatch.setattr(ab, "compose", lambda *args: pytest.fail("changed stack before checking lean"))
+
+    def config(argv, **kwargs):
+        assert argv[:3] == ["docker", "--host", ab.LOCAL_DOCKER_HOST]
+        if "--hash" in argv:
+            return "api " + "a" * 64
+        port = "3003" if ab.LEAN_FILE in argv else "3002"
+        mapping = {"host_ip": "127.0.0.1", "published": port, "protocol": "tcp"}
+        return json.dumps({"services": {"api": {"ports": [mapping]}}})
+
+    monkeypatch.setattr(subprocess, "check_output", config)
+    with pytest.raises(ValueError, match="Compose API must publish"):
+        ab.main(["--run", "--out-dir", str(tmp_path)])
+
+
+@pytest.mark.parametrize(("container_port", "bindings"), [
+    ("3002/tcp", None),
+    ("3002/tcp", [{"HostIp": "127.0.0.1", "HostPort": "3003"}]),
+    ("3002/tcp", [{"HostIp": "0.0.0.0", "HostPort": "3002"}]),
+    ("3002/udp", [{"HostIp": "127.0.0.1", "HostPort": "3002"}]),
+    ("3002/tcp", [{"HostIp": "127.0.0.1", "HostPort": "3002"},
+                  {"HostIp": "0.0.0.0", "HostPort": "3003"}]),
+])
+def test_trial_rejects_api_without_exact_local_tcp_publication(monkeypatch, container_port, bindings):
+    ids = [f"{i:064x}" for i in range(5)]
+    pinned = "a" * 64
+    ports = json.dumps({container_port: bindings})
+    outputs = iter(["\n".join(ids),
+                    f"{ids[0]}\tapi\ttrue\t{pinned}\tstarted\t0\tfalse\timage\t{ports}\t5"])
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: next(outputs))
+    with pytest.raises(ValueError, match="must publish TCP at 127.0.0.1:3002"):
+        ab.running_containers(ab.BASE_FILES, pinned)
+
+
 def test_collection_uses_unprivileged_argv_and_private_handoff(monkeypatch, tmp_path):
+    from unittest.mock import MagicMock
+
     commands = []
     monkeypatch.setattr(ab, "_ids", lambda user: (123, 123))
     monkeypatch.setattr(ab.os, "chown", lambda *a: None)
@@ -366,8 +479,20 @@ def test_collection_uses_unprivileged_argv_and_private_handoff(monkeypatch, tmp_
             return subprocess.CompletedProcess(argv, 0)
         return subprocess.CompletedProcess(argv, 0, stdout=b'{"listings":[]}')
 
+    worker = MagicMock(returncode=0)
+    worker.__enter__.return_value = worker
+
+    def start(argv, **kwargs):
+        command(argv, **kwargs)
+        return worker
+
+    sampler = MagicMock()
+    sampler.measure.side_effect = lambda proc: commands.append("measured")
+    monkeypatch.setattr(subprocess, "Popen", start)
     monkeypatch.setattr(subprocess, "run", command)
-    run = ab.collect("svn", output, "cre", 10)
+    run = ab.collect("svn", output, "cre", 10, sampler)
+    sampler.measure.assert_called_once_with(worker)
+    assert commands.pop(1) == "measured"
     assert run["rc"] == 0
     assert f"CRE_REFRESH_GENERATION={run['generation']}" in commands[0]
     assert f"BUILDOUT_CACHE_DIR=/tmp/{run['generation']}/cache" in commands[0]
@@ -519,7 +644,7 @@ def test_every_profile_checks_fresh_scrape_even_for_direct_subset(monkeypatch, t
     monkeypatch.setattr(ab, "wait_for_api", lambda: None)
     monkeypatch.setattr(ab, "running_containers", lambda files, digest: next(inspections))
     monkeypatch.setattr(ab.scrape_probe, "check", lambda: next(probes))
-    monkeypatch.setattr(ab.Sampler, "run", lambda self: None)
+    monkeypatch.setattr(ab, "memory_files", lambda containers: {})
     monkeypatch.setattr(ab, "collect", lambda *args: {"rc": 0})
     profiles = [ab.run_profile(name, files, ["svn"], tmp_path, "cre", 2, 1, "a" * 64, lambda: None)
                 for name, files in ab.PROFILES]
@@ -531,6 +656,7 @@ def test_every_profile_checks_fresh_scrape_even_for_direct_subset(monkeypatch, t
 def trial_host(monkeypatch):
     monkeypatch.setattr(ab.os, "geteuid", lambda: 0)
     monkeypatch.setattr(ab, "_ids", lambda user: (123, 123))
+    monkeypatch.setattr(ab, "require_local_docker", lambda: None)
     monkeypatch.setattr(ab, "ensure_idle", lambda: None)
     monkeypatch.setattr(ab, "prepare_out_dir", lambda path: path)
     monkeypatch.setattr(ab, "api_config_hash", lambda files: "a" * 64 if files == ab.BASE_FILES else "b" * 64)
@@ -607,7 +733,7 @@ def test_simulated_trial_records_decision_and_restores_stack(
 def test_termination_keeps_baseline_readback_and_disqualifies_trial(monkeypatch, tmp_path, simulated_trial_host, when):
     collections = []
 
-    def collect(source, out, user, max_items):
+    def collect(source, out, user, max_items, sampler):
         name = out.parent.name
         collections.append((name, source, "started"))
         if when == name and source == ab.DEFAULT_SOURCES[0]:
@@ -626,7 +752,7 @@ def test_termination_keeps_baseline_readback_and_disqualifies_trial(monkeypatch,
         return profile_containers(name)
 
     monkeypatch.setattr(ab, "collect", collect)
-    monkeypatch.setattr(ab.Sampler, "run", lambda self: None)
+    monkeypatch.setattr(ab, "memory_files", lambda containers: {})
     monkeypatch.setattr(ab.scrape_probe, "check", lambda: True)
     monkeypatch.setattr(ab, "running_containers", inspect)
     previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
