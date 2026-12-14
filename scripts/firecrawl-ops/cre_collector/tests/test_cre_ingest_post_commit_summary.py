@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+from functools import partial
 from pathlib import Path
 
-import cre_ingest as ci
 import pytest
+
+import cre_ingest as ci
 
 OBSERVED_AT = "2026-09-13T20:00:00+00:00"
 SUMMARY_SEPARATOR = "\n\\echo ''\n\\echo '=== credeals.cre_listings after ingest ==='"
@@ -96,6 +99,27 @@ def test_summary_skip_changes_only_sql_after_commit(
     assert "credeals.cre_listings after ingest" not in skipped_sql
 
 
+def test_streamed_sql_matches_builder_and_survives_interrupted_replacement(tmp_path):
+    path = tmp_path / "ingest.sql"
+    rows = [_listing_row("svn", 1, "sale")]
+    rows[0]["title"] = "Café 🏢\tSuite 2\nWest"
+    generate = partial(ci.build_sql, rows, _job_meta(rows), OBSERVED_AT, set())
+    expected = generate().replace("\n", os.linesep).encode()
+    ci._stream_sql(path, generate)
+    assert path.read_bytes() == expected
+    if os.name == "posix":
+        assert path.stat().st_mode & 0o077 == 0
+
+    def interrupted(*, write_line):
+        write_line("BEGIN;")
+        raise ValueError("invalid later row")
+
+    with pytest.raises(ValueError, match="invalid later row"):
+        ci._stream_sql(path, interrupted)
+    assert list(tmp_path.iterdir()) == [path]
+    assert path.read_bytes() == expected
+
+
 def _write_artifact(path: Path) -> None:
     path.write_text(
         json.dumps(
@@ -127,6 +151,25 @@ def _write_artifact(path: Path) -> None:
         ),
         encoding="utf-8",
     )
+
+
+def test_cli_refuses_input_replaced_during_staging(tmp_path, monkeypatch):
+    artifact = tmp_path / "artifact.json"
+    _write_artifact(artifact)
+    monkeypatch.setattr(sys, "argv", [
+        "cre_ingest.py", "--in", str(artifact), "--keep-artifacts", str(tmp_path),
+    ])
+    readback = ci.artifact_run_identity
+
+    def replace_then_read(paths):
+        artifact.write_bytes(artifact.read_bytes() + b" ")
+        return readback(paths)
+
+    monkeypatch.setattr(ci, "artifact_run_identity", replace_then_read)
+    monkeypatch.setattr(ci, "load_db_url", lambda *_: pytest.fail("unexpected database access"))
+    with pytest.raises(SystemExit, match="input artifact changed during staging"):
+        ci.main()
+    assert not (tmp_path / "ingest.sql").exists()
 
 
 def test_cli_flag_omits_only_the_post_commit_summary(tmp_path, monkeypatch):
