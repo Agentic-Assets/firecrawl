@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import math
 
+import cre_ingest
 import pytest
 from test_ingest_stage_contract import (
     DB_REJECTED_VALUES,
@@ -29,8 +30,6 @@ from test_ingest_stage_contract import (
     raw_passes,
     run_dry_ingest,
 )
-
-import cre_ingest
 
 
 def _stage(tmp_path, listings, *, transactions=("sale", "lease")):
@@ -182,6 +181,46 @@ def test_optional_text_is_projected_without_renaming_keys_or_changing_peers(
         "good": [r"literal \udfff", {"valid": True}],
     }
     assert records[1:] == control[1:]
+
+
+@pytest.mark.parametrize("dirty_first", [True, False])
+def test_representable_optional_fields_win_across_passes(tmp_path, dirty_first):
+    first = _listing("hanley", 0, "sale")
+    second = _listing("hanley", 0, "lease")
+    dirty, clean = (first, second) if dirty_first else (second, first)
+    dirty.update(
+        description="bad\x00",
+        markdown="long malformed prose " + "\ud800" * 20,
+        highlights=["bad\udfff"],
+        amenities=["bad\x00"],
+        propertySubtype="bad\x00",
+        extraFacts={"shared": {"bad": "\x00"}, "first_valid": "first"},
+    )
+    clean.update(
+        description=r"valid literal \u0000",
+        markdown="short clean prose",
+        highlights=["🦉"],
+        amenities=["Loading Bay"],
+        propertySubtype="Business Park",
+        extraFacts={"shared": {"valid": 1}, "second_valid": "second"},
+    )
+    expected_passes = {item["transactionMode"]: item for item in (first, second)}
+    staged = [cre_ingest.to_row(item, {}, "2026-11-02T06:00:00Z") for item in (first, second)]
+    merged = cre_ingest.merge_rows(*staged)
+    for item in raw_passes(json.dumps(merged["raw_data"])):
+        expected = expected_passes[item["transactionMode"]]
+        for field in ("description", "highlights", "amenities", "markdown", "extraFacts"):
+            assert item[field] == expected[field]
+
+    _proc, _sql, (record,) = _stage(tmp_path, [first, second])
+    assert record["description"] == clean["description"]
+    assert record["markdown"] == clean["markdown"]
+    assert json.loads(record["highlights"]) == clean["highlights"]
+    assert json.loads(record["amenities"]) == clean["amenities"]
+    assert record["property_subtype"] == clean["propertySubtype"]
+    assert json.loads(record["extra_facts"]) == {
+        "shared": {"valid": 1}, "first_valid": "first", "second_valid": "second",
+    }
 
 
 @pytest.mark.parametrize("field", [

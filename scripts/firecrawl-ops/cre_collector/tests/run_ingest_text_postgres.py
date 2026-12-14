@@ -11,6 +11,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE / "observation_store")]
 
+import cre_ingest
+from avison.admission import check_result
+from avison.partition import SCHEMA, encode
+from avison.sql import build_sql as avison_sql
+from avison.sql import readback_sql
 from owned_observation_fixture_cluster import OwnedCluster, tool
 from test_ingest_stage_contract import (
     FINISHED_AT,
@@ -20,12 +25,6 @@ from test_ingest_stage_contract import (
     _write,
     run_dry_ingest,
 )
-
-import cre_ingest
-from avison.admission import check_result
-from avison.partition import SCHEMA, encode
-from avison.sql import build_sql as avison_sql
-from avison.sql import readback_sql
 
 KEEP = r"Escaped \u0000 \ud800 \udfff, supplementary 🦉, replacement �"
 STARTED = "2026-11-02T05:00:00Z"
@@ -178,7 +177,13 @@ def prove_avison_writer(sql, root):
             canonicalUrl=url,
             description=description,
             avisonPublicFactsRetention={"schema": "avison-public-facts-retention/v2"},
-            rawSharpLaunch={"id": native, "url": url, "status": "active"},
+            rawSharpLaunch={
+                "id": native,
+                "url": url,
+                "status": "active",
+                "description": description,
+                "meta_description": "alternate \udfff" if index == 0 else KEEP,
+            },
         )
         listings.append(listing)
     data = {
@@ -236,7 +241,20 @@ def prove_avison_writer(sql, root):
     for row, expected in ((affected, "bad��"), (good, KEEP)):
         (evidence,) = row["raw"]["avisonPositiveObservations"]
         assert evidence["artifactSha256"] == binding["artifact_sha256"]
-        assert evidence["listings"][0]["description"] == expected
+        listing = evidence["listings"][0]
+        assert listing["description"] == expected
+        native = listing["rawSharpLaunch"]
+        assert native["description"] == expected
+        assert native["meta_description"] == (
+            "alternate �" if row is affected else KEEP
+        )
+        assert (native["id"], native["url"], native["status"]) == (
+            listing["id"],
+            listing["url"],
+            "active",
+        )
+    assert good["raw"]["rawSharpLaunch"]["description"] == KEEP
+    assert good["raw"]["rawSharpLaunch"]["meta_description"] == KEEP
     assert (
         sql(
             "SELECT title FROM credeals.cre_listing_documents WHERE url='https://example.test/avison-prior.pdf'"

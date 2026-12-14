@@ -140,30 +140,47 @@ def project_raw_display_fields(raw):
             if projected is raw:
                 projected = dict(raw)
             projected[field] = value
+    # SharpLaunch's original feed prose is also carried in the raw listing.
+    # Its IDs, URLs, and every other native field stay outside this projection.
+    native = raw.get("rawSharpLaunch")
+    if raw.get("sourceKey") == "avison-young" and isinstance(native, dict):
+        native_prose = {
+            field: replace_invalid_text(value)
+            for field in ("description", "meta_description")
+            if isinstance(value := native.get(field), str) and has_invalid_text(value)
+        }
+        if native_prose:
+            projected = {**projected, "rawSharpLaunch": {**native, **native_prose}}
     return projected
 
 
-def project_stage_display_fields(row):
-    """Clear only optional text the database cannot hold, keeping valid peers."""
-    projected = dict(row)
+def normalized_display_changes(row):
+    """Return only the normalized optional fields PostgreSQL would reject."""
+    changes = {}
     for field in _PROSE_COLUMNS:
         value = row.get(field)
         if isinstance(value, str) and has_invalid_text(value):
-            projected[field] = None
+            changes[field] = None
     for field in _STAGE_TEXT_ARRAYS:
         value = row.get(field)
         if isinstance(value, list) and has_invalid_json_text(value):
             # The upsert replaces the whole array. Keep a prior complete array.
-            projected[field] = None
+            changes[field] = None
     facts = row.get("extra_facts")
     if isinstance(facts, dict) and has_invalid_json_text(facts):
         # A top-level fact is replaced as a unit by the JSONB merge. Omit
         # malformed facts so valid nested values already stored survive.
-        projected["extra_facts"] = {
+        changes["extra_facts"] = {
             key: item
             for key, item in facts.items()
             if not has_invalid_json_text(key) and not has_invalid_json_text(item)
         } or None
+    return changes
+
+
+def project_stage_display_fields(row):
+    """Prepare a staged copy, leaving the observed input untouched."""
+    projected = {**row, **normalized_display_changes(row)}
     if "raw_data" in row:
         projected["raw_data"] = project_raw_display_fields(row["raw_data"])
     return projected

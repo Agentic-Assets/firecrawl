@@ -61,13 +61,14 @@ import cre_geo
 import cre_parse
 from cre_artifact_scope import require_canonical_artifact
 from cre_document_boilerplate import document_boilerplate_sql
-from cre_pg_input import (
+from source_fields import rcm as rcm_fields
+from source_fields.postgres_input import (
     has_invalid_json_text,
     has_invalid_text,
+    normalized_display_changes,
     project_stage_display_fields,
     replace_invalid_text,
 )
-from source_fields import rcm as rcm_fields
 from source_fields.sql import RESERVED_KEY, build_field_updates
 
 # ---------------------------------------------------------------------------
@@ -3596,6 +3597,12 @@ def _merge_child_collections(collection, primary, secondary):
 def merge_rows(a, b):
     """Merge two staged rows for the same (slug, external_id) within a batch."""
     from source_fields.merge import merge_building_candidates
+
+    # Choose among writable display fields before the first-pass/longest-value
+    # rules. Keep the original observations for the raw-data merge below.
+    a.update(normalized_display_changes(a))
+    if incoming_changes := normalized_display_changes(b):
+        b = {**b, **incoming_changes}
     avison_prose = avison_prices.mixed_prose_snapshot(a, b)
     a["source_field_building"], a["_source_building_conflicts"] = merge_building_candidates(a, b)
     prior_candidate, incoming_candidate = a.get("source_field_count"), b.get("source_field_count")

@@ -3,13 +3,14 @@
 import uuid
 from collections import defaultdict
 
-from avison.partition import _owned_url, _urls, encode, stage
 from cre_ingest import lifecycle_transaction_lock_sql, sql_lit
-from cre_pg_input import (
+from source_fields.postgres_input import (
     has_invalid_json_text,
     project_raw_display_fields,
     project_stage_display_fields,
 )
+
+from avison.partition import _owned_url, _urls, encode, stage
 
 # Columns mapped by the ordinary production normalizer. Identity, lifecycle,
 # source clocks and coordinates are guarded separately.
