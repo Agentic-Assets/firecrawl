@@ -117,7 +117,10 @@ def _children(listing):
     return f"jsonb_build_object({fields})"
 
 
-def _postimage_query(payload):
+def _postimage_query(staged):
+    # The binding still covers every staged field. Only identities participate
+    # in this join, so avoid shipping and decoding the full payload again.
+    payload = sql_lit(json.dumps([row["external_id"] for row in staged], separators=(",", ":")))
     return f"""SELECT encode(sha256(convert_to(COALESCE(jsonb_agg(jsonb_build_object(
  'parent',to_jsonb(l),
  'source_index',COALESCE((SELECT jsonb_agg(to_jsonb(si) ORDER BY si.id) FROM credeals.cre_source_index si
@@ -128,10 +131,14 @@ def _postimage_query(payload):
   AND lower(l.external_id) IN ({_historical_url_key('other.source_url')},{_historical_url_key('other.canonical_url')})),'[]'::jsonb),
  'children',{_children('l')}
  ) ORDER BY l.external_id)::text,'[]'),'UTF8')),'hex')
- FROM jsonb_array_elements({payload}::jsonb) c(row)
+ FROM jsonb_array_elements_text({payload}::jsonb) c(identity)
  JOIN credeals.cre_brokerages b ON b.slug='matthews'
- JOIN credeals.cre_listings l ON l.brokerage_id=b.id AND l.external_id=c.row->>'external_id'
- WHERE NOT (c.row->>'external_id' IN (SELECT value FROM jsonb_array_elements_text(held) value))"""
+ JOIN credeals.cre_listings l ON l.brokerage_id=b.id AND l.external_id=c.identity
+ WHERE NOT (c.identity IN (SELECT value FROM jsonb_array_elements_text(held) value))"""
+
+
+def _partition_digest(held, reasons, updated):
+    return f"encode(sha256(convert_to(jsonb_build_array({held},{reasons},{updated})::text,'UTF8')),'hex')"
 
 
 def fill_sql(staged, binding):
@@ -242,12 +249,13 @@ SELECT {sql_lit(receipt["job"])}::uuid,b.id,'partial',
  (SELECT count(*) FROM _matthews_candidates),
  (SELECT count(*) FROM _matthews_candidates) - (SELECT count(*) FROM _matthews_held),
  (SELECT count(*) FROM _matthews_updated),1,{sql_lit(receipt["key"])},
- jsonb_build_object('schema','matthews-partial-receipt-v1','binding_sha256',{sql_lit(receipt["digest"])},
- 'held',held,'held_reasons',held_reasons,'updated',updated,'postimage_sha256',({_postimage_query(payload)}))::text
+ jsonb_build_object('schema','matthews-partial-receipt-v2','binding_sha256',{sql_lit(receipt["digest"])},
+ 'partition_sha256',{_partition_digest("held", "held_reasons", "updated")},
+ 'held',held,'held_reasons',held_reasons,'updated',updated,'postimage_sha256',({_postimage_query(staged)}))::text
 FROM credeals.cre_brokerages b
-CROSS JOIN LATERAL (SELECT COALESCE(jsonb_agg(external_id ORDER BY external_id),'[]'::jsonb) held,
+CROSS JOIN LATERAL (SELECT COALESCE(jsonb_agg(external_id ORDER BY external_id COLLATE "C"),'[]'::jsonb) held,
  COALESCE(jsonb_object_agg(external_id,reason),'{{}}'::jsonb) held_reasons FROM _matthews_held) h
-CROSS JOIN LATERAL (SELECT COALESCE(jsonb_agg(c.external_id ORDER BY c.external_id),'[]'::jsonb) updated
+CROSS JOIN LATERAL (SELECT COALESCE(jsonb_agg(c.external_id ORDER BY c.external_id COLLATE "C"),'[]'::jsonb) updated
  FROM _matthews_candidates c JOIN _matthews_eligible e USING (external_id) JOIN _matthews_updated u ON u.id=e.id) u
 WHERE b.slug='matthews';
 DO $$ BEGIN
@@ -258,28 +266,47 @@ COMMIT;
 """
 
 
+def _ordered_array(key):
+    # Verify the original database order before normalizing v1 for Python.
+    # Aggregate JSON, not text, so malformed element types cannot become IDs.
+    return f"""CASE WHEN receipt->>'schema'='matthews-partial-receipt-v2' OR receipt->'{key}'='[]'::jsonb
+ THEN receipt->'{key}' ELSE (
+    SELECT jsonb_agg(item ORDER BY (item #>> '{{}}') COLLATE "C")
+    FROM jsonb_array_elements(receipt->'{key}') AS a(item)
+    HAVING jsonb_agg(item ORDER BY item #>> '{{}}')=receipt->'{key}'
+ ) END"""
+
+
 def readback_sql(staged, binding):
     """Return a receipt match count and its held/updated partition, never rows."""
     receipt = _receipt(staged, binding)
-    payload = sql_lit(json.dumps(staged, ensure_ascii=True, separators=(",", ":"), allow_nan=False))
     return f"""
 SET TIME ZONE 'UTC';
 SET extra_float_digits=3;
 WITH matched AS (
- SELECT j.notes::jsonb AS receipt FROM credeals.cre_scrape_jobs j
+ SELECT j.notes::jsonb AS receipt, j.listings_discovered, j.listings_scraped, j.listings_saved FROM credeals.cre_scrape_jobs j
  JOIN credeals.cre_brokerages b ON b.id=j.brokerage_id AND b.slug='matthews'
  WHERE j.id={sql_lit(receipt["job"])}::uuid AND j.artifact_run_key={sql_lit(receipt["key"])}
- AND j.status='partial' AND j.notes::jsonb->>'schema'='matthews-partial-receipt-v1'
+ AND j.status='partial' AND j.notes::jsonb->>'schema' IN ('matthews-partial-receipt-v1','matthews-partial-receipt-v2')
  AND j.notes::jsonb->>'binding_sha256'={sql_lit(receipt["digest"])}
-), verified AS (
- SELECT receipt FROM matched, LATERAL (SELECT receipt->'held' AS held) h
+), checked AS MATERIALIZED (
+ SELECT {_ordered_array("held")} AS held, {_ordered_array("updated")} AS updated,
+        receipt->'held_reasons' AS held_reasons
+ FROM matched, LATERAL (SELECT receipt->'held' AS held) h
  WHERE jsonb_typeof(held)='array' AND jsonb_typeof(receipt->'updated')='array'
- AND receipt->>'postimage_sha256'=({_postimage_query(payload)})
+ AND jsonb_typeof(receipt->'held_reasons')='object'
+ AND listings_discovered={len(staged)} AND listings_scraped=listings_discovered-jsonb_array_length(held)
+ AND listings_saved=jsonb_array_length(receipt->'updated')
+ AND CASE WHEN receipt->>'schema'='matthews-partial-receipt-v1' THEN NOT receipt ? 'partition_sha256'
+          ELSE receipt->>'partition_sha256'={_partition_digest("held", "receipt->'held_reasons'", "receipt->'updated'")} END
+ AND receipt->>'postimage_sha256'=({_postimage_query(staged)})
+), verified AS (
+ SELECT * FROM checked WHERE held IS NOT NULL AND updated IS NOT NULL
 )
 SELECT jsonb_build_object('occupied_jobs',(SELECT count(*) FROM credeals.cre_scrape_jobs WHERE id={sql_lit(receipt["job"])}::uuid OR artifact_run_key={sql_lit(receipt["key"])}),
  'matching_jobs',(SELECT count(*) FROM matched),
  'verified_jobs',(SELECT count(*) FROM verified),
- 'held',COALESCE((SELECT receipt->'held' FROM verified),'[]'::jsonb),
- 'held_reasons',COALESCE((SELECT receipt->'held_reasons' FROM verified),'{{}}'::jsonb),
- 'updated',COALESCE((SELECT receipt->'updated' FROM verified),'[]'::jsonb)) AS result;
+ 'held',COALESCE((SELECT held FROM verified),'[]'::jsonb),
+ 'held_reasons',COALESCE((SELECT held_reasons FROM verified),'{{}}'::jsonb),
+ 'updated',COALESCE((SELECT updated FROM verified),'[]'::jsonb)) AS result;
 """

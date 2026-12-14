@@ -1172,6 +1172,23 @@ def verified_pipeline_summary(
             require(parent_entry.get("attempts", [])[-1].get("series_control_child_id") == child_id)
             state = result.get("state") if isinstance(result, dict) else None
             if state == "failed":
+                # A command may have returned successfully before its independent
+                # validation failed. Never count that unit or authorize a replay.
+                # The settled owner and all sibling proofs are still mandatory.
+                if (checkpoint.get("state") == "ingested"
+                        and parent_entry.get("state") == "failed_global"):
+                    ingest = checkpoint.get("ingest")
+                    require(parent.get("status") == child.get("status") == "failed"
+                            and pipeline_status == "reconciliation_required"
+                            and result.get("reason") == "global pipeline stop"
+                            and checkpoint.get("pipeline_stage") == "failed"
+                            and isinstance(ingest, dict)
+                            and type(ingest.get("rc")) is int and ingest["rc"] == 0
+                            and not checkpoint.get("ingest_recovery")
+                            and [u["state"] for u in units if source in u["sources"]] == ["failed"])
+                    failed.append(source)
+                    unverifiable.append(source)
+                    continue
                 settled_global_stop = (
                     parent.get("status") == child.get("status") == "failed"
                     and pipeline.get("status") == "reconciliation_required"
@@ -1550,6 +1567,7 @@ def verified_pipeline_summary(
                     and partial_member_report_matches(validated_units[unit_id], checkpoint, source, run_id)
                     and result.get("qualification") == "qualified_partial_subset" and result.get("partial") is True
                     and result.get("whole_source_coverage") is False and isinstance(held, list) and isinstance(updated, list)
+                    and len(held) + len(updated) <= binding["candidate_count"]
                     and type(result.get("emitted_count")) is int and result["emitted_count"] == len(updated)
                     and type(result.get("held_count")) is int and result["held_count"] == len(held)
                     and result.get("source_held_count") == binding.get("source_held_count")

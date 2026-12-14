@@ -31,8 +31,8 @@ export function titleFromFilename(url: string): string {
   }
 }
 
-export function jsonLdObjects(rawHtml: string): any[] {
-  const $ = cheerio.load(rawHtml);
+export function jsonLdObjects(rawHtml: string | cheerio.CheerioAPI): any[] {
+  const $ = typeof rawHtml === "string" ? cheerio.load(rawHtml) : rawHtml;
   const out: any[] = [];
   const visit = (value: any) => {
     if (!value) return;

@@ -53,6 +53,8 @@ def source_stage_timing(value: object) -> dict:
             "collection_finished_at",
             "validation_started_at",
         ),
+        "ready_to_writer_seconds": ("collection_finished_at", "ingest_started_at"),
+        "writer_seconds": ("ingest_started_at", "ingested_at"),
         "validation_to_ingested_seconds": ("validation_started_at", "ingested_at"),
         "post_ingest_to_verified_seconds": ("ingested_at", "verified_at"),
         "source_elapsed_seconds": ("collection_started_at", "verified_at"),

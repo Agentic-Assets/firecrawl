@@ -141,13 +141,13 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError("invalid JSON number")
 
 
-def _matthews_observations(
+def _matthews_progress(
     root: Path | int,
     run: Path,
     attempt: Mapping[str, Any],
     started_at: datetime,
     now: datetime,
-) -> int | None:
+) -> dict[str, Any] | None:
     sidecar = expected_path(Path(), attempt["number"], "matthews")
     pointer = attempt.get("matthews_partial")
     if (
@@ -155,6 +155,35 @@ def _matthews_observations(
         or pointer.get("path") != str(sidecar)
         or pointer.get("state") != "pending"
     ):
+        return None
+    # Never give a missing, stale or foreign generation a zero. Old collectors
+    # without a counter can still show progress from a bounded capture.
+    try:
+        counter = json.loads(read_local_file(
+            root, run / (str(sidecar) + ".progress"), limit=LOG_TAIL_BYTES, since=started_at,
+        ), parse_constant=_reject_json_constant)
+        observed = timestamp(counter["observedAt"])
+        count = counter["observationRecords"]
+        if (counter["schema"] == "partial-progress/v1"
+                and counter["sourceKey"] == "matthews"
+                and counter["generation"] == run.name
+                and type(counter["attempt"]) is int
+                and counter["attempt"] == attempt["number"]
+                and observed is not None and started_at <= observed <= now
+                and now - observed <= HOST_SAMPLE_AGE
+                and type(count) is int and 0 <= count <= 2**53 - 1):
+            progress = {"observation_records": count}
+            if (detail := counter.get("detail")) is not None:
+                transaction, done, total = detail["transaction"], detail["completed"], detail["total"]
+                if (transaction not in ("sale", "lease") or type(done) is not int
+                        or type(total) is not int or not 0 < done <= total <= 2**53 - 1):
+                    return None
+                progress["detail_passes"] = {transaction: {"completed": done, "total": total}}
+            return progress
+        return None
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, RecursionError, KeyError, TypeError):
         return None
     try:
         data = read_local_file(
@@ -197,7 +226,7 @@ def _matthews_observations(
                 return None
             # A new, complete row can arrive after the snapshot timestamp.
             count += int(observed_at <= now)
-        return count
+        return {"observation_records": count}
     except (OSError, ValueError, RecursionError):
         return None
 
@@ -324,11 +353,7 @@ def active_collection(
             if passes:
                 row["detail_passes"] = passes
         elif source == "matthews":
-            observations = _matthews_observations(
-                root, run, latest, attempt_started, now
-            )
-            if observations is not None:
-                row["observation_records"] = observations
+            row.update(_matthews_progress(root, run, latest, attempt_started, now) or {})
         rows.append(row)
     if not owner_attempts:
         return None

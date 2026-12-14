@@ -2491,3 +2491,27 @@ def test_serial_matthews_notification_requires_bound_receipt_and_discloses_scope
         assert result["receipt_warnings"] == warning
         limitation = result["visibility_limitation"]
         assert all(term in limitation for term in ("12 fields", "pricing", "new children", "unsupported fields", "new listing IDs", "not a durable history"))
+
+
+@pytest.mark.parametrize("fault", [None, "uncertain", "unit", "failed_command", "recovery"])
+def test_failed_post_write_check_does_not_erase_independent_units(evidence, fault):
+    setup = pipeline_evidence(evidence, second_source="matthews")
+    pipeline = setup["child"]["pipeline"]
+    pipeline.update(status="reconciliation_required", commit_outcome_unknown=fault == "uncertain")
+    pipeline["units"].append({"unit_id": "unit-0002", "state": "failed",
+                              "sources": [] if fault == "unit" else ["matthews"]})
+    pipeline["source_results"]["matthews"]["reason"] = "global pipeline stop"
+    setup["parent"]["sources"]["matthews"]["state"] = "failed_global"
+    checkpoint = setup["child"]["sources"]["matthews"]
+    checkpoint.update(state="ingested", pipeline_stage="failed", ingest={"rc": int(fault == "failed_command")})
+    if fault == "recovery":
+        checkpoint["ingest_recovery"] = {"outcome": "unknown"}
+    evidence["save"]()
+    if fault:
+        with pytest.raises(summary.SummaryUnavailable):
+            read_pipeline(evidence, [SOURCE, "matthews"])
+        return
+    result = read_pipeline(evidence, [SOURCE, "matthews"])
+    assert not result["complete"]
+    assert result["failed_source_keys"] == result["unverifiable_source_keys"] == ["matthews"]
+    assert [(r["source_key"], r["verified_listings"]) for r in result["per_source_summaries"]] == [(SOURCE, 3)]

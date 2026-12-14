@@ -2725,7 +2725,7 @@ def _safe_jll_freshness_provenance(value):
     projected = {}
     for key, allowed in _JLL_SAFE_FRESHNESS_VALUES.items():
         candidate = value.get(key)
-        if candidate in allowed:
+        if isinstance(candidate, str) and candidate in allowed:
             projected[key] = candidate
     generation = _safe_jll_generation_id(value.get("generationId"))
     if generation is not None:
@@ -2759,6 +2759,15 @@ def _safe_jll_withheld_projection(value, pricing):
     projected = {
         key: item for key, item in raw.items() if key in _JLL_WITHHELD_TOP_LEVEL
     }
+    # The writer needs these markers to protect prior children and detail time.
+    # Provider error messages can disclose prices, so retain only booleans.
+    if "detailError" in raw:
+        projected["detailError"] = True
+    if raw.get("preserveChildCollections") is True or raw.get("preserveChildCollections") == "true":
+        projected["preserveChildCollections"] = True
+    sparse = "detailError" in projected or projected.get("preserveChildCollections")
+    if sparse:
+        projected.pop("detailObservedAt", None)
     inventory = _safe_jll_inventory_observation(raw.get("inventoryObservedAt"))
     if inventory is None:
         projected.pop("inventoryObservedAt", None)
@@ -2798,6 +2807,9 @@ def _safe_jll_withheld_projection(value, pricing):
         else:
             projected.pop(key, None)
     freshness = _safe_jll_freshness_provenance(raw.get("freshnessProvenance"))
+    if sparse and freshness:
+        # Keep the inventory's run identity, without claiming successful detail.
+        freshness = {k: v for k, v in freshness.items() if k == "generationId"}
     if freshness:
         projected["freshnessProvenance"] = freshness
     else:
@@ -5663,6 +5675,11 @@ WITH ins AS (
              WHEN {essex_positive_source}
                THEN raw_data || jsonb_build_object('latestEssexPositiveObservation', raw_data::text)
              WHEN {jll_prior_partial_source_sql} THEN raw_data
+             -- Keep the canonical privacy marker above any sparse observation.
+             WHEN s.slug='jll' AND EXISTS (
+               SELECT 1 FROM credeals.cre_brokerages b
+               WHERE b.id=s.brokerage_id AND {jll_price_withheld_stage_sql}
+             ) THEN raw_data
              -- A first-seen Newmark detail is not an inventory observation.
              -- Preserve its sparse source facts without manufacturing a feed
              -- clock or nesting them under latestInventoryObservation. Existing
@@ -5887,6 +5904,8 @@ WITH ins AS (
                                     WHERE jb.id=EXCLUDED.brokerage_id AND jb.slug='jll')
                                 THEN EXCLUDED.scraped_at
                               WHEN {jll_prior_partial_target_sql} THEN EXCLUDED.scraped_at
+                              WHEN EXCLUDED.scraped_at IS NULL AND {jll_price_withheld_row_sql}
+                                THEN t.scraped_at
                               WHEN EXCLUDED.raw_data#>>'{avisonRetainedPrior,state}' = 'snapshot_limit'
                                 AND EXISTS (SELECT 1 FROM credeals.cre_brokerages avb WHERE avb.id=EXCLUDED.brokerage_id AND avb.slug='avison-young')
                                 THEN t.scraped_at
@@ -5922,6 +5941,8 @@ WITH ins AS (
                               ELSE EXCLUDED.scraped_at
                             END,
         raw_data          = CASE
+                              -- Prior public prices must not survive a sparse withheld observation.
+                              WHEN {jll_price_withheld_row_sql} THEN EXCLUDED.raw_data
                               WHEN {essex_positive_target}
                                 THEN COALESCE(t.raw_data, '{}'::jsonb) || jsonb_build_object(
                                   'latestEssexPositiveObservation', EXCLUDED.raw_data->'latestEssexPositiveObservation')
@@ -6411,16 +6432,23 @@ CREATE TEMP TABLE _child_additive ON COMMIT DROP AS
 SELECT DISTINCT u.id
 FROM _up u
 JOIN _src s USING (brokerage_id, external_id)
-JOIN _prior_vals p
+LEFT JOIN _prior_vals p
   ON p.brokerage_id = s.brokerage_id
  AND p.external_id = s.external_id
-WHERE ({avison_price_sql.get('transition_predicate', 'false')})
+-- A first-seen, withheld JLL card with a detail error is excluded from
+-- wholesale refresh. Its sanitized card children still belong to the new row.
+WHERE (p.id IS NOT NULL OR (
+          s.slug='jll' AND jsonb_path_exists(s.raw_data, '$.**.detailError')
+          AND EXISTS (SELECT 1 FROM credeals.cre_brokerages b
+                      WHERE b.id=s.brokerage_id AND {jll_price_withheld_stage_sql})
+      ))
+  AND (({avison_price_sql.get('transition_predicate', 'false')})
    OR ({essex_positive_source})
    OR jsonb_path_exists(s.raw_data, '$.**.detailError')
    OR jsonb_path_exists(
         s.raw_data,
         '$.**.preserveChildCollections ? (@ == true || @ == "true")'
-      );
+      ));
 
 -- A current JLL withholding control is a privacy boundary even when the
 -- detail request failed.  Such rows take the additive path above, which

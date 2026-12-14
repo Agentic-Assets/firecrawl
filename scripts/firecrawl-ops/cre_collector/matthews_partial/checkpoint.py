@@ -311,6 +311,20 @@ def prepare_candidate(run_dir, manifest, attempt, *, git_identity, settled_rcs=(
             "held_count": len(result["held"]), "receipt_warnings": result["receipt_warnings"], "attempt_rc": attempt["rc"]}
 
 
+def _sealed_bytes(root, candidate):
+    """Check private custody and hashes even when reusing a verified projection."""
+    original = _read_private(root / candidate["original_path"])
+    raw_candidate = _read_private(root / candidate["path"])
+    raw_gate = _read_private(root / candidate["gate_path"])
+    if (hashlib.sha256(original).hexdigest() != candidate["original_sha256"]
+            or hashlib.sha256(raw_candidate).hexdigest() != candidate.get("sha256")
+            or len(raw_candidate) != candidate.get("bytes")
+            or hashlib.sha256(raw_gate).hexdigest() != candidate.get("gate_sha256")
+            or len(raw_gate) != candidate.get("gate_bytes")):
+        raise ValueError("Matthews sealed evidence changed")
+    return original, raw_candidate, raw_gate
+
+
 def recheck_candidate(run_dir, manifest, attempt, *, git_identity, target_sha256, settled_rcs=(0, 1)):
     """Rederive a sealed candidate before write/readback on the bound target."""
     root = Path(run_dir)
@@ -340,15 +354,7 @@ def recheck_candidate(run_dir, manifest, attempt, *, git_identity, target_sha256
     relative = Path(candidate.get("original_path") or "")
     if relative.is_absolute() or ".." in relative.parts or not relative.parts or relative.parts[0] != "rejected":
         raise ValueError("Matthews original path changed")
-    original = _read_private(root / relative)
-    raw_candidate = _read_private(root / candidate["path"])
-    raw_gate = _read_private(root / candidate["gate_path"])
-    if (hashlib.sha256(original).hexdigest() != candidate["original_sha256"]
-            or hashlib.sha256(raw_candidate).hexdigest() != candidate.get("sha256")
-            or len(raw_candidate) != candidate.get("bytes")
-            or hashlib.sha256(raw_gate).hexdigest() != candidate.get("gate_sha256")
-            or len(raw_gate) != candidate.get("gate_bytes")):
-        raise ValueError("Matthews sealed evidence changed")
+    original, raw_candidate, raw_gate = _sealed_bytes(root, candidate)
     recomputed = derive(original, generation_id=manifest["run_id"], generation_started_at=manifest["started_at"],
                         attempt_started_at=attempt["started_at"], attempt_finished_at=attempt["finished_at"],
                         settled_capture=attempt.get("matthews_partial"))
@@ -432,10 +438,19 @@ def gate_projection(raw, candidate):
 
 def admit_gate(artifact_path, run_dir, manifest, report, *, git_identity, target_sha256, phase, settled_rcs=(0, 1)):
     """Qualify only the bound partial projection under an existing live gate."""
-    from cre_current_inventory_admission import validate_report_scope
+    _, binding = recheck_gates(
+        artifact_path, run_dir, manifest, [(phase, report)],
+        git_identity=git_identity, target_sha256=target_sha256, settled_rcs=settled_rcs,
+    )
+    return binding
+
+
+def recheck_gates(artifact_path, run_dir, manifest, reports, *, git_identity, target_sha256, settled_rcs):
+    """Derive once per context. Neither report sees the mutable staged rows."""
     from cre_gate import count_artifacts
 
-    if phase not in ("source", "aggregate"):
+    reports = tuple(reports)
+    if tuple(phase for phase, _ in reports) not in (("source",), ("aggregate",), ("source", "aggregate")):
         raise ValueError("invalid Matthews gate phase")
     checkpoint = manifest["sources"]["matthews"]
     attempts = checkpoint.get("attempts") or []
@@ -454,11 +469,31 @@ def admit_gate(artifact_path, run_dir, manifest, report, *, git_identity, target
     if (sources != {"matthews"} or errors.get("matthews") != "matthews_partial_incomplete"
             or rejects != 0 or current.get("matthews") != len(data["rows"])):
         raise ValueError("Matthews gate counts differ")
+    binding = {"schema": "matthews-existing-parent-partial-v1", "scope": "matthews_existing_parent_partial_v1",
+               "source_key": "matthews", "artifact_sha256": candidate["gate_sha256"],
+               "candidate_sha256": candidate["sha256"], "source_artifact_sha256": candidate["original_sha256"],
+               "generation_id": manifest["run_id"], "producer_sha": manifest["collector_git_sha"],
+               "database_target_sha256": target_sha256, "candidate_count": len(data["rows"]),
+               "source_held_count": len(data["held"]), "receipt_warnings": data["receipt_warnings"], "whole_source_coverage": False}
+    # A fresh copy of the small proof goes into each independently checked report.
+    proof = json.dumps(binding, allow_nan=False)
+    for phase, report in reports:
+        _admit_report(artifact, manifest, report, phase, json.loads(proof))
+        _sealed_bytes(Path(run_dir), candidate)
+        if git_identity() != (manifest["collector_git_sha"], False):
+            raise ValueError("Matthews code changed during gate check")
+    return data, binding
+
+
+def _admit_report(artifact, manifest, report, phase, binding):
+    from cre_current_inventory_admission import validate_report_scope
+
+    checkpoint = manifest["sources"]["matthews"]
     validate_report_scope(report, manifest, "matthews", artifact)
     summary, gate = report["summary"], report["per_source"]["matthews"]
     if (summary.get("mode") != "live" or summary.get("torow_errors") != 0
             or summary.get("baseline_updated") is not False or summary.get("baseline_update_sources") != []
-            or gate.get("current_active") != len(data["rows"])):
+            or gate.get("current_active") != binding["candidate_count"]):
         raise ValueError("Matthews gate scope differs")
     if gate.get("verdict") == "ok_additive_verified_subset":
         raw_pair = gate.get("raw_verdict"), gate.get("raw_reason")
@@ -468,12 +503,6 @@ def admit_gate(artifact_path, run_dir, manifest, report, *, git_identity, target
                ("hold", "source pass error: matthews_partial_incomplete")}
     if raw_pair not in allowed or gate.get("mark_missing_safe") is not False:
         raise ValueError("Matthews gate reason differs")
-    binding = {"schema": "matthews-existing-parent-partial-v1", "scope": "matthews_existing_parent_partial_v1",
-               "source_key": "matthews", "artifact_sha256": candidate["gate_sha256"],
-               "candidate_sha256": candidate["sha256"], "source_artifact_sha256": candidate["original_sha256"],
-               "generation_id": manifest["run_id"], "producer_sha": manifest["collector_git_sha"],
-               "database_target_sha256": target_sha256, "candidate_count": len(data["rows"]),
-               "source_held_count": len(data["held"]), "receipt_warnings": data["receipt_warnings"], "whole_source_coverage": False}
     if phase == "aggregate" and checkpoint.get("gate", {}).get("current_inventory_proof") != binding:
         raise ValueError("Matthews source gate binding changed")
     gate.update(raw_verdict=raw_pair[0], raw_reason=raw_pair[1], verdict="ok_additive_verified_subset",
@@ -495,4 +524,3 @@ def admit_gate(artifact_path, run_dir, manifest, report, *, git_identity, target
     report["scope"] = {"kind": binding["scope"] if phase == "source" else "collector_registry_verified_subset",
                        "transactions": ["sale", "lease"], "whole_source_coverage": False}
     manifest["scope"].update(kind="collector_registry_verified_subset", whole_source_coverage=False)
-    return binding

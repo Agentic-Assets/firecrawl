@@ -127,10 +127,10 @@ export function foundryPropertyEntries(propertyXml: string): Array<{ url: string
     });
 }
 
-export function foundryProviderIdentity(html: string, requestedUrl: string): string | null {
+export function foundryProviderIdentity(html: string | cheerio.CheerioAPI, requestedUrl: string): string | null {
   const requested = foundryUrl(requestedUrl, "detail");
   if (!requested) return null;
-  const $ = cheerio.load(html);
+  const $ = typeof html === "string" ? cheerio.load(html) : html;
   const canonicalRaw = clean($("link[rel='canonical']").first().attr("href"))
     ?? clean($("meta[property='og:url']").first().attr("content"));
   const canonical = canonicalRaw ? foundryUrl(canonicalRaw, "detail") : null;
@@ -161,8 +161,8 @@ export function foundryProviderIdentity(html: string, requestedUrl: string): str
 }
 
 /** Extract the provider-owned property notes from a detail page. */
-export function foundryPropertyNotes(html: string): string[] {
-  const $ = cheerio.load(html);
+export function foundryPropertyNotes(html: string | cheerio.CheerioAPI): string[] {
+  const $ = typeof html === "string" ? cheerio.load(html) : html;
   return $(".property-notes li")
     .map((_, element) => clean($(element).text()))
     .get()

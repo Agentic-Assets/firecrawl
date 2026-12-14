@@ -181,3 +181,63 @@ def test_future_series_does_not_override_latest_earlier_deadline(tmp_path, monke
     result = series.scheduled_deadline_priority(tmp_path, current_dir, current)
     assert result["previous_series"] == prior_dir.name
     assert result["order"] == ["savills", "colliers", "cbre"]
+
+
+@pytest.mark.parametrize("fault", [None, "stale", "cap", "uncertain", "unsettled", "retry", "foreign"])
+def test_local_timings_only_order_comparable_fresh_series(tmp_path, monkeypatch, fault):
+    prior_dir, current_dir, current, prior, child, receipt = case(tmp_path, monkeypatch)
+    current["started_at"] = "2026-10-16T12:00:00Z"
+    current["config"]["page_cap"] = prior["config"]["page_cap"] = 1 if fault == "cap" else 0
+    prior.update(status="complete", finished_at="2026-10-15T15:00:00Z")
+    receipt.update(status="complete")
+    child.update(status=series.SUCCESS_STATUS, collector_git_dirty=False)
+    pipeline = child["pipeline"]
+    pipeline.update(status="complete", source_timings={}, commit_outcome_unknown=False)
+    for key, end in [("cbre", 10), ("colliers", 12), ("savills", 40)]:
+        child["sources"][key].update(state="ingested", attempts=[{"number": 1}])
+        pipeline["source_results"][key] = {"state": "verified"}
+        pipeline["source_timings"][key] = {
+            "collection_started_at": "2026-10-15T12:00:00Z",
+            "collection_finished_at": f"2026-10-15T12:00:{end}Z",
+            "verified_at": "2026-10-15T12:02:00Z",
+        }
+    if fault == "stale":
+        prior["finished_at"] = "2026-01-01T00:00:00Z"
+    elif fault == "uncertain":
+        pipeline["commit_outcome_unknown"] = True
+    elif fault == "unsettled":
+        receipt["local_settlement"] = "unknown"
+    elif fault == "retry":
+        child["sources"]["savills"]["attempts"].append({"number": 2})
+    elif fault == "foreign":
+        child["preflight"]["database_target"]["value"] = "d" * 64
+    (prior_dir / "manifest.json").write_text(json.dumps(prior))
+    (prior_dir / "runs" / RUN_ID / "manifest.json").write_text(json.dumps(child))
+    assert series.scheduled_deadline_priority(tmp_path, current_dir, current) is None
+    result = series.scheduled_deadline_priority(tmp_path, current_dir, current, duration_priority=True)
+    if fault == "retry":
+        assert result["order"] == ["colliers", "cbre", "savills"]
+    elif fault:
+        assert result is None
+    else:
+        assert result["order"] == ["savills", "cbre", "colliers"]
+        assert result["duration_history"][0]["series"] == prior_dir.name
+
+
+def test_unknowns_keep_positions_and_one_outlier_does_not_displace_longest():
+    from scheduling.priority import mixed_order
+
+    sources = ["cbre", "colliers-main", "savills", "srs", "matthews"]
+    assert mixed_order(sources, []) == sources
+    assert mixed_order(sources, [{"cbre": x, "savills": 1, "matthews": 100}
+                                 for x in (10, 200, 12)]) == [
+        "matthews", "colliers-main", "savills", "srs", "cbre"
+    ]
+
+
+@pytest.mark.parametrize("args", [[], ["--pipeline", "--resume", "/tmp/absent"],
+                                   ["--pipeline", "--source-workers", "4"], ["--pipeline", "--page-cap", "1"]])
+def test_no_timing_experiment_on_resumes_capped_or_other_worker_counts(args, capsys):
+    with pytest.raises(SystemExit):
+        series.main(["--duration-priority", *args])
+    assert "duration-priority requires" in capsys.readouterr().err
