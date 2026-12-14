@@ -133,6 +133,7 @@ def verified_subset_rollback(run_dir, manifest, source, scope, label):
                 or ingest.get("mark_missing") is not False or checkpoint["state"] != "settled_ingest_failed" or recovery.get("validation_path") != relative
                 or recovery.get("reason") != "settled_ingest_failure" or recovery.get("outcome") != "exact_rollback"
                 or recovery.get("replay_safe") is not True or type(ingest.get("rc")) is not int
+                or type(recovery.get("subprocess_rc")) is not int or recovery.get("readback_ok") is not False
                 or ingest["rc"] == 0 or ingest["rc"] != recovery.get("subprocess_rc")
                 or not ingest.get("finished_at") or ingest.get("attempt_id") != checkpoint.get("subset_ingest_attempt_id")
                 or not subset_ingest_arguments(run_dir, manifest, source)):
@@ -140,7 +141,9 @@ def verified_subset_rollback(run_dir, manifest, source, scope, label):
         raw = _read_private(run_dir / relative, 16384)
         if len(raw) > 16384 or hashlib.sha256(raw).hexdigest() != recovery.get("validation_sha256"):
             return False
-        report = json.loads(raw)
+        report = json.loads(raw, object_pairs_hook=_unique_object)
+        if not isinstance(report, dict) or report.get("ok") is not False or report.get("whole_source_coverage") is not False:
+            return False
         return report == {"kind": scope, "artifact_sha256": checkpoint["artifact"]["sha256"],
             "generation_id": manifest["run_id"], "database_target_sha256": manifest_database_target_sha256(manifest),
             "attempt_id": ingest["attempt_id"], "whole_source_coverage": False, "ok": False, "outcome": "exact_rollback"}

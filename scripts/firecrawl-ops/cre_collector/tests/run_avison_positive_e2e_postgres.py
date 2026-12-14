@@ -7,6 +7,7 @@ import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import quote
 
 HERE = Path(__file__).resolve().parent
@@ -73,7 +74,7 @@ def produce(run, attempt_number=1):
 
 
 
-def guarded_path(root, *, pipeline, rate_limited=False, reject_write=False):
+def guarded_path(root, *, pipeline, rate_limited=False, reject_write=False, lost_ack=False):
     uri = f"postgresql://postgres@{quote(str(root), safe='')}:5432/postgres"
     env_file = root / "synthetic.env"
     if not env_file.exists():
@@ -83,6 +84,8 @@ def guarded_path(root, *, pipeline, rate_limited=False, reject_write=False):
     name = "guarded-pipeline" if pipeline else "guarded-serial"
     if reject_write:
         name += "-reject-write"
+    if lost_ack:
+        name += "-lost-ack"
     run = root / (name + "-after-429" if rate_limited else name)
     run.mkdir(mode=0o700)
     result, original, started, _calls = collect(run, "identity-holds")
@@ -152,8 +155,16 @@ def guarded_path(root, *, pipeline, rate_limited=False, reject_write=False):
             finally:
                 psql(root, "DROP TRIGGER reject_job ON credeals.cre_scrape_jobs; DROP FUNCTION reject_receipt();")
             raise AssertionError("database rejection did not become a verified source hold")
+        original_command = refresh._run_checkpoint_owned_command
+
+        def write_then_fail(*args, **kwargs):
+            assert original_command(*args, **kwargs) == 0
+            return 1
+
         try:
-            refresh.ingest_source(run, manifest, "avison-young", artifact, str(env_file))
+            command = write_then_fail if lost_ack else original_command
+            with patch.object(refresh, "_run_checkpoint_owned_command", command):
+                refresh.ingest_source(run, manifest, "avison-young", artifact, str(env_file))
         except Exception:
             for log in (run / "logs").glob("avison-young-ingest*.log"):
                 print(log.name, log.read_text()[-2000:], file=sys.stderr)
@@ -169,7 +180,10 @@ def guarded_path(root, *, pipeline, rate_limited=False, reject_write=False):
         assert checkpoint["gate"]["mark_missing_safe"] is False
         assert checkpoint["ingest"]["mark_missing"] is False
         assert checkpoint["ingest"]["status_activation"] is False
-        assert checkpoint["ingest"].get("rc") == 0
+        assert checkpoint["ingest"].get("rc") == int(lost_ack)
+        if lost_ack:
+            assert checkpoint["ingest"]["recovered_from_exact_readback"] is True
+            assert checkpoint["ingest_recovery"]["outcome"] == "exact_commit"
         report = {"queries": {"freshness_generations": [], "inventory_only_index": []},
                   "avison_positive_readback": observed}
         readback = refresh.verify_validation_readback(
@@ -207,6 +221,20 @@ SELECT id,'https://example.test/prior.pdf','Historic PDF' FROM credeals.cre_list
         psql(root, build_sql(data, binding, first))
         result = check_result(data, binding, json.loads(psql(root, readback_sql(data, binding, first))[-1]))
         assert result["active_count"] == 2, result
+        # Either occupied key alone means ambiguous ownership, never rollback.
+        from avison.admission import _settlement
+
+        for field, replacement in (("artifact_run_key", "'other'"), ("id", "gen_random_uuid()")):
+            psql(root, f"UPDATE credeals.cre_scrape_jobs SET {field}={replacement} RETURNING id;")
+            receipt = json.loads(psql(root, readback_sql(data, binding, first))[-1])
+            assert receipt["occupied"] == 1 and receipt["receipt"] is None
+            try:
+                _settlement(data, binding, receipt, "test", first, True)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("conflicting receipt accepted as rollback")
+            psql(root, f"UPDATE credeals.cre_scrape_jobs SET id='{first}',artifact_run_key='avison-partial:{first}';")
         assert result["sale_count"] == 1 and result["lease_count"] == 1 and result["both_count"] == 0
         kept = psql(root, "SELECT title,raw_data->>'historicalFact' FROM credeals.cre_listings WHERE external_id='9003';")
         assert kept == ["Existing sale title|survives"], kept
@@ -232,6 +260,7 @@ SELECT id,'historic-other','avison-young',{lease},true FROM credeals.cre_brokera
             guarded_path(root, pipeline=pipeline)
         guarded_path(root, pipeline=True, rate_limited=True)
         guarded_path(root, pipeline=True, reject_write=True)
+        guarded_path(root, pipeline=True, lost_ack=True)
         print("Avison real source/aggregate gates, direct inherited authority, partial SQL and exact readback verified.")
         full_data = dict(data)
         for key in ("schema", "sourceArtifactSha256", "sourceHeldOccurrences", "heldProviderIds"):

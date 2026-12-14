@@ -274,7 +274,7 @@ def readback_sql(data, binding, attempt_id):
     """Lock before snapshot and return exact committed active postimages."""
     job_id = str(uuid.UUID(attempt_id))
     return f"""
-BEGIN;
+BEGIN ISOLATION LEVEL READ COMMITTED;
 SET LOCAL TIME ZONE 'UTC';
 SET LOCAL extra_float_digits=3;
 {lifecycle_transaction_lock_sql()}
