@@ -103,6 +103,7 @@ ADAPTER_VERSION = "2026-05-24.2"
 OCR_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_OCR)
 OCR_ACTIVE_LOCK = threading.Lock()
 OCR_ACTIVE_COUNT = 0
+PHYSICAL_PAGE_MARKER = "<!-- local-firepdf:physical-page-boundary -->"
 
 DEFAULT_DOCLING_OPTIONS: dict[str, Any] = {
     "from_formats": ["pdf"],
@@ -522,6 +523,9 @@ def merge_docling_overrides(options: dict[str, Any], request_body: dict[str, Any
 
 def call_docling(pdf_path: Path, timeout: float, max_pages: int | None, request_body: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
     options = merge_docling_overrides(docling_options(timeout, max_pages), request_body)
+    if request_body.get("include_page_markdown") is True:
+        options["to_formats"] = list(dict.fromkeys([*options["to_formats"], "md", "json"]))
+        options["md_page_break_placeholder"] = PHYSICAL_PAGE_MARKER
     payload = {
         "options": options,
         "sources": [
@@ -636,6 +640,59 @@ def resolve_json_ref(document: dict[str, Any], ref: str) -> Any:
         else:
             raise KeyError(ref)
     return current
+
+
+def physical_page_markdown(docling_result: Any, page_count: int | None) -> list[dict[str, Any]]:
+    error = AdapterError("Docling did not provide complete physical page markdown", status=502)
+    results = iter_documents(docling_result)
+    if page_count is None or len(results) != 1:
+        raise error
+    result = results[0]
+    document = result.get("document")
+    if result.get("status") != "success" or result.get("errors") or not isinstance(document, dict):
+        raise error
+    markdown = document.get("md_content")
+    content = document.get("json_content")
+    if not isinstance(markdown, str) or not isinstance(content, dict):
+        raise error
+
+    chunks = re.split(rf"(?m)^[ \t]*{re.escape(PHYSICAL_PAGE_MARKER)}[ \t]*\r?$", markdown)
+    if len(chunks) != page_count or any(not chunk.strip() for chunk in chunks):
+        raise error
+
+    # Docling emits a separator only when the next item's page number increases.
+    # Check ordered body provenance too, so skips, reversals, and items spanning
+    # pages cannot be mistaken for one physical page per returned chunk.
+    pages = []
+    try:
+        pending = [content["body"]]
+        visited = set()
+        while pending:
+            item = pending.pop()
+            ref = item["self_ref"]
+            if ref in visited:
+                raise error
+            visited.add(ref)
+            if item.get("content_layer", "body") != "body":
+                continue
+            if any(PHYSICAL_PAGE_MARKER in str(item.get(field, "")) for field in ("text", "orig")):
+                raise error
+            provenance = item.get("prov") or []
+            if provenance:
+                page = provenance[0]["page_no"]
+                if type(page) is not int or any(span["page_no"] != page for span in provenance):
+                    raise error
+                if not pages or page != pages[-1]:
+                    pages.append(page)
+            elif "prov" in item and page_count > 1:
+                raise error
+            pending.extend(resolve_json_ref(content, child["$ref"]) for child in reversed(item["children"]))
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+        raise error from exc
+
+    if pages != list(range(1, page_count + 1)):
+        raise error
+    return [{"page": page, "markdown": chunk.strip("\r\n")} for page, chunk in zip(pages, chunks)]
 
 
 def first_page_no(item: dict[str, Any]) -> int | None:
@@ -1016,6 +1073,7 @@ def handle_ocr(request_body: dict[str, Any]) -> dict[str, Any]:
         OCR_ACTIVE_COUNT += 1
 
     scrape_id = str(request_body.get("scrape_id") or uuid4().hex)
+    include_page_markdown = request_body.get("include_page_markdown") is True
     max_pages_raw = request_body.get("max_pages")
     max_pages = int(max_pages_raw) if isinstance(max_pages_raw, (int, float)) and max_pages_raw > 0 else None
 
@@ -1028,6 +1086,18 @@ def handle_ocr(request_body: dict[str, Any]) -> dict[str, Any]:
         pdf_path, processed_pages = limited_pdf_if_possible(original_pdf, max_pages, total_pages, tmpdir)
         if processed_pages is None:
             processed_pages = count_pages(pdf_path) or max_pages or total_pages
+        docling_max_pages = max_pages
+        if include_page_markdown:
+            # The legacy limit helper may report a requested cap even when the
+            # original file had to be sent. Verify against the file actually sent.
+            input_pages = total_pages if pdf_path == original_pdf else count_pages(pdf_path)
+            if not input_pages or input_pages < 0:
+                raise AdapterError("Cannot verify the physical page count of the PDF sent to Docling", status=502)
+            processed_pages = capped_page_count(max_pages, input_pages)
+            if processed_pages != capped_page_count(max_pages, total_pages):
+                raise AdapterError("The PDF sent to Docling has fewer pages than the requested range", status=502)
+            if max_pages:
+                docling_max_pages = processed_pages
 
         timeout = remaining_timeout(request_body)
         log(
@@ -1039,7 +1109,7 @@ def handle_ocr(request_body: dict[str, Any]) -> dict[str, Any]:
             max_pages=max_pages,
             timeout=timeout,
         )
-        docling_result, effective_options = call_docling(pdf_path, timeout, max_pages, request_body)
+        docling_result, effective_options = call_docling(pdf_path, timeout, docling_max_pages, request_body)
         fingerprint = settings_fingerprint(effective_options)
         save_debug(
             scrape_id,
@@ -1053,11 +1123,12 @@ def handle_ocr(request_body: dict[str, Any]) -> dict[str, Any]:
             },
         )
         markdown, errors = extract_markdown(docling_result)
+        pages = physical_page_markdown(docling_result, processed_pages) if include_page_markdown else None
         page_marker = str(effective_options.get("md_page_break_placeholder") or "").strip()
         boundary_source = "none"
         if page_marker and page_marker in markdown:
             boundary_source = "docling_markdown_page_break"
-        if page_marker and page_marker not in markdown:
+        if pages is None and page_marker and page_marker not in markdown:
             page_markdown = extract_page_markdown_from_json(docling_result, page_marker)
             if page_markdown and len(page_markdown) >= max(500, int(len(markdown) * 0.5)):
                 log(
@@ -1145,7 +1216,8 @@ def handle_ocr(request_body: dict[str, Any]) -> dict[str, Any]:
             )
 
         return {
-            "markdown": markdown,
+            "markdown": "\n\n".join(page["markdown"] for page in pages) if pages else markdown,
+            **({"pages": pages} if pages is not None else {}),
             "failed_pages": [],
             "pages_processed": processed_pages or 1,
             "errors": errors,
@@ -1210,6 +1282,7 @@ class Handler(BaseHTTPRequestHandler):
                     "pages_processed": response["pages_processed"],
                     "errors": response.get("errors") or [],
                     "metadata": response.get("metadata") or {},
+                    **({"pages": response["pages"]} if "pages" in response else {}),
                 },
             )
         except AdapterError as exc:

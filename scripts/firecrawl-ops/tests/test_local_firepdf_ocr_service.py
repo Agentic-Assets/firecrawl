@@ -9,10 +9,13 @@ Run from the repo root:
 from __future__ import annotations
 
 import importlib.util
+import json
 import threading
 import unittest
+from contextlib import closing
+from http.client import HTTPConnection
 from pathlib import Path
-
+from unittest.mock import DEFAULT, patch
 
 SERVICE_PATH = Path(__file__).resolve().parents[1] / "local_firepdf_ocr_service.py"
 
@@ -26,6 +29,248 @@ def load_service_module():
 
 
 service = load_service_module()
+
+
+class PhysicalPageMarkdownTests(unittest.TestCase):
+    first_page = "# First page\n\nThis page has the opening paragraph."
+    second_page = "## Second page\n\nThe extracted text continues on this page."
+
+    def setUp(self) -> None:
+        mocks = patch.multiple(
+            service, count_pages=DEFAULT, post_json=DEFAULT, save_debug=DEFAULT, log=DEFAULT,
+        )
+        replacers = mocks.start()
+        self.addCleanup(mocks.stop)
+        self.mock_count_pages = replacers["count_pages"]
+        self.mock_count_pages.return_value = 2
+        self.mock_post = replacers["post_json"]
+        self.request = {"pdf": "JVBERi0xLjQK", "include_page_markdown": True}
+
+    def docling_result(self, *pages):
+        text_items = [
+            {
+                "self_ref": f"#/texts/{index}",
+                "text": markdown,
+                "prov": [{"page_no": page}],
+                "children": [],
+            }
+            for index, (page, markdown) in enumerate(pages)
+        ]
+        return {
+            "status": "success",
+            "document": {
+                "md_content": f"\n\n{service.PHYSICAL_PAGE_MARKER}\n\n".join(
+                    markdown for _, markdown in pages
+                ),
+                "json_content": {
+                    "body": {
+                        "self_ref": "#/body",
+                        "children": [{"$ref": item["self_ref"]} for item in text_items],
+                    },
+                    "texts": text_items,
+                },
+            },
+        }
+
+    def test_inline_ocr_returns_markdown_for_each_physical_page(self) -> None:
+        self.request["docling_options"] = {
+            "to_formats": ["html"],
+            "md_page_break_placeholder": "profile marker",
+        }
+        self.mock_post.return_value = self.docling_result(
+            (1, self.first_page), (2, self.second_page)
+        )
+        with service.ThreadingHTTPServer(("127.0.0.1", 0), service.Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with closing(
+                    HTTPConnection(*server.server_address, timeout=5)
+                ) as connection:
+                    connection.request("POST", "/ocr", json.dumps(self.request))
+                    result = connection.getresponse()
+                    self.assertEqual(result.status, 200)
+                    response = json.load(result)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+
+        self.assertEqual(
+            response["pages"],
+            [
+                {"page": 1, "markdown": self.first_page},
+                {"page": 2, "markdown": self.second_page},
+            ],
+        )
+        self.assertEqual(
+            response["markdown"], f"{self.first_page}\n\n{self.second_page}"
+        )
+        self.assertEqual(response["pages_processed"], 2)
+        self.assertEqual(response["failed_pages"], [])
+        self.assertEqual(
+            response["metadata"]["page_boundaries"]["source"],
+            "docling_markdown_page_break",
+        )
+        self.assertNotIn("markdown", response["metadata"]["pages"][0])
+        options = self.mock_post.call_args.args[1]["options"]
+        self.assertEqual(
+            options["md_page_break_placeholder"], service.PHYSICAL_PAGE_MARKER
+        )
+        self.assertEqual(options["to_formats"], ["html", "md", "json"])
+
+    def test_non_page_requests_keep_legacy_output(self) -> None:
+        self.mock_post.return_value = {
+            "document": {"md_content": self.first_page},
+            "status": "success",
+        }
+        for flag in (None, False, "true"):
+            with self.subTest(flag=flag):
+                request = {"pdf": self.request["pdf"]}
+                if flag is not None:
+                    request["include_page_markdown"] = flag
+                response = service.handle_ocr(request)
+                self.assertEqual(response["markdown"], self.first_page)
+                self.assertNotIn("pages", response)
+                self.assertIn("pages", response["metadata"])
+
+    def test_single_page_requires_no_separator_and_keeps_first_page_number(
+        self,
+    ) -> None:
+        self.mock_count_pages.return_value = 1
+        self.mock_post.return_value = self.docling_result((1, self.first_page))
+        response = service.handle_ocr(self.request)
+        self.assertEqual(response["pages"], [{"page": 1, "markdown": self.first_page}])
+
+    def test_rejects_missing_or_ambiguous_page_evidence(self) -> None:
+        result_cases = {
+            "no second page": self.docling_result((1, self.first_page)),
+            "unbounded extra page": self.docling_result(
+                (1, self.first_page), (2, self.second_page), (3, "Extra")
+            ),
+            "blank chunk": self.docling_result((1, self.first_page), (2, "")),
+            "reversed numbers": self.docling_result(
+                (2, self.first_page), (1, self.second_page)
+            ),
+            "skipped page": self.docling_result(
+                (1, self.first_page), (3, self.second_page)
+            ),
+            "partial conversion": {
+                **self.docling_result((1, self.first_page), (2, self.second_page)),
+                "status": "partial_success",
+            },
+        }
+        for name in (
+            "no raw marker",
+            "inline marker",
+            "no markdown",
+            "bad reference",
+            "cross-page node",
+            "no JSON",
+        ):
+            result_cases[name] = self.docling_result(
+                (1, self.first_page), (2, self.second_page)
+            )
+        result_cases["no raw marker"]["document"]["md_content"] = (
+            f"{self.first_page}\n\n{self.second_page}"
+        )
+        result_cases["inline marker"]["document"]["md_content"] = (
+            f"one {service.PHYSICAL_PAGE_MARKER} two"
+        )
+        result_cases["no markdown"]["document"]["md_content"] = None
+        result_cases["bad reference"]["document"]["json_content"]["body"]["children"][
+            0
+        ]["$ref"] = "#/texts/999"
+        result_cases["cross-page node"]["document"]["json_content"]["texts"][0][
+            "prov"
+        ].append({"page_no": 2})
+        result_cases["no JSON"]["document"]["json_content"] = None
+        for case, result in result_cases.items():
+            with self.subTest(case=case):
+                self.mock_post.return_value = result
+                with self.assertRaises(service.AdapterError) as error:
+                    service.handle_ocr(self.request)
+                self.assertEqual(error.exception.status, 502)
+
+    def test_page_range_is_capped_to_the_verified_pdf_count(self) -> None:
+        self.request["max_pages"] = 8
+        self.mock_post.return_value = self.docling_result(
+            (1, self.first_page), (2, self.second_page)
+        )
+        response = service.handle_ocr(self.request)
+        self.assertEqual(
+            self.mock_post.call_args.args[1]["options"]["page_range"], [1, 2]
+        )
+        self.assertEqual(response["pages_processed"], 2)
+
+    def test_uncut_pdf_still_requires_docling_to_honor_requested_page_range(
+        self,
+    ) -> None:
+        self.request["max_pages"] = 1
+        self.mock_post.return_value = self.docling_result((1, self.first_page))
+        with patch.object(service.shutil, "which", return_value=None):
+            response = service.handle_ocr(self.request)
+            self.mock_post.return_value = self.docling_result(
+                (1, self.first_page), (2, self.second_page)
+            )
+            with self.assertRaises(service.AdapterError) as error:
+                service.handle_ocr(self.request)
+        self.assertEqual(
+            self.mock_post.call_args.args[1]["options"]["page_range"], [1, 1]
+        )
+        self.assertEqual(response["pages"], [{"page": 1, "markdown": self.first_page}])
+        self.assertEqual(response["metadata"]["total_pages"], 2)
+        self.assertEqual(error.exception.status, 502)
+
+    def test_truncated_pdf_must_have_the_requested_physical_page_count(self) -> None:
+        self.request["max_pages"] = 2
+        self.mock_count_pages.side_effect = [3, 1, 3, 2]
+        self.mock_post.return_value = self.docling_result((1, self.first_page), (2, self.second_page))
+
+        def truncated_pdf(_original, _limit, _total, temp_dir):
+            path = temp_dir / "limited.pdf"
+            path.write_bytes(b"%PDF-1.4\n")
+            return path, 2
+
+        with patch.object(service, "limited_pdf_if_possible", side_effect=truncated_pdf):
+            with self.assertRaises(service.AdapterError) as error:
+                service.handle_ocr(self.request)
+            self.assertEqual(error.exception.status, 502)
+            self.mock_post.assert_not_called()
+            response = service.handle_ocr(self.request)
+        payload = self.mock_post.call_args.args[1]
+        self.assertEqual(payload["sources"][0]["filename"], "limited.pdf")
+        self.assertEqual(payload["options"]["page_range"], [1, 2])
+        self.assertEqual(response["pages_processed"], 2)
+        self.assertEqual(response["metadata"]["total_pages"], 3)
+
+    def test_unknown_pdf_count_fails_before_docling_even_with_a_requested_limit(
+        self,
+    ) -> None:
+        self.request["max_pages"] = 1
+        self.mock_count_pages.return_value = None
+        with (
+            patch.object(service.shutil, "which", return_value=None),
+            self.assertRaises(service.AdapterError) as error,
+        ):
+            service.handle_ocr(self.request)
+        self.assertEqual(error.exception.status, 502)
+        self.mock_post.assert_not_called()
+
+    def test_page_markdown_still_obeys_low_quality_gate(self) -> None:
+        boilerplate = (
+            "Downloaded from Wiley Online Library. Terms and conditions license.\n"
+            * 200
+        )
+        self.mock_post.return_value = self.docling_result(
+            (1, boilerplate), (2, boilerplate)
+        )
+        with (
+            patch.object(service, "FAIL_LOW_QUALITY", True),
+            self.assertRaises(service.AdapterError) as error,
+        ):
+            service.handle_ocr(self.request)
+        self.assertEqual(error.exception.status, 422)
+        self.assertEqual(error.exception.details["code"], "LOCAL_FIREPDF_LOW_QUALITY")
 
 
 class MarkdownQualityTests(unittest.TestCase):
