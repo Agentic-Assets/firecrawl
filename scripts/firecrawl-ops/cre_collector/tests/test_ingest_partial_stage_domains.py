@@ -18,6 +18,7 @@ import hashlib
 import json
 import math
 import re
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -90,6 +91,44 @@ def test_partial_payload_domain_columns_use_the_shared_check(source):
         assert f'stage_json_value("{column}"' in joined
     # The int4 range and CHECK bounds live only in STAGE_VALUE_DOMAINS.
     assert not re.search(r"2147483647|2\s*\*\*\s*31", joined)
+
+
+def test_foundry_populate_record_payload_preserves_evidence_without_domain_columns(tmp_path):
+    from run_foundry_active_peers_e2e_postgres import capture
+
+    from foundry.partition import PRODUCER_ERROR, project, stage
+    from foundry.sql import _payload
+
+    started = datetime(2026, 12, 14, tzinfo=UTC)
+    observed = capture(tmp_path, started)
+    sale = observed["listings"][0]
+    sale.update(units=9.0, buildingSizeSqft=4000.25)
+    raw = json.dumps(observed).encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    manifest = {
+        "run_id": tmp_path.name,
+        "started_at": started.isoformat(),
+        "config": {"transactions": ["sale", "lease"], "max_items": 0},
+    }
+    attempt = {
+        "rc": 0,
+        "error": PRODUCER_ERROR,
+        "started_at": started.isoformat(),
+        "finished_at": (started + timedelta(seconds=5)).isoformat(),
+        "rejected_artifact_sha256": digest,
+    }
+    derived = project(raw, manifest, attempt)
+    binding = {"generation_id": tmp_path.name, "artifact_sha256": digest}
+
+    rows = {row["external_id"]: row for row, _ in stage(derived)}
+    payload = _payload(derived, binding, "1" * 32)
+
+    assert type(rows[sale["id"]]["units"]) is float
+    assert all(cre_ingest.STAGE_VALUE_DOMAINS.keys().isdisjoint(item["row"]) for item in payload)
+    active = next(item for item in payload if item["row"]["external_id"] == sale["id"])
+    assert active["row"]["size_sf"] == 4000.25
+    assert active["evidence"]["listings"][0]["units"] == 9.0
+    assert type(active["evidence"]["listings"][0]["units"]) is float
 
 
 @pytest.mark.parametrize(

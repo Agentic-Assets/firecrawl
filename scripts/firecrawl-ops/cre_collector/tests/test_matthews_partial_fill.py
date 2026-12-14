@@ -28,6 +28,18 @@ class MatthewsFillTest(unittest.TestCase):
         self.assertEqual(row["cap_rate"], .065)
         self.assertNotIn("sale_price_usd", row)
 
+    def test_stages_exact_year_and_clears_cap_rate_rounded_to_check_boundary(self):
+        item = valid()
+        item["observation"].update(yearBuilt=2000.0, capRatePct=0.4999999)
+
+        row = stage([item])[0]
+
+        self.assertIs(type(row["year_built"]), int)
+        self.assertEqual(row["year_built"], 2000)
+        self.assertIsNone(row["cap_rate"])
+        self.assertEqual(row["size_sf"], 4000)
+        self.assertEqual(item["observation"]["capRatePct"], 0.4999999)
+
     def test_rejects_mismatched_identity_generation_or_clock(self):
         for mutate in (
             lambda x: x["observation"].update(id="different"),

@@ -6895,13 +6895,20 @@ def ingest_source(
             "readback_ok": False,
         }
         save_manifest(run_dir, manifest)
-        if dealflow_shortfall_candidate(manifest, source):
-            from source_fields.cbre_dealflow_checkpoint import run_readback, verify_rollback
+        if dealflow_shortfall_candidate(manifest, source) or avison_positive_candidate(manifest, source):
+            from recovery.atomic_ingest_rollback import verified_rollback
+            from source_fields.cbre_dealflow_checkpoint import (
+                run_readback as dealflow_readback,
+            )
+
+            is_avison = avison_positive_candidate(manifest, source)
+            run_readback = avison_positive_readback if is_avison else dealflow_readback
 
             checkpoint["state"] = "ingest_recovery_required"
             save_manifest(run_dir, manifest)
             observed = run_readback(run_dir, manifest, env_file, allow_exact_rollback=True)
-            relative = f"recovery/{source}-shortfall-settlement.json"
+            relative = (f"recovery/{source}-positive-settlement.json" if is_avison
+                        else f"recovery/{source}-shortfall-settlement.json")
             outcome_path = run_dir / relative
             outcome_path.parent.mkdir(exist_ok=True)
             atomic_write_json(outcome_path, observed)
@@ -6917,15 +6924,15 @@ def ingest_source(
                 save_manifest(run_dir, manifest)
                 return
             checkpoint["state"] = "settled_ingest_failed"
-            if not verify_rollback(run_dir, manifest):
+            if not verified_rollback(run_dir, manifest, source):
                 checkpoint["state"] = "ingest_recovery_required"
                 save_manifest(run_dir, manifest)
-                raise GlobalStageError("Deal Flow rollback evidence is not bound")
+                raise GlobalStageError(f"{source} rollback evidence is not bound")
             save_manifest(run_dir, manifest)
             trip = _peek_cpu_guard_trip()
             if trip is not None:
                 raise CpuGuardTrip(trip)
-            raise SettledIngestFailure("Deal Flow shortfall ingest failed; exact rollback verified")
+            raise SettledIngestFailure(f"{source} ingest failed; exact rollback verified")
         if atomic_recovery:
             if git_identity() != (code_sha, False):
                 checkpoint["state"] = "ingest_recovery_required"
@@ -7562,7 +7569,7 @@ def ingest_admitted_sources(
                 raise GlobalStageError("serial rollback requires owner verification") from exc
             if (manifest["config"]["sources"] != [source]
                     and (source != "jll" or not isinstance(exc, JllImageGuardRefusal))
-                    and (source != "matthews" or not isinstance(exc, SettledIngestFailure))):
+                    and (source not in {"matthews", "avison-young"} or not isinstance(exc, SettledIngestFailure))):
                 raise GlobalStageError("multi-source serial rollback requires reconciliation") from exc
             owner_check()
             if isinstance(exc, SettledIngestFailure) and source == "matthews":
@@ -8083,7 +8090,7 @@ def foundry_active_peers_readback(run_dir, manifest, env_file):
     return result
 
 
-def avison_positive_readback(run_dir, manifest, env_file):
+def avison_positive_readback(run_dir, manifest, env_file, *, allow_exact_rollback=False):
     from avison.admission import run_readback
 
     source = "avison-young"
@@ -8093,7 +8100,8 @@ def avison_positive_readback(run_dir, manifest, env_file):
         raise GlobalStageError("Avison positive readback lacks sealed claims")
     result = run_readback(run_dir / checkpoint["artifact"]["path"], _load_json(Path(arguments[1])),
                           target=manifest_database_target_sha256(manifest),
-                          attempt_id=checkpoint["subset_ingest_attempt_id"], env_file=env_file)
+                          attempt_id=checkpoint["subset_ingest_attempt_id"], env_file=env_file,
+                          allow_exact_rollback=allow_exact_rollback)
     subset_ingest_arguments(run_dir, manifest, source)
     return result
 
@@ -8404,9 +8412,12 @@ def verify_validation_readback(
                 failures.append(source)
             continue
         if avison_positive_candidate(manifest, source):
+            from avison.reporting import confirmed_ingest
+
             observed = validation.get("avison_positive_readback") or {}
             binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
-            ok = (observed.get("ok") is True and observed.get("whole_source_coverage") is False
+            ok = (isinstance(observed, dict) and confirmed_ingest(checkpoint, observed)
+                  and observed.get("ok") is True and observed.get("whole_source_coverage") is False
                   and observed.get("artifact_sha256") == artifact.get("sha256") == binding.get("artifact_sha256")
                   and observed.get("generation_id") == binding.get("generation_id")
                   and observed.get("attempt_id") == checkpoint.get("subset_ingest_attempt_id")
