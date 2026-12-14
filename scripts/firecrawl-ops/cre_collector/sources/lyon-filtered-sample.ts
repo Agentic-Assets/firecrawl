@@ -34,6 +34,30 @@ function visibleText(value: string): string {
   return value.replace(/\s+/g, " ").trim();
 }
 
+const tenantIncomePhrases = [
+  { kind: "occupancy", pattern: /\b(?:(?:previously|formerly|historically|projected|not)\s+)?(?:fully occupied(?:,? \d{1,3}-tenant)?|\d{1,3}(?:\.\d{1,2})?% occupancy)\b/gi },
+  { kind: "existing_tenant_lease_structure", pattern: /\b(?:long[- ]term|existing|in[- ]place) tenants? (?:on|under|with) (?:an? )?(?:NNN|triple[- ]net|modified gross|gross) leases?(?: structure)?\b/gi },
+  { kind: "in_place_rental_income", pattern: /\b(?:(?:previously|historically|projected|estimated|pro forma) )?in[- ]place (?:annual|monthly) (?:base )?rent(?:al income)?(?: of|:)? \$\s*\d[\d,]{0,14}(?:\.\d{2})?\b/gi },
+] as const;
+
+function tenantIncomeEvidence($: cheerio.CheerioAPI, header: ReturnType<cheerio.CheerioAPI>) {
+  const sections = [
+    { selector: "section.highlights", heading: "Investment Highlights", source: "property_highlights" },
+    { selector: "section.description", heading: "Executive Summary", source: "property_description" },
+  ] as const;
+  const property = header.closest(".singleLeftProperties");
+  return sections.flatMap(({ selector, heading, source }) => {
+    const section = property.find(selector).filter((_, element) =>
+      visibleText($(element).find("h2, h3, h4").first().text()).replace(/:$/, "").toLowerCase() === heading.toLowerCase()).first();
+    const segments = source === "property_highlights" ? section.find("li") : section.contents();
+    const text = visibleText(segments.toArray().map(element => $(element).text()).join(" ")).slice(0, 4000);
+    return tenantIncomePhrases.flatMap(({ kind, pattern }) =>
+      Array.from(new Set(Array.from(text.matchAll(pattern), match => match[0]))).slice(0, 2)
+        .map(quote => ({ source, kind, text: quote }))
+    );
+  });
+}
+
 function observeVisibleDetail(html: string, url: string, transaction: Tx, lyonStahlPostId: string, detailObservedAt: string) {
   const $ = cheerio.load(html);
   $("script, style, noscript, template, [hidden], [aria-hidden='true']").remove();
@@ -79,6 +103,7 @@ function observeVisibleDetail(html: string, url: string, transaction: Tx, lyonSt
     currentMarketStatus: null,
     oppositeFilterEvidence: tenures.size > 0 && !tenures.has(transaction),
     visibleTransactionEvidence,
+    tenantIncomeEvidence: tenantIncomeEvidence($, header),
   };
 }
 

@@ -1,0 +1,14 @@
+{
+  "name": "@agentic-assets/jev",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.12" },
+  "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" } },
+  "scripts": {
+    "build": "python3 build_limits.py && tsc -p tsconfig.json",
+    "test": "npm run build && node --test dist/tests/*.test.js"
+  },
+  "dependencies": { "ai": "7.1.5" },
+  "devDependencies": { "@types/node": "25.9.3", "typescript": "6.0.3" }
+}
