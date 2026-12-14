@@ -409,6 +409,44 @@ def test_admitted_series_dispatches_pinned_runner_and_propagates_exit(api, colle
 
 
 @NON_ROOT
+@pytest.mark.parametrize("error", [None, OSError("secret"), launcher.LauncherRefusal("audit_failed", "secret")])
+def test_live_audit_is_optional_and_never_skips_wait(collector, monkeypatch, capsys, error):
+    monkeypatch.setenv("INVOCATION_ID", "b" * 32)
+    monkeypatch.setenv("SYNTHETIC_EXIT", "124")
+    monkeypatch.setattr(safe, "_process_identity", lambda pid: {"pid": pid, "start_ticks": 123})
+    write = launcher.write_audit
+    wait = subprocess.Popen.wait
+    seen = []
+
+    def publish(path, record):
+        if record["dispatch"] == "attempted" and error:
+            seen.append("refused")
+            raise error
+        write(path, record)
+
+    def observe(child, *args, **kwargs):
+        seen.append((child.pid, collector.audits()))
+        return wait(child, *args, **kwargs)
+
+    monkeypatch.setattr(launcher, "write_audit", publish)
+    monkeypatch.setattr(subprocess.Popen, "wait", observe)
+    assert launcher.main(_series_argv(str(collector.env_file), "--sources", "matthews")) == 124
+    if error:
+        assert seen.pop(0) == "refused"
+    [(pid, [live])] = seen
+    assert live["systemdInvocationId"] == "b" * 32
+    assert live["wrapperExitCode"] is None
+    if error:
+        assert live["dispatch"] == "pending"
+    else:
+        assert live["dispatch"] == "attempted" and live["dispatchUnixMs"] > 0
+        assert live["runnerOwner"] == {"pid": pid, "start_ticks": 123}
+    [terminal] = collector.audits()
+    assert terminal["dispatch"] == "returned" and terminal["nativeExitCode"] == 124
+    assert "secret" not in capsys.readouterr().err
+
+
+@NON_ROOT
 def test_missing_runner_identity_does_not_change_exit_or_log_errors(collector, monkeypatch, capsys):
     def unavailable(_pid):
         raise safe.StopRefused("sensitive process details")

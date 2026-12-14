@@ -775,6 +775,13 @@ def main(argv: list[str] | None = None) -> int:
             relay.forwarded = True
             relay.child.send_signal(signal.SIGTERM if relay.received == signal.SIGHUP else relay.received)
         _record_runner_owner(record, relay.child.pid)
+        if "runnerOwner" in record and "systemdInvocationId" in record:
+            # Allow the separate notifier to identify this live runner. A
+            # failed progress snapshot must never leave the child unsupervised.
+            try:
+                write_audit(audit_path, record)
+            except (OSError, LauncherRefusal):
+                pass
         code = relay.child.wait()
         native = code if code >= 0 else 128 - code
         record.update(

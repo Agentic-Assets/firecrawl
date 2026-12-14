@@ -167,7 +167,8 @@ def test_notify_flag_reports_series_results_and_only_failed_age_checks():
     alerted = _units("--notify-env-file", NOTIFY_ENV)
     assert "cre-notify@.service" not in plain
     assert not any("OnFailure" in text or "OnSuccess" in text for text in plain.values())
-    assert set(alerted) == set(plain) | {"cre-notify@.service", "cre-result@.service", "cre-start@.service"}
+    starter = "cre-start@cre-series-daily.service.service"
+    assert set(alerted) == set(plain) | {"cre-notify@.service", "cre-result@.service", starter}
     assert alerted["cre-notify@.service"] == alerted["cre-result@.service"]
     for unit in ("cre-series-daily.service", "cre-data-age-daily.service"):
         headers = _section(alerted[unit], "Unit")
@@ -178,11 +179,28 @@ def test_notify_flag_reports_series_results_and_only_failed_age_checks():
         for hook in (ON_START, ON_FAILURE, ON_SUCCESS):
             stripped = stripped.replace(hook + "\n", "")
         assert stripped == plain[unit]
-    assert '"%i" --starting' in alerted["cre-start@.service"]
+    assert '"%i" --starting --follow' in alerted[starter]
+    assert {
+        "Type=exec", "User=cre", "Group=cre", "Restart=no", "NoNewPrivileges=yes",
+        f"EnvironmentFile={NOTIFY_ENV}", f"RuntimeMaxSec={21600 + installer.DEFAULT_SETTLE_MARGIN_SECONDS}",
+    } <= set(_section(alerted[starter], "Service"))
+    assert "equire.env" not in alerted[starter] and "[Install]" not in alerted[starter]
     assert "After=cre-start@%i.service" in alerted["cre-result@.service"]
     assert "After=cre-start@" not in alerted["cre-series-daily.service"]
     for unit in ("cre-series-daily.timer", "cre-data-age-daily.timer"):
         assert alerted[unit] == plain[unit]
+
+
+def test_progress_lifetime_tracks_each_named_series_without_conflicting_shared_templates(tmp_path):
+    for name, margin in (("daily", "120"), ("weekly", "600")):
+        plan, _ = installer.plan_from_args([
+            *BASE, "--name", name, "--notify-env-file", NOTIFY_ENV, "--settle-margin-seconds", margin,
+            "--", *LAUNCHER_ARGS,
+        ])
+        units = installer.render_units(plan)
+        installer.write_create_only(tmp_path, units)
+        starter = (tmp_path / f"cre-start@cre-series-{name}.service.service").read_text()
+        assert f"RuntimeMaxSec={21600 + int(margin)}" in _directives(starter)
 
 
 def test_notify_template_is_a_bounded_oneshot_that_loads_the_webhook_file():

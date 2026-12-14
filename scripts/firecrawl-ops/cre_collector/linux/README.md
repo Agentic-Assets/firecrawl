@@ -170,7 +170,7 @@ python3 linux/install_systemd.py --name daily --user cre --on-calendar '*-*-* 07
 The installer validates the launcher arguments with the launcher's own parser,
 writes create-only (an existing unit with different content is refused) and
 derives the checkout path from its own location, so run it from the administrator-owned
-checkout. Rendered units are `Type=oneshot` with `Restart=no`,
+checkout. The series service uses `Type=oneshot` with `Restart=no`,
 `TimeoutStartSec` equal to the work deadline plus a settle margin (default 900
 seconds, 60 to 3600), `KillMode=mixed` and `TimeoutStopSec=120`. A stop sends
 SIGTERM to the launcher, which forwards it once to the runner for cooperative
@@ -194,7 +194,20 @@ before the installer's `--` separator. Use `--pipeline` after the separator for
 multiple feeds. See [Slack setup](../slack-setup.md#linux-cloud-results).
 The series unit starts a separate Slack service in parallel with preflight.
 Its start post means startup checks are beginning. It does not guarantee
-collection or a database write. The terminal service posts a summary with
+collection or a database write. With the matching bot notifier, `--starting --follow`
+edits that post in place using local evidence from the same invocation.
+The launcher publishes the runner identity before waiting. If that optional
+snapshot fails, collection and terminal reporting still proceed. The
+`cre-start@cre-series-<name>.service.service` instance uses `Type=exec` and
+`RuntimeMaxSec` equal to the series budget. Terminal hooks order after exec
+and do not wait for the progress loop. No timer is added.
+
+Review the generated instance and install only with the matching notifier
+after host approval. The named instance takes precedence over the older
+shared start template. To roll back, drain the run and restore the prior
+unit set and notifier together.
+
+The terminal service posts a summary with
 replies for exceptions, brokerages and measured diagnostics when available.
 List every brokerage on its own bullet with its count or status. Show
 unverified, pending and partial feeds first. Never combine multiple brokerages

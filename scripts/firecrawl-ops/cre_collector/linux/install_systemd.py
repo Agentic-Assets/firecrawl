@@ -18,7 +18,7 @@ Units:
   cre-data-age-<name>.timer   its schedule
   cre-notify@.service         optional failure notice
   cre-result@.service         optional terminal series result
-  cre-start@.service          optional series start message
+  cre-start@cre-series-<name>.service.service  optional progress observer
 """
 
 from __future__ import annotations
@@ -117,6 +117,10 @@ class UnitPlan:
     notify_env_file: str | None = None
 
     @property
+    def series_timeout_seconds(self) -> int:
+        return self.work_deadline_seconds + self.settle_margin_seconds
+
+    @property
     def series_unit(self) -> str:
         return f"cre-series-{self.name}"
 
@@ -207,7 +211,9 @@ def _notify_template(plan: UnitPlan, *, starting: bool = False) -> str:
         *([] if starting else [f"After={START_TEMPLATE}%i.service"]),
         "",
         "[Service]",
-        "Type=oneshot",
+        # Terminal hooks order after exec, never after the progress loop exits.
+        "Type=exec" if starting else "Type=oneshot",
+        *([f"RuntimeMaxSec={plan.series_timeout_seconds}"] if starting else []),
         f"User={plan.user}",
         f"Group={plan.group}",
         "UMask=0077",
@@ -215,7 +221,7 @@ def _notify_template(plan: UnitPlan, *, starting: bool = False) -> str:
         "Environment=PYTHONUNBUFFERED=1",
         # "%i" is the one word not passed through systemd_quote: the specifier
         # must expand to the triggering unit's name.
-        f'ExecStart={command} "%i"' + (" --starting" if starting else ""),
+        f'ExecStart={command} "%i"' + (" --starting --follow" if starting else ""),
         f"TimeoutStartSec={NOTIFY_TIMEOUT_SECONDS}",
         "Restart=no",
         "NoNewPrivileges=yes",
@@ -233,7 +239,7 @@ def render_units(plan: UnitPlan) -> dict[str, str]:
             f"CRE checkpoint series ({plan.name})",
             plan,
             series_command,
-            plan.work_deadline_seconds + plan.settle_margin_seconds,
+            plan.series_timeout_seconds,
             notify_success=True,
         ),
         f"{plan.series_unit}.timer": _timer(
@@ -261,7 +267,9 @@ def render_units(plan: UnitPlan) -> dict[str, str]:
         template = _notify_template(plan)
         units[f"{NOTIFY_TEMPLATE}.service"] = template
         units[f"{RESULT_TEMPLATE}.service"] = template
-        units[f"{START_TEMPLATE}.service"] = _notify_template(plan, starting=True)
+        # Each schedule has its own deadline. A shared start template would
+        # conflict on create-only installation of a second schedule.
+        units[f"{START_TEMPLATE}{plan.series_unit}.service.service"] = _notify_template(plan, starting=True)
     return units
 
 
