@@ -2,7 +2,9 @@ import { clean } from "../../lib/util.js";
 
 export const NEWMARK_NIM_HELD_IDENTITY_SCHEMA = "newmark-nim-held-identity-v1";
 
-export class NewmarkNimStagingWebsiteUrl extends Error {
+export class NewmarkNimIdentityError extends Error {}
+
+export class NewmarkNimStagingWebsiteUrl extends NewmarkNimIdentityError {
   constructor() {
     super("Newmark NIM externalWebsiteUrl has an unsupported host: staging.rcm1.com");
   }
@@ -23,7 +25,7 @@ export function newmarkNimCanonicalIdentity(record: any): {
   const providerUrl = clean(record?.externalWebsiteUrl);
   if (!providerUrl) {
     if (slug && !safeSlug) {
-      throw new Error("Newmark NIM fallback slug identity is unsafe");
+      throw new NewmarkNimIdentityError("Newmark NIM fallback slug identity is unsafe");
     }
     return safeSlug
       ? {
@@ -36,7 +38,7 @@ export function newmarkNimCanonicalIdentity(record: any): {
   try {
     parsed = new URL(providerUrl);
   } catch {
-    throw new Error("Newmark NIM externalWebsiteUrl is not a valid URL");
+    throw new NewmarkNimIdentityError("Newmark NIM externalWebsiteUrl is not a valid URL");
   }
   const hostname = parsed.hostname.toLowerCase();
   if (
@@ -45,7 +47,7 @@ export function newmarkNimCanonicalIdentity(record: any): {
     || parsed.password
     || parsed.port
   ) {
-    throw new Error("Newmark NIM externalWebsiteUrl is not a safe HTTPS URL");
+    throw new NewmarkNimIdentityError("Newmark NIM externalWebsiteUrl is not a safe HTTPS URL");
   }
   if (hostname === "staging.rcm1.com") {
     throw new NewmarkNimStagingWebsiteUrl();
@@ -55,7 +57,7 @@ export function newmarkNimCanonicalIdentity(record: any): {
     || hostname === "properties.nmrk.com"
   ) {
     if (slug && !safeSlug) {
-      throw new Error("Newmark NIM fallback slug identity is unsafe");
+      throw new NewmarkNimIdentityError("Newmark NIM fallback slug identity is unsafe");
     }
     return safeSlug
       ? {
@@ -67,19 +69,19 @@ export function newmarkNimCanonicalIdentity(record: any): {
   if (
     !["www.nmrk.com", "nmrk.com"].includes(hostname)
   ) {
-    throw new Error(
+    throw new NewmarkNimIdentityError(
       `Newmark NIM externalWebsiteUrl has an unsupported host: ${hostname}`
     );
   }
   const match = parsed.pathname.match(/^\/properties\/([^/]+)\/?$/);
   if (!match) {
-    throw new Error("Newmark NIM externalWebsiteUrl has an unexpected path");
+    throw new NewmarkNimIdentityError("Newmark NIM externalWebsiteUrl has an unexpected path");
   }
   let id: string;
   try {
     id = decodeURIComponent(match[1]);
   } catch (error) {
-    throw new Error(
+    throw new NewmarkNimIdentityError(
       `Newmark NIM canonical URL has an invalid encoded identity: ${
         error instanceof Error ? error.message : String(error)
       }`
@@ -90,7 +92,7 @@ export function newmarkNimCanonicalIdentity(record: any): {
     || id === ".."
     || !/^[A-Za-z0-9._~-]+$/.test(id)
   ) {
-    throw new Error("Newmark NIM canonical identity is unsafe");
+    throw new NewmarkNimIdentityError("Newmark NIM canonical identity is unsafe");
   }
   return {
     id,

@@ -11,10 +11,7 @@ import {
   JLL_INVESTOR_DETAIL_WAIT_MS, JLL_INVESTOR_SEARCH_URL, enrichJllInvestorListing, jllInvestorBuildId,
   jllInvestorSearchCountryClassification, jllInvestorSearchListing, parseJllInvestorSearchPage,
 } from "./jll-investor.js";
-import {
-  LYON_STAHL_SITEMAP_URL, lyonStahlFetchText, lyonStahlPacedFetch, lyonStahlPropertySitemaps,
-  lyonStahlPropertyUrls, parseLyonStahlDetail,
-} from "./lyon-stahl.js";
+import { sampleLyonStahl } from "./lyon-filtered-sample.js";
 import { sampleBuildout } from "./buildout.js";
 import { captureFranklinPage } from "./franklin-street-evidence.js";
 import { projectFranklinSiteCards } from "./franklin-site-cards.js";
@@ -35,6 +32,7 @@ type SamplePass = {
   sampleOffset: number;
   sampleCount: number;
   publisherIndex?: { basis: string; referencedListings: number };
+  filterEvidence?: Awaited<ReturnType<typeof sampleLyonStahl>>["results"][number]["filterEvidence"];
 };
 
 // Keep per-record failures local. Stop further requests for the site on an
@@ -88,23 +86,12 @@ export async function sampleFirstPage(key: string, max: number) {
       sampleOffset: 0, sampleCount: samples.length,
     });
   } else if (key === "lyon-stahl") {
-    const paced = lyonStahlPacedFetch();
-    const index = await lyonStahlFetchText(LYON_STAHL_SITEMAP_URL, "xml", paced);
-    const [sitemap] = lyonStahlPropertySitemaps(index);
-    if (!sitemap) throw new Error("Missing Lyon Stahl property sitemap");
-    const urls = lyonStahlPropertyUrls(await lyonStahlFetchText(sitemap, "xml", paced));
-    const inventoryObservedAt = observationNow();
-    await sampleDetails(urls.slice(0, max), held,
-      url => lyonStahlFetchText(url, "html", paced, undefined, undefined, 1),
-      (url, body) => {
-        const result = parseLyonStahlDetail(body, url, "sale", { inventoryObservedAt, detailObservedAt: observationNow() });
-        if (result.kind === "accepted") samples.push(result.listing);
-        else held.push({ url, result, reason: "detail_not_qualified" });
-      });
-    passes.push({
-      transaction: "sale", method: "Lyon Stahl first property sitemap and selected details",
-      combinedProviderTotal: null, pageRowCount: urls.length, sampleOffset: 0, sampleCount: samples.length,
-    });
+    const lyon = await sampleLyonStahl(max);
+    for (const { listings, ...pass } of lyon.results) {
+      passes.push({ ...pass, sampleOffset: samples.length, sampleCount: listings.length });
+      samples.push(...listings);
+    }
+    held.push(...lyon.held);
   } else if (key === "daum-commercial") {
     const transport = new DaumPoliteTransport();
     const page = parseDaumSearchPage(await transport.post(DAUM_SEARCH_URL));
@@ -160,6 +147,7 @@ export async function sampleFirstPage(key: string, max: number) {
     });
   } else if (key === "franklin-street") {
     for (const tx of ["sale", "lease"] as const) {
+      if (tx === "lease") await new Promise(resolve => setTimeout(resolve, 10_000));
       let page;
       try { page = await captureFranklinPage(tx); }
       catch {
@@ -197,6 +185,6 @@ export async function sampleFirstPage(key: string, max: number) {
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   if (!flags.out || !flags.source) throw new Error("A private output file and one source are required");
-  const data = await sampleFirstPage(flags.source, Number(flags["max-items"] ?? "2"));
+  const data = await sampleFirstPage(flags.source, Number(flags["max-items"] ?? "6"));
   writeFileSync(flags.out, JSON.stringify(data), { flag: "wx", mode: 0o600 });
 }

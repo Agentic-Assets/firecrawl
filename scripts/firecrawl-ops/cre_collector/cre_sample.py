@@ -31,6 +31,7 @@ FIRST_PAGE = BUILDOUT | {
     "lyon-stahl",
 }
 BERGER = "berger-commercial"
+INVENTORY = {BERGER, "franklin-street", "daum-commercial", "newmark"}
 SHARED_ENDPOINT = BUILDOUT - {BERGER, "franklin-street"}
 # Keep known direct samples off the browser pool. New adapters default to the
 # shared Firecrawl pool until their dependencies have been checked.
@@ -56,8 +57,19 @@ BUILDOUT_PAUSE = 3
 BUILDOUT_DELAY = "Buildout retry window exceeded"
 
 
-def command(key: str, folder: Path, cap: int) -> tuple[list[str], Path]:
+def command(key: str, folder: Path, cap: int | None) -> tuple[list[str], Path]:
     node = ["node", "--import", "tsx"]
+    if cap is None:
+        output = folder / "inventory.json"
+        # Newmark paginates all rows even with a cap. Keep its full local projection.
+        script = "collect.ts" if key == "newmark" else "sources/inventory-sample.ts"
+        return [
+            *node,
+            script,
+            f"--source={key}",
+            "--max-items=0",
+            f"--out={output}",
+        ], output
     if key == BERGER:
         request = folder / "request.json"
         item = {
@@ -101,6 +113,39 @@ def classify(key: str, path: Path, code: int, log: Path) -> tuple[str, int, str]
         or data["runMeta"].get("evidenceOnly") is not True
     ):
         return "Check", 0, "Unexpected sample format"
+    if data["runMeta"].get("evidencePurpose") == "inventory_sample":
+        observations = sources[0]["retainedObservations"]
+        if key == "daum-commercial":
+            passes = observations[0]["passes"]
+            page = passes[0]
+            count = observations[0]["distinctUrls"]
+            if len(passes) > 1:
+                return (
+                    "Review",
+                    count,
+                    f"Across {len(passes)} passes, inventory unstable",
+                )
+            if not count:
+                return "Check", 0, "No inventory cards"
+            note = (
+                f"{page['repeated']} repeats" if page["repeated"] else "pass incomplete"
+            )
+            if not page.get("failure") and not code:
+                return "Sample", count, "One reconciled pass, details unchecked"
+            return "Review", count, f"{count}/{page['reportedTotal']} unique, {note}"
+        count = sum(len(o.get("records", [])) for o in observations)
+        if not count:
+            return "Check", 0, "No usable inventory"
+        if code or any(
+            o.get("held") or o.get("failure") or not o.get("records")
+            for o in observations
+        ):
+            return "Review", count, "Partial inventory, see evidence"
+        if key == BERGER:
+            return "Review", count, "IntellCRE IDs, legacy match open"
+        if key != "franklin-street" or len(observations) != 2:
+            return "Review", count, "Missing inventory pass"
+        return "Sample", count, "Sale + lease index, metadata only"
     if key == BERGER:
         cards = sources[0]["retainedObservations"][0]["evidence"]["sourceObservation"][
             "renderedCards"
@@ -113,14 +158,44 @@ def classify(key: str, path: Path, code: int, log: Path) -> tuple[str, int, str]
     if key in FIRST_PAGE:
         page = sources[0]["retainedObservations"][0]
         count = len(page["samples"])
+        if key == "lyon-stahl":
+            passes = {p["transaction"]: p for p in page["passes"]}
+            sale = passes.get("sale", {}).get("sampleCount", 0)
+            lease = passes.get("lease", {}).get("sampleCount", 0)
+            cards = sum(
+                len(p.get("filterEvidence", {}).get("cardEvidence", []))
+                for p in passes.values()
+            )
+            observed = {
+                row["lyonStahlPostId"]
+                for p in passes.values()
+                for row in p.get("filterEvidence", {}).get("detailObservations", [])
+            }
+            observed.update(
+                row["lyonStahlPostId"]
+                for row in page["samples"]
+                if row.get("lyonStahlPostId")
+            )
+            if observed and (not sale or not lease or page["heldOccurrences"] or code):
+                return (
+                    "Review",
+                    len(observed),
+                    f"{count} verified offers, partial sample",
+                )
+            if not count and not cards:
+                return "Check", 0, "No qualifying details or cards"
+            if not count:
+                return "Review", 0, f"{cards} cards, no verified details"
+            note = f"{sale} sale / {lease} lease details"
+            if not sale or not lease or page["heldOccurrences"] or code:
+                return "Review", count, note + ", partial"
+            return "Sample", count, note
         if page["heldOccurrences"] or code:
             return "Review", count, "Page evidence held"
         if not count:
             return "Check", 0, "No page matches"
         if key == "franklin-street":
             return "Review", count, "Site cards, old feed retired"
-        if key == "lyon-stahl":
-            return "Review", count, "Sale sample, lease unchecked"
         if key == "daum-commercial":
             return "Review", count, "First page, full inventory unchecked"
         return (
@@ -130,14 +205,21 @@ def classify(key: str, path: Path, code: int, log: Path) -> tuple[str, int, str]
         )
     count = len(data["listings"])
     if key == "newmark":
-        staging = sum(
-            item["heldCount"]
+        holds = [
+            item
             for source in sources
             for item in source.get("retainedObservations", [])
             if item.get("schema") == "newmark-nim-held-identity-v1"
-        )
-        if staging:
-            return "Review", count, f"{staging} staging links held"
+        ]
+        if holds:
+            total = sum(item["heldCount"] for item in holds)
+            label = "staging links"
+            if any(
+                item.get("reason", "staging_website_url") != "staging_website_url"
+                for item in holds
+            ):
+                label = "website identities"
+            return "Review", count, f"{total} {label} held"
     held = any(
         s.get("retainedObservations") or s.get("jllInvestorHeldObservations")
         for s in sources
@@ -164,7 +246,7 @@ def classify(key: str, path: Path, code: int, log: Path) -> tuple[str, int, str]
     return "Sample", count, "Local collector sample"
 
 
-def run_feed(key: str, folder: Path, cap: int) -> Feed:
+def run_feed(key: str, folder: Path, cap: int | None) -> Feed:
     start = time.monotonic()
     try:
         folder.mkdir(mode=0o700)
@@ -185,7 +267,7 @@ def run_feed(key: str, folder: Path, cap: int) -> Feed:
                 cmd,
                 cwd=ROOT,
                 env=env,
-                timeout=TIMEOUT_SECONDS,
+                timeout=240 if key == "lyon-stahl" else TIMEOUT_SECONDS,
                 stdout=stream,
                 stderr=subprocess.STDOUT,
                 check=False,
@@ -221,10 +303,18 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_BOARD,
         help="folder for the rolling dashboard",
     )
-    parser.add_argument("--max-items", type=int, choices=range(1, 11), default=2)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--max-items", type=int, choices=range(1, 11), default=6)
+    mode.add_argument(
+        "--inventory",
+        action="store_true",
+        help="retain inventory for Berger, Franklin Street, DAUM or Newmark",
+    )
     args = parser.parse_args(argv)
     if args.all == bool(args.keys) or set(args.keys) - SOURCES.keys():
         parser.error("choose --all or one or more registered feed keys")
+    if args.inventory and (args.all or set(args.keys) - INVENTORY):
+        parser.error("--inventory supports only " + ", ".join(sorted(INVENTORY)))
     board = args.board.resolve()
     board.mkdir(mode=0o700, parents=True, exist_ok=True)
     previous = read_summary(board)
@@ -286,7 +376,9 @@ def main(argv: list[str] | None = None) -> int:
             if stop.wait(pause if index else 0):
                 return
             publish(Feed(key, "Running", None, None, "Fetching sample"))
-            result = run_feed(key, out / key, args.max_items)
+            result = run_feed(
+                key, out / key, None if args.inventory else args.max_items
+            )
             publish(result)
             # The adapter has already exhausted its bounded provider retry window.
             if key in SHARED_ENDPOINT and result.note == BUILDOUT_DELAY:

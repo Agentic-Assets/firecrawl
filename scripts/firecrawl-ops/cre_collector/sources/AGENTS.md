@@ -1382,7 +1382,10 @@ modes retain eligible peers and mark that pass truncated. The private artifact
 records every held provider ID and keeps parsed snapshots within 1 MB per row
 and 8 MB total per pass. A missing raw snapshot signals a size or format hold.
 The artifact is evidence only and remains outside canonical ingest and whole-source
-acceptance. Other invalid identity forms retain the existing rejection behavior.
+acceptance. Both owners of a duplicate canonical ID are held before
+the sample cap. Invalid US website identities retain a provider reference
+and source position without the unsafe URL. Strict provider-page shape,
+global provider reconciliation and admission checks remain in force.
 
 `CRE_NEWMARK_PUBLISHED_DETAIL=1` is an explicit experimental enrichment
 route, not source permission or an authentication assertion. It resolves only
