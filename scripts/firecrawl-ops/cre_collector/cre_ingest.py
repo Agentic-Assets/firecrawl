@@ -44,6 +44,7 @@ import sys
 import tempfile
 import unicodedata
 import uuid
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Optional  # used in the "Optional[str]" string return annotations
@@ -8427,10 +8428,12 @@ def main():
                 or set(page_claim) != {"id", "claimedAt", "attempts", "brokerageId"}):
             sys.exit("refusing invalid Newmark page claim")
         newmark_page_claim = {**page_claim, "externalId": item.get("externalId"), "url": item.get("url")}
+    staged_inputs = []
     for path in args.inputs:
         with open(path, "rb") as f:
             image_transition_input = f.read()
         input_digest = hashlib.sha256(image_transition_input).hexdigest()
+        staged_inputs.append((path, input_digest))
         if (interra_binding is not None
                 and input_digest != interra_binding["artifact_sha256"]):
             raise ValueError("Interra checkpoint artifact changed before staging")
@@ -8880,7 +8883,11 @@ def main():
         )
     ]
 
+    # Bind the independent disk readback to the bytes used to build these rows.
     artifact_run_key, _ = artifact_run_identity(args.inputs)
+    staged_key, _ = artifact_run_identity_from_digests(digest for _, digest in sorted(staged_inputs))
+    if artifact_run_key != staged_key:
+        sys.exit("refusing ingest: input artifact changed during staging")
     if (interra_binding is not None
             and artifact_run_key != artifact_run_identity_from_digests([interra_binding["artifact_sha256"]])[0]):
         raise ValueError("Interra checkpoint job identity differs")
@@ -9051,7 +9058,13 @@ def main():
         with os.fdopen(descriptor, "w") as f:
             f.write(sql)
     else:
-        _stream_sql(sql_path, generate)
+        try:
+            _stream_sql(sql_path, generate)
+        except BaseException:
+            if not args.keep_artifacts:
+                with suppress(OSError):
+                    os.rmdir(out_dir)  # Only our own empty staging directory.
+            raise
     print(
         f"sql: {sql_path} ({os.path.getsize(sql_path) / 1e6:.1f} MB)", file=sys.stderr
     )

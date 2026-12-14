@@ -153,6 +153,25 @@ def _write_artifact(path: Path) -> None:
     )
 
 
+def test_cli_refuses_input_replaced_during_staging(tmp_path, monkeypatch):
+    artifact = tmp_path / "artifact.json"
+    _write_artifact(artifact)
+    monkeypatch.setattr(sys, "argv", [
+        "cre_ingest.py", "--in", str(artifact), "--keep-artifacts", str(tmp_path),
+    ])
+    readback = ci.artifact_run_identity
+
+    def replace_then_read(paths):
+        artifact.write_bytes(artifact.read_bytes() + b" ")
+        return readback(paths)
+
+    monkeypatch.setattr(ci, "artifact_run_identity", replace_then_read)
+    monkeypatch.setattr(ci, "load_db_url", lambda *_: pytest.fail("unexpected database access"))
+    with pytest.raises(SystemExit, match="input artifact changed during staging"):
+        ci.main()
+    assert not (tmp_path / "ingest.sql").exists()
+
+
 def test_cli_flag_omits_only_the_post_commit_summary(tmp_path, monkeypatch):
     artifact = tmp_path / "artifact.json"
     _write_artifact(artifact)
