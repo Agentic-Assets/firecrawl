@@ -162,7 +162,7 @@ def profiles_with_memory(sources=("svn",)):
         peak = {"baseline": 100, "lean": 60, "baseline-repeat": 110}[name]
         return {"min_host_available_bytes": 4 * 2**30, "peak_bytes": dict.fromkeys(ab.EXPECTED_SERVICES, peak),
                 "peak_total_bytes": 5 * peak, "sample_errors": 0, "samples": 2}
-    return {name: {**observation(name), "runs": {source: observation(name) for source in sources}}
+    return {name: {**observation(name), "scrape_ok": True, "runs": {source: observation(name) for source in sources}}
             for name, _ in ab.PROFILES}
 
 
@@ -170,7 +170,14 @@ def test_one_match_and_five_inconclusive_cannot_pass():
     results = {"svn": "same", **{f"other-{n}": "inconclusive" for n in range(5)}}
     assert ab.trial_exit_code(results, profiles_with_memory(results)) == 3
     assert ab.trial_exit_code({"svn": "inconclusive"}, profiles_with_memory()) == 3
-    assert ab.trial_exit_code({"svn": "same"}, profiles_with_memory()) == 0
+    assert ab.trial_exit_code({"svn": "same"}, profiles_with_memory()) == 3
+    full = dict.fromkeys(ab.DEFAULT_SOURCES, "same")
+    profiles = profiles_with_memory(full)
+    assert ab.trial_exit_code(full, profiles) == 0
+    for name in profiles:
+        profiles[name]["scrape_ok"] = False
+        assert ab.trial_exit_code(full, profiles) == 1
+        profiles[name]["scrape_ok"] = True
 
 
 @pytest.mark.parametrize("change", [
@@ -363,8 +370,10 @@ def test_systemctl_failure_refuses_stack_transition(monkeypatch, failed_command)
     assert not commands
 
 
-def test_short_partial_sample_rejected(tmp_path):
+@pytest.mark.parametrize("truncated", [False, True])
+def test_short_sample_rejected(tmp_path, truncated):
     sample = valid_sample()
+    sample["sources"][0]["truncated"] = truncated
     sample["listings"] = sample["listings"][:1]
     sample["sources"][0]["listingsCollected"] = 1
     sample["sources"][0]["freshness"]["listings"] = 1
@@ -403,7 +412,19 @@ def test_broker_table_order_is_immaterial_but_lost_phone_is_visible():
     assert ab.listing_fingerprints(sample) != baseline
 
 
-@pytest.mark.parametrize(("fault", "expected"), [(None, 0), ("drift", 3), ("rc", 1), ("memory", 1)])
+def test_every_profile_checks_fresh_scrape_even_for_direct_subset(monkeypatch, tmp_path):
+    probes = iter([True, False, True])
+    monkeypatch.setattr(ab, "replace_stack", lambda files: None)
+    monkeypatch.setattr(ab, "wait_for_api", lambda: None)
+    monkeypatch.setattr(ab, "running_containers", lambda files: {})
+    monkeypatch.setattr(ab.scrape_probe, "check", lambda: next(probes))
+    monkeypatch.setattr(ab.Sampler, "run", lambda self: None)
+    monkeypatch.setattr(ab, "collect", lambda *args: {"rc": 0})
+    profiles = [ab.run_profile(name, files, ["svn"], tmp_path, "cre", 2, 1) for name, files in ab.PROFILES]
+    assert [p["scrape_ok"] for p in profiles] == [True, False, True]
+
+
+@pytest.mark.parametrize(("fault", "expected"), [(None, 0), ("drift", 3), ("rc", 1), ("memory", 1), ("direct", 3)])
 def test_simulated_trial_records_decision_and_restores_stack(monkeypatch, tmp_path, fault, expected):
     commands = []
     monkeypatch.setattr(ab.os, "geteuid", lambda: 0)
@@ -434,9 +455,12 @@ def test_simulated_trial_records_decision_and_restores_stack(monkeypatch, tmp_pa
         return profile
 
     monkeypatch.setattr(ab, "run_profile", simulate)
-    assert ab.main(["--run", "--out-dir", str(tmp_path), "--max-items", "2"]) == expected
+    args = ["--sources", "svn"] if fault == "direct" else []
+    assert ab.main(["--run", "--out-dir", str(tmp_path), "--max-items", "2", *args]) == expected
     report = json.loads(next(tmp_path.glob("*/report.json")).read_text())
     assert report["exit_code"] == expected
-    assert set(report["output"]) == set(ab.DEFAULT_SOURCES)
+    assert report["pilot_qualified"] is (expected == 0)
+    assert set(report["output"]) == ({"svn"} if fault == "direct" else set(ab.DEFAULT_SOURCES))
+    assert report["missing_pilot_sources"] == (["cushman-wakefield", "lee-associates"] if fault == "direct" else [])
     assert report["memory_comparison"]["verdict"] == ("invalid" if fault == "memory" else "lower")
     assert commands[-1] == (ab.BASE_FILES, "up", "-d", "--no-build", "api")

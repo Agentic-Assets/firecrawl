@@ -15,7 +15,7 @@
 #                  listings from Interra's direct feed and builds SQL without
 #                  connecting. This also skips the separate local API smoke.)
 #
-# Exit codes: 0 every check passed, 1 at least one check failed, 2 bad arguments.
+# Exit codes: 0 full pass, 1 failed, 2 bad arguments, 3 partial checks only.
 # =============================================================================
 set -uo pipefail   # deliberately NOT -e: run every check and tally the results.
 
@@ -271,17 +271,7 @@ section "No-database collection probe"
 if [ "$SKIP_STACK" = 1 ] || [ "$PROBE" = 0 ] || [ "$checkout_safe" = 0 ]; then
   info "skipped"
 else
-  if curl --disable --noproxy '*' -fsS --connect-timeout 5 --max-time 60 \
-       -H 'Content-Type: application/json' -d '{"url":"https://www.iana.org/domains/reserved","formats":["markdown"],"maxAge":0}' \
-       http://127.0.0.1:3002/v2/scrape | python3 -I -c '
-import json, sys
-response = json.load(sys.stdin)
-data = response.get("data") or {}
-markdown = data.get("markdown")
-status = (data.get("metadata") or {}).get("statusCode")
-sys.exit(not (response.get("success") is True and status == 200
-              and isinstance(markdown, str) and "iana" in markdown.lower()
-              and "rfc 2606" in markdown.lower()))'; then
+  if as_user python3 -I "$COLLECTOR/linux/scrape_probe.py"; then
     pass "local /v2/scrape returned the IANA reserved domains reference"
   else
     fail "local /v2/scrape did not return the IANA reference with HTTP 200"
@@ -311,6 +301,10 @@ fi
 # ---------------------------------------------------------------------------
 printf '\n%s passed, %s failed.\n' "$PASS" "$FAIL"
 if [ "$FAIL" = 0 ]; then
+  if [ "$SKIP_STACK" = 1 ] || [ "$PROBE" = 0 ]; then
+    printf 'Partial verification only. Rerun without --skip-stack or --no-probe before activation review.\n'
+    exit 3
+  fi
   printf 'Ready for activation review. Nothing is scheduled and nothing has written to the database.\n'
   exit 0
 fi

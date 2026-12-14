@@ -169,10 +169,7 @@ def test_verify_requires_positive_ingress_and_a_real_scrape() -> None:
     verify = VERIFY.read_text(encoding="utf-8")
     assert re.search(r'if ingress=\$\([^\n]+firecrawl_ingress_check\.py[^\n]+\) &&', verify)
     assert '^Ingress: inspected API publications are loopback-only' in verify
-    assert 'http://127.0.0.1:3002/v2/scrape | python3' in verify
-    assert 'response.get("success") is True' in verify
-    assert '"url":"https://www.iana.org/domains/reserved"' in verify
-    assert '"maxAge":0' in verify
+    assert 'as_user python3 -I "$COLLECTOR/linux/scrape_probe.py"' in verify
     assert 'cre_ingest.py' in verify and '--dry-run' in verify
     assert './node_modules/.bin/tsx collect.ts' in verify
 
@@ -184,14 +181,43 @@ def test_verify_requires_positive_ingress_and_a_real_scrape() -> None:
     (True, 200, "IANA - access denied", 1),
     (True, 200, None, 1),
 ])
-def test_scrape_probe_checks_page_evidence(success, status, markdown, expected):
-    verify = VERIFY.read_text(encoding="utf-8")
-    check = verify.split("/v2/scrape | python3 -I -c '", 1)[1].split("'; then", 1)[0]
+def test_scrape_probe_checks_page_evidence(monkeypatch, success, status, markdown, expected):
+    from linux import scrape_probe
+
     payload = {"success": success, "data": {"metadata": {"statusCode": status}, "markdown": markdown}}
-    result = subprocess.run(
-        [sys.executable, "-I", "-c", check], input=json.dumps(payload), text=True, timeout=5, check=False,
-    )
+
+    def capture(argv, **kwargs):
+        assert argv[-1] == "http://127.0.0.1:3002/v2/scrape"
+        body = json.loads(argv[argv.index("-d") + 1])
+        assert body["maxAge"] == 0 and body["url"] == "https://www.iana.org/domains/reserved"
+        return subprocess.CompletedProcess(argv, 0, json.dumps(payload).encode() + b"200")
+
+    monkeypatch.setattr(scrape_probe.subprocess, "run", capture)
+    assert scrape_probe.check() is (expected == 0)
+
+
+def test_scrape_probe_rejects_redirect_without_following_it(monkeypatch):
+    from linux import scrape_probe
+
+    def redirect(argv, **kwargs):
+        assert not set(argv) & {"--location", "-L"}
+        return subprocess.CompletedProcess(
+            argv, 0, b'{"success":true,"data":{"metadata":{"statusCode":200},"markdown":"IANA RFC 2606"}}302',
+        )
+
+    monkeypatch.setattr(scrape_probe.subprocess, "run", redirect)
+    assert not scrape_probe.check()
+
+
+@pytest.mark.parametrize(("skipped", "probe", "failures", "expected"), [
+    (0, 1, 0, 0), (1, 1, 0, 3), (0, 0, 0, 3), (1, 0, 1, 1),
+])
+def test_host_review_requires_complete_verification(skipped, probe, failures, expected):
+    summary = VERIFY.read_text(encoding="utf-8").rsplit("# ---", 1)[1].split("\n", 1)[1]
+    command = f"PASS=8 FAIL={failures} SKIP_STACK={skipped} PROBE={probe}\n" + summary
+    result = subprocess.run([BASH, "-c", command], capture_output=True, text=True, timeout=3, check=False)
     assert result.returncode == expected
+    assert ("Ready for activation review" in result.stdout) is (expected == 0)
 
 
 @pytest.mark.parametrize("script", [PROVISION, VERIFY])

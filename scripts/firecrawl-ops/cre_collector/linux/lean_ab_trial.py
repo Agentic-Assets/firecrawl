@@ -13,10 +13,11 @@ normalized listings: lean must match baseline. The second baseline measures
 how much the live sites changed on their own; when the two baselines differ,
 the result for those sources is "inconclusive", never "same".
 
-It writes report.json and prints a summary. Exit 0 requires matching samples
-and lower observed peak memory than both baseline runs, beyond their spread.
+It writes report.json and prints a summary. Exit 0 requires the pilot feeds,
+fresh API scrapes, matching full-size samples and lower observed peak memory
+than both baseline runs, beyond their spread.
 Exit 1 means invalid evidence, a mismatch, or savings not demonstrated.
-Exit 3 means at least one source was inconclusive.
+Exit 3 means inconclusive evidence or a diagnostic subset of the pilot.
 
 Without ``--run`` it only prints the plan. It never writes to the database or
 changes series units. It restores the baseline profile if the stack is still
@@ -47,6 +48,7 @@ REPO_ROOT = COLLECTOR_DIR.parents[2]
 sys.path.insert(0, str(LINUX_DIR))
 
 import cre_series_launcher as launcher
+import scrape_probe
 
 from scheduling.lock_status import observe as observe_writer_lock
 
@@ -328,6 +330,7 @@ def run_profile(name: str, files: tuple[str, ...], sources: list[str], out_dir: 
     wait_for_api()
     container_state = running_containers(files)
     containers = {container: state[0] for container, state in container_state.items()}
+    scrape_ok = scrape_probe.check()
     profile_dir = out_dir / name
     profile_dir.mkdir(mode=0o700)
     runs, peaks, available_samples = {}, {}, []
@@ -350,7 +353,7 @@ def run_profile(name: str, files: tuple[str, ...], sources: list[str], out_dir: 
         errors += sampler.errors
     if running_containers(files) != container_state:
         errors += 1
-    return {"compose_files": list(files), "runs": runs, "peak_bytes": peaks,
+    return {"compose_files": list(files), "scrape_ok": scrape_ok, "runs": runs, "peak_bytes": peaks,
             "peak_total_bytes": max(run["peak_total_bytes"] for run in runs.values()),
             "samples": sum(run["samples"] for run in runs.values()),
             "min_host_available_bytes": min(available_samples) if available_samples else None,
@@ -370,8 +373,8 @@ def valid_source(record: Any, source: str, count: int, max_items: int) -> bool:
         record.get(key) for key in ("error", "retainedObservations", "partialCapture")
     ):
         return False
-    # An intentional max-items sample is allowed, a short partial result is not.
-    if type(record.get("truncated")) is not bool or (record["truncated"] and count != max_items):
+    # An exhausted site can be a useful diagnostic but cannot certify a larger sample.
+    if type(record.get("truncated")) is not bool or count != max_items:
         return False
     if type(record.get("listingsCollected")) is not int or record["listingsCollected"] != count:
         return False
@@ -428,7 +431,7 @@ def trial_exit_code(results: dict[str, str], profiles: dict[str, Any]) -> int:
     for name, _ in PROFILES:
         profile = profiles.get(name, {})
         runs = profile.get("runs", {})
-        if set(runs) != set(results):
+        if profile.get("scrape_ok") is not True or set(runs) != set(results):
             return 1
         observations = [profile, *runs.values()]
         if any(not memory_evidence_valid(observation) for observation in observations):
@@ -437,7 +440,9 @@ def trial_exit_code(results: dict[str, str], profiles: dict[str, Any]) -> int:
         return 1
     if "inconclusive" in results.values():
         return 3
-    return 0 if memory_comparison(profiles)["verdict"] == "lower" else 1
+    if memory_comparison(profiles)["verdict"] != "lower":
+        return 1
+    return 0 if set(DEFAULT_SOURCES) <= results.keys() else 3
 
 
 def memory_evidence_valid(profile: dict[str, Any]) -> bool:
@@ -488,7 +493,10 @@ def main(argv: list[str] | None = None) -> int:
 
     plan = [f"{name}: docker compose {' '.join('-f ' + f for f in files)} up -d --no-build api; "
             f"collect {', '.join(sources)} (max {args.max_items} each) as {args.user}" for name, files in PROFILES]
-    print("Plan (stack restarts between steps; no database, no series units):")
+    missing = sorted(set(DEFAULT_SOURCES) - set(sources))
+    if missing:
+        print("Diagnostic only. Missing pilot feeds: " + ", ".join(missing))
+    print("Plan (fresh /v2/scrape per profile, no database or series units):")
     for step in plan:
         print("  " + step)
     if not args.run:
@@ -517,16 +525,19 @@ def main(argv: list[str] | None = None) -> int:
                         report["profiles"][name]["runs"][source]["rc"]) for name, _ in PROFILES]
         results[source] = "invalid" if any(sample is None for sample in samples) else verdict(*samples)
     report["exit_code"] = trial_exit_code(results, report["profiles"])
+    report["missing_pilot_sources"] = missing
+    report["pilot_qualified"] = report["exit_code"] == 0
     report["output"] = results
     report["memory_comparison"] = memory_comparison(report["profiles"])
     (out_dir / "report.json").write_text(json.dumps(report, indent=2))
     for name, _ in PROFILES:
         prof = report["profiles"][name]
-        print(f"{name}: peak simultaneous total {prof['peak_total_bytes'] / 2**30:.2f} GiB, "
+        print(f"{name}: scrape {prof['scrape_ok']}, peak simultaneous total {prof['peak_total_bytes'] / 2**30:.2f} GiB, "
               f"min host available {(prof['min_host_available_bytes'] or 0) / 2**30:.2f} GiB")
     for source, outcome in results.items():
         print(f"  {source}: {outcome}")
     print(f"memory: {report['memory_comparison']['verdict']}")
+    print(f"pilot qualified: {report['pilot_qualified']}")
     print(f"report: {out_dir / 'report.json'}")
     return report["exit_code"]
 

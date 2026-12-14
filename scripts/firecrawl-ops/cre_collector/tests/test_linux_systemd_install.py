@@ -280,9 +280,12 @@ def test_data_age_uses_newest_successful_series_result(tmp_path):
     assert report["scope"] == "local_series_artifact_age_not_database_readback"
 
 
-@pytest.mark.parametrize("age_hours, code", [(3, 0), (40, 1)])
+@pytest.mark.parametrize("age_hours, code", [(3, 0), (40, 1), (-24, 1)])
 def test_data_age_exit_code_follows_freshness(tmp_path, capsys, age_hours, code):
     finished = datetime.now(timezone.utc) - timedelta(hours=age_hours)
     _manifest(tmp_path, "run", {"svn": "complete"}, finished, "complete")
     assert data_age.main(["--sources", "svn", "--series-root", str(tmp_path), "--json"]) == code
-    assert json.loads(capsys.readouterr().out)["ok"] is (code == 0)
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is (code == 0)
+    if age_hours < 0:
+        assert report["sources"][0]["state"] == "future"

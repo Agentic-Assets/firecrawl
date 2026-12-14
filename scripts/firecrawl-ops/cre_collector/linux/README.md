@@ -10,10 +10,15 @@ and `--check-only` modes below.
 
 **Sole writer.** The collector lock is local to one machine, so it cannot
 serialize a cloud host and the Windows desktop. Exactly one of them may be an
-active writer to the CRE database at any time. Before any production run on
-this host, freeze and verify the Windows scheduled tasks (disabled, not only
-idle) and record the sole writer on the live refresh issue. Reverse the same
-steps before Windows resumes.
+active writer to the CRE database at any time. Before any production run
+or `--enable`, disable and verify all Windows collection tasks. Drain active
+Windows and WSL workers, including manual launches. Verify their process
+groups are empty and no writer lock is held or unsettled. Never delete a
+lock to clear this check. Match the last generation and all possible writes
+to database jobs, listing readback and local receipts. Keep new starts off
+while any outcome is uncertain. Record proof and the sole writer on the live
+refresh issue first, since `Persistent=true` can trigger an immediate catch-up.
+Reverse the same steps before Windows resumes.
 
 | File | Role |
 |---|---|
@@ -118,8 +123,9 @@ review copies and regenerate from the reviewed checkout for any approved install
 Verification checks the running API build against the checkout, loopback
 ingress, resources and absence of installed collector schedules. It tests a real
 `/v2/scrape` separately from the direct Interra sample and its
-`cre_ingest.py --dry-run`. Neither needs database access. Treat `--skip-stack`
-during provisioning and `--no-probe` during verification as partial checks.
+`cre_ingest.py --dry-run`. Neither needs database access. A verification
+with `--skip-stack` or `--no-probe` is partial (exit 3 if otherwise clean).
+Only full verification with all checks passed exits 0.
 
 ## Manual use
 
@@ -252,9 +258,9 @@ python3 linux/cre_data_age_check.py --sources svn,srs --max-age-hours 24 --json
 CRE_ENV_FILE=/srv/cre/.config/cre/equire.env bash cre_status.sh --scheduler external --expected-sha <sha>
 ```
 
-The check reads existing series manifests only and exits 1 when a source is
-stale or has no successful result; its timer unit then shows as failed in
-`systemctl --failed`. It reports local artifact age, not database readback.
+The check reads existing series manifests only. Stale, future-dated or
+missing successful receipts trigger exit 1 and a failed timer service in
+`systemctl --failed`. Verify database freshness separately.
 `cre_status.sh --scheduler external` adds the database, lock, API and checkout
 view; its legacy monitor/enrich/weekly warnings are expected on a series-only
 host and are not by themselves a failed series refresh.
@@ -279,14 +285,19 @@ bounded sales as the service user without database credentials. It attempts
 to restore the baseline while idle. Check the active profile after interruption.
 Evidence defaults to `/var/lib/cre-lean-trial` under an administrator-owned path.
 
-A pass requires matching listings and broker fields, no failed details or
-short samples, complete memory samples for all five services, no restarts
+Each profile must return the IANA reference in a fresh loopback `/v2/scrape`
+request, even when testing direct feeds only. The lean comparison requires all
+three eligible pilot feeds and exactly the requested sample size per feed,
+even if a site exhausts its inventory. Smaller scopes are diagnostic only.
+A pass also requires matching listings and broker fields, no failed details,
+complete memory samples for all five services, no restarts
 and at least 4 GiB of host memory available throughout sampling. The peak
 of simultaneous service totals must fall below both baselines by more than
 their spread. The report preserves source data and ignores collector clocks
-only in comparisons. Baseline drift is inconclusive (exit 3). Invalid evidence,
-mismatches or insufficient savings fail (exit 1). A bounded comparison covers
-only the selected sales. Check leases, coverage and host capacity separately.
+only in comparisons. Baseline drift or an otherwise passing subset exits 3.
+Invalid evidence, mismatches or insufficient savings fail (exit 1). The
+report's `pilot_qualified` field covers only this bounded comparison of sales.
+Check leases, coverage and host capacity separately.
 
 ## Not ported
 

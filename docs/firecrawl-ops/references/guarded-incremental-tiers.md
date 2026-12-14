@@ -772,10 +772,14 @@ needs Cayman's recorded approval of the host, the service owner, the
 credentials, the observation window and the rollback.**
 
 **Sole writer.** The collector lock is local to one machine. The cloud host and
-the Windows desktop must never both be active writers: before any production
-run on the cloud host, disable and verify the Windows scheduled tasks and record
-the sole writer on the live refresh issue. Reverse those steps before Windows
-resumes.
+the Windows desktop must never both be active writers. Before any production
+run or `--enable`, verify Windows scheduled tasks are disabled, drain Windows
+and WSL workers including manual starts, and confirm no writer locks remain
+held or unsettled. Reconcile the last generation and possible writes against
+receipts, database jobs and listing readback. Keep new starts off if any
+outcome is uncertain. Record proof and the sole writer on the live refresh
+issue before enabling a timer. `Persistent=true` can trigger immediate catch-up.
+Reverse those steps before Windows resumes.
 
 `linux/cre_series_launcher.py` keeps the Windows series contract: one 90-second
 startup budget for anonymous HTTP 200 readiness at `http://127.0.0.1:3002/` and

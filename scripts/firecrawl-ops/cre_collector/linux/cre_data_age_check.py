@@ -6,8 +6,8 @@ Read-only and offline: it reads existing series manifests under
 writes nothing. This is local series artifact age, not database readback; pair
 it with ``cre_status.sh --scheduler external`` for the database view.
 
-Exit codes: 0 every selected source is fresh; 1 a source is stale or has no
-successful result in the scanned manifests; 2 invalid arguments.
+Exit codes: 0 every selected source is fresh; 1 a source is stale, future-dated
+or has no successful result in the scanned manifests; 2 invalid arguments.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ for _directory in (COLLECTOR_DIR, LINUX_DIR):
         sys.path.insert(0, str(_directory))
 
 import cre_series_launcher
+
 from cre_series_status import DEFAULT_SERIES_ROOT, load_manifest
 
 # A source counts as refreshed only by a state the series treats as a usable
@@ -93,7 +94,7 @@ def evaluate(
         rows.append(
             {
                 "source": key,
-                "state": "fresh" if age <= max_age_hours else "stale",
+                "state": "future" if age < 0 else "fresh" if age <= max_age_hours else "stale",
                 "finishedAt": finished.isoformat().replace("+00:00", "Z"),
                 "ageHours": round(age, 1),
                 "series": series,
@@ -143,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {row['state'].upper():7} {row['source']:28} {age}")
         if report["manifestsUnreadable"]:
             print(f"  {report['manifestsUnreadable']} manifest(s) could not be read")
-        print("OK" if report["ok"] else "STALE: at least one source is stale or missing")
+        print("OK" if report["ok"] else "CHECK: at least one source is stale, missing or future-dated")
     return 0 if report["ok"] else 1
 
 
