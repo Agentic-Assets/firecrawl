@@ -208,3 +208,41 @@ def test_transaction_partition(values, expected):
     assert report._types(row) == expected
     row["transaction_breakdown_status"]["status"] = "unavailable"
     assert report._types(row) == (0, 0, 0, 6)
+
+
+def test_chart_uses_exact_verified_rows_and_keeps_warning_in_parent(record, evidence, monkeypatch):
+    support.pipeline_evidence(evidence)
+    monkeypatch.setenv("MONITOR_SERVICE_RESULT", "exit-code")
+
+    def render(rows, *, caption):
+        assert "UTC" in caption and UNIT in caption
+        by_key = {row.key: row for row in rows}
+        assert by_key["cbre"].counts is None
+        assert sum(by_key[support.SOURCE].counts) > 0
+        assert by_key["jll"].state == "Not selected"
+        return b"synthetic-png"
+
+    monkeypatch.setattr(report, "render_png", render)
+    notification = report.message(UNIT, chart=True)
+    assert notification.png == b"synthetic-png"
+    assert "Needs attention" in notification.cards[0]["text"]
+    assert any("• CBRE  ·  Unverified" in card["text"] for card in notification.cards[1:])
+    assert "JLL Main" in notification.cards[-1]["text"]
+
+
+def test_chart_unavailable_preserves_verified_text(record, evidence, monkeypatch):
+    setup = support.pipeline_evidence(evidence)
+    support.qualify_pipeline_second_source(evidence, setup)
+
+    def unavailable(*args, **kwargs):
+        raise report.ChartError("private runtime error")
+
+    monkeypatch.setattr(report, "render_png", unavailable)
+    assert report.message(UNIT, chart=True) == report.message(UNIT, threaded=True)
+
+
+def test_unverified_result_skips_renderer(record, evidence, monkeypatch):
+    support.pipeline_evidence(evidence)
+    monkeypatch.setenv("MONITOR_UNIT", "different.service")
+    monkeypatch.setattr(report, "render_png", lambda *a, **kw: pytest.fail("rendered unverified evidence"))
+    assert "Unverified" in report.message(UNIT, chart=True)["text"]

@@ -191,3 +191,37 @@ def test_no_fallback_after_bot_error(monkeypatch, capsys, wire):
     monkeypatch.setattr(notify, "send_thread", fail)
     code, captured = _run(monkeypatch, capsys, ["--unit", UNIT])
     assert code == 1 and "unconfirmed" in captured.err and not handler.requests
+
+
+def test_verified_chart_reaches_only_bot(monkeypatch, capsys, wire):
+    handler = wire()
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "synthetic")
+    cards = [{"text": "Warning and counts", "blocks": []}, {"text": "Details", "blocks": []}]
+    png = b"synthetic"
+    calls = []
+
+    def report(*args, **kwargs):
+        assert kwargs == {"threaded": True, "chart": True}
+        return notify.ChartNotification(cards, png)
+
+    monkeypatch.setattr(notify, "message", report)
+    monkeypatch.setattr(notify, "send_thread", lambda *a, **kw: calls.append((a, kw)))
+    code, _ = _run(monkeypatch, capsys, ["--unit", UNIT])
+    assert code == 0 and not handler.requests
+    assert calls == [(("synthetic", cards), {"chart_png": png})]
+
+
+@pytest.mark.parametrize("flag", ["--dry-run", "--thread-preview"])
+def test_bot_previews_never_render_or_send(monkeypatch, capsys, wire, flag):
+    handler = wire()
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "synthetic")
+
+    def report(*args, **kwargs):
+        assert kwargs == {"threaded": True, "chart": False}
+        return [{"text": "Preview", "blocks": []}]
+
+    monkeypatch.setattr(notify, "message", report)
+    monkeypatch.setattr(notify, "send_thread", lambda *a, **kw: pytest.fail("Sent preview"))
+    code, captured = _run(monkeypatch, capsys, ["--unit", UNIT, flag])
+    assert code == 0 and not handler.requests
+    assert json.loads(captured.out)[0]["text"] == "Preview"

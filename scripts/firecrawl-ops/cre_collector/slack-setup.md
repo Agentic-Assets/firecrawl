@@ -35,6 +35,55 @@ takes priority when configured. A bot error never triggers a webhook repost.
 Check the target channel and replies for partial delivery before retrying.
 Keep the Windows and Mac URL-only setup below separate.
 
+For the Linux chart, give the notifier's bot `files:write` and retain
+`chat:write`. Install `rsvg-convert` and DejaVu Sans on the notifier host
+(`librsvg2-bin` and `fonts-dejavu-core` on Ubuntu). Put only trusted
+directories on the notifier's `PATH`. The collector does not need these
+dependencies. The regular channel post shows the chart below the result
+summary and any warning. Replies carry the complete feed names, per-feed
+counts and coverage, and run diagnostics. Every chart uses two balanced rows
+with a common scale and one legend. An odd roster puts its extra feed in the
+first row. A single-feed roster leaves the second row empty.
+
+The bot [uploads privately](https://docs.slack.dev/reference/methods/files.completeUploadExternal/)
+and adds the Slack file ID to the regular message. Keep Slack credentials in
+the notifier's private `EnvironmentFile`. A renderer or private upload
+failure leaves text delivery available. If Slack explicitly rejects the chart
+parent with `invalid_blocks`, the notifier reuses the private file after waits
+of two and then four seconds when the delivery budget permits. Continued
+rejection leaves one text-only parent attempt. An unconfirmed parent or reply
+requires channel reconciliation before any manual retry. To roll back chart
+delivery, remove the renderer from the notifier's `PATH` or restore the
+previous reviewed notifier revision. Neither step requires a collector run.
+
+For a local image preview, run this from the collector directory. Use
+synthetic counts in shared previews.
+
+```bash
+PYTHONPATH=.:.. python3 - <<'PYTHON'
+from pathlib import Path
+from linux.cre_run_chart import build_chart_rows, render_png
+
+rows = build_chart_rows(
+    ["cbre", "cbre-dealflow", "jll", "jll-investor"],
+    {"cbre": (18, 21, 2, 1), "jll-investor": (0, 0, 0, 0)},
+    partial={"cbre"}, pending={"cbre-dealflow"}, held={"jll"},
+)
+Path("/tmp/cre-chart-preview.png").write_bytes(
+    render_png(rows, caption="Synthetic preview")
+)
+PYTHON
+```
+
+For a managed one-time result, supply the current registry's keys and a mapping
+from feed key to the four disjoint verified counts in the same order as
+above. Use `linux.cre_run_result.verified_chart_counts(result)` from the
+normal notifier import path when the exact receipt verifier supplied the
+result. Keys in `pending`, `failed`, `unverified`, and `held` have no counts.
+Pass the resulting PNG bytes to `linux.cre_slack_bot.send_thread(token, cards, chart_png=png)`.
+Put the accessible summary and major warnings in the first card. Keep the
+original audit and delivery pins for a supervised invocation.
+
 The summary counts verified brokerage listings. A property represented
 by multiple firms may occur more than once. Sale only, lease only, both
 and unknown are disjoint. Type information that cannot be verified stays

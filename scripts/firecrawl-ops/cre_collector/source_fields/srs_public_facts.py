@@ -5,6 +5,7 @@ from html import unescape
 from urllib.parse import unquote, urlsplit
 
 from source_evidence import events
+from source_fields.postgres_input import has_invalid_json_text, has_invalid_text
 from source_fields.public_facts import (
     _build_facts,
     _InspectionLimit,
@@ -16,6 +17,7 @@ from source_fields.public_facts import (
 
 SCHEMA = 'cre-public-listing-facts/v1'
 CODEC = 'srs-public-inventory/v1'
+_STAGING_SCHEMA = 'srs-raw-staging-v1'
 _PROFESSIONAL = 'Professional_Credentials_Certification__c'
 
 
@@ -96,12 +98,32 @@ def _clock(listing):
         return None
 
 
+def _project_raw_description(raw):
+    """Omit only the unrepresentable native description from the staged copy."""
+    data = raw.get('apto_data') if isinstance(raw, dict) else None
+    description = data.get('Description__c') if isinstance(data, dict) else None
+    if not isinstance(description, str) or not has_invalid_text(description):
+        return raw
+    data = dict(data)
+    del data['Description__c']
+    return {**raw, 'apto_data': data}
+
+
 def attach(listing, brokers=None):
     if not isinstance(listing, dict) or listing.get('sourceKey') != 'srs':
         return (listing, brokers) if brokers is not None else listing
     marker = listing.get('srsRawRetention')
     marked = isinstance(marker, dict) and marker.get('schema') == 'srs-raw-retention-v1'
     if not marked:
+        raw = listing.get('rawSrs')
+        projected = _project_raw_description(raw)
+        if projected is not raw:
+            prior = listing.get('srsRawStaging', {'schema': _STAGING_SCHEMA})
+            if (not isinstance(prior, dict) or prior.get('schema') != _STAGING_SCHEMA
+                    or has_invalid_json_text(prior)):
+                raise ValueError('invalid SRS legacy staging receipt')
+            listing = {**listing, 'rawSrs': projected,
+                       'srsRawStaging': {**prior, 'status': 'redacted'}}
         return (listing, brokers) if brokers is not None else listing
     listing = copy.deepcopy(listing)
     broker_ids = _stage_referenced_brokers(listing, brokers)
@@ -123,7 +145,7 @@ def attach(listing, brokers=None):
     # The private input artifact remains unchanged.
     allowed = _allowed_paths(raw) if isinstance(raw, dict) else set()
     prior = listing.get('srsRawStaging')
-    prior_redacted = isinstance(prior, dict) and prior.get('schema') == 'srs-raw-staging-v1' and prior.get('status') != 'complete'
+    prior_redacted = isinstance(prior, dict) and prior.get('schema') == _STAGING_SCHEMA and prior.get('status') != 'complete'
     try:
         wrapper = {'payload': listing}
         if raw_url is not None and url is None:
@@ -136,7 +158,11 @@ def attach(listing, brokers=None):
         )
         listing = inspected['payload']
         safe_brokers = _unstage_referenced_brokers(listing, brokers, broker_ids)
-        safe = listing.get('rawSrs')
+        raw = listing.get('rawSrs')
+        safe = _project_raw_description(raw)
+        description_omitted = safe is not raw
+        if description_omitted:
+            listing['rawSrs'] = safe
         if safe is not None and len(events.encoded(safe)) > 2_000_000:
             raise _InspectionLimit('SRS staged raw exceeds bound')
         if (listing.get('sourceKey') != 'srs' or (url is not None
@@ -144,16 +170,19 @@ def attach(listing, brokers=None):
             raise ValueError('SRS identity contains credential material')
     except (_InspectionLimit, ValueError, TypeError, RecursionError, OverflowError) as exc:
         raise ValueError('SRS staged listing credential inspection failed') from exc
-    listing['srsRawStaging'] = {'schema': 'srs-raw-staging-v1',
+    listing['srsRawStaging'] = {'schema': _STAGING_SCHEMA,
                                 'status': 'omitted' if safe is None else
-                                'redacted' if changes or prior_redacted else 'complete'}
+                                'redacted' if changes or prior_redacted or description_omitted else 'complete'}
     omissions = []
     facts = []
     if not bound or safe is None:
         omissions.append({'sourcePath': None, 'reason': 'unverified_content_omitted'})
     else:
         omissions.extend({'sourcePath': None, 'reason': reason} for _, reason in changes)
-        if prior_redacted and not changes:
+        if description_omitted:
+            omissions.append({'sourcePath': '/apto_data/Description__c',
+                              'reason': 'unverified_content_omitted'})
+        if prior_redacted and not (changes or description_omitted):
             omissions.append({'sourcePath': None, 'reason': 'unverified_content_omitted'})
         try:
             facts = _build_facts(safe, {}, omissions)

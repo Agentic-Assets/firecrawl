@@ -1171,9 +1171,17 @@ export function readJllDetailCache(url: string): ScrapedDoc | null {
     if (!jllCachedAtMeetsBoundary(cached.cachedAt)) return null;
     if (!generationMatches(cached.generationId)) return null;
     const observedAt =
-      typeof cached.detailObservedAt === "string"
-        ? cached.detailObservedAt
-        : cached.cachedAt;
+      typeof cached.detailObservedAt === "string" ? cached.detailObservedAt : null;
+    if (requireFreshDetails()) {
+      // A cache write clock cannot stand in for a detail observation.
+      const startedAt = refreshStartedAt();
+      if (
+        !observedAt ||
+        !Number.isFinite(Date.parse(observedAt)) ||
+        !jllCachedAtMeetsBoundary(observedAt) ||
+        (startedAt && !jllCachedAtMeetsBoundary(observedAt, startedAt))
+      ) return null;
+    }
     return {
       rawHtml: cached.rawHtml,
       markdown: typeof cached.markdown === "string" ? cached.markdown : "",
@@ -1190,7 +1198,7 @@ export function readJllDetailCache(url: string): ScrapedDoc | null {
       detailObservation: detailObservation(
         "jll_detail",
         "generation_cache",
-        observedAt,
+        observedAt ?? cached.cachedAt,
         { generationId: cached.generationId ?? null },
       ),
     };

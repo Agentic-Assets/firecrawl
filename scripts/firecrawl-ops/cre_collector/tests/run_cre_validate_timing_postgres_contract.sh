@@ -75,32 +75,65 @@ CREATE SCHEMA credeals;
 CREATE TABLE credeals.cre_brokerages (id text PRIMARY KEY, slug text NOT NULL);
 CREATE TABLE credeals.cre_listings (
   id text PRIMARY KEY, brokerage_id text NOT NULL REFERENCES credeals.cre_brokerages(id),
-  deleted_at timestamptz
+  deleted_at timestamptz, external_id text, raw_data jsonb
 );
 CREATE TABLE credeals.cre_listing_images (
   id bigint PRIMARY KEY, listing_id text NOT NULL REFERENCES credeals.cre_listings(id),
   url text NOT NULL, is_primary boolean, display_order integer, alt_text text
 );
-INSERT INTO credeals.cre_brokerages VALUES ('tw', 'transwestern'), ('other', 'other');
-INSERT INTO credeals.cre_listings VALUES
-  ('tw-active', 'tw', NULL), ('other-active', 'other', NULL),
+CREATE TABLE credeals.cre_listing_contacts (id bigint PRIMARY KEY, listing_id text NOT NULL);
+CREATE TABLE credeals.cre_listing_documents (id bigint PRIMARY KEY, listing_id text NOT NULL, url text);
+CREATE TABLE credeals.cre_listing_media (id bigint PRIMARY KEY, listing_id text NOT NULL);
+CREATE TABLE credeals.cre_listing_links (id bigint PRIMARY KEY, listing_id text NOT NULL);
+INSERT INTO credeals.cre_brokerages VALUES ('tw', 'transwestern'), ('other', 'svn');
+INSERT INTO credeals.cre_listings (id, brokerage_id, deleted_at) VALUES
+  ('other-active', 'other', NULL),
   ('tw-deleted', 'tw', now());
+INSERT INTO credeals.cre_listing_contacts VALUES (1, 'other-active');
 INSERT INTO credeals.cre_listing_images VALUES
-  (1, 'tw-active', 'https://images.example.test/property.jpg', true, 0, 'Property'),
   (2, 'other-active', 'https://images.example.test/other.jpg', true, 0, 'Other'),
   (3, 'tw-deleted', 'https://images.example.test/deleted.jpg', true, 0, 'Deleted');
 '''
-subprocess.run(
-    [psql, "-X", "-v", "ON_ERROR_STOP=1", db_url, "-c", setup_sql],
-    check=True,
-    capture_output=True,
-    text=True,
-)
+
+
+def fixture_sql(sql):
+    subprocess.run(
+        [psql, "-X", "-v", "ON_ERROR_STOP=1", db_url, "-c", sql],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+fixture_sql(setup_sql)
+
+full_child_counts = cre_validate.queries_for_profile()["child_counts"]
+preflight_child_counts = cre_validate.queries_for_profile(
+    cre_validate.CHECKPOINT_PREFLIGHT_PROFILE
+)["child_counts"]
+assert full_child_counts == preflight_child_counts
+other_children = [
+    {"source_key": "svn", "child_type": child_type, "count": count}
+    for child_type, count in (
+        ("contacts", "1"), ("documents", "0"), ("images", "1"), ("links", "0"), ("media", "0"),
+    )
+]
+before, _ = cre_validate.run_queries(psql, db_url, {"child_counts": preflight_child_counts})
+assert before["child_counts"] == other_children + [
+    {"source_key": "transwestern", "child_type": "images", "count": "0"}
+], before["child_counts"]
+
+fixture_sql("""
+INSERT INTO credeals.cre_listings (id, brokerage_id) VALUES ('tw-active', 'tw');
+INSERT INTO credeals.cre_listing_images VALUES
+  (1, 'tw-active', 'https://images.example.test/property.jpg', true, 0, 'Property');
+""")
 
 cre_validate.load_db_url = lambda _env_file: (db_url, "<disposable-local-postgres>")
 cre_validate.assert_expected_database_target = lambda *_args: None
 cre_validate.find_psql = lambda: psql
 cre_validate.queries_for_profile = lambda *_args, **_kwargs: {
+    "child_counts": full_child_counts,
     "under_one_second": (
         "SELECT 'Time: 1234.567 ms (00:01.235)'::text "
         "AS result_like_timing_text;"
@@ -126,6 +159,12 @@ sys.argv = [
 with contextlib.redirect_stdout(io.StringIO()) as output:
     cre_validate.main()
 report = json.loads(output.getvalue())
+assert report["queries"]["child_counts"] == other_children + [
+    {"source_key": "transwestern", "child_type": child_type, "count": count}
+    for child_type, count in (
+        ("contacts", "0"), ("documents", "0"), ("images", "1"), ("links", "0"), ("media", "0"),
+    )
+], report["queries"]["child_counts"]
 assert report["queries"]["under_one_second"] == [
     {"result_like_timing_text": "Time: 1234.567 ms (00:01.235)"}
 ]
@@ -144,4 +183,5 @@ assert all(
     for timing in report["query_timings"].values()
 )
 print("CRE validation timed Transwestern optional-query and rollback contract passed")
+print("CRE validation child counts passed with absent and present active Transwestern parents")
 PY

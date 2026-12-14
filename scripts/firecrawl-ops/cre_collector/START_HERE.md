@@ -572,12 +572,24 @@ readable, the next invocation fails closed for operator review instead of
 assuming a fresh run or automatic replay. For a bound single-source child, it
 reports the latest recognized exact-source sale/lease detail counter, with its
 attempt number, from up to eight recent linked collection logs (at most 64 KiB
-per log, 512 KiB total). The reported pass counter can include cache/error
-outcomes and need not be monotonic for concurrent adapters; it is not a
-successful-enrichment, qualification, or overall listing-completion percentage.
-In serial mode the main percentage counts completed sources. A valid pipeline
-view counts audit/readback-qualified child members and keeps parent completion
-separate. Source sizes differ.
+per log, 512 KiB total). The counter can include cached or failed items and
+can fluctuate for concurrent adapters. In serial mode the main percentage
+counts completed sources. A valid pipeline view counts audit/readback-qualified
+child members and keeps parent completion separate.
+
+Each `Fetching` row shows a brokerage and its current collection attempt.
+Transwestern can show separate sale and lease detail counters. Matthews can
+show the number of complete observation records written to the current partial
+JSONL file. These records can include retries or failures. Detail and observation
+counts provide visibility into collection while audit/readback is pending.
+Missing, stale or invalid evidence leaves the brokerage row visible without a
+counter when the current attempt is known. Each activity input is checked
+against its run or attempt and limited to 16 MiB. Log and resource journal
+reads inspect at most the last 64 KiB.
+
+CPU and available memory appear when the current child has a valid sample from
+the last minute. On WSL, these samples describe the Linux environment visible
+to the collector. JSON includes the timestamp with each available metric.
 
 During bounded CPU recovery the display shows `cooling_down`, the measured CPU,
 the continuous low-CPU window, remaining recovery budgets and preserved cache

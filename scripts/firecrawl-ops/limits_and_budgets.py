@@ -36,6 +36,14 @@ DOCUMENT_BENCH_MAX_ID_CHARS = 80
 # their own existing read bounds.
 CRE_NOTIFICATION_PIPELINE_CHILD_MANIFEST_MAX_BYTES = 4 * 1024 * 1024
 
+# Scope watch-mode reads and limit the age of host samples shown as current.
+CRE_SERIES_ACTIVITY_FILE_MAX_BYTES = 16 * 1024 * 1024
+CRE_SERIES_ACTIVITY_LOG_TAIL_BYTES = 64 * 1024
+CRE_SERIES_HOST_SAMPLE_MAX_AGE_SECONDS = 60
+
+# One wall-clock recheck for small database/checker clock differences.
+CRE_INDEPENDENT_FRESHNESS_CLOCK_RECHECK_MAX_SECONDS = 1
+
 # Jev handles one short advisory decision at a time. Leave room for Gateway
 # latency, never replay a potentially billed call, and reject oversized input
 # explicitly. The byte bound is a local safety ceiling, not a token estimate.
@@ -69,3 +77,15 @@ SHARED_API = {
     "clientWaitMs": 150_000,
     "toolBytes": 100_000,
 }
+
+# Result charts use a bounded raster surface and leave time for text delivery.
+CRE_CHART_MAX_FEEDS = 100
+CRE_CHART_MAX_PIXELS = 32_000_000
+CRE_CHART_MAX_CAPTION_CHARS = 160
+CRE_CHART_MAX_COUNT = 99_999_999
+CRE_CHART_MAX_WIDTH = 12_000
+CRE_CHART_MAX_PNG_BYTES = 8 * 1024 * 1024
+CRE_CHART_RENDER_SECONDS = 4
+CRE_CHART_UPLOAD_SECONDS = 12
+CRE_CHART_UPLOAD_URL_MAX_CHARS = 4096
+CRE_CHART_INDEX_RETRY_SECONDS = (2, 4)

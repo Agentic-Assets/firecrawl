@@ -6,8 +6,7 @@ tests cover three such inputs on the main staged path:
 
 * a value outside its database domain in one pass shadowing a valid value for
   the same property in the other pass (the merged row stages NULL);
-* U+0000 in any staged text, jsonb value or jsonb key (psql cuts the line at a
-  NUL, and jsonb rejects the escape ``\\u0000``);
+* U+0000 or lone surrogates in optional staged text and JSONB evidence;
 * a date or timestamp of the right shape that PostgreSQL rejects
   (``0000-00-00``, ``2024-02-30``, a fractional or out-of-range UTC offset).
 
@@ -20,9 +19,8 @@ from __future__ import annotations
 import json
 import math
 
-import pytest
-
 import cre_ingest
+import pytest
 from test_ingest_stage_contract import (
     DB_REJECTED_VALUES,
     _artifact,
@@ -129,45 +127,185 @@ def test_merge_rows_never_lets_an_out_of_domain_value_shadow_a_valid_one(column)
 # --------------------------------------------------------------------------
 
 
-def test_copy_field_replaces_nul_in_text_and_jsonb_and_keeps_clean_values():
-    replacement = cre_ingest.NUL_REPLACEMENT
-    assert cre_ingest.copy_field("a\x00b") == f"a{replacement}b"
-    encoded = cre_ingest.copy_field({"k\x00": ["v\x00", ("t\x00",)], "n": 1})
-    assert "\x00" not in encoded and "\\u0000" not in encoded
-    assert json.loads(encoded) == {f"k{replacement}": [f"v{replacement}", [f"t{replacement}"]], "n": 1}
-    # Clean values encode exactly as before, including a literal backslash-u
-    # sequence that only looks like the escape.
-    clean = {"text": "path \\u0000 literal", "tab": "a\tb", "list": [1, 2.5, None]}
+@pytest.mark.parametrize("invalid", ["\x00", chr(0xD800), chr(0xDFFF)])
+def test_copy_field_refuses_unprojected_text(invalid):
+    for value in (f"a{invalid}b", {"key": [invalid]}, {invalid: 1}):
+        with pytest.raises(ValueError, match="unrepresentable PostgreSQL"):
+            cre_ingest.copy_field(value)
+
+
+def test_copy_field_keeps_literal_escapes_and_supported_unicode():
+    clean = {"text": r"path \u0000 \ud800 \udfff", "unicode": "🦉�", "tab": "a\tb"}
     assert cre_ingest.copy_field(clean) == (
-        json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
-        .replace("\\", "\\\\")
-        .replace("\t", "\\t")
+        json.dumps(clean, ensure_ascii=False, separators=(",", ":")).replace("\\", "\\\\")
     )
     assert cre_ingest.copy_field("Suite\t200") == "Suite\\t200"
 
 
-def test_nul_in_text_jsonb_values_and_keys_never_reaches_copy(tmp_path):
-    replacement = cre_ingest.NUL_REPLACEMENT
+@pytest.mark.parametrize("invalid", ["\x00", chr(0xD800), chr(0xDFFF)])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_optional_text_is_projected_without_renaming_keys_or_changing_peers(
+    tmp_path, invalid, reverse,
+):
     clean = [_listing("hanley", index, "sale") for index in range(3)]
-    _proc, control_sql, control = _stage(tmp_path / "control", clean, transactions=("sale",))
+    _proc, _sql, control = _stage(tmp_path / "control", clean, transactions=("sale",))
     dirty = [dict(item) for item in clean]
-    dirty[0]["description"] = "bad\x00byte"
-    dirty[0]["note"] = "raw\x00only"
-    dirty[0]["k\x00ey"] = {"nested": ["x\x00y"]}
-    proc, sql, records = _stage(tmp_path / "dirty", dirty, transactions=("sale",))
-    assert "\x00" not in sql and "\\u0000" not in sql
-    assert len(records) == 3
+    collision = [(f"k{invalid}ey", "bad key"), ("k�ey", "valid key")]
+    dirty[0].update(
+        description=f"bad{invalid}byte",
+        note=f"raw{invalid}note",
+        propertySubtype=f"business{invalid}park",
+        highlights=[r"literal \u0000", invalid, "🦉"],
+        extraFacts={
+            **dict(reversed(collision) if reverse else collision),
+            "nested": {"values": [1, invalid, r"literal \ud800", "🦉", {"ok": "�"}]},
+            "good": [r"literal \udfff", {"valid": True}],
+        },
+    )
+    proc, _sql, records = _stage(tmp_path / "dirty", dirty, transactions=("sale",))
+    assert "projected optional PostgreSQL text" in proc.stderr
     record = records[0]
-    assert record["description"] == f"bad{replacement}byte"
-    raw = raw_passes(record["raw_data"])[0]
-    assert raw["description"] == f"bad{replacement}byte"
-    assert raw["note"] == f"raw{replacement}only"
-    assert raw[f"k{replacement}ey"] == {"nested": [f"x{replacement}y"]}
-    # The other rows are staged exactly as without the dirty listing.
-    assert records[1:] == control[1:]
-    assert {k: v for k, v in record.items() if k not in {"description", "raw_data"}} == {
-        k: v for k, v in control[0].items() if k not in {"description", "raw_data"}
+    assert record["description"] is None
+    assert record["property_subtype"] is None
+    assert record["highlights"] is None
+    assert json.loads(record["extra_facts"]) == {
+        "k�ey": "valid key", "good": [r"literal \udfff", {"valid": True}],
     }
+    raw = raw_passes(record["raw_data"])[0]
+    assert raw["description"] == "bad�byte" and raw["note"] == "raw�note"
+    assert raw["propertySubtype"] == "business�park"
+    assert raw["highlights"] == [r"literal \u0000", "�", "🦉"]
+    assert raw["extraFacts"] == {
+        "k�ey": "valid key",
+        "nested": {"values": [1, json.dumps(invalid), r"literal \ud800", "🦉", {"ok": "�"}]},
+        "good": [r"literal \udfff", {"valid": True}],
+    }
+    assert records[1:] == control[1:]
+
+
+@pytest.mark.parametrize("invalid", ["\x00", chr(0xD800), chr(0xDFFF)])
+def test_savills_projects_native_prose_and_scalar_highlights_in_ingest(tmp_path, invalid):
+    item = _listing("savills", 0, "sale")
+    headline = f"Top{invalid}floor"
+    item.update(
+        description=headline + "\nNative body",
+        highlights=f"Parking\nNear{invalid}transit",
+        canonicalUrl=item["url"],
+        rawSavillsProperty={
+            "ExternalPropertyID": item["id"],
+            "MetaInformation": {"CanonicalUrl": "property-detail/synthetic-0"},
+            "LongDescription": [
+                {"Head": headline, "Body": "Native body"},
+                {"Head": "Details", "Body": f"Second{invalid}section"},
+                {"Body": r"Literal \u0000"},
+            ],
+            "WebFeatureList": ["Parking", f"Near{invalid}transit", "", "Parking"],
+        },
+    )
+    peer = _listing("savills", 1, "sale")
+    _proc, _sql, (expected_peer,) = _stage(
+        tmp_path / "control", [peer], transactions=("sale",)
+    )
+
+    proc, _sql, (record, staged_peer) = _stage(
+        tmp_path / "dirty", [item, peer], transactions=("sale",)
+    )
+    raw = raw_passes(record["raw_data"])[0]
+    native = raw["rawSavillsProperty"]
+    assert staged_peer == expected_peer
+    assert record["description"] is None
+    assert record["highlights"] is None
+    assert raw["description"] == "Top�floor\nNative body"
+    assert raw["highlights"] == "Parking\nNear�transit"
+    assert native["LongDescription"] == [
+        {"Head": "Top�floor", "Body": "Native body"},
+        {"Head": "Details", "Body": "Second�section"},
+        {"Body": r"Literal \u0000"},
+    ]
+    assert native["WebFeatureList"] == ["Parking", "Near�transit", "", "Parking"]
+    assert record["external_id"] == native["ExternalPropertyID"] == item["id"]
+    assert record["canonical_url"] == record["source_url"] == item["url"]
+    assert native["MetaInformation"] == item["rawSavillsProperty"]["MetaInformation"]
+    assert "projected optional PostgreSQL text" in proc.stderr
+    retained = json.loads((tmp_path / "dirty" / "a.json").read_bytes())
+    assert retained["listings"] == [item, peer]
+
+
+@pytest.mark.parametrize("guarded", [
+    {"ExternalPropertyID": "identity\x00"},
+    {"MetaInformation": {"CanonicalUrl": "path\x00"}},
+    {"LongDescription": [{"Head": "Top\x00floor", "unknown": "unmapped\x00"}]},
+    {"WebFeatureList": ["Top\x00floor", {"id": "identity\x00"}]},
+])
+def test_savills_native_identity_and_unknown_fields_remain_guarded(guarded):
+    item = _listing("savills", 0, "sale")
+    item["rawSavillsProperty"] = {"LongDescription": [{"Body": "Top\x00floor"}], **guarded}
+    rows = [
+        cre_ingest.to_row(row, {}, "2026-11-02T06:00:00Z")
+        for row in (_listing("savills", 1, "sale"), item)
+    ]
+    with pytest.raises(ValueError, match="unrepresentable PostgreSQL"):
+        cre_ingest.build_sql(rows, [], "2026-11-02T06:00:00Z", set())
+
+
+@pytest.mark.parametrize("dirty_first", [True, False])
+def test_representable_optional_fields_win_across_passes(tmp_path, dirty_first):
+    first = _listing("hanley", 0, "sale")
+    second = _listing("hanley", 0, "lease")
+    dirty, clean = (first, second) if dirty_first else (second, first)
+    dirty.update(
+        description="bad\x00",
+        markdown="long malformed prose " + "\ud800" * 20,
+        highlights=["bad\udfff"],
+        amenities=["bad\x00"],
+        propertySubtype="bad\x00",
+        extraFacts={"shared": {"bad": "\x00"}, "first_valid": "first"},
+    )
+    clean.update(
+        description=r"valid literal \u0000",
+        markdown="short clean prose",
+        highlights=["🦉"],
+        amenities=["Loading Bay"],
+        propertySubtype="Business Park",
+        extraFacts={"shared": {"valid": 1}, "second_valid": "second"},
+    )
+    expected_passes = {item["transactionMode"]: item for item in (first, second)}
+    staged = [cre_ingest.to_row(item, {}, "2026-11-02T06:00:00Z") for item in (first, second)]
+    merged = cre_ingest.merge_rows(*staged)
+    for item in raw_passes(json.dumps(merged["raw_data"])):
+        expected = expected_passes[item["transactionMode"]]
+        for field in ("description", "highlights", "amenities", "markdown", "extraFacts"):
+            assert item[field] == expected[field]
+
+    _proc, _sql, (record,) = _stage(tmp_path, [first, second])
+    assert record["description"] == clean["description"]
+    assert record["markdown"] == clean["markdown"]
+    assert json.loads(record["highlights"]) == clean["highlights"]
+    assert json.loads(record["amenities"]) == clean["amenities"]
+    assert record["property_subtype"] == clean["propertySubtype"]
+    assert json.loads(record["extra_facts"]) == {
+        "shared": {"valid": 1}, "first_valid": "first", "second_valid": "second",
+    }
+
+
+@pytest.mark.parametrize("field", [
+    "id", "url", "canonicalUrl", "freshnessProvenance", "documents", "extraFacts",
+])
+def test_unrepresentable_identity_or_control_refuses_before_serializing_sql(tmp_path, field):
+    broken = _listing("hanley", 0, "sale")
+    broken[field] = {
+        "id": "synthetic-0\x00",
+        "url": broken["url"] + "\x00",
+        "canonicalUrl": broken["url"] + "\ud800",
+        "freshnessProvenance": {"generationId": "generation\ud800"},
+        "documents": [{"url": "https://example.test/invalid\udfff"}],
+        "extraFacts": {"nested": [{"sourceKey": "hanley\ud800"}]},
+    }[field]
+    artifact = _write(tmp_path / "broken.json", _artifact([broken, _listing("hanley", 1, "sale")]))
+    proc, sql = run_dry_ingest(tmp_path, [artifact])
+    assert proc.returncode != 0
+    assert "unrepresentable PostgreSQL" in proc.stderr
+    assert not sql
 
 
 # --------------------------------------------------------------------------
