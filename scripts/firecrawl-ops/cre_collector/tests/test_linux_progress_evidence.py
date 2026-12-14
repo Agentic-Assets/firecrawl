@@ -56,21 +56,21 @@ def test_outcomes_are_per_feed_without_reading_listing_artifacts(live, evidence)
     child["pipeline"] = published
     evidence["save"]()
     evidence["files"]["artifact"].unlink()
-    assert progress.snapshot(SYSTEMD) == (2, 1, 0, 1)
+    assert progress.snapshot(SYSTEMD) == progress.Progress(2, 1, 0, 1)
     results = child["pipeline"]["source_results"]
     # A transient collection error with retries left has no settled result.
     del results["cbre"]
     results[support.SOURCE].update(partial=True, whole_source_coverage=False)
     evidence["save"]()
-    assert progress.snapshot(SYSTEMD) == (2, 0, 1, 0)
+    assert progress.snapshot(SYSTEMD) == progress.Progress(2, 0, 1, 0)
     child["sources"][support.SOURCE].update(partial_windows=[{}])
     child["pipeline"]["active_unit"] = "unit-0001"
     evidence["save"]()
-    assert progress.snapshot(SYSTEMD) == (2, 0, 0, 0)
+    assert progress.snapshot(SYSTEMD) == progress.Progress(2, 0, 0, 0)
     child["pipeline"]["active_unit"] = None
     child["sources"][support.SOURCE].update(state="partial_window_pending")
     evidence["save"]()
-    assert progress.snapshot(SYSTEMD) == (2, 0, 0, 0)
+    assert progress.snapshot(SYSTEMD) == progress.Progress(2, 0, 0, 0)
 
 
 def test_serial_counts_use_parent_states(live, evidence, record):
@@ -80,7 +80,7 @@ def test_serial_counts_use_parent_states(live, evidence, record):
     del live["parent"]["config"]["pipeline"]
     live["parent"]["sources"][support.SOURCE]["state"] = "qualified_partial_subset"
     evidence["save"]()
-    assert progress.snapshot(SYSTEMD) == (2, 0, 1, 0)
+    assert progress.snapshot(SYSTEMD) == progress.Progress(2, 0, 1, 0)
 
 
 @pytest.mark.parametrize(
@@ -132,5 +132,65 @@ def test_counts_require_a_real_live_owner_and_lock(running, evidence, record):
             series_lock_identity=safe._identity(os.fstat(lock.fileno())),
         )
         evidence["save"]()
-        assert progress.snapshot(SYSTEMD) == (2, 1, 0, 1)
+        assert progress.snapshot(SYSTEMD) == progress.Progress(2, 1, 0, 1)
     assert progress.snapshot(SYSTEMD) is None
+
+
+def test_activity_distinguishes_verified_partial_from_inflight_work(live, evidence):
+    child = live["child"]
+    pipeline = child["pipeline"]
+    del pipeline["source_results"]["cbre"]
+    pipeline["source_results"]["svn"]["partial"] = True
+    stamp = child["started_at"]
+    pipeline["source_timings"] = {"svn": {"verified_at": stamp}}
+    attempt = {"started_at": stamp, "finished_at": None, "rc": None}
+    child["sources"]["cbre"] = {"state": "collecting", "attempts": [attempt]}
+    evidence["save"]()
+    assert progress.snapshot(SYSTEMD) == progress.Progress(
+        2, 0, 1, 0, ("svn", True), (("cbre", "Collecting"),)
+    )
+    attempt["finished_at"] = stamp
+    pipeline["source_timings"]["svn"]["verified_at"] = live["parent"]["started_at"]
+    evidence["save"]()
+    assert progress.snapshot(SYSTEMD) == progress.Progress(2, 0, 1, 0)
+    pipeline["units"].append(
+        {"unit_id": "next", "sources": ["cbre"], "state": "committing"}
+    )
+    pipeline["active_unit"] = "next"
+    child["sources"]["cbre"]["pipeline_stage"] = "committing"
+    evidence["save"]()
+    assert progress.snapshot(SYSTEMD).active == (("cbre", "Saving"),)
+    pipeline["active_unit"] = None
+    evidence["save"]()
+    assert not progress.snapshot(SYSTEMD).active
+
+
+def test_serial_last_verified_requires_a_unique_latest_time(live, evidence, record):
+    audit = json.loads(record.read_text())
+    audit["pipeline"] = False
+    record.write_text(json.dumps(audit))
+    parent = live["parent"]
+    del parent["config"]["pipeline"]
+    for row in parent["sources"].values():
+        row["state"] = "complete"
+        row["attempts"][-1].update(rc=0, finished_at=parent["started_at"])
+    evidence["save"]()
+    assert progress.snapshot(SYSTEMD).latest is None
+    parent["sources"]["svn"]["attempts"][-1]["finished_at"] = live["child"][
+        "started_at"
+    ]
+    evidence["save"]()
+    assert progress.snapshot(SYSTEMD).latest == ("svn", False)
+
+
+def test_next_window_readback_does_not_erase_peer_outcomes(live, evidence):
+    child = live["child"]
+    child["sources"]["svn"].update(partial_windows=[{}], pipeline_stage="validating")
+    child["pipeline"]["units"].append(
+        {"unit_id": "next", "sources": ["svn"], "state": "validating"}
+    )
+    child["pipeline"]["active_unit"] = "next"
+    evidence["save"]()
+    assert progress.snapshot(SYSTEMD) == progress.Progress(
+        2, 0, 0, 1, active=(("svn", "Checking"),)
+    )

@@ -21,7 +21,12 @@ ARGS = ["--unit", UNIT, "--starting", "--follow"]
 def test_same_start_edits_on_changes_and_checkin_then_exits(monkeypatch):
     events = []
     clock = 0
-    values = {1: (48, 0, 0, 0), 2: (48, 11, 2, 1)}
+    values = {
+        1: evidence.Progress(48, 0, 0, 0),
+        2: evidence.Progress(48, 11, 2, 1, active=(("cbre", "Collecting"),)),
+        4: None,
+        5: None,
+    }
 
     class Poll:
         def register(self, fd, event):
@@ -31,7 +36,7 @@ def test_same_start_edits_on_changes_and_checkin_then_exits(monkeypatch):
             nonlocal clock
             if wait:
                 clock += 1
-            return clock == 19
+            return clock == 22
 
     def read(key):
         assert key == KEY
@@ -57,7 +62,9 @@ def test_same_start_edits_on_changes_and_checkin_then_exits(monkeypatch):
     assert notify.main(ARGS) == 0
     post.assert_called_once()
     closed.assert_called_once_with(99)
-    assert [minute for minute, _ in events] == [1, 3, 18, 19]
+    assert [minute for minute, _ in events] == [1, 3, 4, 6, 21, 22]
+    assert "CBRE" in events[1][1] and "CBRE" in events[3][1]
+    assert "unavailable" in events[2][1] and "CBRE" not in events[2][1]
     assert "14 of 48" in events[1][1]
     assert "11 complete  ·  2 partial  ·  1 failed" in events[1][1]
     assert "Run ended" in events[-1][1] and "success" not in events[-1][1]
@@ -83,7 +90,7 @@ def test_bind_rejects_replacement_and_strips_private_environment(monkeypatch):
 
 @pytest.mark.parametrize("count", [1, 52, 72])
 def test_accessible_totals_are_independent_of_bar_width(count):
-    card = progress.card((count, count - 1, 1, 0), 1800)
+    card = progress.card(evidence.Progress(count, count - 1, 1, 0), 1800)
     assert f"{count} of {count}" in card["text"] and "█" not in card["text"]
     assert "█" * 16 in card["blocks"][1]["text"]["text"]
     assert "Final checks" in card["text"] and "30 min" in card["text"]
@@ -120,3 +127,26 @@ def test_missed_short_run_cannot_post_a_late_start(monkeypatch):
     monkeypatch.setattr(progress, "bind", lambda _: None)
     monkeypatch.setattr(notify, "send_thread", lambda *_: pytest.fail("late start"))
     assert notify.main(ARGS) == 0
+
+
+def test_activity_lines_are_bounded_accessible_and_clear_on_exit():
+    snapshot = evidence.Progress(
+        52,
+        18,
+        1,
+        1,
+        ("svn", True),
+        (
+            ("cushman-wakefield", "Collecting"),
+            ("lee-associates", "Checking"),
+            ("cbre", "Saving"),
+        ),
+    )
+    card = progress.card(snapshot, 120)
+    for body in (card["text"], card["blocks"][1]["text"]["text"]):
+        assert (
+            "Last verified  ·  SVN (partial)\nCollecting  ·  Cushman & Wakefield\nChecking  ·  Lee & Associates\n+1 more active"
+            in body
+        )
+        assert "CBRE" not in body
+    assert "SVN" not in progress.card(snapshot, 130, ended=True)["text"]
