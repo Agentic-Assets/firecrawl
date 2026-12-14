@@ -57,12 +57,12 @@ export function foundryListingId(value: string): string {
   return new URL(url).pathname.replace(/^\/+|\/+$/g, "");
 }
 
-function sitemapLocations(
+function sitemapEntries(
   xml: string,
   rootName: "sitemapindex" | "urlset",
   entryName: "sitemap" | "url",
   label: string,
-): string[] {
+): Array<{ location: string; lastModified: string | null }> {
   if (!xml.trim()) throw new Error(`${label} is empty`);
   const $ = cheerio.load(xml, { xmlMode: true });
   const roots = $.root().children().toArray();
@@ -87,14 +87,15 @@ function sitemapLocations(
       .toArray();
     const location = locs.length === 1 ? clean($(locs[0]).text()) : null;
     if (!location) throw new Error(`${label} ${entryName} ${index} requires exactly one loc`);
-    return location;
+    const dates = $(entry).children("lastmod");
+    return { location, lastModified: dates.length === 1 ? clean(dates.text()) : null };
   });
 }
 
 export function foundryPropertySitemaps(indexXml: string): string[] {
-  const locations = sitemapLocations(indexXml, "sitemapindex", "sitemap", "Foundry sitemap index");
+  const entries = sitemapEntries(indexXml, "sitemapindex", "sitemap", "Foundry sitemap index");
   const urls = dedupeStrings(
-    locations.flatMap((value, index) => {
+    entries.flatMap(({ location: value }, index) => {
       let propertyShaped = false;
       try {
         propertyShaped = FOUNDRY_PROPERTY_SITEMAP_PATH.test(new URL(value, FOUNDRY_HOST).pathname);
@@ -112,14 +113,18 @@ export function foundryPropertySitemaps(indexXml: string): string[] {
 }
 
 export function foundryPropertyUrls(propertyXml: string): string[] {
-  const locations = sitemapLocations(propertyXml, "urlset", "url", "Foundry property sitemap");
-  return dedupeStrings(
-    locations.map((value, index) => {
-      const url = foundryUrl(value, "detail");
+  return dedupeStrings(foundryPropertyEntries(propertyXml).map(({ url }) => url));
+}
+
+export function foundryPropertyEntries(propertyXml: string): Array<{ url: string; lastModifiedAt: number }> {
+  return sitemapEntries(propertyXml, "urlset", "url", "Foundry property sitemap")
+    .map(({ location, lastModified }, index) => {
+      const url = foundryUrl(location, "detail");
       if (!url) throw new Error(`Foundry property sitemap URL ${index} is invalid`);
-      return url;
-    }),
-  );
+      const hasSitemapDate = lastModified && /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))?$/.test(lastModified);
+      const lastModifiedAt = hasSitemapDate ? Date.parse(lastModified) : NaN;
+      return { url, lastModifiedAt: Number.isFinite(lastModifiedAt) ? lastModifiedAt : Number.MIN_SAFE_INTEGER };
+    });
 }
 
 export function foundryProviderIdentity(html: string, requestedUrl: string): string | null {

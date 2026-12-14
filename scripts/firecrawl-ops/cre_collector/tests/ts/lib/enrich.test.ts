@@ -340,7 +340,7 @@ test("colliers-main tombstones a not-found detail page but still echoes native i
   };
   const listing = parseColliersMainDetail(
     entry,
-    detailDoc({ metadata: { statusCode: 404, title: "Property Not Found" } })
+    detailDoc({ metadata: { statusCode: 404, title: "Property Not Found", sourceURL: entry.url, url: entry.url } })
   );
   assert.equal(listing.skip, "not_found");
   assert.equal(listing.id, "usa00000"); // native id preserved

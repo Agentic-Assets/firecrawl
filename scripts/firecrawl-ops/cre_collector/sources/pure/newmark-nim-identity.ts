@@ -1,5 +1,13 @@
 import { clean } from "../../lib/util.js";
 
+export const NEWMARK_NIM_HELD_IDENTITY_SCHEMA = "newmark-nim-held-identity-v1";
+
+export class NewmarkNimStagingWebsiteUrl extends Error {
+  constructor() {
+    super("Newmark NIM externalWebsiteUrl has an unsupported host: staging.rcm1.com");
+  }
+}
+
 export function newmarkNimCanonicalIdentity(record: any): {
   id: string | null;
   url: string | null;
@@ -38,6 +46,9 @@ export function newmarkNimCanonicalIdentity(record: any): {
     || parsed.port
   ) {
     throw new Error("Newmark NIM externalWebsiteUrl is not a safe HTTPS URL");
+  }
+  if (hostname === "staging.rcm1.com") {
+    throw new NewmarkNimStagingWebsiteUrl();
   }
   if (
     hostname === "my.rcm1.com"

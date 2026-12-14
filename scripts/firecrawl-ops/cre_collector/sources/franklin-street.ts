@@ -1,5 +1,5 @@
 import { collectFranklinWithEvidence } from "./franklin-street-evidence.js";
-import { srcBuildout, BuildoutInventoryOpts, BUILDOUT_STABLE_INVENTORY_SORT } from "./buildout.js";
+import { srcBuildout, strictBuildoutInventoryOpts, type BuildoutInventoryOpts } from "./buildout.js";
 import { SourceResult, Tx } from "../types.js";
 import { buildoutFeedFor } from "./buildout-feeds/index.js";
 
@@ -15,18 +15,7 @@ export function franklinStreetBuildoutConfig(tx: Tx): {
     company: feed.company,
     pluginKey: feed.pluginKey,
     listingsPage: feed.listingsPage,
-    opts: {
-      preferDirectJson: true,
-      inventorySort: BUILDOUT_STABLE_INVENTORY_SORT,
-      directReferer: feed.listingsPage,
-      pageConcurrency: 1,
-      requireCompletePages: true,
-      cacheSlug: `franklin-street-${tx}`,
-      usePageCache: true,
-      recoveryPasses: 1,
-      recoveryCooldownMs: 15000,
-      maxRecoveryPages: 30,
-    },
+    opts: strictBuildoutInventoryOpts(feed),
   };
 }
 

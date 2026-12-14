@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { observePages, readObservationInput } from "./lib/page-observations/index.js";
-import { captureBergerObservationForCaller } from "./sources/berger-public-observation.js";
+import { captureBergerObservationForCaller, fetchBergerObservationDoc } from "./sources/berger-public-observation.js";
 import { captureBuildoutObservationForCaller } from "./sources/pure/buildout-property-observations/index.js";
 // collect.ts - extracted verbatim from collect.ts (see tasks/tmp backup)
 import {
@@ -22,10 +22,9 @@ import {
 import { AvisonYoungUnsettledError } from "./sources/avison-young-transport.js";
 import { brokerIndex, brokers } from "./lib/broker.js";
 import {
-  BUILDOUT_SOURCE_INVENTORY_OPTS,
   srcBuildout,
+  strictBuildoutInventoryOpts,
 } from "./sources/buildout.js";
-import { registeredBuildoutFirmFor } from "./sources/buildout-registry.js";
 import { allBuildoutFeeds, buildoutFeedFor } from "./sources/buildout-feeds/index.js";
 import { srcCbre } from "./sources/cbre.js";
 import { srcCbreDealflow } from "./sources/cbre-dealflow.js";
@@ -60,6 +59,7 @@ import { srcMarcusMillichap } from "./sources/marcus-millichap.js";
 import { MatthewsPartialOutcomeError, srcMatthews, validateMatthewsTargetedRefresh } from "./sources/matthews.js";
 import { MatthewsRedirectCleanupUnknown, MATTHEWS_REDIRECT_CLEANUP_UNKNOWN_EXIT } from "./sources/matthews-transport.js";
 import { srcNaiGlobal } from "./sources/nai-global.js";
+import { NEWMARK_NIM_HELD_IDENTITY_SCHEMA } from "./sources/pure/newmark-nim-identity.js";
 import { srcNewmark } from "./sources/newmark.js";
 import { srcPyramidBrokerage, PyramidAccessDenied, PYRAMID_DENIED_EXIT } from "./sources/pyramid-brokerage.js";
 import { srcSavills } from "./sources/savills.js";
@@ -133,16 +133,17 @@ let providerExit: number | undefined;
 async function runSource(key: SourceKey, tx: Tx, max: number, monitor: boolean,
   spools: Partial<Record<PartialPageSource, PartialPageSpool>>): Promise<SourceResult> {
   const cbreSpool = spools.cbre;
-  const registeredBuildoutFirm = registeredBuildoutFirmFor(key);
-  if (registeredBuildoutFirm) {
+  // Franklin has no default feed and keeps its transaction-specific adapter.
+  const buildoutFeed = buildoutFeedFor(key);
+  if (buildoutFeed) {
     return srcBuildout(
-      registeredBuildoutFirm.company,
-      registeredBuildoutFirm.pluginKey,
-      registeredBuildoutFirm.listingsPage,
+      buildoutFeed.company,
+      buildoutFeed.pluginKey,
+      buildoutFeed.listingsPage,
       tx,
       max,
       monitor,
-      registeredBuildoutFirm.inventoryOpts
+      strictBuildoutInventoryOpts(buildoutFeed)
     );
   }
   switch (key) {
@@ -205,20 +206,6 @@ async function runSource(key: SourceKey, tx: Tx, max: number, monitor: boolean,
         Boolean(OUT_PATH) && requestedSources.length === 1 && process.env.AVISON_YOUNG_DETAIL_TRANSPORT === "direct");
     case "savills":
       return srcSavills(tx, max, monitor);
-    case "svn":
-    case "lee-associates": {
-      const feed = buildoutFeedFor(key);
-      if (!feed) throw new Error(`missing Buildout coordinates for ${key}`);
-      return srcBuildout(
-        feed.company,
-        feed.pluginKey,
-        feed.listingsPage,
-        tx,
-        max,
-        monitor,
-        BUILDOUT_SOURCE_INVENTORY_OPTS[key]
-      );
-    }
     case "nai-global":
       return srcNaiGlobal(tx, max, monitor, Boolean(OUT_PATH) && requestedSources.length === 1);
     case "transwestern":
@@ -630,8 +617,16 @@ async function main() {
     // writer accepts partial mode only under an existing source-specific claim.
     Object.assign(out.runMeta, { mode: "partial", evidenceOnly: true, evidencePurpose: "avison_young_inventory_holds" });
   }
+  if (sources.some(source => source.sourceKey === "newmark" &&
+      source.retainedObservations?.some((receipt: any) => receipt?.schema === NEWMARK_NIM_HELD_IDENTITY_SCHEMA))) {
+    Object.assign(out.runMeta, { evidenceOnly: true, evidencePurpose: "newmark_nim_identity_holds" });
+  }
+  const localSample = process.env.CRE_LOCAL_SAMPLE === "1";
+  if (localSample && !out.runMeta.evidenceOnly) {
+    Object.assign(out.runMeta, { evidenceOnly: true, evidencePurpose: "local_feed_sample" });
+  }
   const json = JSON.stringify(out);
-  const privateEvidence = providerExit !== undefined || avisonPrivateEvidence || partialCaptureAttached || sources.some((source) => Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0) ||
+  const privateEvidence = localSample || providerExit !== undefined || avisonPrivateEvidence || partialCaptureAttached || sources.some((source) => Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0) ||
     listings.some((listing) => listing.srsRawRetention || listing.buildoutRawRetention || listing.kidderRawRetention || listing.newmarkNimRawRetention);
   const franklinFallback = !partialCaptureAttached && sources.some(source => source.sourceKey === "franklin-street" &&
       Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0) &&
@@ -857,12 +852,9 @@ const ENRICH_COMPANY: Partial<Record<SourceKey, string>> = {
   "marcus-millichap": "Marcus & Millichap",
   "avison-young": "Avison Young",
   savills: "Savills",
-  svn: "SVN",
   "nai-global": "NAI Global",
-  "lee-associates": "Lee & Associates",
   transwestern: "Transwestern",
   matthews: "Matthews",
-  "franklin-street": "Franklin Street",
   srs: "SRS Real Estate Partners",
   hanley: "Hanley Investment Group",
   "kidder-mathews": "Kidder Mathews",
@@ -896,7 +888,7 @@ async function enrichMain(claimPath: string): Promise<void> {
   }
   const companyFor = (key: string) =>
     ENRICH_COMPANY[key as SourceKey] ??
-    registeredBuildoutFirmFor(key as SourceKey)?.company ??
+    allBuildoutFeeds.find((feed) => feed.sourceKey === key)?.company ??
     key;
   const { sources, listings, terminalCaptureFailure } = await runEnrichGroups(groups, resolveEnricher, companyFor, context);
   if (context) validateMatthewsTargetedRefresh(context);
@@ -964,7 +956,8 @@ async function dispatch(): Promise<void> {
       try { reservePrivateCollectorDirectory(OUT_PATH); }
       catch { throw new Error("unable to reserve private observation output"); }
       try {
-        const result = await observePages(items, undefined, (source, url, doc) =>
+        const fetchDoc = items[0].sourceKey === "berger-commercial" ? (url: string) => fetchBergerObservationDoc(url) : undefined;
+        const result = await observePages(items, fetchDoc, (source, url, doc) =>
           source === "berger-commercial" ? captureBergerObservationForCaller(source, url, doc)
             : captureBuildoutObservationForCaller(source, url, doc));
         const names = result.parts.map((_, index) => `part-${String(index + 1).padStart(4, "0")}.json`);

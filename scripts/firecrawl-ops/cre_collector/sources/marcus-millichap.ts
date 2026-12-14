@@ -965,14 +965,16 @@ export async function srcMarcusMillichap(tx: Tx, max: number, monitor: boolean):
     console.error(`  marcus-millichap/sale: loaded ${cachedDetails.size} cached detail row(s) from ${cachePath}`);
   }
   let done = 0;
+  let detailFailures = 0;
   const listings = await pmap(baseListings, CONCURRENCY, async (row) => {
     const key = marcusListingCacheKey(row);
     const cached = key ? cachedDetails.get(key) : null;
     const enriched = cached ?? (await enrichMarcusListing(row));
     if (!cached) appendMarcusDetailCache(cachePath, cacheAttemptId, row, enriched);
+    if (enriched.detailError) detailFailures++;
     done++;
     if (done % 10 === 0 || done === baseListings.length) {
-      console.error(`  marcus-millichap/sale: detail enriched ${done}/${baseListings.length}`);
+      console.error(`  marcus-millichap/sale: property details processed ${done}/${baseListings.length}, ${detailFailures} failed`);
     }
     return enriched;
   });
@@ -983,8 +985,9 @@ export async function srcMarcusMillichap(tx: Tx, max: number, monitor: boolean):
       "Public POST /api/contentsearch/mapproperties ActivityIds, mappropertydetail tiles, and direct public detail HTML enrichment",
     totalAvailable: total,
     listings,
-    truncated,
+    truncated: truncated || detailFailures > 0,
     note:
-      "Public sale inventory only. The list endpoint still caps unfiltered visible rows at the newest 100, so discovery uses public map ActivityIds plus mappropertydetail tiles. Lease remains skipped because no public lease UI mode or endpoint has been proven.",
+      "Public sale inventory only. The list endpoint still caps unfiltered visible rows at the newest 100, so discovery uses public map ActivityIds plus mappropertydetail tiles. Lease remains skipped because no public lease UI mode or endpoint has been proven." +
+      (detailFailures ? ` Kept ${detailFailures} tile row(s) whose property detail could not be verified.` : ""),
   };
 }

@@ -580,3 +580,53 @@ test("Foundry source rejects duplicate emitted shortlink IDs across different pr
     /duplicate provider ID 31001/
   );
 });
+
+test("Foundry ranks only unguarded capped detail samples by published sitemap modification", async (t) => {
+  const host = "https://www.foundrycommercial.com";
+  const index = `${host}/sitemap.xml`;
+  const firstSitemap = `${host}/property-sitemap.xml`;
+  const secondSitemap = `${host}/property-sitemap2.xml`;
+  const older = `${host}/property/older/`;
+  const undated = `${host}/property/undated/`;
+  const recent = `${host}/property/recent/`;
+  const documents = new Map([
+    [index, `<sitemapindex><sitemap><loc>${firstSitemap}</loc></sitemap><sitemap><loc>${secondSitemap}</loc></sitemap></sitemapindex>`],
+    [firstSitemap, `<urlset><url><loc>${older}</loc><lastmod>2023-03-02</lastmod></url><url><loc>${undated}</loc><lastmod>unknown</lastmod></url></urlset>`],
+    [secondSitemap, `<urlset><url><loc>${recent}</loc><lastmod>2026-12-11T20:26:48+00:00</lastmod></url></urlset>`],
+    [older, foundryFixture({ id: "31001", path: "older", status: "For Sale" })],
+    [undated, foundryFixture({ id: "31002", path: "undated", status: "For Sale" })],
+    [recent, foundryFixture({ id: "31003", path: "recent", status: "For Sale" })],
+  ]);
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    const url = String(input);
+    requests.push(url);
+    return new Response(documents.get(url), {
+      status: documents.has(url) ? 200 : 404,
+      headers: { "content-type": url.endsWith(".xml") ? "application/xml" : "text/html" },
+    });
+  });
+
+  const sample = await srcFoundryCommercial("sale", 1, false);
+  assert.deepEqual(sample.listings.map((listing) => listing.url), [recent]);
+  assert.equal(sample.totalAvailable, 3);
+  assert.equal(sample.truncated, true);
+  assert.match(sample.note ?? "", /by latest sitemap modification/);
+  assert.deepEqual(requests.filter((url) => !url.endsWith(".xml")), [recent]);
+
+  const cappedMonitor = await srcFoundryCommercial("sale", 1, true);
+  const complete = await srcFoundryCommercial("sale", Infinity, false);
+  assert.deepEqual(cappedMonitor.listings.map((listing) => listing.url), [older]);
+  assert.deepEqual(complete.listings.map((listing) => listing.url), [older, undated, recent]);
+  assert.equal(complete.truncated, false);
+
+  const previousGeneration = process.env.CRE_REFRESH_GENERATION;
+  process.env.CRE_REFRESH_GENERATION = "foundry-sampling-test";
+  try {
+    const guarded = await srcFoundryCommercial("sale", 1, false);
+    assert.deepEqual(guarded.listings.map((listing) => listing.url), [older]);
+  } finally {
+    if (previousGeneration === undefined) delete process.env.CRE_REFRESH_GENERATION;
+    else process.env.CRE_REFRESH_GENERATION = previousGeneration;
+  }
+});

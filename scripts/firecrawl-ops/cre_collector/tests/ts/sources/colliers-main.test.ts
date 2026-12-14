@@ -66,14 +66,14 @@ function mainFixture(): any {
 function syntheticDoc(
   ldJson: object,
   markdownExtra = "",
-  opts: Partial<{ statusCode: number; title: string }> = {}
+  opts: Partial<{ statusCode: number; title: string; sourceURL: string; url: string }> = {}
 ): ScrapedDoc {
   const ldScript = `<script type="application/ld+json">${JSON.stringify(ldJson)}</script>`;
   return {
     rawHtml: ldScript,
     markdown: markdownExtra,
     links: [],
-    metadata: { statusCode: opts.statusCode ?? 200, title: opts.title ?? "Office For Sale" },
+    metadata: { ...opts, statusCode: opts.statusCode ?? 200, title: opts.title ?? "Office For Sale" },
   };
 }
 
@@ -607,49 +607,80 @@ test("Colliers Coveo browser batching retries outer and inner transient failures
   }
 });
 
-test("strict Colliers retries unknown HTTP 200 pages without property JSON-LD", () => {
-  const oldStrict = process.env.CRE_REQUIRE_FRESH_DETAILS;
-  try {
-    process.env.CRE_REQUIRE_FRESH_DETAILS = "1";
-    const e = entry("usa12345", "https://www.colliers.com/en/properties/usa12345");
-    assert.throws(
-      () =>
+for (const mode of ["strict", "non-strict"]) {
+  test(`${mode} Colliers withholds unrecognized pages and requires explicit HTTP tombstones`, () => {
+    const oldStrict = process.env.CRE_REQUIRE_FRESH_DETAILS;
+    try {
+      process.env.CRE_REQUIRE_FRESH_DETAILS = mode === "strict" ? "1" : "0";
+      const e = entry("usa12345", "https://www.colliers.com/en/properties/usa12345");
+      assert.throws(
+        () =>
+          parseColliersMainDetail(
+            e,
+            doc({
+              rawHtml: "<html><h1>Consent required</h1></html>",
+              markdown: "Consent required",
+              metadata: { statusCode: 200, title: "Consent required" },
+            })
+          ),
+        /lacks validated RealEstateListing JSON-LD/
+      );
+      assert.throws(
+        () => parseColliersMainDetail(e, doc({
+          rawHtml: "<html>Property Not Found</html>",
+          markdown: "Property Not Found",
+          metadata: { statusCode: 200, title: "Property Not Found" },
+        })),
+        /lacks validated RealEstateListing JSON-LD/
+      );
+      assert.throws(
+        () => parseColliersMainDetail(e, syntheticDoc(SALE_LD, "stale body", { statusCode: 403 })),
+        /access denied \(HTTP 403\)/
+      );
+      assert.deepEqual(
         parseColliersMainDetail(
           e,
           doc({
-            rawHtml: "<html><h1>Consent required</h1></html>",
-            markdown: "Consent required",
-            metadata: { statusCode: 200, title: "Consent required" },
+            rawHtml: "<html>gone</html>",
+            markdown: "Gone",
+            metadata: { statusCode: 410, title: "Gone", sourceURL: e.url, url: e.url },
           })
-        ),
-      /lacks validated RealEstateListing JSON-LD/
-    );
-    assert.deepEqual(
-      parseColliersMainDetail(
-        e,
-        doc({
-          rawHtml: "<html>gone</html>",
-          markdown: "Gone",
-          metadata: { statusCode: 410, title: "Gone" },
-        })
-      ).skip,
-      "not_found"
-    );
-    assert.equal(
-      parseColliersMainDetail(
-        e,
-        syntheticDoc(SALE_LD, "stale property body", {
-          statusCode: 404,
-          title: "Not Found",
-        })
-      ).skip,
-      "not_found",
-      "explicit HTTP tombstones must win over a stale JSON-LD body"
-    );
-  } finally {
-    if (oldStrict === undefined) delete process.env.CRE_REQUIRE_FRESH_DETAILS;
-    else process.env.CRE_REQUIRE_FRESH_DETAILS = oldStrict;
+        ).skip,
+        "not_found"
+      );
+      assert.equal(
+        parseColliersMainDetail(
+          e,
+          syntheticDoc(SALE_LD, "stale property body", {
+            statusCode: 404,
+            title: "Not Found",
+            sourceURL: e.url,
+            url: e.url,
+          })
+        ).skip,
+        "not_found",
+        "explicit HTTP tombstones must win over a stale JSON-LD body"
+      );
+    } finally {
+      if (oldStrict === undefined) delete process.env.CRE_REQUIRE_FRESH_DETAILS;
+      else process.env.CRE_REQUIRE_FRESH_DETAILS = oldStrict;
+    }
+  });
+}
+
+test("Colliers detail tombstones refuse redirects, missing URL evidence and challenges", () => {
+  const e = entry("usa12345", "https://www.colliers.com/en/properties/usa12345");
+  const another = "https://www.colliers.com/en/properties/usa54321";
+  for (const metadata of [
+    { statusCode: 404, sourceURL: e.url, url: another },
+    { statusCode: 410, sourceURL: another, url: e.url },
+    { statusCode: 404, url: e.url },
+  ]) {
+    assert.throws(() => parseColliersMainDetail(e, doc({ metadata })), /lacks exact listing URL/);
   }
+  assert.throws(() => parseColliersMainDetail(e, doc({
+    rawHtml: "<title>Just a moment</title>", metadata: { statusCode: 404, sourceURL: e.url, url: e.url },
+  })), /still challenged/);
 });
 
 test("strict Colliers admits a validated LightBox detail without JSON-LD", () => {
@@ -788,6 +819,7 @@ test("Colliers cache reuse also requires the active refresh generation", () => {
     assert.equal(
       colliersMainCachedListingIsCurrent(sitemapEntry, {
         skip: "not_found",
+        detailHttpStatus: 410,
         freshnessProvenance: {
           generationId: "generation-current",
           sourceRevision: "2026-07-29",
@@ -1065,12 +1097,32 @@ test("Colliers detail runtime canary proceeds after a later valid detail", async
   assert.equal(calls, 2);
 });
 
+test("Colliers readiness rechecks legacy unknown and unproven not-found rows", async () => {
+  const entries = [
+    entry("usa10001", "https://www.colliers.com/en/properties/usa10001"),
+    entry("usa10002", "https://www.colliers.com/en/properties/usa10002"),
+  ];
+  const cached = new Map([
+    [entries[0].id, { skip: "no_structured_data" }],
+    [entries[1].id, { skip: "not_found" }],
+  ]);
+  const requested: string[] = [];
+  await assert.rejects(
+    () => assertColliersMainDetailRuntimeReady(entries, cached, async (url) => {
+      requested.push(url);
+      return doc({ rawHtml: "<html>Property Not Found</html>", metadata: { statusCode: 200 } });
+    }),
+    /runtime readiness canary failed before fanout/
+  );
+  assert.deepEqual(requested, entries.map(({ url }) => url));
+});
+
 test("Colliers detail runtime canary accepts a verified not-found tombstone", async () => {
   await assert.doesNotReject(() =>
     assertColliersMainDetailRuntimeReady(
       [entry("usa10005", "https://www.colliers.com/en/properties/usa10005")],
       new Map(),
-      async () => doc({ rawHtml: "<html>gone</html>", markdown: "Gone", metadata: { statusCode: 410 } })
+      async (url) => doc({ rawHtml: "<html>gone</html>", markdown: "Gone", metadata: { statusCode: 410, sourceURL: url, url } })
     )
   );
 });
@@ -1144,6 +1196,38 @@ const MG_LEASE_LD = {
   "@type": "RealEstateListing",
   name: "Office For Lease — 100 Main St, Dallas, TX 75201, USA | United States | Colliers",
 };
+
+test("Colliers accepts structured graph details only for the exact rendered listing", () => {
+  const e = entry("usa10001", "https://www.colliers.com/en/properties/example/usa10001");
+  const listing = {
+    "@type": "RealEstateListing",
+    identifier: "USA10001",
+    url: e.url,
+    name: "Office Space For Lease",
+  };
+  const page = (nodes: unknown[], url = e.url) => doc({
+    rawHtml: `<script type="application/ld+json">${JSON.stringify({
+      "@context": "https://schema.org", "@graph": [{
+        "@type": "WebPage", url, name: "Office For Lease — 100 Example Drive, Tulsa, Oklahoma, 74103, USA | Colliers",
+      }, ...nodes],
+    })}</script>`,
+    metadata: { statusCode: 200, url },
+  });
+  const accepted = parseColliersMainDetail(e, page([listing]));
+  assert.equal(accepted.id, e.id);
+  assert.equal(accepted.url, e.url);
+  assert.equal(accepted.transactionType, "Lease");
+  assert.equal(accepted.street, "100 Example Drive");
+  assert.equal(accepted.postalCode, "74103");
+  for (const invalid of [
+    page([{ ...listing, identifier: "USA10002" }]),
+    page([{ ...listing, url: "https://www.colliers.com/en/properties/other/usa10001" }]),
+    page([listing, listing]),
+    page([listing], "https://www.colliers.com/en/properties/other/usa10001"),
+  ]) {
+    assert.throws(() => parseColliersMainDetail(e, invalid), /graph lacks exact listing identity/);
+  }
+});
 
 test("parseColliersMainDetail: canonicalUrl is the entry url", () => {
   const e = entry("usa1159083", "https://www.colliers.com/en/properties/usa-239-great-neck-rd/usa1159083");

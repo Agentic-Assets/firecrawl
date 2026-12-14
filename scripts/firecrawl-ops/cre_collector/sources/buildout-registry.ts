@@ -1,6 +1,6 @@
 import { registeredBuildoutTuples } from "./buildout-feeds/index.js";
 import {
-  BUILDOUT_STABLE_INVENTORY_SORT,
+  strictBuildoutInventoryOpts,
   type BuildoutInventoryOpts,
   type BuildoutDetailConfig,
 } from "./buildout.js";
@@ -57,24 +57,6 @@ export type RegisteredBuildoutFirm = {
    */
   detailConfig?: BuildoutDetailConfig;
 };
-
-function strictInventoryOpts(
-  sourceKey: RegisteredBuildoutSourceKey,
-  listingsPage: string
-): BuildoutInventoryOpts {
-  return {
-    preferDirectJson: true,
-    directReferer: listingsPage,
-    inventorySort: BUILDOUT_STABLE_INVENTORY_SORT,
-    pageConcurrency: 1,
-    requireCompletePages: true,
-    cacheSlug: sourceKey,
-    usePageCache: true,
-    recoveryPasses: 1,
-    recoveryCooldownMs: 15000,
-    maxRecoveryPages: 60,
-  };
-}
 
 export function assertRegisteredBuildoutFirm(
   definition: RegisteredBuildoutFirm
@@ -166,7 +148,7 @@ function firm(
     company,
     pluginKey,
     listingsPage,
-    inventoryOpts: strictInventoryOpts(sourceKey, listingsPage),
+    inventoryOpts: strictBuildoutInventoryOpts({ sourceKey, feedKey: sourceKey, listingsPage }),
     ...(detailHost
       ? {
           detailConfig: {

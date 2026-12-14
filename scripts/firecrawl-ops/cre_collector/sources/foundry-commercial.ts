@@ -17,8 +17,8 @@ import { clean, pmap, prune } from "../lib/util.js";
 import type { SourceResult, Tx } from "../types.js";
 import {
   foundryPropertySitemaps,
+  foundryPropertyEntries,
   foundryPropertyNotes,
-  foundryPropertyUrls,
   foundryProviderIdentity,
   foundryListingId,
   foundryUrl,
@@ -628,15 +628,24 @@ export async function srcFoundryCommercial(
   });
   const propertySnapshots = propertyXml.map((xml, index) => {
     try {
-      return foundryPropertyUrls(xml);
+      return foundryPropertyEntries(xml);
     } catch (error) {
       throw new Error(`Foundry property sitemap ${propertySitemaps[index]} is invalid: ${String(error)}`);
     }
   });
-  const urls = dedupeStrings(propertySnapshots.flat());
+  const lastModifiedByUrl = new Map<string, number>();
+  for (const { url, lastModifiedAt } of propertySnapshots.flat()) {
+    if (!lastModifiedByUrl.has(url)) lastModifiedByUrl.set(url, lastModifiedAt);
+  }
+  const urls = [...lastModifiedByUrl.keys()];
 
   const facets = monitor ? undefined : await getFacets?.(urls.length);
   const inventoryObservedAt = observationNow();
+  const sampleRecent = max < urls.length && !monitor && !requireFreshDetails() && !refreshGenerationId();
+  // Use sitemap dates only to choose diagnostic candidates. The detail still proves tenure and status.
+  if (sampleRecent) {
+    urls.sort((left, right) => lastModifiedByUrl.get(right)! - lastModifiedByUrl.get(left)!);
+  }
   const take = Number.isFinite(max) ? urls.slice(0, Math.max(0, max)) : urls;
   let fetchFailures = 0;
   const outcomes = await pmap(take, FOUNDRY_DETAIL_CONCURRENCY, async (url) => {
@@ -702,7 +711,7 @@ export async function srcFoundryCommercial(
   const finiteCap = take.length !== urls.length;
   const truncated = finiteCap || held > 0 || rejected > 0 || fetchFailures > 0;
   const notes = [
-    finiteCap ? `Selected ${take.length}/${urls.length} property sitemap URL(s)` : null,
+    finiteCap ? `Selected ${take.length}/${urls.length} property sitemap URL(s)${sampleRecent ? " by latest sitemap modification" : ""}` : null,
     held ? `${held} detail page(s) held for unknown or ambiguous status` : null,
     otherTenure ? `${otherTenure} detail page(s) belong only to the other transaction` : null,
     terminal ? `${terminal} terminal detail page(s) excluded` : null,
