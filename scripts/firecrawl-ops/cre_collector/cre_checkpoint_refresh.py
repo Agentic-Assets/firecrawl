@@ -8412,9 +8412,12 @@ def verify_validation_readback(
                 failures.append(source)
             continue
         if avison_positive_candidate(manifest, source):
+            from avison.reporting import confirmed_ingest
+
             observed = validation.get("avison_positive_readback") or {}
             binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
-            ok = (observed.get("ok") is True and observed.get("whole_source_coverage") is False
+            ok = (isinstance(observed, dict) and confirmed_ingest(checkpoint, observed)
+                  and observed.get("ok") is True and observed.get("whole_source_coverage") is False
                   and observed.get("artifact_sha256") == artifact.get("sha256") == binding.get("artifact_sha256")
                   and observed.get("generation_id") == binding.get("generation_id")
                   and observed.get("attempt_id") == checkpoint.get("subset_ingest_attempt_id")

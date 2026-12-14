@@ -198,6 +198,11 @@ def guarded_path(root, *, pipeline, rate_limited=False, reject_write=False, lost
         if lost_ack:
             checkpoint["ingest_recovery"]["validation_sha256"] = "0" * 64
             assert avison_positive_summary(checkpoint, run.name) is None
+            tampered = refresh.verify_validation_readback(
+                run, manifest, report, sources=("avison-young",), persist_manifest=False,
+            )
+            assert tampered == {"ok": False, "failed_sources": ["avison-young"]}
+            assert checkpoint["readback"]["ok"] is False
         assert summary["emitted_count"] == 1
         assert summary["held_count"] == observed["held_count"] == checkpoint["gate"]["current_inventory_proof"]["held_count"]
         assert summary["database_held_count"] == 1
