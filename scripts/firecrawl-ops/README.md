@@ -12,6 +12,12 @@ more detailed operator guide.
 > use `firecrawl_healthcheck.sh`, `cre_status.sh`, and the exact checkpoint
 > manifest. Historical schedules and row counts are not deployment proof.
 
+## Shared decision tools
+
+[The optional Jev client](jev/README.md) supports typed questions through
+Vercel AI Gateway. Its terminal command validates inputs offline by default.
+Routine CRE collection has no dependency on this package or its credentials.
+
 ## What Lives Here
 
 There are two main workstreams:
