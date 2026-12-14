@@ -22,7 +22,7 @@ def test_rerun_replaces_selected_feeds_and_preserves_earlier_results(
     tmp_path, monkeypatch
 ):
     def fake_feed(key, folder, cap):
-        assert cap == 2
+        assert cap == 6
         rows = read_summary(tmp_path)
         assert any(row.key == key and row.state == "Running" for row in rows)
         return Feed(key, "Check" if key == "jll" else "Sample", 1, 2, "Local")
@@ -190,3 +190,73 @@ def test_staging_link_count_is_separate_from_sample_size(tmp_path):
         1,
         "149 staging links held",
     )
+
+
+def test_inventory_mode_is_opt_in_and_limited_to_known_sources(tmp_path):
+    for args in (["--all"], ["jll"], ["--max-items", "1", "newmark"]):
+        with pytest.raises(SystemExit):
+            sample.main(["--board", str(tmp_path), "--inventory", *args])
+    assert not list(tmp_path.iterdir())
+    for key in sample.INVENTORY:
+        command, out = sample.command(key, tmp_path, None)
+        assert out == tmp_path / "inventory.json"
+        assert ("collect.ts" in command) == (key == "newmark")
+
+
+def test_inventory_summary_never_treats_a_union_as_one_clean_pass(tmp_path):
+    path = tmp_path / "inventory.json"
+    data = artifact("daum-commercial")
+    data["runMeta"]["evidencePurpose"] = "inventory_sample"
+    data["listings"] = []
+    outcome = {
+        "distinctUrls": 99,
+        "passes": [{"failure": "hold", "repeated": 1, "reportedTotal": 100}],
+    }
+    data["sources"][0]["retainedObservations"] = [outcome]
+    path.write_text(json.dumps(data))
+    assert sample.classify("daum-commercial", path, 0, path)[:2] == ("Review", 99)
+    outcome["passes"].append({"repeated": 0, "reportedTotal": 100})
+    outcome["distinctUrls"] = 100
+    path.write_text(json.dumps(data))
+    assert sample.classify("daum-commercial", path, 0, path)[:2] == ("Review", 100)
+
+
+def test_index_summary_distinguishes_partial_inventory_and_legacy_ids(tmp_path):
+    path = tmp_path / "inventory.json"
+    data = artifact("franklin-street")
+    data["runMeta"]["evidencePurpose"] = "inventory_sample"
+    data["listings"] = []
+    passes = [{"records": [{"id": "sale"}]}, {"failure": "unavailable"}]
+    data["sources"][0]["retainedObservations"] = passes
+    path.write_text(json.dumps(data))
+    assert sample.classify("franklin-street", path, 0, path)[:2] == ("Review", 1)
+    passes[1] = {"records": [{"id": "lease"}]}
+    path.write_text(json.dumps(data))
+    assert sample.classify("franklin-street", path, 0, path)[:2] == ("Sample", 2)
+    data["sources"][0]["sourceKey"] = "berger-commercial"
+    passes.pop()
+    path.write_text(json.dumps(data))
+    assert sample.classify("berger-commercial", path, 0, path)[:2] == ("Review", 1)
+
+
+def test_lyon_detail_observations_count_once_and_do_not_prove_offers(tmp_path):
+    data = artifact("lyon-stahl")
+    data["listings"] = []
+    page = {
+        "samples": [],
+        "passes": [
+            {
+                "transaction": tx,
+                "sampleCount": 0,
+                "filterEvidence": {"detailObservations": [{"lyonStahlPostId": "10"}]},
+            }
+            for tx in ("sale", "lease")
+        ],
+        "heldOccurrences": [{"reason": "detail_not_qualified"}],
+    }
+    data["sources"][0]["retainedObservations"] = [page]
+    path = tmp_path / "sample.json"
+    path.write_text(json.dumps(data))
+    state, count, note = sample.classify("lyon-stahl", path, 0, path)
+    assert (state, count) == ("Review", 1)
+    assert "0 verified offers" in note

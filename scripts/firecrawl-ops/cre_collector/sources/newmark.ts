@@ -1,6 +1,6 @@
 import { NEWMARK_HELD_BYTES, NEWMARK_ROW_BYTES } from "../lib/evidence-limits.js";
 import { captureNewmarkNimRaw, preserveNewmarkNimRaw } from "./pure/newmark-nim-raw-retention.js";
-import { NEWMARK_NIM_HELD_IDENTITY_SCHEMA, newmarkNimCanonicalIdentity, NewmarkNimStagingWebsiteUrl } from "./pure/newmark-nim-identity.js";
+import { NEWMARK_NIM_HELD_IDENTITY_SCHEMA, newmarkNimCanonicalIdentity, NewmarkNimIdentityError, NewmarkNimStagingWebsiteUrl } from "./pure/newmark-nim-identity.js";
 export { newmarkNimCanonicalIdentity } from "./pure/newmark-nim-identity.js";
 import { publishNativeJsonFeed, nativeJsonFeedCaptureEnabled, NativeJsonFeedCaptureError } from "../lib/source-evidence/native-json-feed.js";
 import { observationNow } from "../lib/observation-clock.js";
@@ -871,8 +871,11 @@ export function mapNewmarkNimListing(
       `Newmark NIM record ${clean(record?.id) ?? "unknown"} has ambiguous geography`
     );
   }
+  if (!property) return null;
   const canonicalIdentity = newmarkNimCanonicalIdentity(record);
-  if (!property || !canonicalIdentity.id || !canonicalIdentity.url) return null;
+  if (!canonicalIdentity.id || !canonicalIdentity.url) {
+    throw new NewmarkNimIdentityError("Newmark NIM US record lacks a resolvable identity");
+  }
   const observation = detailObservation(
     "newmark_nim_public_inventory",
     "live",
@@ -1009,35 +1012,49 @@ export async function srcNewmark(
   }
 
   const inventoryObservedAt = observationNow();
-  const usListings: any[] = [];
+  const mapped: Array<{ listing: NonNullable<ReturnType<typeof mapNewmarkNimListing>>; record: any }> = [];
+  const counts = new Map<string, number>();
   // Keep every held identity. Share the old eight 1 MB snapshots' budget
   // across the actual observations instead of dropping everything after #8.
   let remainingBytes = NEWMARK_HELD_BYTES;
   const heldRecords: Array<{ providerId: string | null; rawRecord?: unknown }> = [];
-  for (const record of globalRows) {
+  const duplicateRecords: typeof heldRecords = [];
+  function retain(record: any, group: typeof heldRecords) {
+    const held: (typeof heldRecords)[number] = { providerId: clean(record?.id) };
+    try {
+      const raw = snapshotJsonValue(record, Math.min(remainingBytes, NEWMARK_ROW_BYTES));
+      remainingBytes -= Buffer.byteLength(JSON.stringify(raw));
+      held.rawRecord = raw;
+    } catch { /* A missing snapshot marks an invalid or oversized source row. */ }
+    group.push(held);
+  }
+  const invalidIdentities: Array<{ providerId: string | null; occurrence: number }> = [];
+  for (const [occurrence, record] of globalRows.entries()) {
     try {
       const listing = mapNewmarkNimListing(record, tx, inventoryObservedAt, strict);
-      if (listing !== null) usListings.push(listing);
-    } catch (error) {
-      if (!(error instanceof NewmarkNimStagingWebsiteUrl)) throw error;
-      const held: (typeof heldRecords)[number] = { providerId: clean(record?.id) };
-      try {
-        const raw = snapshotJsonValue(record, Math.min(remainingBytes, NEWMARK_ROW_BYTES));
-        remainingBytes -= Buffer.byteLength(JSON.stringify(raw));
-        held.rawRecord = raw;
+      if (listing !== null) {
+        mapped.push({ listing, record });
+        counts.set(listing.id, (counts.get(listing.id) ?? 0) + 1);
       }
-      catch { /* A missing snapshot marks an invalid or oversized source row. */ }
-      heldRecords.push(held);
+    } catch (error) {
+      if (!(error instanceof NewmarkNimIdentityError)) throw error;
+      if (!(error instanceof NewmarkNimStagingWebsiteUrl)) {
+        // Untrusted links can contain credentials. Keep only the source position
+        // and provider reference. Never use a guessed slug or fetch the link.
+        invalidIdentities.push({ providerId: clean(record?.id), occurrence });
+        continue;
+      }
+      retain(record, heldRecords);
     }
   }
-  const heldCount = heldRecords.length;
-  const uniqueSlugs = new Set(usListings.map((listing) => listing.id));
-  if (strict && uniqueSlugs.size !== usListings.length) {
-    throw new Error(
-      `Newmark NIM ${tx} output identity reconciliation failed: `
-      + `${usListings.length} rows, ${uniqueSlugs.size} unique slugs`
-    );
+  // A provider can publish two different deals at the same canonical slug.
+  // Neither is safe to choose, even if only one would be inside the sample cap.
+  const usListings = [];
+  for (const { listing, record } of mapped) {
+    if (counts.get(listing.id) === 1) usListings.push(listing);
+    else retain(record, duplicateRecords);
   }
+  const heldCount = heldRecords.length + invalidIdentities.length + duplicateRecords.length;
   const capped = usListings.slice(
     0,
     Math.min(max, Number.MAX_SAFE_INTEGER)
@@ -1051,15 +1068,15 @@ export async function srcNewmark(
     listings: capped,
     truncated: heldCount > 0 || capped.length < usListings.length,
     ...(heldCount > 0 ? {
-      note: `${heldCount} inventory row(s) held due to a staging website URL`,
-      retainedObservations: [{
-        schema: NEWMARK_NIM_HELD_IDENTITY_SCHEMA,
-        reason: "staging_website_url",
-        transaction: tx,
-        inventoryObservedAt,
-        heldCount,
-        heldRecords,
-      }],
+      note: `${heldCount} inventory row(s) held for website identity review`,
+      retainedObservations: [
+        { reason: "staging_website_url", heldRecords },
+        { reason: "invalid_website_identity", heldRecords: invalidIdentities },
+        { reason: "duplicate_canonical_identity", heldRecords: duplicateRecords },
+      ].filter(group => group.heldRecords.length).map(group => ({
+        schema: NEWMARK_NIM_HELD_IDENTITY_SCHEMA, transaction: tx, inventoryObservedAt,
+        heldCount: group.heldRecords.length, ...group,
+      })),
     } : {}),
   };
 }

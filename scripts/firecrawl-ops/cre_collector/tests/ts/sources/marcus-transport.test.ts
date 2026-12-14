@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import test from "node:test";
 import { marcusPost, fetchMarcusDetailHtml, marcusHeaders, marcusSearchBody } from "../../../sources/marcus-millichap.js";
 
@@ -6,6 +8,11 @@ const POST_PATH = "/api/contentsearch/properties";
 const DETAIL_URL = "https://www.marcusmillichap.com/properties/example";
 const DEADLINE = 37;
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+const responseAt = (url: string, body: BodyInit) => {
+  const response = new Response(body);
+  Object.defineProperty(response, "url", { value: url });
+  return response;
+};
 
 // Exercise the real exports; only provider I/O and the deadline clock are fake.
 for (const kind of ["post", "detail"] as const) {
@@ -29,7 +36,7 @@ for (const kind of ["post", "detail"] as const) {
       globalThis.fetch = (async (_url: any, init: RequestInit) => {
         calls++; signal = init.signal as AbortSignal;
         if (stage === "headers") return new Promise<Response>(() => {});
-        const response = new Response(new ReadableStream({ cancel() { canceled++; if (stage === "body_cancel_stalls") return new Promise<void>(() => {}); } }));
+        const response = responseAt(String(_url), new ReadableStream({ cancel() { canceled++; if (stage === "body_cancel_stalls") return new Promise<void>(() => {}); } }));
         // A wrapper may ignore abort; the whole method promise still has a deadline.
         response.json = async () => new Promise(() => {});
         response.text = async () => new Promise(() => {});
@@ -57,7 +64,7 @@ for (const kind of ["post", "detail"] as const) {
       if (delay === DEADLINE) { expire = callback; return originalTimer(() => {}, 1); }
       return originalTimer(callback, delay);
     }) as typeof setTimeout;
-    globalThis.fetch = (async (_url: any, init: RequestInit) => new Response(new ReadableStream({
+    globalThis.fetch = (async (url: any, init: RequestInit) => responseAt(String(url), new ReadableStream({
       start(controller) { init.signal!.addEventListener("abort", () => { observedAbort++; controller.error(new Error("native body aborted")); }, { once: true }); },
     }))) as typeof fetch;
     t.after(() => { globalThis.fetch = originalFetch; globalThis.setTimeout = originalTimer; });
@@ -94,16 +101,23 @@ for (const kind of ["post", "detail"] as const) {
     const originalFetch = globalThis.fetch;
     let signal: AbortSignal | undefined, observedUrl: string | undefined, observedInit: RequestInit | undefined;
     const payload = kind === "post" ? JSON.stringify({ TotalCount: 2, Properties: [{ DealId: "native" }] }) : "<html>π property detail</html>";
-    globalThis.fetch = (async (url: any, init: RequestInit) => { observedUrl = String(url); observedInit = init; signal = init.signal as AbortSignal; return new Response(payload); }) as typeof fetch;
+    globalThis.fetch = (async (url: any, init: RequestInit) => {
+      observedUrl = String(url); observedInit = init; signal = init.signal as AbortSignal;
+      return responseAt(observedUrl, payload);
+    }) as typeof fetch;
     t.after(() => { globalThis.fetch = originalFetch; });
     const result = await invoke();
     assert.deepEqual(result, kind === "post" ? JSON.parse(payload) : payload);
     assert.equal(observedUrl, kind === "post" ? "https://www.marcusmillichap.com" + POST_PATH : DETAIL_URL);
     if (kind === "post") {
       assert.equal(observedInit?.method, "POST");
+      assert.equal(observedInit?.redirect, undefined);
       assert.equal(observedInit?.body, JSON.stringify(marcusSearchBody(2)));
       assert.deepEqual(observedInit?.headers, marcusHeaders());
-    } else assert.deepEqual(observedInit?.headers, { accept: "text/html,*/*", referer: "https://www.marcusmillichap.com/properties" });
+    } else {
+      assert.equal(observedInit?.redirect, "manual");
+      assert.deepEqual(observedInit?.headers, { accept: "text/html,*/*", referer: "https://www.marcusmillichap.com/properties" });
+    }
     assert.ok(signal);
     await new Promise(resolve => setTimeout(resolve, DEADLINE + 5));
     assert.equal(signal.aborted, false, "success must clear its abort deadline");
@@ -116,6 +130,32 @@ for (const kind of ["post", "detail"] as const) {
     assert.equal(calls, 1); assert.equal(canceled, 1);
   });
 }
+
+test("Marcus native fetch stops before following the first hop of a redirect chain", async t => {
+  const fetch = globalThis.fetch;
+  const paths: string[] = [];
+  const server = createServer((req, response) => {
+    paths.push(req.url ?? "");
+    if (req.url === "/detail") response.writeHead(302, { location: "/outside" });
+    if (req.url === "/outside") response.writeHead(307, { location: "/back-to-detail" });
+    response.end("<html>property detail</html>");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise<void>((resolve, reject) => {
+    server.close(error => error ? reject(error) : resolve());
+    server.closeAllConnections();
+  }));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const request = t.mock.method(globalThis, "fetch", (url: string | URL | Request, options?: RequestInit) => {
+    assert.equal(String(url), DETAIL_URL);
+    return fetch(`http://127.0.0.1:${address.port}/detail`, options);
+  });
+  await assert.rejects(fetchMarcusDetailHtml(DETAIL_URL, 2_000), /HTTP 302 redirect refused/);
+  assert.deepEqual(paths, ["/detail"]);
+  assert.equal(request.mock.callCount(), 1);
+});
 
 test("Marcus JSON parse failure remains an error with one request", async (t) => {
   const originalFetch = globalThis.fetch; let calls = 0;

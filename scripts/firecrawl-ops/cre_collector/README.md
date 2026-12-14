@@ -18,24 +18,39 @@ Pass a specific run directory to pin the display to it.
 
 To start a check, follow [local setup](SETUP.md) in a standalone test clone.
 Use the local Firecrawl stack for adapters that need it. In a second terminal
-in the same collector directory, choose a few keys or the whole registry.
+in the same collector directory, choose eligible keys. Use `--all` only when every site permits the check.
 
 ```sh
 python3 cre_sample.py svn pyramid-brokerage
-python3 cre_sample.py --all
+python3 cre_sample.py --max-items 6 lyon-stahl
+python3 cre_sample.py --inventory berger-commercial franklin-street daum-commercial newmark
 ```
 
-The default is two rows per transaction where supported. Use `--max-items 1`
+The default is six rows per transaction where supported. Use `--max-items 1`
 through `10`. Buildout reads one shared page per brokerage, DAUM, Pyramid and
-JLL Investor check details from the first page, and Lyon Stahl checks sale
-details from one property sitemap. Franklin checks public cards and Berger
+JLL Investor check details from the first page, and Lyon Stahl checks up to six
+details per public sale and lease filter with ten seconds between starts.
+The Lyon check separates identity-matched page observations, visible terms
+and structured offers. A lease filter can include a sale investment.
+Franklin checks public cards and Berger
 observes one whole public page. Other adapters run the capped collector and may still
 enumerate inventory or use cached Firecrawl responses. Allow up to 210 seconds
-per feed. The sampler runs up to five checks at once. Two workers handle known
+per feed (240 for Lyon Stahl). The sampler runs up to five checks at once. Two workers handle known
 direct feeds and two handle the remaining sites, including Firecrawl users.
 Sister feeds for CBRE, Colliers and JLL stay together in sequence. One dedicated
 worker handles Buildout serially with bounded provider backoff. Long provider holds defer the remaining shared
 requests. Run one sampler at a time per dashboard.
+
+Use `--inventory` separately from `--max-items` for deeper local diagnosis.
+Berger and Franklin Street use the published IntellCRE inventory request.
+Only selected public fields are retained. Filter labels and numeric sort
+values do not establish market status, pricing units, or historical identity.
+DAUM retains at most 12 pages per pass. When page boundaries repeat listings
+it can read up to three passes at the normal pace. The dashboard counts
+distinct URLs across passes and flags the result for review even when it
+matches the advertised total. Newmark already enumerates every inventory
+page, so this option keeps all mapped rows. Website identity conflicts and
+staging links stay separate. These checks produce private observations only.
 
 | Status | Meaning |
 | --- | --- |

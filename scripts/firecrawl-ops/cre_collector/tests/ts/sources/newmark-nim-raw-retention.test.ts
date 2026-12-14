@@ -149,3 +149,42 @@ else:
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("an invalid Newmark website holds only that identity without copying unsafe credentials", async t => {
+  const { srcNewmark } = await import("../../../sources/newmark.js");
+  const invalid = { ...row, id: "bad", externalWebsiteUrl: "https://user:secret@www.nmrk.com/properties/bad" };
+  const staging = { ...row, id: "staging", externalWebsiteUrl: "https://staging.rcm1.com/test" };
+  const request = t.mock.method(globalThis, "fetch", async () => Response.json({ total: 3, data: [invalid, row, staging] }));
+  const result = await srcNewmark("sale", 10, false);
+  assert.equal(request.mock.callCount(), 1);
+  assert.equal(result.truncated, true);
+  assert.equal(result.totalAvailable, null);
+  assert.deepEqual(result.listings.map(listing => listing.id), [row.slug]);
+  assert.equal(result.retainedObservations?.length, 2);
+  assert.deepEqual((result.retainedObservations?.[1] as any).heldRecords, [{ providerId: "bad", occurrence: 0 }]);
+  assert.ok(!JSON.stringify(result).includes("secret"));
+});
+
+test("Newmark holds both canonical URL owners before applying the sample cap", async t => {
+  const { srcNewmark } = await import("../../../sources/newmark.js");
+  const data = [row, { ...row, id: "peer", slug: "safe" }, { ...row, id: "second" }];
+  t.mock.method(globalThis, "fetch", async () => Response.json({ total: data.length, data }));
+  const result = await srcNewmark("sale", 1, false);
+  assert.deepEqual(result.listings.map(listing => listing.id), ["safe"]);
+  assert.equal(result.truncated, true);
+  assert.equal(result.totalAvailable, null);
+  const held = result.retainedObservations?.[0] as any;
+  assert.equal(held.reason, "duplicate_canonical_identity");
+  assert.deepEqual(held.heldRecords.map((r: any) => r.rawRecord.id), ["provider-id", "second"]);
+});
+
+test("missing US website and slug cannot silently disappear in the non-strict sample", async t => {
+  const { srcNewmark } = await import("../../../sources/newmark.js");
+  const data = [row, { ...row, id: "missing", slug: null },
+    { ...row, properties: [{ countryCode: "CA" }], id: "foreign", externalWebsiteUrl: "bad" }];
+  t.mock.method(globalThis, "fetch", async () => Response.json({ total: data.length, data }));
+  const result = await srcNewmark("lease", 10, false);
+  assert.equal(result.truncated, true);
+  assert.deepEqual(result.listings.map(listing => listing.id), [row.slug]);
+  assert.deepEqual((result.retainedObservations?.[0] as any).heldRecords, [{ providerId: "missing", occurrence: 1 }]);
+});
