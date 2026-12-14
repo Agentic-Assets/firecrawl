@@ -10,11 +10,11 @@ or installs a schedule. The CLI returns 0 healthy, 1 attention, 2 invalid input.
 A missing input file returns unknown and preserves the cache. The calling surface
 must treat exit 2 and missing checker execution as failures too.
 
-No off-host delivery surface has been chosen or enabled by this change. Choose
-an already approved visible surface and obtain owner approval before scheduling,
-delivery, credential provisioning or product integration. An independent host
-must execute the query itself; a collector-exported copy alone cannot prove that
-the database is currently reachable. Offline fixtures prove logic, not deployment.
+Run the check on demand from Codex on the Mac and retain the cache in a
+private local directory. Codex reads the JSON report and exit status. Scheduling,
+external delivery, new credentials and product integration require owner
+approval. Run the database query from the Mac so the result reflects independent
+database reachability even during a collector outage.
 
 ## Evidence acquisition
 
@@ -31,25 +31,48 @@ commit timestamp or current complete feed coverage. A read-only observer seeing
 a row proves that row is committed at observation time, not when it committed.
 The query's `lastAttemptAt` covers stored job rows only, not failed launch attempts.
 
-After approval, an operator on the independent surface can use an existing
-read-only PostgreSQL service configuration (TLS verification and least privilege;
-no URL or password in shell arguments):
+Use an existing approved read-only PostgreSQL service with TLS verification.
+Confirm the selected service points to the intended database before assigning
+its public-safe target label. Keep the service configuration and password out
+of shell arguments, reports and Git. From the collector directory on the Mac,
+create one private directory per target and persist the pipeline-only
+configuration there:
 
 ```sh
 cd scripts/firecrawl-ops/cre_collector
-python3 -m reporting.independent_freshness --sql > /private/output/check.sql
-PGSERVICE=approved-cre-readonly psql -XqAt -v ON_ERROR_STOP=1 \
-  -v target_id=approved-db -f /private/output/check.sql > /private/output/input.json
+umask 077
+monitor_dir="$HOME/.local/state/firecrawl/independent-freshness/approved-db"
+mkdir -p "$monitor_dir"
+printf '%s\n' '{"targetId":"approved-db"}' > "$monitor_dir/config.json"
 ```
 
-For an actionable pipeline-only check, save `{"targetId":"approved-db"}` as
-`config.json` and use the SQL output directly:
+On each manual check, use a fresh export file and the same incident cache.
+Replace the example service and target label with the approved values across
+the commands and configuration.
 
 ```sh
-python3 -m reporting.independent_freshness --pipeline-only \
-  --config /private/output/config.json --input /private/output/input.json \
-  --state /private/output/pipeline-incidents.json
+(
+  umask 077
+  monitor_dir="$HOME/.local/state/firecrawl/independent-freshness/approved-db"
+  python3 -m reporting.independent_freshness --sql > "$monitor_dir/check.sql" || exit 2
+  input_file=$(mktemp "$monitor_dir/input.XXXXXX") || exit 2
+  if PGSERVICE=approved-cre-readonly psql -XqAt -v ON_ERROR_STOP=1 \
+      -v target_id=approved-db -f "$monitor_dir/check.sql" > "$input_file"; then
+    python3 -m reporting.independent_freshness --pipeline-only \
+      --config "$monitor_dir/config.json" --input "$input_file" \
+      --state "$monitor_dir/pipeline-incidents.json"
+  else
+    printf '%s\n' '{"status":"unknown","error":"database_export_failed"}'
+    exit 2
+  fi
+)
 ```
+
+When the matching database capture leads the Mac clock by at most one second,
+the CLI waits once for the observed difference and re-reads the actual clock.
+Evidence still in the future is unknown. Explicit `--now` is for deterministic
+replay and disables the recheck. After an export failure, keep the existing
+incident cache and acquire fresh evidence on the next check.
 
 This mode evaluates only database access and positive-save job recency. Output
 has `scope: pipeline`, an empty `sources` object and an explicit `notEvaluated`
@@ -75,7 +98,14 @@ a count alone nor producer publication time proves complete per-feed coverage.
 The independent acquisition/join of these exact readbacks remains a rollout
 integration requirement; this checker cannot authenticate caller-supplied files.
 
-Configuration example (one policy per registered feed, not one per brokerage):
+Build each feed policy from the exact registered source key in `types.ts`
+and the approved task's current trigger and source selection. Verify these against
+the [Windows Task Scheduler readback](../../../../docs/firecrawl-ops/references/guarded-incremental-tiers.md#windows-task-scheduler-installation-and-acceptance).
+Task history records task-level starts. For each feed, use its own attempt
+clock from a bound series checkpoint or source-health receipt. Leave absent
+evidence as unknown.
+
+Configuration example (one policy per registered feed):
 
 ```json
 {"targetId":"approved-db","sources":{"alpha":{"cadenceSeconds":86400,"expectedStartAt":"2026-12-13T09:00:00Z","startGraceSeconds":3600}}}
@@ -145,10 +175,10 @@ and a clean-environment subprocess with no collector host or network client.
 They cover dead host, fresh snapshot over stale input, one partial peer, unknown
 telemetry, repeat checks, aged disk projection, unknown-signal false recoveries,
 daily-anchor rollover, poisoned caches, symlink protection, SQL-only pipeline CLI
-operation and database-bound recovery.
+operation, bounded clock recheck, and database-bound recovery.
 
-Rollback before activation is removal of these files. After approved activation,
-disable the check on its owning monitoring surface and retain its cache/report
-for diagnosis. It has no database writes, publication-policy changes, host
-scheduler changes or collector rollback to undo. Live acquisition, external
-delivery, missed scheduler execution and real recovery remain unproven.
+To stop the on-demand check, stop invoking it and retain the local cache and
+reports for diagnosis. A code rollback can revert the checker revision and reuse
+the version-2 cache. The on-demand check uses only local files and the approved
+read-only query. End-to-end off-host recovery and external delivery remain
+unverified.

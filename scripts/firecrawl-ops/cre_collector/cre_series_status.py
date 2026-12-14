@@ -7,7 +7,6 @@ import argparse
 import json
 import math
 import os
-import re
 import stat
 import sys
 import time
@@ -16,6 +15,16 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from reporting.series_activity import (
+    DETAIL_PROGRESS,
+    FETCHING_STATES,
+    LOG_TAIL_BYTES,
+    MAX_ACTIVITY_BYTES,
+    active_collection,
+    open_series_directory,
+    read_local_file,
+)
 
 COLLECTOR_DIR = Path(__file__).resolve().parent
 DEFAULT_SERIES_ROOT = COLLECTOR_DIR / "out" / "checkpoint-series"
@@ -76,10 +85,6 @@ CHILD_STATES = {
     "baseline_seed_required",
     "dry_run_failed",
 }
-DETAIL_PROGRESS = re.compile(
-    r"^\s*([a-z0-9]+(?:-[a-z0-9]+)*)/(sale|lease): detail enriched "
-    r"(\d{1,9})/(\d{1,9})\s*$"
-)
 
 
 def _read_regular_file(path: Path, *, limit: int, tail: bool = False) -> bytes:
@@ -111,25 +116,43 @@ def _contained_path(root: Path, value: object) -> Path | None:
         return None
 
 
+def _checkpoint_run(value: object) -> Path | None:
+    if not isinstance(value, str):
+        return None
+    run = Path(value)
+    if (
+        len(run.parts) == 2
+        and run.parts[0] == "runs"
+        and run.name != ".."
+        and str(run) == value
+    ):
+        return run
+    return None
+
+
 def child_progress(
-    manifest: Mapping[str, Any], path: Path, source: str
+    manifest: Mapping[str, Any],
+    path: Path,
+    source: str,
+    *,
+    now: datetime | None = None,
+    series_fd: int | None = None,
 ) -> dict[str, Any] | None:
     """Read bounded local evidence, never execute a child or query the database."""
     checkpoint = manifest["sources"][source]
-    run_dir = _contained_path(path.parent, checkpoint.get("checkpoint_run"))
-    if run_dir is None or not run_dir.is_relative_to((path.parent / "runs").resolve()):
+    run = _checkpoint_run(checkpoint.get("checkpoint_run"))
+    if run is None:
         return None
+    root = path.parent if series_fd is None else series_fd
     try:
-        child_manifest = _contained_path(run_dir, "manifest.json")
-        if child_manifest is None:
-            return None
-        raw = _read_regular_file(child_manifest, limit=4 * 1024 * 1024)
-        child = json.loads(raw)
+        child = json.loads(
+            read_local_file(root, run / "manifest.json", limit=4 * 1024 * 1024)
+        )
         if (
             not isinstance(child, Mapping)
             or child.get("schema_version") != 2
             or child.get("collector_git_sha") != manifest.get("collector_git_sha")
-            or child.get("run_id") != run_dir.name
+            or child.get("run_id") != run.name
             or not isinstance(child.get("sources"), Mapping)
             or set(child["sources"]) != {source}
         ):
@@ -138,24 +161,52 @@ def child_progress(
         if not isinstance(record, Mapping) or record.get("state") not in CHILD_STATES:
             return None
         progress = {"state": record["state"], "detail_pass": None}
+        if record["state"] in FETCHING_STATES:
+            activity = active_collection(
+                root,
+                run,
+                manifest,
+                child,
+                {source},
+                now or datetime.now(timezone.utc),
+            )
+            if activity is not None:
+                progress["active_collection"] = activity
+            if source == "transwestern":
+                # The first retained pass is from the last valid, complete log line.
+                rows = activity["fetching_sources"] if activity else []
+                for row in rows:
+                    passes = row.get("detail_passes", {})
+                    if passes:
+                        transaction, counts = next(iter(passes.items()))
+                        progress["detail_pass"] = {
+                            "transaction": transaction,
+                            **counts,
+                            "attempt": row["attempt"],
+                        }
+                return progress
         attempts = record.get("attempts")
         if not isinstance(attempts, list) or not attempts:
             return progress
         for attempt in reversed(attempts[-8:]):
-            log = (
-                _contained_path(run_dir, attempt.get("log"))
-                if isinstance(attempt, Mapping)
-                else None
-            )
-            if log is None:
+            relative = attempt.get("log") if isinstance(attempt, Mapping) else None
+            if not isinstance(relative, str):
+                continue
+            log = Path(relative)
+            if log.is_absolute() or ".." in log.parts:
                 continue
             try:
                 lines = (
-                    _read_regular_file(log, limit=65_536, tail=True)
+                    read_local_file(
+                        root,
+                        run / log,
+                        limit=MAX_ACTIVITY_BYTES,
+                        tail=LOG_TAIL_BYTES,
+                    )
                     .decode("utf-8", errors="replace")
                     .splitlines()
                 )
-            except OSError:
+            except (OSError, ValueError):
                 continue
             for line in reversed(lines):
                 match = DETAIL_PROGRESS.fullmatch(line)
@@ -170,32 +221,44 @@ def child_progress(
                         }
                         return progress
         return progress
-    except (OSError, UnicodeError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError):
         return None
 
 
-def pipeline_progress(manifest: Mapping[str, Any], path: Path) -> dict | None:
+def pipeline_progress(
+    manifest: Mapping[str, Any],
+    path: Path,
+    *,
+    now: datetime | None = None,
+    series_fd: int | None = None,
+) -> dict | None:
     """Read one bounded original owner manifest for observational stage counts."""
+    now = now or datetime.now(timezone.utc)
     config = manifest.get("config") or {}
     if config.get("pipeline") is not True:
         return None
-    references = {row.get("checkpoint_run") for row in manifest["sources"].values()}
-    if len(references) != 1:
-        return None
-    run = _contained_path(path.parent, next(iter(references)))
-    if run is None or not run.is_relative_to((path.parent / "runs").resolve()):
-        return None
+    root = path.parent if series_fd is None else series_fd
     try:
+        references = {row.get("checkpoint_run") for row in manifest["sources"].values()}
+        run = _checkpoint_run(next(iter(references))) if len(references) == 1 else None
+        if run is None:
+            return None
         child = json.loads(
-            _read_regular_file(run / "manifest.json", limit=4 * 1024 * 1024)
+            read_local_file(root, run / "manifest.json", limit=4 * 1024 * 1024)
         )
+        if not isinstance(child, Mapping):
+            return None
+        child_config = child.get("config")
+        preflight = child.get("preflight")
         if (
             child.get("collector_git_sha") != manifest.get("collector_git_sha")
             or child.get("run_id") != run.name
-            or child.get("config", {}).get("sources") != config.get("sources")
-            or child.get("config", {}).get("source_workers")
-            != config.get("source_workers")
-            or child.get("config", {}).get("pipeline") is not True
+            or not isinstance(child_config, Mapping)
+            or child_config.get("sources") != config.get("sources")
+            or child_config.get("source_workers") != config.get("source_workers")
+            or child_config.get("pipeline") is not True
+            or not isinstance(preflight, Mapping)
+            or not isinstance(child.get("sources"), Mapping)
             or set(child["sources"]) != set(config["sources"])
         ):
             return None
@@ -206,10 +269,10 @@ def pipeline_progress(manifest: Mapping[str, Any], path: Path) -> dict | None:
         )
 
         if not _exact_json_equal(
-            child.get("config"),
+            child_config,
             _expected_child_config(",".join(config["sources"]), config),
         ) or not _exact_json_equal(
-            child.get("preflight", {}).get("database_target"),
+            preflight.get("database_target"),
             manifest.get("database_target"),
         ):
             return None
@@ -217,12 +280,17 @@ def pipeline_progress(manifest: Mapping[str, Any], path: Path) -> dict | None:
             ("fetching", "pending", "validating", "committing", "verified", "failed"), 0
         )
         unit_cache = {}
+        fetching = set()
         for key, checkpoint in child["sources"].items():
+            if not isinstance(checkpoint, Mapping):
+                return None
             state = checkpoint.get("pipeline_stage") or checkpoint.get("state")
+            if state is not None and not isinstance(state, str):
+                return None
             if pipeline_source_qualified(
                 child,
                 key,
-                run_dir=run,
+                run_dir=path.parent / run,
                 parent_started_at=manifest["started_at"],
                 parent_finished_at=manifest.get("finished_at")
                 or datetime.now(timezone.utc).isoformat(),
@@ -231,8 +299,9 @@ def pipeline_progress(manifest: Mapping[str, Any], path: Path) -> dict | None:
                 parent_attempts=manifest["sources"][key].get("attempts"),
             ):
                 phase = "verified"
-            elif state in {"collecting", "fetching"}:
+            elif state in FETCHING_STATES:
                 phase = "fetching"
+                fetching.add(key)
             elif state in {"ingesting", "committing", "ingest_recovery_required"}:
                 phase = "committing"
             elif state in {"validating", "validating_artifact"}:
@@ -252,8 +321,13 @@ def pipeline_progress(manifest: Mapping[str, Any], path: Path) -> dict | None:
             else:
                 phase = "pending"
             counts[phase] += 1
-        return {"source_workers": config["source_workers"], **counts}
-    except (OSError, ValueError, TypeError, KeyError):
+        progress = {"source_workers": config["source_workers"], **counts}
+        if type(child.get("schema_version")) is int and child["schema_version"] == 2:
+            activity = active_collection(root, run, manifest, child, fetching, now)
+            if activity is not None:
+                progress["active_collection"] = activity
+        return progress
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
         return None
 
 
@@ -348,22 +422,33 @@ def _duration(seconds: float) -> str:
 
 def resolve_series_path(value: str | None, root: Path = DEFAULT_SERIES_ROOT) -> Path:
     if value:
-        supplied = Path(value).expanduser().resolve()
+        supplied = Path(value).expanduser().absolute()
         manifest = (
             supplied if supplied.name == "manifest.json" else supplied / "manifest.json"
         )
-        if not manifest.is_file():
+        if (
+            manifest.is_symlink()
+            or manifest.parent.is_symlink()
+            or not manifest.is_file()
+        ):
             raise FileNotFoundError(f"series manifest not found: {manifest}")
         return manifest
 
-    candidates = [path for path in root.glob("*/manifest.json") if path.is_file()]
+    candidates = [
+        path
+        for path in root.glob("*/manifest.json")
+        if not path.is_symlink() and not path.parent.is_symlink() and path.is_file()
+    ]
     if not candidates:
         raise FileNotFoundError(f"no checkpoint series found under {root}")
     return max(candidates, key=lambda path: (path.stat().st_mtime_ns, path.parent.name))
 
 
-def load_manifest(path: Path) -> dict[str, Any]:
-    value = json.loads(_read_regular_file(path, limit=4 * 1024 * 1024).decode("utf-8"))
+def load_manifest(path: Path, *, series_fd: int | None = None) -> dict[str, Any]:
+    root = path.parent if series_fd is None else series_fd
+    value = json.loads(
+        read_local_file(root, Path(path.name), limit=4 * 1024 * 1024).decode("utf-8")
+    )
     if not isinstance(value, dict) or value.get("schema_version") != SCHEMA_VERSION:
         raise TypeError(f"unsupported checkpoint-series manifest: {path}")
     sources = value.get("sources")
@@ -429,6 +514,7 @@ def build_snapshot(
     manifest_path: Path,
     *,
     now: datetime | None = None,
+    series_fd: int | None = None,
 ) -> dict[str, Any]:
     now = now or datetime.now(timezone.utc)
     sources = manifest["sources"]
@@ -500,7 +586,9 @@ def build_snapshot(
         "series_path": str(manifest_path.parent.resolve()),
         "status": str(manifest.get("status", "unknown")),
         "collector_sha": manifest.get("collector_git_sha"),
-        "pipeline_progress": pipeline_progress(manifest, manifest_path),
+        "pipeline_progress": pipeline_progress(
+            manifest, manifest_path, now=now, series_fd=series_fd
+        ),
         "total": total,
         "complete": complete,
         "qualified_partial_subsets": qualified_partial_subsets,
@@ -525,7 +613,9 @@ def build_snapshot(
         "elapsed_seconds": (end - started).total_seconds() if started else None,
         "updated_age_seconds": (now - updated).total_seconds() if updated else None,
         "current_source": current_source,
-        "child_progress": child_progress(manifest, manifest_path, current_source)
+        "child_progress": child_progress(
+            manifest, manifest_path, current_source, now=now, series_fd=series_fd
+        )
         if current_source
         else None,
         "current_attempt": current_attempt,
@@ -545,6 +635,38 @@ def _safe_text(value: object) -> str:
     return "".join(
         character if character.isprintable() else "?" for character in str(value)
     )
+
+
+def _activity_lines(activity: Mapping[str, Any] | None) -> list[str]:
+    if not activity:
+        return []
+    lines = []
+    for row in activity["fetching_sources"]:
+        details = []
+        passes = row.get("detail_passes", {})
+        for transaction in ("sale", "lease"):
+            progress = passes.get(transaction)
+            if progress is not None:
+                details.append(
+                    f"{transaction} detail {progress['completed']:,}/{progress['total']:,}"
+                )
+        if "observation_records" in row:
+            details.append(f"{row['observation_records']:,} partial observation records")
+        evidence = "    " + " / ".join(details) if details else ""
+        lines.append(
+            f"Fetching               {row['source']} (attempt {row['attempt']}){evidence}"
+        )
+    if any(row.get("detail_passes") for row in activity["fetching_sources"]):
+        lines.append("                       Detail counters can include cached or failed items")
+    resources = activity["host_resources"]
+    samples = []
+    if cpu := resources.get("cpu_percent"):
+        samples.append(f"CPU {cpu['value']:.1f}%")
+    if memory := resources.get("memory_available_bytes"):
+        samples.append(f"available memory {memory['value'] / 1024**3:.2f} GiB")
+    if samples:
+        lines.append("Recent host samples    " + " / ".join(samples))
+    return lines
 
 
 def render(snapshot: Mapping[str, Any], *, color: bool) -> str:
@@ -599,6 +721,7 @@ def render(snapshot: Mapping[str, Any], *, color: bool) -> str:
         lines.append("Pipeline stages        " + " / ".join(
             f"{key} {pipeline[key]}" for key in
             ("fetching", "pending", "validating", "committing", "verified", "failed")))
+        lines.extend(_activity_lines(pipeline.get("active_collection")))
     if snapshot["elapsed_seconds"] is not None:
         lines.append(
             f"{'Parent elapsed        ' if pipeline else 'Elapsed               '} "
@@ -670,8 +793,12 @@ def render(snapshot: Mapping[str, Any], *, color: bool) -> str:
         progress = snapshot.get("child_progress")
         if isinstance(progress, Mapping):
             lines.append(f"Checkpoint phase       {paint('0', progress['state'])}")
+            activity = progress.get("active_collection")
+            lines.extend(_activity_lines(activity))
             detail = progress.get("detail_pass")
-            if isinstance(detail, Mapping):
+            if isinstance(detail, Mapping) and (
+                activity is None or snapshot["current_source"] != "transwestern"
+            ):
                 lines.append(
                     f"Reported detail pass   {paint('0', detail['transaction'])}: "
                     f"{detail['completed']:,}/{detail['total']:,} in this pass"
@@ -745,21 +872,22 @@ def main(argv: list[str] | None = None) -> int:
         and "NO_COLOR" not in os.environ
     )
     try:
-        while True:
-            manifest = load_manifest(manifest_path)
-            snapshot = build_snapshot(manifest, manifest_path)
-            if args.json:
-                print(json.dumps(snapshot, sort_keys=True))
-                return 0
-            if args.watch is not None and ansi:
-                print("\033[2J\033[H", end="")
-            print(render(snapshot, color=ansi), flush=True)
-            if args.watch is None:
-                return 0
-            time.sleep(args.watch)
+        with open_series_directory(manifest_path.parent) as series_fd:
+            while True:
+                manifest = load_manifest(manifest_path, series_fd=series_fd)
+                snapshot = build_snapshot(manifest, manifest_path, series_fd=series_fd)
+                if args.json:
+                    print(json.dumps(snapshot, sort_keys=True))
+                    return 0
+                if args.watch is not None and ansi:
+                    print("\033[2J\033[H", end="")
+                print(render(snapshot, color=ansi), flush=True)
+                if args.watch is None:
+                    return 0
+                time.sleep(args.watch)
     except KeyboardInterrupt:
         return 0
-    except (OSError, TypeError, UnicodeError, json.JSONDecodeError) as exc:
+    except (OSError, TypeError, ValueError, RecursionError) as exc:
         print(f"cannot render series status: {exc}", file=sys.stderr)
         return 2
 

@@ -71,6 +71,9 @@ def run_schedule(
     colliers_work_deadline_seconds=None,
     colliers_deadline_in_unit=False,
     scraping_stack_rc=None,
+    collection_seconds=None,
+    db_seconds=0.6,
+    readback_seconds=0.0,
 ):
     run_dir = tmp_path / "2026-10-15T120000Z"
     run_dir.mkdir()
@@ -112,11 +115,13 @@ def run_schedule(
             return (epoch + timedelta(seconds=clock["now"])).isoformat()
 
         monkeypatch.setattr(refresh, "utc_now", utc_now)
-    monkeypatch.setattr(
-        pipeline.time,
-        "sleep",
-        lambda delay: clock.__setitem__("now", clock["now"] + delay),
-    )
+
+    def advance_clock(delay):
+        clock["now"] += delay
+        if collection_seconds is not None and clock["now"] > 180:
+            pytest.fail("matched fixture did not settle within its simulated time bound")
+
+    monkeypatch.setattr(pipeline.time, "sleep", advance_clock)
     monkeypatch.setattr(
         pipeline.shutil,
         "disk_usage",
@@ -148,7 +153,12 @@ def run_schedule(
         if temporary_bytes and source in temporary_bytes:
             with path.open("r+b") as handle:
                 handle.truncate(temporary_bytes[source])
-        ready_at = clock["now"] + (0.2 if source == sources[0] else 0.5)
+        duration = (
+            collection_seconds[source]
+            if collection_seconds is not None
+            else (0.2 if source == sources[0] else 0.5)
+        )
+        ready_at = clock["now"] + duration
         process = SimpleNamespace(poll=lambda: 0 if clock["now"] >= ready_at else None)
         item = SimpleNamespace(
             source=source,
@@ -260,7 +270,12 @@ def run_schedule(
             raise refresh.SettledIngestFailure("settled synthetic ingest failure")
         if db_failure:
             raise refresh.GlobalStageError("synthetic DB fault")
-        until = clock["now"] + 0.6
+        until = clock["now"] + db_seconds
+        pipeline.wait_with_poll_hook(
+            SimpleNamespace(poll=lambda: 0 if clock["now"] >= until else None)
+        )
+        events.append(("saved", tuple(unit["sources"]), clock["now"]))
+        until = clock["now"] + readback_seconds
         pipeline.wait_with_poll_hook(
             SimpleNamespace(poll=lambda: 0 if clock["now"] >= until else None)
         )
@@ -1491,3 +1506,155 @@ def test_scraper_outage_holds_dependent_while_direct_peer_verifies(tmp_path, mon
     else:
         assert failures == []
         assert manifest["pipeline"]["source_results"]["cbre"]["state"] == "verified"
+
+
+# Collection duration and pending output size (MiB), entirely synthetic.
+MATCHED_FEEDS = {
+    "jll": (32, 70),
+    "jll-investor": (28, 75),
+    "cbre": (22, 65),
+    "cbre-dealflow": (17, 80),
+    "svn": (13, 45),
+    "lee-associates": (10, 42),
+    "savills": (1, 1),
+    "interra-realty": (2, 2),
+    "kidder-mathews": (1, 2),
+    "nai-global": (14, 40),
+}
+
+
+@pytest.mark.parametrize(
+    "disk_pressure", [False, True], ids=["publisher", "disk-pressure"]
+)
+def test_offline_matched_workers(tmp_path, monkeypatch, disk_pressure):
+    """Measure the real scheduler against fixed synthetic collectors and publishes."""
+    sources = tuple(MATCHED_FEEDS)
+    durations = {source: data[0] for source, data in MATCHED_FEEDS.items()}
+    sizes = {source: data[1] * 1024**2 for source, data in MATCHED_FEEDS.items()}
+    small = {source for source, seconds in durations.items() if seconds <= 2}
+    if disk_pressure:
+        sizes["jll"] = 460 * 1024**2
+
+    def free_bytes(now):
+        # A second pressure condition is independent of the pending artifact size.
+        if disk_pressure and 1 <= now < 5:
+            disk_denials.append(now)
+            return 512 * 1024**2
+        return 10 * 1024**3
+
+    def assert_exact_coverage(phase):
+        assert sorted(phase) == sorted(sources)
+
+    # Explore two source orders using the existing dispatch input. Each order
+    # keeps its source scope, costs, provider groups and disk profile matched.
+    results = {}
+    orders = {
+        "configured": sources,
+        "short-first": sorted(sources, key=durations.__getitem__),
+    }
+    for order, dispatch_sources in orders.items():
+        for workers in (2, 3, 4):
+            trial = tmp_path / f"{order}-{workers}"
+            trial.mkdir()
+            disk_denials = []
+            with monkeypatch.context() as patch:
+                manifest, events, failures = run_schedule(
+                    trial,
+                    patch,
+                    workers,
+                    sources=sources,
+                    dispatch_sources=dispatch_sources,
+                    deterministic_clock=True,
+                    collection_seconds=durations,
+                    temporary_bytes=sizes,
+                    db_seconds=4,
+                    readback_seconds=2,
+                    free_bytes=free_bytes,
+                )
+
+            started = {
+                source: when for kind, source, when, *_ in events if kind == "start"
+            }
+            observed = [source for kind, source, *_ in events if kind == "published"]
+            saved = [
+                source
+                for kind, members, *_ in events
+                if kind == "saved"
+                for source in members
+            ]
+            verified = {
+                source: when
+                for kind, members, when, *_ in events
+                if kind == "db_end"
+                for source in members
+            }
+            assert not failures
+            assert manifest["pipeline"]["status"] == "complete"
+            assert_exact_coverage(
+                source for kind, source, *_ in events if kind == "start"
+            )
+            assert_exact_coverage(observed)
+            assert_exact_coverage(saved)
+            assert_exact_coverage(
+                source
+                for kind, members, *_ in events
+                if kind == "db_end"
+                for source in members
+            )
+            assert_exact_coverage(
+                source
+                for source, result in manifest["pipeline"]["source_results"].items()
+                if result["state"] == "verified"
+            )
+
+            lane_pairs = (
+                ("jll", "jll-investor"),
+                ("cbre", "cbre-dealflow"),
+                ("svn", "lee-associates"),
+            )
+            published_at = {
+                source: when for kind, source, when, *_ in events if kind == "published"
+            }
+            for one, two in lane_pairs:
+                assert (
+                    published_at[one] <= started[two]
+                    or published_at[two] <= started[one]
+                )
+
+            publisher_events = [
+                kind for kind, *_ in events if kind in {"db_start", "saved", "db_end"}
+            ]
+            assert publisher_events == [
+                "db_start",
+                "saved",
+                "db_end",
+            ] * publisher_events.count("db_end")
+            if disk_pressure:
+                assert all(not 1 <= when < 5 for when in started.values())
+                if order == "configured":
+                    assert sum(when == 0 for when in started.values()) == 2
+                if workers > 2 or order == "short-first":
+                    assert disk_denials
+
+            makespan = round(max(verified.values()), 2)
+            small_last = round(max(verified[source] for source in small), 2)
+            results[order, workers] = (makespan, small_last)
+            print(
+                f"order={order} workers={workers} simulated_total={makespan:.2f}s "
+                f"simulated_last_small={small_last:.2f}s "
+                f"observed_feeds={len(observed)} saved_feeds={len(saved)} "
+                f"verified_feeds={len(verified)}"
+            )
+            for source in sources:
+                print(
+                    f"  {source} start={started[source]:.2f}s observed={published_at[source]:.2f}s "
+                    f"simulated_verified={verified[source]:.2f}s"
+                )
+
+    # With the configured order in the resource-healthy fixture, a third
+    # slot can start the small feeds sooner without paying an end-to-end cost.
+    if not disk_pressure:
+        two_total, two_small = results["configured", 2]
+        three_total, three_small = results["configured", 3]
+        assert three_small < two_small
+        assert three_total <= two_total

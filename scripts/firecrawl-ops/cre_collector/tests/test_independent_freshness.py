@@ -3,12 +3,12 @@
 import json
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-
+from reporting import independent_freshness
 from reporting.independent_freshness import DATABASE_SQL, check, evaluate
 
 NOW = datetime(2026, 12, 13, 12, tzinfo=timezone.utc)
@@ -98,7 +98,9 @@ def test_unknown_evidence_never_freshens(mutation):
     if mutation == "missing":
         evidence["database"] = {}
     elif mutation == "future":
-        evidence["database"]["checkedAt"] = "2026-12-14T00:00:00Z"
+        evidence["database"]["checkedAt"] = (
+            NOW + timedelta(milliseconds=37)
+        ).isoformat()
     elif mutation == "foreign":
         evidence["database"]["targetId"] = "wrong-db"
     elif mutation == "stale":
@@ -346,3 +348,130 @@ def test_pipeline_only_cli_accepts_direct_sql_envelope_without_feed_claims(tmp_p
     assert result.returncode == 2
     assert "PRIVATE" not in result.stdout
     assert "PRIVATE://RAW" in state.read_text()
+
+
+@pytest.fixture
+def pipeline_cli(tmp_path, monkeypatch, capsys):
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"targetId": "test-db"}))
+    evidence = tmp_path / "input.json"
+    state = tmp_path / "state.json"
+    args = [
+        "independent_freshness",
+        "--pipeline-only",
+        "--config",
+        str(config),
+        "--input",
+        str(evidence),
+        "--state",
+        str(state),
+    ]
+
+    def run(database, *extra_args):
+        evidence.write_text(json.dumps({"database": database}))
+        monkeypatch.setattr(sys, "argv", [*args, *extra_args])
+        code = independent_freshness.main()
+        return code, json.loads(capsys.readouterr().out)
+
+    return run
+
+
+@pytest.fixture
+def cli_wall_clock(monkeypatch):
+    fake_datetime = Mock(wraps=datetime)
+    sleep = Mock()
+    monkeypatch.setattr(independent_freshness, "datetime", fake_datetime)
+    monkeypatch.setattr(independent_freshness, "time", Mock(sleep=sleep))
+    return fake_datetime.now, sleep
+
+
+MAC_NOW = datetime(2026, 12, 14, 9, 24, 36, 215289, tzinfo=timezone.utc)
+DATABASE_NOW = datetime(2026, 12, 14, 9, 24, 36, 252123, tzinfo=timezone.utc)
+RECHECKED_NOW = datetime(2026, 12, 14, 9, 24, 36, 260000, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize("stale_save", [False, True])
+def test_cli_rechecks_small_database_clock_lead(
+    pipeline_cli, cli_wall_clock, stale_save
+):
+    saved_at = OLD if stale_save else MAC_NOW.isoformat()
+    database = {
+        "targetId": "test-db",
+        "checkedAt": DATABASE_NOW.isoformat(),
+        "lastPositiveSaveAt": saved_at,
+    }
+    now, sleep = cli_wall_clock
+    now.side_effect = [MAC_NOW, RECHECKED_NOW, RECHECKED_NOW]
+
+    code, first = pipeline_cli(database)
+    second_code, second = pipeline_cli(database)
+
+    sleep.assert_called_once_with(0.036834)
+    assert code == second_code == (1 if stale_save else 0)
+    assert first["checkedAt"] == "2026-12-14T09:24:36.260000Z"
+    assert first["databaseEvidenceAt"] == "2026-12-14T09:24:36.252123Z"
+    assert first["activeIncidentIds"] == (
+        ["pipeline:no_positive_save"] if stale_save else []
+    )
+    assert second["activeIncidentIds"] == first["activeIncidentIds"]
+    assert second["events"] == []
+
+
+@pytest.mark.parametrize(
+    ("target", "captured", "observed_clocks", "expected_waits"),
+    [
+        ("foreign-db", DATABASE_NOW, [MAC_NOW], 0),
+        ("test-db", MAC_NOW + timedelta(minutes=1), [MAC_NOW], 0),
+        ("test-db", MAC_NOW - timedelta(hours=1), [MAC_NOW], 0),
+        ("test-db", DATABASE_NOW, [MAC_NOW, MAC_NOW], 1),
+    ],
+)
+def test_cli_rejects_future_foreign_or_stale_database_capture(
+    pipeline_cli, cli_wall_clock, target, captured, observed_clocks, expected_waits
+):
+    now, sleep = cli_wall_clock
+    now.side_effect = observed_clocks
+
+    code, report = pipeline_cli(
+        {
+            "targetId": target,
+            "checkedAt": captured.isoformat(),
+            "lastPositiveSaveAt": MAC_NOW.isoformat(),
+        }
+    )
+
+    assert sleep.call_count == expected_waits
+    assert now.call_count == len(observed_clocks)
+    assert code == 1
+    assert report["databaseEvidenceAt"] is None
+    assert report["activeIncidentIds"] == [
+        "pipeline:no_positive_save",
+        "pipeline:unknown_database",
+    ]
+
+
+def test_cli_explicit_now_does_not_recheck_clock(pipeline_cli, cli_wall_clock):
+    now, sleep = cli_wall_clock
+
+    code, report = pipeline_cli(
+        {
+            "targetId": "test-db",
+            "checkedAt": DATABASE_NOW.isoformat(),
+            "lastPositiveSaveAt": MAC_NOW.isoformat(),
+        },
+        "--now",
+        MAC_NOW.isoformat(),
+    )
+
+    now.assert_not_called()
+    sleep.assert_not_called()
+    assert code == 1
+    assert report["checkedAt"] == "2026-12-14T09:24:36.215289Z"
+    assert report["databaseEvidenceAt"] is None
+
+
+def test_cli_rejects_empty_explicit_now(pipeline_cli, capsys):
+    with pytest.raises(SystemExit) as error:
+        pipeline_cli({}, "--now", "")
+    assert error.value.code == 2
+    assert "--now requires an ISO timestamp with timezone" in capsys.readouterr().err
