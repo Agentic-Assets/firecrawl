@@ -172,7 +172,9 @@ export class DaumPoliteTransport {
         } catch (error) {
           lastError = error;
           if (error instanceof ProviderCleanupUnknown || error instanceof ProviderDeferred) {
-            this.stopped = error;
+            this.stopped = error instanceof ProviderCleanupUnknown
+              ? new ProviderCleanupUnknown("DAUM transport refuses requests after uncertain response-body cleanup", { cause: error })
+              : new ProviderDeferred("DAUM transport refuses queued requests after a provider stop", { cause: error });
             throw error;
           }
           const retryable = retryAllowed && error instanceof DaumRetryableTransportError;
