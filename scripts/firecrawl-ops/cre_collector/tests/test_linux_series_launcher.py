@@ -413,7 +413,7 @@ def test_admitted_series_dispatches_pinned_runner_and_propagates_exit(
     monkeypatch.setenv("SLACK_WEBHOOK_URL", "inherited-secret-notifier")
     monkeypatch.setattr(safe, "_process_identity", lambda pid: {"pid": pid, "start_ticks": 123})
     argv = _series_argv(str(collector.env_file), "--sources", "svn,srs", "--pipeline", "--concurrency", "4")
-    monkeypatch.setattr("cre_platform.sys.platform", "linux")
+    monkeypatch.setattr("cre_platform.sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr("cre_platform.windows_wsl", lambda: False)
     if duration_priority:
         argv.append("--duration-priority")
