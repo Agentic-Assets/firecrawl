@@ -92,7 +92,8 @@ def test_bind_rejects_replacement_and_strips_private_environment(monkeypatch):
 def test_accessible_totals_are_independent_of_bar_width(count):
     card = progress.card(evidence.Progress(count, count - 1, 1, 0), 1800)
     assert f"{count} of {count}" in card["text"] and "█" not in card["text"]
-    assert "█" * 16 in card["blocks"][1]["text"]["text"]
+    assert card["blocks"][1]["text"]["text"].startswith("█" * 24 + "   100%\n")
+    assert "100%" in card["text"] and "🔄" not in card["text"]
     assert "Final checks" in card["text"] and "30 min" in card["text"]
     assert "unavailable" in progress.card(None, 900)["text"]
 
@@ -143,6 +144,9 @@ def test_activity_lines_are_bounded_accessible_and_clear_on_exit():
         ),
     )
     card = progress.card(snapshot, 120)
+    assert card["blocks"][0]["text"]["text"] == "☁️ CRE listings | Running 🔄"
+    assert card["blocks"][1]["text"]["text"].startswith("█" * 9 + "░" * 15 + "   38%\n")
+    assert "38%\n20 of 52" in card["text"] and "░" not in card["text"]
     for body in (card["text"], card["blocks"][1]["text"]["text"]):
         assert (
             "Last verified  ·  SVN (partial)\nCollecting  ·  Cushman & Wakefield\nChecking  ·  Lee & Associates\n+1 more active"
