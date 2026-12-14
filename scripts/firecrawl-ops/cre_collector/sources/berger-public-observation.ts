@@ -1,0 +1,107 @@
+import { createHash } from "node:crypto";
+import * as cheerio from "cheerio";
+import type { ScrapedDoc } from "../types.js";
+
+const ORIGIN = "https://bergercommercial.com";
+const INDEX_PATH = "/property-search";
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+function propertyPath(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const path = value.startsWith(ORIGIN + "/") ? value.slice(ORIGIN.length) : value;
+  if (!/^\/property-search(?:\/[a-z0-9-]+)?\/?$/.test(path)) return null;
+  return path.replace(/\/$/, "");
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown> : undefined;
+}
+
+function sourceLabel(value: unknown): string | null {
+  return typeof value === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(value) ? value : null;
+}
+
+/** Project the public renderer's identity and status labels for private inspection. */
+export function captureBergerObservationForCaller(sourceKey: string, url: string, doc: ScrapedDoc) {
+  if (sourceKey !== "berger-commercial" || !url.startsWith(ORIGIN + "/")) return undefined;
+  const path = propertyPath(url);
+  if (!path) return undefined;
+  const meta = doc.metadata;
+  const finalUrl = meta?.url ?? meta?.sourceURL ?? meta?.sourceUrl;
+  if (meta?.statusCode !== undefined && meta.statusCode !== 200) return undefined;
+  if (finalUrl !== undefined && propertyPath(finalUrl) !== path) return undefined;
+  if (Buffer.byteLength(doc.rawHtml, "utf8") > 2_000_000) throw new Error("Berger public page exceeds observation bound");
+
+  const $ = cheerio.load(doc.rawHtml);
+  const canonical = $('link[rel="canonical"]');
+  const hydration = $('script[type="application/json"][data-intellcre-hydration="true"]');
+  if (canonical.length !== 1 || propertyPath(canonical.attr("href")) !== path || hydration.length !== 1) {
+    throw new Error("Berger public page identity is ambiguous");
+  }
+  const payload = record(JSON.parse(hydration.text()));
+  const view = record(payload?.pageView);
+  if (!payload || payload.basePath !== INDEX_PATH || view?.organizationSlug !== "berger-commercial-realty" ||
+      !Array.isArray(payload.listings) || payload.listings.length > 1000) {
+    throw new Error("Berger public renderer envelope is invalid");
+  }
+  const isIndex = path === INDEX_PATH;
+  const indexPage = record(payload.indexPage);
+  const ids: unknown = indexPage?.ids;
+  const indexIds = new Set<string>();
+  if (isIndex) {
+    if (view.listingSlug !== undefined || !Number.isSafeInteger(indexPage?.page) ||
+        Number(indexPage?.page) < 1 || !Array.isArray(ids) || ids.length > 2000) {
+      throw new Error("Berger public index page is invalid");
+    }
+    for (const id of ids) {
+      if (typeof id !== "string" || !UUID.test(id) || indexIds.has(id.toLowerCase())) {
+        throw new Error("Berger public index has an invalid or repeated identity");
+      }
+      indexIds.add(id.toLowerCase());
+    }
+  } else if (path !== `${INDEX_PATH}/${view.listingSlug}` || payload.listings.length !== 1) {
+    throw new Error("Berger public detail does not identify one listing");
+  }
+  const links = new Set($("a[data-listing-card-media-link]").toArray()
+    .map(node => propertyPath($(node).attr("href"))).filter(Boolean));
+  const held: number[] = [];
+  const observed = payload.listings.flatMap((value, occurrence) => {
+    const row = record(value);
+    const id = row?.listingId;
+    const listingPath = propertyPath(row?.url);
+    if (typeof id !== "string" || !UUID.test(id) || !listingPath || listingPath === INDEX_PATH ||
+        (isIndex ? !indexIds.has(id.toLowerCase()) || !links.has(listingPath) : listingPath !== path)) {
+      held.push(occurrence);
+      return [];
+    }
+    return [{
+      occurrence, providerListingId: id, brokerUrl: ORIGIN + listingPath,
+      offerType: sourceLabel(row?.offerType),
+      rendererFilterStatus: sourceLabel(record(row?.filter)?.status),
+      detailDealStatus: sourceLabel(row?.dealStatus),
+    }];
+  });
+  const counts = new Map<string, number>();
+  for (const row of observed) {
+    const key = row.providerListingId.toLowerCase();
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const cards = observed.map(row => ({ ...row,
+    repeatedProviderId: (counts.get(row.providerListingId.toLowerCase()) ?? 0) > 1,
+  }));
+  return {
+    incomplete: isIndex || held.length > 0,
+    value: {
+      schema: "berger-intellcre-public-observation-v1",
+      coverage: isIndex ? "public_index_page_only" : "single_detail_only",
+      rendererVersion: typeof payload.version === "string" && /^\d+\.\d+\.\d+$/.test(payload.version)
+        ? payload.version : null,
+      responseTextSha256: createHash("sha256").update(doc.rawHtml, "utf8").digest("hex"),
+      indexPage: isIndex ? indexPage?.page : null,
+      publicIndexIds: [...indexIds],
+      renderedCards: cards,
+      heldOccurrences: held,
+    },
+  };
+}

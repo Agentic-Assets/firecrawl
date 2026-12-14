@@ -618,6 +618,58 @@ function searchPageHtml(items: Array<{ url: string; tenure: string }>, total = i
     + '</div><script>var propertySearchData = ' + JSON.stringify(data) + ';</script></body></html>';
 }
 
+for (const scenario of [
+  { name: "requires two fresh clean passes after the final duplicate", tail: "matching", calls: 10 },
+  { name: "holds a disagreement during recovery", tail: "changed", calls: 10 },
+  { name: "stops after a recovery request is rate-limited", tail: "limited", calls: 7 },
+  { name: "honors an explicit three-pass limit", tail: "matching", limit: 3, calls: 6 },
+  { name: "does not extend after another failure class", tail: "matching", malformedFirst: true, calls: 6 },
+] as const) {
+  test(`DAUM convergence recovery ${scenario.name}`, async () => {
+    const rows = Array.from({ length: DAUM_PAGE_SIZE }, (_, index) => ({
+      url: `https://daumcommercial.com/property/recovery-${index + 1}/`, tenure: "Lease",
+    }));
+    const cleanTail = { url: "https://daumcommercial.com/property/recovery-tail/", tenure: "Lease" };
+    const changedTail = { ...cleanTail, tenure: "Sale- Investment" };
+    const total = rows.length + 1;
+    const pageOne = searchPageHtml(rows, total);
+    const duplicate = searchPageHtml([rows[0]], total);
+    const cleanPage = searchPageHtml([cleanTail], total);
+    const finalPage = scenario.tail === "changed" ? searchPageHtml([changedTail], total) : cleanPage;
+    const firstTail = "malformedFirst" in scenario ? "Invalid inventory page" : duplicate;
+    const responses = [pageOne, firstTail, pageOne, cleanPage, pageOne, duplicate, pageOne, cleanPage, pageOne, finalPage];
+    let calls = 0;
+    const transport = new DaumPoliteTransport(async (url) => {
+      assert.equal(url, daumPageUrl(calls % 2 + 1));
+      const body = responses[calls++];
+      if (scenario.tail === "limited" && calls === 7) {
+        return new Response("Rate limited", { status: 429, headers: { "Retry-After": "60" } });
+      }
+      assert.ok(body, "should not fetch beyond the bounded recovery budget");
+      return new Response(body);
+    }, 0);
+    const result = fetchDaumSnapshot(transport, "limit" in scenario ? scenario.limit : undefined, {
+      generationId: "daum-duplicate-recovery", generationStartedAt: "2000-01-01T00:00:00.000Z",
+    });
+    if (scenario.calls === 10 && scenario.tail === "matching") {
+      const recovered = await result;
+      assert.equal(recovered.total, total);
+      assert.equal(recovered.lifecycleExact, true);
+      assert.deepEqual(recovered.passes.map(pass => pass.index), [4, 5]);
+      assert.deepEqual(recovered.rows.at(-1), parseDaumSearchPage(cleanPage).rows[0]);
+    } else {
+      await assert.rejects(result, (error: unknown) => {
+        assert.ok(error instanceof RetainedSourceError);
+        assert.match(error.message, /did not converge/);
+        if (scenario.tail === "limited") assert.match(error.message, /HTTP 429/);
+        assert.equal(error.retainedObservations.length, "malformedFirst" in scenario ? 1 : 2);
+        return true;
+      });
+    }
+    assert.equal(calls, scenario.calls);
+  });
+}
+
 test("DAUM strict rejected output binds duplicate positions to both pages only after exhausting convergence", async (t) => {
   const generationId = "daum-cross-page-duplicate";
   const generationStartedAt = "2000-01-01T00:00:00.000Z";

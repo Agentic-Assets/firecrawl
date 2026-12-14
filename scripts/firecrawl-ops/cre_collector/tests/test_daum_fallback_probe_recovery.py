@@ -95,7 +95,7 @@ def test_real_timed_out_probe_child_is_reaped_before_source_hold(probe_case, tmp
     fake = tmp_path / "fake-psql"
     pid = tmp_path / "pid"
     fake.write_text(
-        "#!/usr/bin/python3\nimport os,sys,time\nfrom pathlib import Path\n"
+        "#!/usr/bin/env python3\nimport os,sys,time\nfrom pathlib import Path\n"
         "query=Path(sys.argv[-1]).read_text()\n"
         "if 'SELECT 1 AS healthy' in query:\n print('healthy'); print('1'); sys.exit(0)\n"
         f"Path({str(pid)!r}).write_text(str(os.getpid()))\n"

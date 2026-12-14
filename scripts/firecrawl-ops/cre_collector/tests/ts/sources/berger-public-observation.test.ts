@@ -1,0 +1,122 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { observePages } from "../../../lib/page-observations/index.js";
+import type { ScrapedDoc } from "../../../types.js";
+import { captureBergerObservationForCaller } from "../../../sources/berger-public-observation.js";
+
+const origin = "https://bergercommercial.com";
+const path = "/property-search";
+const firstId = "4d560fb4-4f87-45af-8537-7704c013c3d0";
+const secondId = "4d560fb4-4f87-45af-8537-7704c013c3d1";
+const first = { listingId: firstId, url: path + "/plaza", offerType: "FOR_SALE", filter: { status: "ACTIVE" } };
+const second = { listingId: secondId, url: path + "/warehouse", offerType: "FOR_LEASE", filter: { status: "CLOSED" } };
+function page(route = path, listings: Array<typeof first & { dealStatus?: string }> = [first, second], ids = [firstId, secondId]): ScrapedDoc {
+  const isIndex = route === path;
+  const payload = {
+    version: "1.0.89", basePath: path, token: "fixture-bootstrap-credential", mapsApiKey: "fixture-maps-credential",
+    pageView: { organizationSlug: "berger-commercial-realty", ...(isIndex ? {} : { listingSlug: "plaza" }) },
+    ...(isIndex ? { indexPage: { page: 1, ids } } : {}),
+    listings,
+  };
+  return {
+    metadata: { statusCode: 200, sourceURL: origin + route, debug: "fixture-metadata-credential" },
+    rawHtml: `<link rel="canonical" href="${origin + route}">
+      <a data-listing-card-media-link="true" href="${first.url}">Plaza</a>
+      <script type="application/json" data-intellcre-hydration="true">${JSON.stringify(payload)}</script>
+      <script>window.key = "fixture-script-credential";</script>`,
+    markdown: "fixture-markdown-credential", links: ["https://example.com/report.pdf?token=fixture-link-credential"],
+    images: ["https://example.com/image.jpg?token=fixture-image-credential"],
+  };
+}
+
+test("Berger private observation holds an index row with no rendered owned link", async () => {
+  const url = origin + path + "/";
+  const result = await observePages(
+    [{ sourceKey: "berger-commercial", url }],
+    async () => page(),
+    captureBergerObservationForCaller
+  );
+  const part = result.parts[0];
+  assert.equal(part.runMeta.evidenceOnly, true);
+  assert.deepEqual(part.listings, []);
+  assert.equal(part.sources[0].evidenceIncomplete, true);
+  const observation = (part.sources[0].retainedObservations[0] as any).evidence.sourceObservation;
+  assert.equal(observation.coverage, "public_index_page_only");
+  assert.deepEqual(observation.publicIndexIds, [firstId, secondId]);
+  assert.deepEqual(observation.heldOccurrences, [1]);
+  assert.deepEqual(observation.renderedCards, [{
+    occurrence: 0, providerListingId: firstId, brokerUrl: origin + first.url,
+    offerType: "FOR_SALE", rendererFilterStatus: "ACTIVE", detailDealStatus: null, repeatedProviderId: false,
+  }]);
+  const evidence = (part.sources[0].retainedObservations[0] as any).evidence;
+  assert.deepEqual(evidence.scrapedDoc, { metadata: { statusCode: 200 } });
+  assert.equal(evidence.pageContext, null);
+  assert.equal(evidence.omissions.scrapedDoc, "source_projection_only");
+  assert.doesNotMatch(JSON.stringify(result), /fixture-.*credential/);
+});
+
+test("Berger minimizes the entire evidence envelope even when the detail projection fails", async () => {
+  const url = origin + first.url;
+  const doc = page(first.url, [first]);
+  const result = await observePages(
+    [{ sourceKey: "berger-commercial", url }],
+    async () => ({ ...doc, rawHtml: doc.rawHtml.replace("berger-commercial-realty", "wrong-company") }),
+    captureBergerObservationForCaller
+  );
+  const evidence = (result.parts[0].sources[0].retainedObservations[0] as any).evidence;
+  assert.equal(evidence.omissions.sourceObservation, "capture_failed");
+  assert.deepEqual(evidence.scrapedDoc, { metadata: { statusCode: 200 } });
+  assert.equal(evidence.pageContext, null);
+  assert.doesNotMatch(JSON.stringify(result), /fixture-.*credential/);
+});
+
+test("Berger never includes a signed card target in its evidence", async () => {
+  const url = origin + path;
+  const signed = { ...first, url: first.url + "?signature=fixture-card-credential" };
+  const result = await observePages(
+    [{ sourceKey: "berger-commercial", url }],
+    async () => page(path, [signed]),
+    captureBergerObservationForCaller
+  );
+  const evidence = (result.parts[0].sources[0].retainedObservations[0] as any).evidence;
+  assert.deepEqual(evidence.sourceObservation.renderedCards, []);
+  assert.deepEqual(evidence.sourceObservation.heldOccurrences, [0]);
+  assert.doesNotMatch(JSON.stringify(result), /fixture-.*credential/);
+});
+
+test("Berger records publisher detail status separately from search status", () => {
+  const doc = page(first.url, [{ ...first, filter: { status: "" }, dealStatus: "IN_PROGRESS" }]);
+  const capture = captureBergerObservationForCaller("berger-commercial", origin + first.url, doc)!;
+  assert.equal(capture.incomplete, false);
+  assert.equal(capture.value.coverage, "single_detail_only");
+  assert.deepEqual(capture.value.publicIndexIds, []);
+  assert.equal(capture.value.renderedCards[0].detailDealStatus, "IN_PROGRESS");
+  assert.equal(capture.value.renderedCards[0].rendererFilterStatus, null);
+});
+
+test("Berger preserves repeated carousel IDs only as flagged evidence and refuses ambiguous page identity", () => {
+  const index = captureBergerObservationForCaller("berger-commercial", origin + path, page(path, [first, first]))!;
+  assert.ok(index.value.renderedCards.every(row => row.repeatedProviderId));
+  for (const invalid of [
+    page(path, [first], [firstId, firstId]),
+    { ...page(), rawHtml: page().rawHtml.repeat(2) },
+    { ...page(), rawHtml: page().rawHtml.replace("berger-commercial-realty", "other-tenant") },
+  ]) assert.throws(() => captureBergerObservationForCaller("berger-commercial", origin + path, invalid), /Berger public/);
+  assert.equal(captureBergerObservationForCaller("berger-commercial", origin + path, {
+    ...page(), metadata: { statusCode: 403 },
+  }), undefined);
+  assert.equal(captureBergerObservationForCaller("berger-commercial", origin + path, {
+    ...page(), metadata: { statusCode: 200, url: "https://example.com/property-search/" },
+  }), undefined);
+  assert.equal(captureBergerObservationForCaller("berger-commercial", "https://example.com/property-search/", page()), undefined);
+  assert.equal(captureBergerObservationForCaller("another-source", origin + path, page()), undefined);
+});
+
+test("Berger pages cannot enter generic capture under another broker or after a redirect", async () => {
+  for (const requested of [origin + path, "https://example.org/listings/"]) {
+    const result = await observePages([{ sourceKey: "cbre", url: requested }],
+      async () => page(), () => ({ value: "fixture-wrong-projection-credential", incomplete: false }));
+    assert.doesNotMatch(JSON.stringify(result), /fixture-.*credential/);
+    assert.match(JSON.stringify(result), /source_projection_only/);
+  }
+});

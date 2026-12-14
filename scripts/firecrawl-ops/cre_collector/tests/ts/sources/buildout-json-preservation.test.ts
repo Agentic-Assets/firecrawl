@@ -109,3 +109,95 @@ test("unsafe Firecrawl response refuses before strict shape failure or recovery"
     /cannot be preserved exactly/);
   assert.equal(calls, 2);
 }));
+
+test("direct rate pressure retries the same page after Retry-After", () => fixture(async () => {
+  const attempts: Array<{ url: string; at: number }> = [];
+  let fallback = 0;
+  globalThis.fetch = async input => {
+    attempts.push({ url: String(input), at: performance.now() });
+    return attempts.length === 1
+      ? new Response("wait", { status: 429, headers: { "retry-after": "1" } })
+      : new Response(body);
+  };
+  (firecrawl as any).scrape = async () => { fallback++; throw new Error("unexpected fallback"); };
+  const got = await fetchBuildoutInventoryPage("Fixture", plugin, 0, opts);
+  assert.equal(got.inventory.length, 1);
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0].url, attempts[1].url);
+  assert.ok(attempts[1].at - attempts[0].at >= 1_000);
+  assert.equal(fallback, 0);
+}));
+
+test("Buildout holds direct access refusals, over-budget delays, and rate-pressure exhaustion", () => fixture(async () => {
+  for (const [status, delay, expectedAttempts] of [
+    [401, null, 1], [403, "0", 1], [451, null, 1],
+    [429, "not-a-date", 1], [429, "600", 1], [429, "0", 3], [503, "600", 1],
+  ] as const) {
+    let direct = 0, fallback = 0;
+    globalThis.fetch = async () => {
+      direct++;
+      return new Response("held", { status, ...(delay === null ? {} : { headers: { "retry-after": delay } }) });
+    };
+    (firecrawl as any).scrape = async () => { fallback++; throw new Error("unexpected fallback"); };
+    await assert.rejects(fetchBuildoutInventoryPage("Fixture", plugin, 0, opts), new RegExp(`direct GET ${status}`));
+    assert.equal(direct, expectedAttempts);
+    assert.equal(fallback, 0);
+  }
+  globalThis.fetch = async () => new Response("<html><title>Just a moment...</title></html>");
+  await assert.rejects(fetchBuildoutInventoryPage("Fixture", plugin, 0, opts), /access challenge/);
+}));
+
+test("Buildout allows ordinary direct transport fallback but keeps a pressured page on its direct route", () => fixture(async () => {
+  let attempts = 0, fallback = 0;
+  globalThis.fetch = async () => { attempts++; throw new TypeError("fixture connection failed"); };
+  (firecrawl as any).scrape = async () => { fallback++; return { rawHtml: body }; };
+  assert.equal((await fetchBuildoutInventoryPage("Fixture", plugin, 0, opts)).inventory.length, 1);
+  assert.equal(attempts, 1);
+  assert.equal(fallback, 1);
+  globalThis.fetch = async () => new Response("<title>Service Unavailable</title>", { status: 503 });
+  assert.equal((await fetchBuildoutInventoryPage("Fixture", plugin, 0, opts)).inventory.length, 1);
+  assert.equal(fallback, 2);
+  attempts = 0;
+  globalThis.fetch = async () => {
+    if (++attempts === 1) return new Response("busy", { status: 503, headers: { "retry-after": "0" } });
+    throw new TypeError("fixture connection failed");
+  };
+  await assert.rejects(fetchBuildoutInventoryPage("Fixture", plugin, 0, opts), /direct GET 503/);
+  assert.equal(attempts, 2);
+  assert.equal(fallback, 2);
+}));
+
+test("Buildout settles active feed pages before holding, stops recovery and leaves other feeds available", () => fixture(async () => {
+  const direct: Array<[string, number]> = [];
+  let fallback = 0;
+  let siblingSettled = false;
+  let startSibling!: () => void;
+  const siblingStarted = new Promise<void>(resolve => { startSibling = resolve; });
+  globalThis.fetch = async input => {
+    const url = new URL(String(input));
+    const key = url.pathname.split("/")[2];
+    const page = Number(url.searchParams.get("page"));
+    direct.push([key, page]);
+    if (key === "independent-fixture") return new Response(body);
+    if (page === 1) {
+      await siblingStarted;
+      return new Response("denied", { status: 403 });
+    }
+    if (page === 2) {
+      startSibling();
+      await new Promise<void>(resolve => setTimeout(resolve, 20));
+      siblingSettled = true;
+    }
+    return Response.json({ inventory: [{ id: page + 1 }], meta: { total: 4, limit: 1 } });
+  };
+  (firecrawl as any).scrape = async () => { fallback++; throw new Error("unexpected fallback"); };
+  const options = { ...opts, requireCompletePages: true, pageConcurrency: 2, recoveryPasses: 1, recoveryCooldownMs: 0 };
+  await assert.rejects(buildoutInventory("Fixture", plugin, options), /direct GET 403/);
+  assert.equal(siblingSettled, true);
+  assert.deepEqual(direct, [[plugin, 0], [plugin, 1], [plugin, 2]]);
+  await assert.rejects(buildoutInventory("Fixture", plugin, options), /direct GET 403/);
+  assert.deepEqual(direct, [[plugin, 0], [plugin, 1], [plugin, 2]]);
+  assert.equal((await buildoutInventory("Independent", "independent-fixture", { preferDirectJson: true })).items.length, 1);
+  assert.deepEqual(direct.at(-1), ["independent-fixture", 0]);
+  assert.equal(fallback, 0);
+}));

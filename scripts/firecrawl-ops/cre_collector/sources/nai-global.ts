@@ -878,15 +878,91 @@ type NaiOfficeInterruption = {
   httpStatus: null;
 };
 
+type NaiOfficePostOccurrence = {
+  offset: number;
+  position: number;
+  repeatedPage: boolean;
+  eligibleForTransaction: boolean;
+  observation: DetailObservation;
+  publicPost: any;
+};
+
 type NaiOfficeBatchResult = {
   rows: any[];
   enumeratedFeedRows: number;
   complete: boolean;
   evidence: {
     officeBatch: number;
-    posts: Array<{ offset: number; observation: DetailObservation; publicPost: unknown }>;
+    posts: NaiOfficePostOccurrence[];
   } | null;
 };
+
+// Bound successful-artifact growth independently of the existing interrupted
+// raw-evidence path. Fingerprints compare exact feed values without copying URLs
+// (which can carry query strings) or full source content into this receipt.
+const NAI_MAX_RETAINED_POST_OCCURRENCES = 10_000;
+
+function naiOccurrenceUrlHash(url: unknown): string | null {
+  return typeof url === "string" && url.length > 0
+    ? createHash("sha256").update(url).digest("hex")
+    : null;
+}
+
+function naiPostOccurrences(
+  results: NaiOfficeBatchResult[],
+  tx: Tx,
+  generationId: string,
+  sourceIdsSha256: string,
+  officeBatchCount: number
+) {
+  const occurrences: Array<Record<string, unknown>> = [];
+  let observedCount = 0;
+  for (const { evidence } of results) {
+    if (!evidence) continue;
+    observedCount += evidence.posts.length;
+    for (const { offset, position, repeatedPage, eligibleForTransaction, observation, publicPost } of evidence.posts) {
+      if (occurrences.length >= NAI_MAX_RETAINED_POST_OCCURRENCES) break;
+      const nativeId = naiPublicPostId(publicPost.id);
+      if (!nativeId || !Number.isSafeInteger(Number(nativeId))) continue;
+      const providerOfficeId = naiPublicPostId(publicPost.source?.id);
+      occurrences.push({
+        nativeId,
+        providerOfficeId: providerOfficeId && Number.isSafeInteger(Number(providerOfficeId)) ? providerOfficeId : null,
+        officeBatch: evidence.officeBatch,
+        offset,
+        position,
+        repeatedPage,
+        eligibleForTransaction,
+        observedAt: observation.observedAt,
+        urlSha256: naiOccurrenceUrlHash(publicPost.url),
+        urlOriginalSha256: naiOccurrenceUrlHash(publicPost.urlOriginal),
+        postSha256: createHash("sha256").update(JSON.stringify(publicPost)).digest("hex"),
+      });
+    }
+  }
+  const header = {
+    schema: "nai-global-post-occurrences-v1",
+    sourceKey: "nai-global",
+    requestedTransaction: tx,
+    generationId,
+    sourceUrl: NAI_PUBLIC_POST_URL,
+    operation: "GET_LISTINGS_PUBLIC_POSTS",
+    sourceIdsSha256,
+    officeBatchCount,
+    officeBatchSize: NAI_SOURCE_BATCH_SIZE,
+    pageSize: NAI_PAGE_SIZE,
+    // Includes formerly eligible IDs whose terminal replay is now ineligible.
+    observedCount,
+    omittedCount: observedCount - occurrences.length,
+  };
+  // Keep each observation comfortably below the source-evidence per-fact ceiling.
+  const chunkSize = 2_000;
+  const parts = Math.max(1, Math.ceil(occurrences.length / chunkSize));
+  return Array.from({ length: parts }, (_, index) => ({
+    ...header, part: index + 1, parts,
+    occurrences: occurrences.slice(index * chunkSize, (index + 1) * chunkSize),
+  }));
+}
 
 export async function srcNaiGlobal(
   tx: Tx, max: number, monitor: boolean, ownsPrivateRejectedOutput = false
@@ -895,15 +971,16 @@ export async function srcNaiGlobal(
   if (sourceIdDiscovery.warning) console.error(`  nai-global/${tx}: ${sourceIdDiscovery.warning}`);
   const sourceBatches = naiSourceIdBatches(sourceIdDiscovery.sourceIds);
   const generationId = refreshGenerationId();
-  const retainInterrupted = ownsPrivateRejectedOutput && !monitor && !Number.isFinite(max) && PAGE_CAP === 0 &&
+  const retainOfficeObservations = ownsPrivateRejectedOutput && !monitor && !Number.isFinite(max) && PAGE_CAP === 0 &&
     requireFreshDetails() && !!generationId && !process.env.CRE_NAI_NATIVE_CAPTURE_DIR;
   const interruptions: NaiOfficeInterruption[] = [];
   const collectBatch = async (sourceIds: number[], batchIndex: number): Promise<NaiOfficeBatchResult> => {
     const evidence: NaiOfficeBatchResult["evidence"] =
-      retainInterrupted && interruptions.length === 0 ? { officeBatch: batchIndex + 1, posts: [] } : null;
+      retainOfficeObservations && interruptions.length === 0 ? { officeBatch: batchIndex + 1, posts: [] } : null;
     const batchRows: any[] = [];
     const seenPageSignatures = new Set<string>();
     const seenIds = new Set<string>();
+    const previouslyEligiblePostIds = new Set<string>();
     let enumeratedFeedRows = 0;
     let stoppedOnShortPage = false;
     let identityOverlap = false;
@@ -912,7 +989,7 @@ export async function srcNaiGlobal(
       offset += NAI_PAGE_SIZE) {
       let page: any[];
       try {
-        page = await fetchNaiFeedPage(offset, sourceIds, retainInterrupted);
+        page = await fetchNaiFeedPage(offset, sourceIds, retainOfficeObservations);
       } catch (error) {
         if (!(error instanceof NaiOfficeFetchRejectedError)) throw error;
         interruptions.push({
@@ -922,7 +999,23 @@ export async function srcNaiGlobal(
         break;
       }
       const signature = naiPageSignature(page);
-      if (signature && seenPageSignatures.has(signature)) {
+      const repeatedPage = signature !== null && seenPageSignatures.has(signature);
+      if (evidence) {
+        // Keep the unfiltered position. A terminal replay can contradict an
+        // earlier eligible observation of the same post in this office batch.
+        for (const [position, publicPost] of page.entries()) {
+          const nativeId = naiPublicPostId(publicPost?.id);
+          if (!nativeId) continue;
+          const eligibleForTransaction = naiIsSourceEligible(publicPost, tx);
+          if (!eligibleForTransaction && !(repeatedPage && previouslyEligiblePostIds.has(nativeId))) continue;
+          const observation = naiFeedRowObservations.get(publicPost);
+          if (observation?.cacheDisposition === "live" && generationMatches(observation.generationId)) {
+            evidence.posts.push({ offset, position, observation, publicPost, repeatedPage, eligibleForTransaction });
+            if (!repeatedPage) previouslyEligiblePostIds.add(nativeId);
+          }
+        }
+      }
+      if (repeatedPage) {
         console.error(
           `  nai-global/${tx}: office batch ${batchIndex + 1}/${sourceBatches.length}, API offset ${offset}, ` +
             "repeated page; provider enumeration remains incomplete"
@@ -942,15 +1035,6 @@ export async function srcNaiGlobal(
       // inventories cannot diverge and manufacture false monitor changes.
       const matching = page.filter((row: any) => naiIsSourceEligible(row, tx));
       batchRows.push(...matching);
-      if (evidence) {
-        for (const publicPost of matching) {
-          const observation = naiFeedRowObservations.get(publicPost);
-          if (naiPublicPostId(publicPost?.id) && observation?.cacheDisposition === "live" &&
-              generationMatches(observation.generationId)) {
-            evidence.posts.push({ offset, observation, publicPost });
-          }
-        }
-      }
       console.error(
         `  nai-global/${tx}: office batch ${batchIndex + 1}/${sourceBatches.length}, API offset ${offset}, ` +
           `${page.length} feed rows, ${batchRows.length} ${tx} collected`
@@ -1008,7 +1092,13 @@ export async function srcNaiGlobal(
         pageSize: NAI_PAGE_SIZE,
         failures: interruptions,
         batches: batchResults.flatMap(({ evidence, complete, enumeratedFeedRows }) => evidence
-          ? [{ ...evidence, completed: complete, enumeratedFeedRows }] : []),
+          ? [{
+            officeBatch: evidence.officeBatch,
+            posts: evidence.posts.filter((post) => !post.repeatedPage)
+              .map(({ offset, observation, publicPost }) => ({ offset, observation, publicPost })),
+            completed: complete,
+            enumeratedFeedRows,
+          }] : []),
       }],
     );
   }
@@ -1082,6 +1172,9 @@ export async function srcNaiGlobal(
       totalAvailable: truncated ? null : activeListings.length,
     listings: activeListings,
     truncated,
+    retainedObservations: retainOfficeObservations && generationId
+      ? naiPostOccurrences(batchResults, tx, generationId, sourceIdDiscovery.provenance.sourceIdsSha256, sourceBatches.length)
+      : undefined,
     note:
       `${naiSourceDiscoveryNote(sourceIdDiscovery)}; stable Infabode IDs and detail URLs captured. ` +
       `Documents and contacts remain URL-only when public fields exist. ` +

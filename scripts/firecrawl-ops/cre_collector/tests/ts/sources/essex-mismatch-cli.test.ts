@@ -16,7 +16,11 @@ for (const mode of ["file", "stdout", "mixed", "private"] as const) test(`Essex 
   const current = `<a class="allposts">ALL [2]</a>${card("present", "ON MARKET")}${card("archive-only", "UNDER CONTRACT")}`;
   const closed = `<a class="allposts">ALL [1]</a>${card("closed", "CLOSED")}`;
   const sitemap = `<urlset><url><loc>${host}present/</loc></url><url><loc>${host}closed/</loc></url><url><loc>${host}sitemap-only/</loc></url></urlset>`;
-  const responses = [[host, current], [`${host}?sale_deal_status_id=3`, closed], [`${host.replace(/properties\/$/, "")}properties-sitemap.xml`, sitemap]];
+  const detail = `<html><head><link rel="canonical" href="${host}present/"></head><body class="single-properties postid-123">
+    <div class="property-detail-wrapper"><div class="property-info__label label">ON MARKET - MULTIFAMILY</div>
+    <div class="property-info__address--address-1">PRIVATE_ESSEX_LINKED_PEER</div></div>
+    <script>var currentPropertyId = 123;</script></body></html>`;
+  const responses = [[`${host}present/`, detail], [host, current], [`${host}?sale_deal_status_id=3`, closed], [`${host.replace(/properties\/$/, "")}properties-sitemap.xml`, sitemap]];
   const interra = { success: true, has_next_page: false, posts: [{ ID: 2, post_title: "Healthy Interra", post_content: "<p>Fixture.</p>", permalink: "https://interrarealty.com/listing/property-2/", meta: { listing_status: "available", listing_address: "123 Main St", listing_city: "Chicago, IL 60622", key_details: "0" } }] };
   writeFileSync(preload, `import net from 'node:net'; import tls from 'node:tls'; import http from 'node:http'; import https from 'node:https';
     const deny=()=>{throw Error('NETWORK_DENIED')}; net.Socket.prototype.connect=deny; tls.connect=deny; http.request=deny; https.request=deny;
@@ -41,7 +45,7 @@ for (const mode of ["file", "stdout", "mixed", "private"] as const) test(`Essex 
       privatePath = match[1].trim();
       const projection = JSON.parse(child.stdout);
       assert.equal(projection.runMeta.evidenceOnly, true);
-      assert.doesNotMatch(child.stdout, /archive-only|sitemap-only/);
+      assert.doesNotMatch(child.stdout, /archive-only|sitemap-only|PRIVATE_ESSEX_LINKED_PEER/);
       if (mode === "mixed") assert.ok(projection.listings.some((row: any) => row.name === "Healthy Interra"));
     }
     const artifact = JSON.parse(readFileSync(privatePath ?? output, "utf8"));
@@ -56,6 +60,14 @@ for (const mode of ["file", "stdout", "mixed", "private"] as const) test(`Essex 
     assert.deepEqual(observation.responseText, { current, closed, sitemap });
     assert.deepEqual(observation.archiveOnly, [`${host}archive-only/`]);
     assert.deepEqual(observation.sitemapOnly, [`${host}sitemap-only/`]);
+    const peerEvidence = sale.retainedObservations[1];
+    assert.equal(peerEvidence.coverage, "partial_unknown");
+    assert.equal(peerEvidence.selected, 1);
+    assert.deepEqual(peerEvidence.held, []);
+    assert.deepEqual(peerEvidence.candidates.map((row: any) => row.id), ["properties/present"]);
+    assert.equal(peerEvidence.candidates[0].salePriceUsd, undefined);
+    assert.equal(sale.currentInventoryProof, undefined);
+    assert.equal(artifact.listings.some((row: any) => row.sourceKey === "essex-realty"), false);
     if (process.platform !== "win32") assert.equal(statSync(privatePath ?? output).mode & 0o077, 0);
   } finally { if (privatePath) rmSync(dirname(privatePath), { recursive: true, force: true }); rmSync(dir, { recursive: true, force: true }); }
 });

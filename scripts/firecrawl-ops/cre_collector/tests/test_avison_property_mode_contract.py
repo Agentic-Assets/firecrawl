@@ -52,8 +52,10 @@ globalThis.fetch=async(input,options)=>{
     : (mode==='explicit-strict'?[{id:1,name:'Synthetic Contact'}]:[]);
   if(mode==='identity-holds' && u.searchParams.get('entity')==='website'){
     items.push({id:'0123456789abcdef0123456789abcdef',status:'inactive',transaction:['lease'],
+      url:'https://[broken.sharplaunch.com/',
       external_url:'https://www.avisonyoung.us/properties/fixture-sale-1?utm_medium=synthetic'});
-    items.push({id:9005,status:'inactive',transaction:['sale'],name:'Older owner'});
+    items.push({id:9005,status:'inactive',transaction:['sale'],name:'Older owner',
+      url:'https://fixture-lease-1.sharplaunch.com:invalid/'});
   }
   return new Response(JSON.stringify({items}),{headers:{'content-type':'application/json'}});
 };
@@ -458,6 +460,9 @@ def test_identity_holds_publish_private_all_owner_proof_without_optional_spool(t
         if source["transaction"] == "sale":
             assert by_reason["conflicting_inventory_owner"]["id"] is None
             assert hidden["id"] == "[REDACTED_API_KEY]"
+            assert hidden["url"] == "https://[broken.sharplaunch.com/"
+        else:
+            assert hidden["url"] == "https://fixture-lease-1.sharplaunch.com:invalid/"
         assert proof["generationId"] == tmp_path.name
         assert proof["inventoryRows"] == 8 and proof["selectedRows"] == 3
         assert len(proof["validatedIds"]) == len(proof["validatedOrdinals"]) == 1
@@ -499,6 +504,8 @@ def test_positive_projection_counts_each_held_source_position_once(tmp_path, cas
         return project(raw, manifest, attempt)
 
     baseline = derived()
+    assert {item["id"] for item in baseline["listings"]} == {"9003", "9006"}
+    assert set(baseline["heldProviderIds"]) == {"9001", "9002", "9004", "9005"}
     sale = next(item for item in data["listings"] if item["transactionMode"] == "sale")
     sale_proof, = data["sources"][0]["retainedObservations"]
     lease_proof, = data["sources"][1]["retainedObservations"]

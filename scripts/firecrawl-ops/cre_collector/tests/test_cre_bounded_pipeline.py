@@ -3,6 +3,7 @@
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 import hashlib
+import io
 import json
 import subprocess
 from types import SimpleNamespace
@@ -49,6 +50,7 @@ def run_schedule(
     attempts_this_run=1,
     terminal_code=None,
     terminal_http_status=None,
+    provider_pacing_exit=None,
     failure_once=None,
     deterministic_clock=False,
     pyramid_partial=False,
@@ -159,6 +161,8 @@ def run_schedule(
         events.append(("start", source, clock["now"], attempt_number))
         return item
 
+    finalize_collection = refresh._finalize_cohort_collection
+
     def publish(root, owner, item, **kwargs):
         if clock_deferrals and clock["now"] < clock_deferrals.get(("finish", item.source), 0):
             if not kwargs.get("clock_expired"):
@@ -170,6 +174,13 @@ def run_schedule(
             return False
         del alive[item.source]
         checkpoint = owner["sources"][item.source]
+        if provider_pacing_exit is not None and item.source == failure:
+            item.attempt = checkpoint["attempts"][-1]
+            item.attempt.update(temporary_artifact=str(item.tmp_artifact.relative_to(root)), finished_at=None)
+            item.process = SimpleNamespace(poll=lambda: provider_pacing_exit)
+            item.log_handle = io.StringIO()
+            item.owned_group = SimpleNamespace(gone=True)
+            return finalize_collection(root, owner, item, **kwargs)
         checkpoint["candidate"] = {
             "path": str(item.tmp_artifact.relative_to(root)),
             "bytes": 513 * 1024**2
@@ -992,6 +1003,37 @@ def test_pipeline_terminal_source_refusal_does_not_retry_or_block_peer(
     assert manifest["sources"][source]["artifact"] is None
     assert manifest["pipeline"]["source_results"]["hanley"]["state"] == "verified"
     assert all(source not in unit["sources"] for unit in manifest["pipeline"]["units"])
+
+
+def test_pipeline_settled_provider_stop_is_archived_and_unrelated_peer_verifies(tmp_path, monkeypatch):
+    source = "foundry-commercial"
+    manifest, events, failures = run_schedule(
+        tmp_path, monkeypatch, 2, sources=(source, "hanley"), failure=source,
+        provider_pacing_exit=refresh.SETTLED_PROVIDER_STOP_EXIT, attempts_this_run=3,
+    )
+    assert failures == [source]
+    assert manifest["pipeline"]["status"] == "partial"
+    assert manifest["pipeline"].get("commit_outcome_unknown") is not True
+    assert manifest["pipeline"]["source_results"]["hanley"]["state"] == "verified"
+    assert all(source not in unit["sources"] for unit in manifest["pipeline"]["units"])
+    assert len([event for event in events if event[:2] == ("start", source)]) == 1
+    checkpoint = manifest["sources"][source]
+    attempt, = checkpoint["attempts"]
+    assert attempt["rejected_artifact"] == "rejected/foundry-commercial-attempt-1.json"
+    assert refresh.has_terminal_collection_failure(source, checkpoint)
+
+
+def test_pipeline_unknown_provider_cleanup_enters_global_fence(tmp_path, monkeypatch):
+    source = "essex-realty"
+    with pytest.raises(refresh.ProcessCleanupUnknown, match="provider response cleanup unknown"):
+        run_schedule(
+            tmp_path, monkeypatch, 2, sources=(source, "hanley"), failure=source,
+            provider_pacing_exit=refresh.PROVIDER_CLEANUP_UNKNOWN_EXIT, attempts_this_run=3,
+        )
+    manifest = json.loads(next(tmp_path.glob("*/manifest.json")).read_text())
+    assert manifest["pipeline"]["units"] == []
+    assert manifest["sources"][source]["attempts"][0]["rejected_artifact"] == "rejected/essex-realty-attempt-1.json"
+    assert not refresh.has_terminal_collection_failure(source, manifest["sources"][source])
 
 
 def test_scheduled_pipeline_marks_pyramid_subset_partial_and_verifies_sibling(tmp_path, monkeypatch):

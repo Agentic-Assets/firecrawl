@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { observePages, readObservationInput } from "./lib/page-observations/index.js";
+import { captureBergerObservationForCaller } from "./sources/berger-public-observation.js";
 import { captureBuildoutObservationForCaller } from "./sources/pure/buildout-property-observations/index.js";
 // collect.ts - extracted verbatim from collect.ts (see tasks/tmp backup)
 import {
@@ -38,7 +39,9 @@ import { API_URL, OUT_PATH, PAGE_CAP, flags } from "./lib/config.js";
 import { isolateCushmanHeldKeys, srcCushman } from "./sources/cushman-wakefield.js";
 import { srcDaumCommercial } from "./sources/daum-commercial.js";
 import { srcEssexRealty } from "./sources/essex-realty.js";
-import { srcFoundryCommercial } from "./sources/foundry-commercial.js";
+import { providerOutcome, ProviderCleanupUnknown, ProviderDeferred,
+  SETTLED_PROVIDER_STOP_EXIT, PROVIDER_CLEANUP_UNKNOWN_EXIT } from "./lib/provider-outcome.js";
+import { foundryRunFacets, srcFoundryCommercial } from "./sources/foundry-commercial.js";
 import { srcFranklinStreet } from "./sources/franklin-street.js";
 import { srcHanley } from "./sources/hanley.js";
 import { srcInterraRealty } from "./sources/interra-realty.js";
@@ -123,6 +126,9 @@ const MONITOR = flags.monitor === true;
 const UNSUPPORTED: Record<string, string> = {};
 
 // ---------- main ----------
+
+const foundryFacets = foundryRunFacets();
+let providerExit: number | undefined;
 
 async function runSource(key: SourceKey, tx: Tx, max: number, monitor: boolean,
   spools: Partial<Record<PartialPageSource, PartialPageSpool>>): Promise<SourceResult> {
@@ -236,7 +242,7 @@ async function runSource(key: SourceKey, tx: Tx, max: number, monitor: boolean,
     case "daum-commercial":
       return srcDaumCommercial(tx, max, monitor, Boolean(OUT_PATH) && requestedSources.length === 1);
     case "foundry-commercial":
-      return srcFoundryCommercial(tx, max, monitor);
+      return srcFoundryCommercial(tx, max, monitor, foundryFacets);
     case "lyon-stahl":
       if (!monitor && tx === "sale" && spools["lyon-stahl"]) return srcLyonSearchPartial(spools["lyon-stahl"]);
       return srcLyonStahl(tx, max, monitor);
@@ -387,6 +393,14 @@ async function main() {
           process.exitCode = MATTHEWS_REDIRECT_CLEANUP_UNKNOWN_EXIT;
           return;
         }
+        const stopped = providerOutcome(err);
+        if (stopped instanceof ProviderCleanupUnknown) {
+          providerExit = PROVIDER_CLEANUP_UNKNOWN_EXIT;
+          sources.push({ sourceKey: key, transaction: tx, supported: true, error: "provider_cleanup_unknown",
+            ...(err instanceof RetainedSourceError ? { retainedObservations: err.retainedObservations } : {}) });
+          terminalCaptureFailure = true;
+          break sourceLoop;
+        }
         if (err instanceof NativeEvidenceTerminalError) {
           sources.push({ sourceKey: key, transaction: tx, supported: true, error: "native_capture_failed" });
           console.error(`  ${key}/${tx} FAILED: native_capture_failed`);
@@ -451,6 +465,10 @@ async function main() {
           ...(key === "matthews" && err instanceof RetainedSourceError &&
             err.cause instanceof MatthewsPartialOutcomeError ? { matthewsPartialOutcome: err.cause.outcome } : {}),
         });
+        if (stopped instanceof ProviderDeferred) {
+          if (requestedSources.length === 1) providerExit = SETTLED_PROVIDER_STOP_EXIT;
+          break;
+        }
         if (key === "avison-young" &&
             (err instanceof AvisonYoungAccessDeniedError || err instanceof AvisonYoungUnsettledError)) {
           if (requestedSources.length === 1) {
@@ -507,7 +525,7 @@ async function main() {
     sources.filter((s) => s.listingsCollected > 0).map((s) => s.sourceKey)
   ).size;
   const evidenceOnly = !MONITOR && listings.length === 0 &&
-    (partialSourceFailed || sources.some((source) => Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0));
+    (providerExit !== undefined || partialSourceFailed || sources.some((source) => Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0));
   let avisonTerminal404 = false;
   if (listings.length === 0) {
     if (
@@ -580,7 +598,7 @@ async function main() {
       pageCap: PAGE_CAP,
       mode: MONITOR ? "monitor" : "full",
       ...(terminalCaptureFailure ? { terminalCaptureFailure: true } : {}),
-      ...(evidenceOnly || jllTerminalRejection
+      ...(evidenceOnly || jllTerminalRejection || providerExit !== undefined
         ? { evidenceOnly: true, evidencePurpose: "private_unqualified_source_observations" }
         : {}),
       startedAt,
@@ -609,7 +627,7 @@ async function main() {
     Object.assign(out.runMeta, { mode: "partial", evidenceOnly: true, evidencePurpose: "avison_young_inventory_holds" });
   }
   const json = JSON.stringify(out);
-  const privateEvidence = avisonPrivateEvidence || partialCaptureAttached || sources.some((source) => Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0) ||
+  const privateEvidence = providerExit !== undefined || avisonPrivateEvidence || partialCaptureAttached || sources.some((source) => Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0) ||
     listings.some((listing) => listing.srsRawRetention || listing.buildoutRawRetention || listing.kidderRawRetention || listing.newmarkNimRawRetention);
   const franklinFallback = !partialCaptureAttached && sources.some(source => source.sourceKey === "franklin-street" &&
       Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0) &&
@@ -796,6 +814,10 @@ async function main() {
   if (OUT_PATH && !outputCollision) {
     console.error(`wrote ${OUT_PATH} (${(json.length / 1e6).toFixed(1)} MB)`);
   }
+  if (providerExit !== undefined) {
+    process.exitCode = providerExit;
+    return;
+  }
   if (terminalCaptureFailure) process.exitCode = 1;
   if (avisonBlockedExit !== undefined) {
     process.exitCode = avisonBlockedExit;
@@ -938,7 +960,9 @@ async function dispatch(): Promise<void> {
       try { reservePrivateCollectorDirectory(OUT_PATH); }
       catch { throw new Error("unable to reserve private observation output"); }
       try {
-        const result = await observePages(items, undefined, captureBuildoutObservationForCaller);
+        const result = await observePages(items, undefined, (source, url, doc) =>
+          source === "berger-commercial" ? captureBergerObservationForCaller(source, url, doc)
+            : captureBuildoutObservationForCaller(source, url, doc));
         const names = result.parts.map((_, index) => `part-${String(index + 1).padStart(4, "0")}.json`);
         for (let i = 0; i < result.parts.length; i++)
           writeCollectorArtifact(join(OUT_PATH, names[i]), JSON.stringify(result.parts[i]), true);
@@ -965,5 +989,5 @@ async function dispatch(): Promise<void> {
 
 dispatch().catch((err) => {
   console.error(err);
-  process.exit(avisonBlockedExit ?? 1);
+  process.exit(providerExit === PROVIDER_CLEANUP_UNKNOWN_EXIT ? providerExit : avisonBlockedExit ?? 1);
 });

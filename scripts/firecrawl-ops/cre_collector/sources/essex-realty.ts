@@ -1,6 +1,9 @@
 import { observationNow } from "../lib/observation-clock.js";
 import { RetainedSourceError } from "../lib/source-observations.js";
 import { NativeEvidenceTerminalError } from "../lib/source-evidence/terminal-error.js";
+import { cancelResponseBody, readBoundedUtf8, ResponseBodyLimitError, settleResponseBodyRead } from "../lib/response-body.js";
+import { ProviderCleanupUnknown, ProviderDeferred } from "../lib/provider-outcome.js";
+import { providerRetryDelayMs } from "../lib/provider-delay.js";
 import { createHash } from "node:crypto";
 import * as cheerio from "cheerio";
 import {
@@ -24,6 +27,7 @@ export const ESSEX_CRAWL_DELAY_MS = 10_000;
 export const ESSEX_TIMEOUT_MS = 60_000;
 export const ESSEX_MAX_ARCHIVE_BYTES = 32 * 1024 * 1024;
 export const ESSEX_MAX_DETAIL_BYTES = 16 * 1024 * 1024;
+const ESSEX_BODY_CLEANUP_TIMEOUT_MS = 1_000;
 
 export type EssexCurrentLifecycle = "on_market" | "under_contract";
 
@@ -50,6 +54,29 @@ const textSha256 = (text: string) => createHash("sha256").update(text, "utf8").d
 let completedProof: { key: string; proof: EssexCurrentInventoryProof } | undefined;
 
 class EssexResponseLimitError extends Error {}
+class EssexAccessStoppedError extends ProviderDeferred {
+  constructor(message: string, readonly retryDelayMs: number | null = null) { super(message); }
+}
+
+class EssexDetailLifecycleError extends Error {
+  constructor(
+    readonly wordpressPageId: string,
+    readonly detailLifecycle: EssexArchiveRow["lifecycle"] | null,
+    readonly archiveLifecycle: EssexCurrentLifecycle
+  ) {
+    super(`Essex detail lifecycle ${detailLifecycle ?? "unknown"} does not match archive ${archiveLifecycle}`);
+  }
+}
+
+class EssexPassMismatch extends RetainedSourceError {
+  constructor(
+    original: EssexInventoryMismatchError,
+    observation: unknown,
+    readonly peers: EssexArchiveRow[]
+  ) {
+    super(original, [observation]);
+  }
+}
 
 class EssexInventoryMismatchError extends Error {
   constructor(message: string, readonly archiveOnly: string[], readonly sitemapOnly: string[],
@@ -139,34 +166,34 @@ export function essexAssetUrl(value: unknown): string | null {
   }
 }
 
-async function essexBoundedResponseText(
-  response: Response,
-  maxBytes: number
-): Promise<string> {
+async function discardEssexResponseBody(response: Response, controller: AbortController): Promise<void> {
+  if (!await cancelResponseBody(response.body, ESSEX_BODY_CLEANUP_TIMEOUT_MS)) {
+    controller.abort();
+    throw new ProviderCleanupUnknown(`Essex HTTP ${response.status} response body cleanup unsettled`);
+  }
+}
+
+async function essexBoundedResponseText(response: Response, maxBytes: number, controller: AbortController, deadlineAt: number): Promise<string> {
   const declaredLength = Number(response.headers.get("content-length"));
   if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+    await discardEssexResponseBody(response, controller);
     throw new EssexResponseLimitError(`Essex response exceeds ${maxBytes} bytes`);
   }
   if (!response.body) return "";
   const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let total = 0;
-  let text = "";
   try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel();
-        throw new EssexResponseLimitError(`Essex response exceeds ${maxBytes} bytes`);
-      }
-      text += decoder.decode(value, { stream: true });
+    return await readBoundedUtf8(reader, { maxBytes, signal: controller.signal, deadlineAt });
+  } catch (error) {
+    if (!await settleResponseBodyRead(reader, error, ESSEX_BODY_CLEANUP_TIMEOUT_MS)) {
+      controller.abort();
+      throw new ProviderCleanupUnknown("Essex response read cleanup unsettled", { cause: error });
     }
-    text += decoder.decode();
-    return text;
+    if (error instanceof ResponseBodyLimitError) {
+      throw new EssexResponseLimitError(`Essex response exceeds ${maxBytes} bytes`, { cause: error });
+    }
+    throw error;
   } finally {
-    reader.releaseLock();
+    try { reader.releaseLock(); } catch { /* Preserve the primary outcome. */ }
   }
 }
 
@@ -177,6 +204,58 @@ export function createEssexTransport(
   crawlDelayMs = ESSEX_CRAWL_DELAY_MS
 ): EssexTransport {
   let lastStartedAt = 0;
+  const crawlWaitMs = () => Math.max(0, lastStartedAt + crawlDelayMs - Date.now());
+  async function pace(role: DirectProviderRequestRole, delayMs: number): Promise<void> {
+    if (delayMs <= 0) return;
+    const pacingToken = recordDirectProviderPacingWaitStarted(role, delayMs);
+    try { await sleep(delayMs); }
+    finally { recordDirectProviderPacingWaitCompleted(pacingToken); }
+  }
+
+  async function readAttempt(url: string, role: DirectProviderRequestRole, maxBytes: number, deadlineAt: number, attempt: number): Promise<string> {
+    lastStartedAt = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(0, Math.ceil(deadlineAt - performance.now())));
+    const attemptToken = recordDirectProviderAttemptStarted(role);
+    let status: number | undefined;
+    try {
+      const response = await fetchImpl(url, {
+        headers: {
+          Accept: "text/html,application/xhtml+xml,application/xml",
+          "User-Agent": "Mozilla/5.0 CRE collector",
+          "Cache-Control": "no-cache",
+        },
+        cache: "no-store",
+        redirect: "error",
+        signal: controller.signal,
+      });
+      status = response.status;
+      if (!response.ok) {
+        await discardEssexResponseBody(response, controller);
+        const message = `Essex direct transport HTTP ${status}`;
+        const retryAfter = response.headers.has("retry-after");
+        if ([401, 403, 429, 451].includes(status) || retryAfter) {
+          throw new EssexAccessStoppedError(
+            retryAfter ? `${message} requested Retry-After` : message,
+            providerRetryDelayMs(response.headers, status, deadlineAt - performance.now(), attempt)
+          );
+        }
+        throw new Error(message);
+      }
+      const text = await essexBoundedResponseText(response, maxBytes, controller, deadlineAt);
+      recordDirectProviderAttemptCompleted(attemptToken, { outcome: "succeeded", status });
+      return text;
+    } catch (error) {
+      recordDirectProviderAttemptCompleted(attemptToken, {
+        outcome: "failed", status, error,
+        ...(error instanceof EssexResponseLimitError ? { errorCategory: "response_too_large" as const } : {}),
+      });
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   return {
     async getText(
       requestedUrl: string,
@@ -185,51 +264,18 @@ export function createEssexTransport(
       const url = essexUrl(requestedUrl);
       if (!url) throw new Error("Essex direct transport rejected URL");
       const role = essexRequestRole(url);
-      const remaining = lastStartedAt + crawlDelayMs - Date.now();
-      if (remaining > 0) {
-        const pacingToken = recordDirectProviderPacingWaitStarted(role, remaining);
+      await pace(role, crawlWaitMs());
+      const deadlineAt = performance.now() + ESSEX_TIMEOUT_MS;
+      for (let attempt = 1; ; attempt++) {
         try {
-          await sleep(remaining);
-        } finally {
-          recordDirectProviderPacingWaitCompleted(pacingToken);
+          return await readAttempt(url, role, maxBytes, deadlineAt, attempt);
+        } catch (error) {
+          if (!(error instanceof EssexAccessStoppedError) || error.retryDelayMs === null) throw error;
+          const waitMs = Math.max(error.retryDelayMs, crawlWaitMs());
+          if (waitMs >= deadlineAt - performance.now()) throw error;
+          await pace(role, waitMs);
+          if (performance.now() >= deadlineAt) throw error;
         }
-      }
-      lastStartedAt = Date.now();
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), ESSEX_TIMEOUT_MS);
-      const attemptToken = recordDirectProviderAttemptStarted(role);
-      let status: number | undefined;
-      try {
-        const response = await fetchImpl(url, {
-          headers: {
-            Accept: "text/html,application/xhtml+xml,application/xml",
-            "User-Agent": "Mozilla/5.0 CRE collector",
-            "Cache-Control": "no-cache",
-          },
-          cache: "no-store",
-          redirect: "error",
-          signal: controller.signal,
-        });
-        status = response.status;
-        if (!response.ok) throw new Error(`Essex direct transport HTTP ${response.status}`);
-        const text = await essexBoundedResponseText(response, maxBytes);
-        recordDirectProviderAttemptCompleted(attemptToken, {
-          outcome: "succeeded",
-          status,
-        });
-        return text;
-      } catch (error) {
-        recordDirectProviderAttemptCompleted(attemptToken, {
-          outcome: "failed",
-          status,
-          error,
-          ...(error instanceof EssexResponseLimitError
-            ? { errorCategory: "response_too_large" as const }
-            : {}),
-        });
-        throw error;
-      } finally {
-        clearTimeout(timer);
       }
     },
   };
@@ -343,13 +389,14 @@ export function reconcileEssexInventory(
   const currentUrls = new Set(current.map((row) => row.url));
   const closedUrls = new Set(closed.map((row) => row.url));
   const lifecycleOverlap = [...currentUrls].filter((url) => closedUrls.has(url)).sort();
-  if (lifecycleOverlap.length) throw new EssexInventoryMismatchError(
-    `Essex lifecycle overlap for ${lifecycleOverlap[0]}`, [], [], lifecycleOverlap
-  );
   const union = new Set([...currentUrls, ...closedUrls]);
   const sitemap = new Set(sitemapUrls);
   const missingFromSitemap = [...union].filter((url) => !sitemap.has(url));
   const missingFromArchives = [...sitemap].filter((url) => !union.has(url));
+  if (lifecycleOverlap.length) throw new EssexInventoryMismatchError(
+    `Essex lifecycle overlap for ${lifecycleOverlap[0]}`,
+    missingFromSitemap.sort(), missingFromArchives.sort(), lifecycleOverlap
+  );
   if (
     union.size !== sitemap.size
     || missingFromSitemap.length
@@ -416,7 +463,8 @@ async function fetchEssexInventoryPass(transport: EssexTransport): Promise<{
       return { inventory: reconcileEssexInventory(current, closed, sitemapUrls), pass, responseText };
     } catch (error) {
       if (!(error instanceof EssexInventoryMismatchError)) throw error;
-      throw new RetainedSourceError(error, [{
+      const excluded = new Set([...error.archiveOnly, ...error.lifecycleOverlap]);
+      throw new EssexPassMismatch(error, {
         schema: "essex-inventory-mismatch-v1",
         coverage: "partial_unknown",
         generationId: refreshGenerationId(),
@@ -426,7 +474,7 @@ async function fetchEssexInventoryPass(transport: EssexTransport): Promise<{
         archiveOnly: error.archiveOnly,
         sitemapOnly: error.sitemapOnly,
         lifecycleOverlap: error.lifecycleOverlap,
-      }]);
+      }, current.filter(row => !excluded.has(row.url)));
     }
   } catch (error) {
     if (!(error instanceof Error) || error instanceof RetainedSourceError ||
@@ -471,12 +519,10 @@ export function parseEssexDetail(
   if (!canonicalUrl || !/^\/properties\/[^/]+\/?$/.test(new URL(canonicalUrl).pathname)) {
     throw new Error("Essex detail requested URL is invalid");
   }
-  if (
-    !html.trim()
-    || /verify you are human|attention required|cf-chl-|access denied|page not found|404 error/i.test(
-      html
-    )
-  ) {
+  if (/verify you are human|attention required|cf-chl-|access denied/i.test(html)) {
+    throw new EssexAccessStoppedError("Essex detail returned an access denial shell");
+  }
+  if (!html.trim() || /page not found|404 error/i.test(html)) {
     throw new Error("Essex detail returned an error shell");
   }
   const idMatches = [...html.matchAll(/\bvar\s+currentPropertyId\s*=\s*(\d+)\s*;/g)];
@@ -517,9 +563,7 @@ export function parseEssexDetail(
   const heading = clean($(".property-info__label.label").first().text()) ?? "";
   const lifecycle = archiveLifecycle(heading.split("-")[0]);
   if (lifecycle !== expectedLifecycle) {
-    throw new Error(
-      `Essex detail lifecycle ${lifecycle ?? "unknown"} does not match archive ${expectedLifecycle}`
-    );
+    throw new EssexDetailLifecycleError(pageId, lifecycle ?? null, expectedLifecycle);
   }
   const name = clean($(".property-info__address--address-1").first().text());
   if (!name) throw new Error("Essex detail has no property name");
@@ -638,6 +682,89 @@ export function mapEssexDetail(
   });
 }
 
+async function collectEssexDetails(
+  transport: EssexTransport, rows: EssexArchiveRow[], inventoryObservedAt: string,
+  generationId: string | null, monitor: boolean, retainHashes: boolean
+) {
+  const listings: any[] = [];
+  const held: Record<string, unknown>[] = [];
+  const heldPageIds = new Set<string>();
+  let attempted = 0;
+  let firstFailure: Error | undefined;
+  for (const row of rows) {
+    attempted++;
+    let responseTextSha256: string | undefined;
+    let detailObservedAt: string | undefined;
+    try {
+      if (retainHashes) proofPath(row.url);
+      const html = await transport.getText(row.url, ESSEX_MAX_DETAIL_BYTES);
+      detailObservedAt = observationNow();
+      responseTextSha256 = textSha256(html);
+      listings.push(mapEssexDetail(
+        {
+          ...parseEssexDetail(html, row.url, row.lifecycle as EssexCurrentLifecycle),
+          ...(retainHashes ? { essexDetailResponseSha256: responseTextSha256 } : {}),
+        },
+        inventoryObservedAt, detailObservedAt, generationId, monitor
+      ));
+    } catch (error) {
+      if (!(error instanceof Error) || error instanceof NativeEvidenceTerminalError) throw error;
+      firstFailure ??= error;
+      if (error instanceof EssexDetailLifecycleError) heldPageIds.add(error.wordpressPageId);
+      held.push({
+        url: row.url, archiveLifecycle: row.lifecycle, reason: error.message,
+        detailObservedAt, responseTextSha256,
+        ...(error instanceof EssexDetailLifecycleError ? {
+          wordpressPageId: error.wordpressPageId, detailLifecycle: error.detailLifecycle,
+        } : {}),
+      });
+      if (error instanceof EssexAccessStoppedError) {
+        firstFailure = error;
+        break;
+      }
+    }
+  }
+
+  const duplicates = (values: string[]) => {
+    const seen = new Set<string>();
+    return new Set(values.filter(value => {
+      if (seen.has(value)) return true;
+      seen.add(value);
+      return false;
+    }));
+  };
+  const pageConflicts = duplicates(listings.map(row => row.essexWordpressPage.id));
+  const pathConflicts = duplicates(listings.map(row => row.id));
+  const peers = listings.filter(row => {
+    const reason = pageConflicts.has(row.essexWordpressPage.id) || heldPageIds.has(row.essexWordpressPage.id)
+      ? "Essex selected details contain duplicate WordPress property page identities"
+      : pathConflicts.has(row.id) ? "Essex selected details contain duplicate canonical path identities" : null;
+    if (!reason) return true;
+    firstFailure ??= new Error(reason);
+    held.push({ url: row.url, reason, detail: row });
+    return false;
+  });
+
+  return { peers, held, firstFailure, notAttempted: rows.length - attempted };
+}
+
+async function retainEssexMismatchPeers(
+  mismatch: EssexPassMismatch, observations: readonly unknown[], peers: EssexArchiveRow[],
+  transport: EssexTransport, max: number, monitor: boolean
+): Promise<never> {
+  const selected = peers.slice(0, Math.max(0, max));
+  if (!selected.length) throw new RetainedSourceError(mismatch, observations);
+  const inventoryObservedAt = observationNow();
+  const details = await collectEssexDetails(transport, selected, inventoryObservedAt, refreshGenerationId(), monitor, true);
+  const cause = details.firstFailure instanceof EssexAccessStoppedError ? details.firstFailure : mismatch;
+  throw new RetainedSourceError(cause, [...observations, {
+    schema: "essex-inventory-mismatch-v1", kind: "detail_observations",
+    coverage: "partial_unknown", inventoryObservedAt, mismatchReason: mismatch.message,
+    selected: selected.length, archiveAndSitemapPeers: peers.length,
+    candidates: details.peers, held: details.held, notAttempted: details.notAttempted,
+  }]);
+}
+
 export async function srcEssexRealty(
   tx: Tx,
   max: number,
@@ -667,7 +794,13 @@ export async function srcEssexRealty(
   }
   if (proofEligible && !generationStartedAt) throw new Error("Essex strict proof requires CRE_REFRESH_STARTED_AT");
   if (proofEligible) completedProof = undefined;
-  const first = await fetchEssexInventoryPass(transport);
+  let first: Awaited<ReturnType<typeof fetchEssexInventoryPass>>;
+  try {
+    first = await fetchEssexInventoryPass(transport);
+  } catch (error) {
+    if (!(error instanceof EssexPassMismatch)) throw error;
+    return retainEssexMismatchPeers(error, error.retainedObservations, error.peers, transport, max, monitor);
+  }
   const passes = [first.pass];
   let inventory = first.inventory;
   if (proofEligible) {
@@ -680,8 +813,14 @@ export async function srcEssexRealty(
     try { second = await fetchEssexInventoryPass(transport); }
     catch (error) {
       if (!(error instanceof Error) || error instanceof NativeEvidenceTerminalError) throw error;
-      throw new RetainedSourceError(error, [retainedPass(first),
-        ...(error instanceof RetainedSourceError ? error.retainedObservations : [])]);
+      const observations = [retainedPass(first),
+        ...(error instanceof RetainedSourceError ? error.retainedObservations : [])];
+      if (error instanceof EssexPassMismatch) {
+        const previous = new Map(first.inventory.current.map(row => [row.url, row.lifecycle]));
+        const peers = error.peers.filter(row => previous.get(row.url) === row.lifecycle);
+        return retainEssexMismatchPeers(error, observations, peers, transport, max, monitor);
+      }
+      throw new RetainedSourceError(error, observations);
     }
     if (first.pass.fingerprint !== second.pass.fingerprint) {
       throw new RetainedSourceError(new Error("Essex complete inventory passes drifted"),
@@ -693,28 +832,15 @@ export async function srcEssexRealty(
   }
   const inventoryObservedAt = observationNow();
   const selected = inventory.current.slice(0, Math.max(0, max));
-  const listings: any[] = [];
-  for (const row of selected) {
-    const html = await transport.getText(row.url, ESSEX_MAX_DETAIL_BYTES);
-    const detailObservedAt = observationNow();
-    listings.push(
-      mapEssexDetail(
-        { ...parseEssexDetail(html, row.url, row.lifecycle as EssexCurrentLifecycle),
-          ...(proofEligible ? { essexDetailResponseSha256: textSha256(html) } : {}) },
-        inventoryObservedAt,
-        detailObservedAt,
-        generationId,
-        monitor
-      )
-    );
+  const details = await collectEssexDetails(transport, selected, inventoryObservedAt, generationId, monitor, proofEligible);
+  if (details.firstFailure) {
+    throw new RetainedSourceError(details.firstFailure, [{
+      schema: "essex-inventory-mismatch-v1", kind: "detail_observations",
+      coverage: "partial_unknown", generationId, generationStartedAt, inventoryObservedAt, passes,
+      selected: selected.length, candidates: details.peers, held: details.held, notAttempted: details.notAttempted,
+    }]);
   }
-  const ids = new Set(listings.map((row) => row.essexWordpressPage.id));
-  if (ids.size !== listings.length) {
-    throw new Error("Essex selected details contain duplicate WordPress property page identities");
-  }
-  if (new Set(listings.map((row) => row.id)).size !== listings.length) {
-    throw new Error("Essex selected details contain duplicate canonical path identities");
-  }
+  const listings = details.peers;
   let proof: EssexCurrentInventoryProof | undefined;
   if (proofEligible) {
     proof = {

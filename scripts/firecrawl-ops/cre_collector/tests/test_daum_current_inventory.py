@@ -32,6 +32,7 @@ def produce(
     with_spaces=False,
     corroborated_title=False,
     empty_title_all=False,
+    recover_duplicate_pass=False,
 ):
     preload = folder / "transport.mts"
     fixtures = ROOT / "tests/fixtures/daum-proof-pages.ts"
@@ -46,7 +47,13 @@ const calls=[];
 globalThis.fetch=async(input,init)=>{
  const url=String(input);calls.push([init?.method??'GET',url]);
  if(init?.method==='POST' && /^https:\/\/daumcommercial[.]com\/property-search\/(?:page\/2\/)?$/.test(url)){
-  let html=daumProofPage(__TOTAL__,url.endsWith('/page/2/')?2:1,__ALL_SALE__,__REORDER__ && calls.filter(x=>x[0]==='POST').length>2);
+  const posts=calls.filter(x=>x[0]==='POST').length;
+  let html=daumProofPage(__TOTAL__,url.endsWith('/page/2/')?2:1,__ALL_SALE__,__REORDER__ && posts>2);
+  if(__RECOVER_DUPLICATE_PASS__ && [2,6].includes(posts)){
+   const changed=html.replaceAll('Synthetic-90/','Synthetic-89/');
+   if(changed===html)throw Error('DUPLICATE_PASS_FIXTURE_MUTATION_MISSED');
+   html=changed;
+  }
   if(__UNKNOWN_INVENTORY__){
    const changed=html.replace(/<p class="listing-type">[^<]*<\/p>/,'<p class="listing-type"></p>');
    if(changed===html)throw Error('UNKNOWN_INVENTORY_FIXTURE_MUTATION_MISSED');
@@ -73,6 +80,7 @@ process.on('exit',()=>console.error('OFFLINE_CALLS '+JSON.stringify(calls)));
         .replace("__CORROBORATED_TITLE__", str(corroborated_title).lower())
         .replace("__UNKNOWN_INVENTORY__", str(unknown_inventory).lower())
         .replace("__REORDER__", str(reorder).lower())
+        .replace("__RECOVER_DUPLICATE_PASS__", str(recover_duplicate_pass).lower())
     )
     start = (datetime.now(UTC) - timedelta(seconds=2)).isoformat()
     generation = "2026-10-15T172001Z-123456abcdef"
@@ -136,6 +144,21 @@ def test_actual_producer_source_aggregate_and_unique_staging(prepared, produced)
     binding = helpers.admit(path, manifest, report)
     assert binding["emitted_count"] == binding["staged_count"] == 100
     assert report["per_source"][SOURCE]["raw_verdict"] == "first_seen"
+    assert report["per_source"][SOURCE]["mark_missing_safe"] is False
+    manifest["sources"][SOURCE]["gate"] = copy.deepcopy(report["per_source"][SOURCE])
+    assert helpers.admit(path, manifest, report, "aggregate") == binding
+
+
+def test_duplicate_pass_recovery_uses_only_the_new_consecutive_pair(tmp_path, monkeypatch):
+    monkeypatch.setattr(helpers, "SOURCE", SOURCE)
+    produced = produce(tmp_path, recover_duplicate_pass=True)
+    _, path, artifact, manifest, report = helpers.setup(tmp_path, produced)
+    for source in artifact["sources"]:
+        assert [item["index"] for item in source["currentInventoryProof"]["passes"]] == [4, 5]
+    calls = json.loads(produced[1].split("OFFLINE_CALLS ")[-1].splitlines()[0])
+    assert [method for method, _ in calls] == ["POST"] * 10 + ["GET"] * 100
+    binding = helpers.admit(path, manifest, report)
+    assert binding["emitted_count"] == binding["staged_count"] == 100
     assert report["per_source"][SOURCE]["mark_missing_safe"] is False
     manifest["sources"][SOURCE]["gate"] = copy.deepcopy(report["per_source"][SOURCE])
     assert helpers.admit(path, manifest, report, "aggregate") == binding
