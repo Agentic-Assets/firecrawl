@@ -1009,7 +1009,9 @@ export async function srcNewmark(
 
   const inventoryObservedAt = observationNow();
   const usListings: any[] = [];
-  let heldCount = 0;
+  // Keep every held identity. Share the old eight 1 MB snapshots' budget
+  // across the actual observations instead of dropping everything after #8.
+  let remainingBytes = 8_000_000;
   const heldRecords: Array<{ providerId: string | null; rawRecord?: unknown }> = [];
   for (const record of globalRows) {
     try {
@@ -1017,14 +1019,17 @@ export async function srcNewmark(
       if (listing !== null) usListings.push(listing);
     } catch (error) {
       if (!(error instanceof NewmarkNimStagingWebsiteUrl)) throw error;
-      heldCount++;
-      if (heldRecords.length >= 8) continue;
       const held: (typeof heldRecords)[number] = { providerId: clean(record?.id) };
-      try { held.rawRecord = snapshotJsonValue(record, 1_000_000); }
+      try {
+        const raw = snapshotJsonValue(record, Math.min(remainingBytes, 1_000_000));
+        remainingBytes -= Buffer.byteLength(JSON.stringify(raw));
+        held.rawRecord = raw;
+      }
       catch { /* A missing snapshot marks an invalid or oversized source row. */ }
       heldRecords.push(held);
     }
   }
+  const heldCount = heldRecords.length;
   const uniqueSlugs = new Set(usListings.map((listing) => listing.id));
   if (strict && uniqueSlugs.size !== usListings.length) {
     throw new Error(

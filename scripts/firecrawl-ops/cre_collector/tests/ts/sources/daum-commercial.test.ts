@@ -670,7 +670,7 @@ for (const scenario of [
   });
 }
 
-test("DAUM strict rejected output binds duplicate positions to both pages only after exhausting convergence", async (t) => {
+test("DAUM strict failure retains every parsed page and card after exhausting convergence", async (t) => {
   const generationId = "daum-cross-page-duplicate";
   const generationStartedAt = "2000-01-01T00:00:00.000Z";
   for (const [key, value] of Object.entries({
@@ -689,14 +689,18 @@ test("DAUM strict rejected output binds duplicate positions to both pages only a
     url: `https://daumcommercial.com/property/fixture-${index + 1}/`, tenure: "Sale- Investment",
   }));
   const repeated = rows[rows.length - 1];
-  const total = rows.length + 1;
-  const witnessRows = [rows, [repeated]];
+  const unrelatedPage = Array.from({ length: DAUM_PAGE_SIZE }, (_, index) => ({
+    url: `https://daumcommercial.com/property/unrelated-${index + 1}/`, tenure: "Lease",
+  }));
+  const total = rows.length + unrelatedPage.length + 1;
+  const witnessRows = [rows, unrelatedPage, [repeated]];
   const pages = witnessRows.map(items => searchPageHtml(items, total));
   const posts: string[] = [];
   t.mock.method(DaumPoliteTransport.prototype, "post", async (url: string) => {
     posts.push(url);
-    assert.equal(url, daumPageUrl((posts.length - 1) % 2 + 1));
-    return pages[(posts.length - 1) % 2];
+    const pageIndex = (posts.length - 1) % pages.length;
+    assert.equal(url, daumPageUrl(pageIndex + 1));
+    return pages[pageIndex];
   });
   t.mock.method(DaumPoliteTransport.prototype, "get", async () => {
     assert.fail("an inconsistent inventory must stop before detail acquisition");
@@ -709,12 +713,12 @@ test("DAUM strict rejected output binds duplicate positions to both pages only a
   const failure: unknown = sale.reason;
   assert.ok(failure instanceof RetainedSourceError);
   assert.equal(lease.reason, failure);
-  assert.equal(posts.length, 6);
+  assert.equal(posts.length, 9);
   assert.match(failure.message, /did not converge across 3/);
   assert.match(failure.message, /snapshot contains duplicate URL/);
   assert.equal(Object.keys(failure).includes("retainedObservations"), false);
 
-  type WitnessPage = DaumInventoryPass["pages"][number] & { page: number };
+  type WitnessPage = DaumInventoryPass["pages"][number] & { page: number; inventory: DaumInventoryRow[] };
   const withoutClock = failure.retainedObservations.map((item) => {
     const observation = item as { pages: WitnessPage[] };
     return { ...observation, pages: observation.pages.map(({ observedAt, ...receipt }) => {
@@ -723,20 +727,21 @@ test("DAUM strict rejected output binds duplicate positions to both pages only a
     }) };
   });
   assert.deepEqual(withoutClock, [1, 2, 3].map(pass => ({
-    schema: "daum-rejected-duplicate-inventory-pass-v1", sourceKey: "daum-commercial",
+    schema: "daum-rejected-duplicate-inventory-pass-v2", sourceKey: "daum-commercial",
     generationId, generationStartedAt, pass, wholeSourceCoverage: false,
-    duplicate: { url: repeated.url, first: { page: 1, row: DAUM_PAGE_SIZE }, repeat: { page: 2, row: 1 } },
+    duplicate: { url: repeated.url, first: { page: 1, row: DAUM_PAGE_SIZE }, repeat: { page: 3, row: 1 } },
     pages: pages.map((html, index) => ({
       page: index + 1, endpoint: daumPageUrl(index + 1), method: "POST",
       responseTextSha256: createHash("sha256").update(html).digest("hex"),
-      reportedTotal: total, reportedPages: 2,
-      members: witnessRows[index].map(({ url, tenure }) => [url, "sale", tenure]),
+      reportedTotal: total, reportedPages: 3,
+      members: witnessRows[index].map(({ url, tenure }) => [url, tenure === "Lease" ? "lease" : "sale", tenure]),
+      inventory: parseDaumSearchPage(html).rows,
     })),
   })));
   await assert.rejects(srcDaumCommercial("sale", Infinity, false), (error: unknown) =>
     error instanceof Error && !(error instanceof RetainedSourceError) && error.message === failure.message
   );
-  assert.equal(posts.length, 12);
+  assert.equal(posts.length, 18);
 });
 
 test("DAUM full sale and lease collection converges when complete members reorder", async (t) => {

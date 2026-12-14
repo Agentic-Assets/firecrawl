@@ -1,5 +1,5 @@
 import * as cheerio from 'cheerio';
-import { parseFranklinPage } from './franklin-street-evidence.js';
+import { FRANKLIN_LISTING_ID, parseFranklinPage } from './franklin-street-evidence.js';
 import type { Tx } from '../types.js';
 
 type Observation = ReturnType<typeof parseFranklinPage>;
@@ -11,14 +11,15 @@ function projectObservation(page: Observation) {
       || page.sourceUrl !== expectedPage || !Number.isFinite(Date.parse(page.observedAt))
       || !/^[a-f0-9]{64}$/.test(page.decodedHtmlSha256)) throw new Error('invalid Franklin page observation');
   const prefix = `/properties/for-${page.transaction}/`;
+  const offers = page.transaction === 'sale' ? ['FOR_SALE'] : ['FOR_LEASE', 'SUBLEASE'];
   const candidates = page.cards.map((card, ordinal) => {
     const id = card.attributes['data-listing-id'];
-    const offer = page.transaction === 'sale' ? 'FOR_SALE' : 'FOR_LEASE';
+    const offer = card.attributes['data-offer-type'];
     const $ = cheerio.load(card.html);
     const urls = [...new Set($('a[href]').toArray().map(a => $(a).attr('href')).filter((x): x is string => typeof x === 'string'))];
     const valid = urls.filter(href => href.startsWith(prefix) && /^\/properties\/for-(?:sale|lease)\/[a-z0-9]+(?:[-a-z0-9]*[a-z0-9])?\/?$/.test(href));
-    const reason = !id || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id) ? 'invalid_id'
-      : card.attributes['data-offer-type'] !== offer ? 'transaction_mismatch'
+    const reason = !id || !FRANKLIN_LISTING_ID.test(id) ? 'invalid_id'
+      : !offers.includes(offer ?? '') ? 'transaction_mismatch'
       : valid.length !== 1 ? 'ambiguous_url' : null;
     return { ordinal, id: id?.toLowerCase(), url: valid[0] ? new URL(valid[0], expectedPage).href : undefined, reason, card };
   });

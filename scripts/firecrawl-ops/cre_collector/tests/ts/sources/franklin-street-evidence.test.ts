@@ -13,6 +13,27 @@ test('page keeps every card occurrence and original values with unknown complete
   assert.equal(result.cards[2].attributes['data-listing-id'], undefined);
 });
 
+test('publisher index coverage remains separate from the rendered cards', () => {
+  const rendered = '12345678-1234-5123-8123-123456789abc';
+  const later = '87654321-4321-5432-8432-abcdefabcdef';
+  const card = `<article data-listing-card="true" data-listing-id="${rendered}"></article>`;
+  const page = (metadata: object) => parseFranklinPage(
+    `${card}<script type="application/json" data-intellcre-hydration="true">${JSON.stringify(metadata)}</script>`,
+    '2026-01-01T00:00:00Z',
+    'sale',
+  );
+  const listings = [{ listingId: rendered }, { listingId: later }];
+  const base = { basePath: '/properties/for-sale' };
+  const index = page({ ...base, indexPage: { ids: [rendered, later] }, listings: listings.slice(0, 1) });
+  assert.deepEqual(index.publisherIndex, { basis: 'index_page_ids', referencedListings: 2 });
+  assert.equal(index.cards.length, 1);
+  assert.equal(index.coverage, 'partial_unknown');
+  assert.deepEqual(page({ ...base, listings }).publisherIndex, { basis: 'listing_metadata', referencedListings: 2 });
+  assert.equal(page({ ...base, indexPage: { ids: [rendered, rendered] }, listings }).publisherIndex, undefined);
+  assert.equal(page({ ...base, listings: listings.slice(1) }).publisherIndex, undefined);
+  assert.equal(page({ ...base, basePath: '/properties/for-lease', listings }).publisherIndex, undefined);
+});
+
 test('source error survives evidence capture and empty or failed capture', async () => {
   const failure = new Error('Buildout failed');
   const run = async () => { throw failure; };

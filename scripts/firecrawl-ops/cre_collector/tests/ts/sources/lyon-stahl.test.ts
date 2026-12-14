@@ -963,3 +963,21 @@ test("Lyon Stahl source rejects duplicate emitted shortlink IDs across different
     /duplicate provider ID 41001/
   );
 });
+
+test("Lyon diagnostic paces only the first sitemap and capped details", async t => {
+  const { sampleFirstPage } = await import("../../../sources/first-page-sample.js");
+  const starts: number[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string) => {
+    starts.push(Date.now());
+    if (input.endsWith("/sitemap.xml")) return new Response("<sitemapindex><sitemap><loc>https://lyonstahl.com/properties-sitemap1.xml</loc></sitemap><sitemap><loc>https://lyonstahl.com/properties-sitemap2.xml</loc></sitemap></sitemapindex>");
+    if (input.endsWith("sitemap1.xml")) return new Response("<urlset><url><loc>https://lyonstahl.com/properties/one/</loc></url><url><loc>https://lyonstahl.com/properties/two/</loc></url></urlset>");
+    assert.equal(input, "https://lyonstahl.com/properties/one/");
+    return new Response(lyonFixture({ id: "50001", path: "one" }), { headers: { "content-type": "text/html" } });
+  });
+  const result = await withLyonClock(t, () => sampleFirstPage("lyon-stahl", 1));
+  assert.equal(result.runMeta.evidenceOnly, true);
+  assert.deepEqual(result.listings, []);
+  assert.equal(result.sources[0].retainedObservations[0].samples.length, 1);
+  assert.equal(starts.length, 3);
+  assert.ok(starts.slice(1).every((start, i) => start - starts[i] >= 10_000));
+});

@@ -37,6 +37,19 @@ test('refuses invalid input clocks and holds transaction mismatches', () => {
   assert.equal((projectFranklinSiteCards(html, '2026-11-04T12:00:00Z', 'sale').held[0] as any).reason, 'transaction_mismatch');
   assert.throws(() => projectFranklinSiteCards(html, 'invalid', 'sale'));
 });
+test('projects an explicit sublease only with a matching lease detail URL', () => {
+  const observedAt = '2026-11-04T12:00:00Z';
+  const html = card(uuid, 'office-suite', 'SUBLEASE');
+  const lease = projectFranklinSiteCards(html, observedAt, 'lease');
+  assert.equal(lease.held.length, 0);
+  assert.equal(lease.listings.length, 1);
+  const row = lease.listings[0] as any;
+  assert.equal(row.id, `franklin-site:lease:${uuid}`);
+  assert.equal(row.franklinSiteObservation.card.attributes['data-offer-type'], 'SUBLEASE');
+  const saleUrl = html.replace('/for-lease/', '/for-sale/');
+  assert.equal((projectFranklinSiteCards(saleUrl, observedAt, 'sale').held[0] as any).reason, 'transaction_mismatch');
+  assert.equal((projectFranklinSiteCards(saleUrl, observedAt, 'lease').held[0] as any).reason, 'ambiguous_url');
+});
 test('retains a card over 64 KiB and its valid peer', () => {
   const other = '87654321-4321-5432-8432-abcdefabcdef';
   const result = projectFranklinSiteCards(card(uuid, 'a') + card(other, 'b').replace('</article>', 'x'.repeat(65536) + '</article>'), '2026-11-04T12:00:00Z', 'sale');

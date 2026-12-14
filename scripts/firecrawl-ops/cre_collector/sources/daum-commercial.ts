@@ -517,10 +517,14 @@ async function fetchDaumSnapshotPass(
     if (rejectedInventory && error instanceof DaumDuplicateInventoryUrl) {
       const { url, first: firstPosition, repeat } = error;
       throw new RetainedSourceError(error, [{
-        schema: "daum-rejected-duplicate-inventory-pass-v1", sourceKey: "daum-commercial",
+        schema: "daum-rejected-duplicate-inventory-pass-v2", sourceKey: "daum-commercial",
         ...rejectedInventory, pass: index, wholeSourceCoverage: false,
         duplicate: { url, first: firstPosition, repeat },
-        pages: [firstPosition.page, repeat.page].map(page => ({ page, ...receipts[page - 1] })),
+        pages: receipts.map((receipt, pageIndex) => ({
+          page: pageIndex + 1,
+          ...receipt,
+          inventory: pages[pageIndex].rows,
+        })),
       }]);
     }
     throw error;

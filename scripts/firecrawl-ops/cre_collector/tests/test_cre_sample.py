@@ -95,7 +95,7 @@ def test_failures_do_not_stop_peers_or_forward_secrets(tmp_path, monkeypatch):
     ],
 )
 def test_partial_peers_are_counted_for_review(tmp_path, case):
-    data = artifact("jll-investor")
+    data = artifact("cbre-dealflow")
     if case == "detailError":
         data["listings"][0][case] = "HTTP 500"
     elif case == "evidence":
@@ -108,7 +108,7 @@ def test_partial_peers_are_counted_for_review(tmp_path, case):
         data["sources"][0][case] = ["held"]
     path = tmp_path / "sample.json"
     path.write_text(json.dumps(data))
-    assert sample.classify("jll-investor", path, 0, tmp_path)[:2] == ("Review", 1)
+    assert sample.classify("cbre-dealflow", path, 0, tmp_path)[:2] == ("Review", 1)
     assert sample.classify("cbre", path, 0, tmp_path)[0] == "Check"
 
 
@@ -148,3 +148,40 @@ def test_shared_rate_limit_does_not_block_unrelated_feed(tmp_path, monkeypatch):
     rows = {row.key: row for row in read_summary(tmp_path)}
     assert rows["lee-associates"].note == "Deferred by Buildout rate limit"
     assert rows["srs"].state == "Sample"
+
+
+def test_independent_feeds_overlap_while_sister_feeds_are_serial(tmp_path, monkeypatch):
+    import threading
+
+    # Two browser-backed, two direct, and one shared-provider job must all
+    # start before any is released. Sister feeds cannot race their predecessor.
+    together = threading.Barrier(5, timeout=5)
+    completed = threading.Event()
+
+    def fake_feed(key, folder, cap):
+        if key == "cbre-dealflow":
+            assert completed.is_set()
+        else:
+            together.wait()
+            if key == "cbre":
+                completed.set()
+        return Feed(key, "Sample", 1, 1, "Local")
+
+    monkeypatch.setattr(sample, "run_feed", fake_feed)
+    keys = ["cbre", "cbre-dealflow", "savills", "srs", "newmark", "svn"]
+    assert sample.main(["--board", str(tmp_path), *keys]) == 0
+    assert sorted(row.key for row in read_summary(tmp_path)) == sorted(keys)
+
+
+def test_staging_link_count_is_separate_from_sample_size(tmp_path):
+    data = artifact("newmark")
+    data["sources"][0]["retainedObservations"] = [
+        {"schema": "newmark-nim-held-identity-v1", "heldCount": 149}
+    ]
+    path = tmp_path / "sample.json"
+    path.write_text(json.dumps(data))
+    assert sample.classify("newmark", path, 0, tmp_path) == (
+        "Review",
+        1,
+        "149 staging links held",
+    )

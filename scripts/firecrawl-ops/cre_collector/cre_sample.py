@@ -24,9 +24,30 @@ BUILDOUT = {
     for filename in ("cre-buildout-sources.json", "cre-buildout-core-feeds.json")
     for row in json.loads((DATA / filename).read_text())
 }
-FIRST_PAGE = BUILDOUT | {"daum-commercial", "pyramid-brokerage"}
+FIRST_PAGE = BUILDOUT | {
+    "daum-commercial",
+    "pyramid-brokerage",
+    "jll-investor",
+    "lyon-stahl",
+}
 BERGER = "berger-commercial"
 SHARED_ENDPOINT = BUILDOUT - {BERGER, "franklin-street"}
+# Keep known direct samples off the browser pool. New adapters default to the
+# shared Firecrawl pool until their dependencies have been checked.
+DIRECT = {
+    BERGER,
+    "daum-commercial",
+    "essex-realty",
+    "foundry-commercial",
+    "franklin-street",
+    "interra-realty",
+    "lyon-stahl",
+    "newmark",
+    "pyramid-brokerage",
+    "srs",
+}
+PROVIDER = {"jll-investor": "jll", "colliers-main": "colliers", "cbre-dealflow": "cbre"}
+WORKERS_PER_POOL = 2
 TIMEOUT_SECONDS = 210
 BUILDOUT_PAUSE = 3
 BUILDOUT_DELAY = "Buildout retry window exceeded"
@@ -95,6 +116,8 @@ def classify(key: str, path: Path, code: int, log: Path) -> tuple[str, int, str]
             return "Check", 0, "No page matches"
         if key == "franklin-street":
             return "Review", count, "Site cards, old feed retired"
+        if key == "lyon-stahl":
+            return "Review", count, "Sale sample, lease unchecked"
         if key == "daum-commercial":
             return "Review", count, "First page, full inventory unchecked"
         return (
@@ -103,6 +126,15 @@ def classify(key: str, path: Path, code: int, log: Path) -> tuple[str, int, str]
             "Buildout first page" if key in BUILDOUT else "First page + details",
         )
     count = len(data["listings"])
+    if key == "newmark":
+        staging = sum(
+            item["heldCount"]
+            for source in sources
+            for item in source.get("retainedObservations", [])
+            if item.get("schema") == "newmark-nim-held-identity-v1"
+        )
+        if staging:
+            return "Review", count, f"{staging} staging links held"
     held = any(
         s.get("retainedObservations") or s.get("jllInvestorHeldObservations")
         for s in sources
@@ -260,14 +292,28 @@ def main(argv: list[str] | None = None) -> int:
     snapshot()
     print(f"Local results in {out}", flush=True)
     print(f"Watch with python3 -m reporting.fleet_watch {board}", flush=True)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        direct = pool.submit(lane, [k for k in feeds if k not in SHARED_ENDPOINT], 0)
-        shared = pool.submit(
-            lane, [k for k in feeds if k in SHARED_ENDPOINT], BUILDOUT_PAUSE
-        )
+    # Group sister feeds before scheduling so a busy site never ties up
+    # another worker waiting on a provider lock. Buildout owns one paced lane.
+    groups: dict[str, list[str]] = {}
+    for key in feeds:
+        if key not in SHARED_ENDPOINT:
+            groups.setdefault(PROVIDER.get(key, key), []).append(key)
+    with (
+        ThreadPoolExecutor(max_workers=1) as buildout,
+        ThreadPoolExecutor(max_workers=WORKERS_PER_POOL) as direct,
+        ThreadPoolExecutor(max_workers=WORKERS_PER_POOL) as browser,
+    ):
+        jobs = [
+            buildout.submit(
+                lane, [k for k in feeds if k in SHARED_ENDPOINT], BUILDOUT_PAUSE
+            )
+        ]
+        for keys in groups.values():
+            pool = direct if keys[0] in DIRECT else browser
+            jobs.append(pool.submit(lane, keys, 0))
         try:
-            direct.result()
-            shared.result()
+            for job in jobs:
+                job.result()
         except KeyboardInterrupt:
             stop.set()
     if stop.is_set():

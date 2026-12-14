@@ -12,6 +12,32 @@ const PAGE_URLS: Record<Tx, string> = {
 };
 const MAX_BYTES = 8 * 1024 * 1024;
 const TIMEOUT_MS = 15000;
+export const FRANKLIN_LISTING_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+
+/** Report the inventory referenced by the page, independently of rendered cards. */
+function publisherIndex($: cheerio.CheerioAPI, tx: Tx, cardIds: Array<string | undefined>) {
+  const scripts = $('script[type="application/json"][data-intellcre-hydration="true"]');
+  if (scripts.length !== 1 || cardIds.length === 0) return;
+  let metadata: {
+    basePath?: unknown;
+    indexPage?: { ids?: unknown } | null;
+    listings?: Array<{ listingId?: unknown } | null>;
+  } | null;
+  try {
+    metadata = JSON.parse(scripts.text());
+  } catch {
+    return;
+  }
+  if (metadata?.basePath !== `/properties/for-${tx}`) return;
+  const basis = metadata.indexPage == null ? 'listing_metadata' : 'index_page_ids';
+  const values = basis === 'index_page_ids'
+    ? metadata.indexPage?.ids
+    : Array.isArray(metadata.listings) ? metadata.listings.map(row => row?.listingId) : undefined;
+  if (!Array.isArray(values) || !values.every(id => typeof id === 'string' && FRANKLIN_LISTING_ID.test(id))) return;
+  const ids = new Set(values.map(id => id.toLowerCase()));
+  if (ids.size !== values.length || cardIds.some(id => !id || !ids.has(id.toLowerCase()))) return;
+  return { basis, referencedListings: ids.size };
+}
 
 /** Preserve occurrences rather than deduplicating or assigning canonical identity. */
 export function parseFranklinPage(html: string, observedAt: string, tx: Tx) {
@@ -20,6 +46,7 @@ export function parseFranklinPage(html: string, observedAt: string, tx: Tx) {
     attributes: { ...element.attribs },
     html: $.html(element),
   }));
+  const index = publisherIndex($, tx, cards.map(card => card.attributes['data-listing-id']));
   return {
     schema: 'franklin-street-page-observation-v1',
     coverage: 'partial_unknown',
@@ -27,6 +54,7 @@ export function parseFranklinPage(html: string, observedAt: string, tx: Tx) {
     sourceUrl: PAGE_URLS[tx],
     observedAt,
     decodedHtmlSha256: createHash('sha256').update(html, 'utf8').digest('hex'),
+    ...(index && { publisherIndex: index }),
     cards,
   };
 }

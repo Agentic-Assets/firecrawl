@@ -255,7 +255,9 @@ request per page. The renderer's public `?pg=N` links bind the requested page
 number and publisher page size to the corresponding UUID slice. The
 projection keeps corroborated cards and records whether their order and count
 match the slice. Evidence carries the broker site's canonical path, the
-IntellCRE UUID, index and card occurrences, and separate search and detail labels. Berger page observations retain this projection and a numeric
+IntellCRE UUID, index and card occurrences, public address and coordinates
+when valid, and separate search and detail labels. Berger page observations
+retain this projection and a numeric
 HTTP status when available. They omit the scraped document and page context
 because the public renderer embeds bootstrap credentials. The observation
 leaves the writer on its governed legacy contract. An index-page or detail observation grants no inventory coverage,
@@ -528,6 +530,13 @@ acquisition count. Sale and lease share this progress with their cohort; held
 observations count as checked, never as qualified listings or database writes.
 Progress includes no listing identifiers or URLs and changes no pacing or proof.
 
+A rejected duplicate pass may retain private page receipts and parsed cards.
+The V2 evidence covers every already downloaded and parsed page, including pages
+outside the first duplicate's two positions. It preserves repeated cards in
+page order. The artifact can support later identity reconciliation; it grants
+neither verified subset nor lifecycle authority. Convergence and provider
+request budgets still apply.
+
 The separate `--admit-daum-verified-subset` permission uses versioned
 `daum-verified-subset-v1` proof, never the complete proof above. It still proves
 two matching complete inventories and valid fresh details for every member;
@@ -567,9 +576,11 @@ See the linked contract's held inventory and detail observations boundary.
 Shared: `lib/scrape.ts` (3× scrape retry, `jsonAttempts`/`jsonBackoffMs` for interstitials), `lib/broker.ts`, `lib/html.ts`, `lib/util.ts` (`pmap`, `prune`).
 
 Marcus direct POST and detail HTML requests share a fixed 30-second deadline
-covering response headers and body. Timeouts abort the request and attempt to
-cancel unread or late response bodies. A detail HTML deadline may trigger one
-same-URL replacement only after the original fetch and body operation has
+covering response headers and body. Detail GETs use the HTTP client's default
+User-Agent. The custom collector User-Agent produced HTTP 500 on public detail
+pages that loaded with the client's default. Timeouts abort the request and
+attempt to cancel unread or late response bodies. A detail HTML deadline may
+trigger one same-URL replacement only after the original fetch and body operation has
 settled locally, including any known body-cancellation attempt. Responses
 whose headers arrive after the deadline never permit a replacement, including
 late HTTP denials. Settlement waits at most one additional second; an unsettled
@@ -1366,7 +1377,8 @@ named Algolia legacy implementation is separate from this current dispatch.
 A NIM row with a safe HTTPS `staging.rcm1.com` external website URL is held
 without fetching the URL or assigning a fallback listing ID. Both collection
 modes retain eligible peers and mark that pass truncated. The private artifact
-records the hold count and up to eight bounded parsed row snapshots per pass.
+records every held provider ID and keeps parsed snapshots within 1 MB per row
+and 8 MB total per pass. A missing raw snapshot signals a size or format hold.
 The artifact is evidence only and remains outside canonical ingest and whole-source
 acceptance. Other invalid identity forms retain the existing rejection behavior.
 

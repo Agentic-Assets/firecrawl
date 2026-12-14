@@ -108,3 +108,31 @@ test("Pyramid diagnostic binds the first-page response and does not recount dupl
   assert.equal(page.samples.length, 1);
   assert.deepEqual(page.heldOccurrences, [{ row, reason: "duplicate_identity" }]);
 });
+
+test("JLL Investor sample reads one US search page and keeps a detail peer beside a mismatched ID", async t => {
+  const { firecrawl } = await import("../../../lib/scrape.js");
+  const { JLL_INVESTOR_SEARCH_URL } = await import("../../../sources/jll-investor.js");
+  const calls: string[] = [];
+  const listings = Array.from({ length: 50 }, (_, i) => ({
+    id: "006" + String(i).padStart(15, "0"), alias: "office/fixture-" + i, country: "United States",
+  }));
+  const advancedSearch = {
+    filters: [{ key: "location", value: "United States", label: "United States", type: "collection" }],
+    count: 112, searchPage: 1, listings,
+  };
+  t.mock.method(firecrawl, "scrape", async (url: string) => {
+    calls.push(url);
+    if (url === JLL_INVESTOR_SEARCH_URL) {
+      const data = { buildId: "current", props: { pageProps: { initialState: { advancedSearch } } } };
+      return { rawHtml: `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify(data)}</script>` };
+    }
+    const listing = url.includes("/fixture-0.json") ? { ...listings[0], id: listings[2].id } : listings[1];
+    return { rawHtml: JSON.stringify({ pageProps: { initialState: { pdp: { listing } } } }) };
+  });
+  const page = evidenceFor(await sampleFirstPage("jll-investor", 2));
+  assert.equal(calls.length, 3);
+  assert.equal(page.passes[0].combinedProviderTotal, 112);
+  assert.equal(page.passes[0].pageRowCount, 50);
+  assert.deepEqual(page.samples.map((row: any) => row.id), [listings[1].id]);
+  assert.equal(page.heldOccurrences.length, 1);
+});

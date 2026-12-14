@@ -64,7 +64,8 @@ export function projectFranklinFailureArtifact(value: unknown, generationId: str
     listings.push(...projected.listings.map(item => ({ ...object(item), franklinSiteGenerationId: generationId })));
     held.push(...projected.held.map(card => ({ transaction: tx, card })));
     pages.push({ transaction: tx, sourceUrl: derived.sourceUrl, observedAt: observation.observedAt,
-      decodedHtmlSha256: derived.decodedHtmlSha256, observedCards: derived.cards.length });
+      decodedHtmlSha256: derived.decodedHtmlSha256, observedCards: derived.cards.length,
+      ...(derived.publisherIndex && { publisherIndex: derived.publisherIndex }) });
   }
   if (!pages.length) throw new Error('no Franklin fallback pages');
   for (const value of artifact.listings) {

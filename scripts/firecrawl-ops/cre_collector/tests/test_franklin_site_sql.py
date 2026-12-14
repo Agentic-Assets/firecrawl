@@ -17,6 +17,7 @@ def valid():
     lambda x: x.update(franklinSiteGenerationId=""),
     lambda x: x["franklinSiteObservation"].update(observedAt="bad"),
     lambda x: x["franklinSiteObservation"]["card"]["attributes"].update({"data-offer-type": "FOR_LEASE"}),
+    lambda x: x["franklinSiteObservation"]["card"]["attributes"].update({"data-offer-type": "SUBLEASE"}),
 ])
 def test_staging_rejects_invalid_projection(mutation):
     value = valid()
