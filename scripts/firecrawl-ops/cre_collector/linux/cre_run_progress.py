@@ -21,6 +21,8 @@ from limits_and_budgets import (
     CRE_PROGRESS_VISIBLE_FEEDS,
 )
 
+BAR_WIDTH = 24
+
 
 def _launcher(unit):
     # The notifier has its own INVOCATION_ID. Ask systemd about the producer
@@ -67,23 +69,23 @@ def bind(unit):
 
 def card(counts, elapsed, *, ended=False):
     stamp = datetime.now(timezone.utc).strftime("%H:%M UTC")
-    context = f"Cloud  ·  {elapsed // 60} min elapsed  ·  Checked {stamp}"
+    context = f"{elapsed // 60} min elapsed  ·  Checked {stamp}"
     if ended:
         return payload(
-            "CRE listings | Run ended",
+            "☁️ CRE listings | Run ended",
             ["Check the separate result for verified counts or warnings."],
             context,
         )
     if counts is None:
         return payload(
-            "CRE listings | Run active",
+            "☁️ CRE listings | Run active",
             ["Feed progress unavailable at this check."],
             context,
         )
     total, full, partial, failed, latest, active = counts
     done = full + partial + failed
-    filled = done * 16 // total
-    bar = "█" * filled + "░" * (16 - filled)
+    filled = done * BAR_WIDTH // total
+    bar = "█" * filled + "░" * (BAR_WIDTH - filled)
     activity = []
     if latest:
         key, limited = latest
@@ -95,8 +97,11 @@ def card(counts, elapsed, *, ended=False):
     if len(active) > CRE_PROGRESS_VISIBLE_FEEDS:
         activity.append(f"+{len(active) - CRE_PROGRESS_VISIBLE_FEEDS} more active")
     result = payload(
-        "CRE listings | Final checks" if done == total else "CRE listings | Running",
+        "☁️ CRE listings | Final checks"
+        if done == total
+        else "☁️ CRE listings | Running 🔄",
         [
+            f"{done * 100 // total}%",
             f"{done} of {total} selected feeds finished",
             f"{full} complete  ·  {partial} partial  ·  {failed} failed",
             *activity,
