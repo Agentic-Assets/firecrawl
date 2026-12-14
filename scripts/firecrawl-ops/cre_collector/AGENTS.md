@@ -2,6 +2,19 @@ READ ~/AGENTS.md FIRST (skip if missing).
 
 # AGENTS.md - cre_collector/
 
+## Show the terminal dashboard when checking feeds
+
+When starting local feed samples, give the user the exact shell command to
+follow the run in a Codex terminal. From the repository root use
+`./scripts/firecrawl-ops/cre-watch.command` for registered feeds or add
+`--candidates` for the separate candidate board. If you run in an isolated
+clone, publish with `--board` to the corresponding stable board in the user's
+checkout. Quote paths with spaces. Give the user a command that points at
+that board and survives clone removal. Reuse an open viewer on reruns.
+Keep one publisher per board. Never commit board contents or raw artifacts.
+For a checkpoint series, give the user `python3 cre_series_status.py --watch 5`
+from this directory. See [Watch local feed checks](README.md#watch-local-feed-checks).
+
 ## Current-state operation
 
 Prioritize an available, healthy pipeline. Resume from the current runtime and

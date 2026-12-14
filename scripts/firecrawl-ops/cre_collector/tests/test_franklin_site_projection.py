@@ -7,16 +7,17 @@ import pytest
 from cre_franklin_site_projection import project
 
 
-def artifact():
-    html = '<article data-listing-card="true" data-listing-id="12345678-1234-5123-8123-123456789abc" data-offer-type="FOR_SALE"><a href="/properties/for-sale/a">A</a></article>'
-    attrs = {"data-listing-card": "true", "data-listing-id": "12345678-1234-5123-8123-123456789abc", "data-offer-type": "FOR_SALE"}
-    page = {"schema": "franklin-street-page-observation-v1", "coverage": "partial_unknown", "transaction": "sale",
-            "sourceUrl": "https://franklinst.com/properties/for-sale/", "observedAt": "2026-11-04T12:00:01Z",
+def artifact(transaction="sale", offer_type="FOR_SALE"):
+    html = (f'<article data-listing-card="true" data-listing-id="12345678-1234-5123-8123-123456789abc" '
+            f'data-offer-type="{offer_type}"><a href="/properties/for-{transaction}/a">A</a></article>')
+    attrs = {"data-listing-card": "true", "data-listing-id": "12345678-1234-5123-8123-123456789abc", "data-offer-type": offer_type}
+    page = {"schema": "franklin-street-page-observation-v1", "coverage": "partial_unknown", "transaction": transaction,
+            "sourceUrl": f"https://franklinst.com/properties/for-{transaction}/", "observedAt": "2026-11-04T12:00:01Z",
             "decodedHtmlSha256": hashlib.sha256(html.encode()).hexdigest(), "cards": [{"attributes": attrs, "html": html}],
             "decodedHtml": html, "httpStatus": 200, "contentType": "text/html"}
     return {"runMeta": {"mode": "full", "startedAt": "2026-11-04T12:00:00Z", "finishedAt": "2026-11-04T12:00:02Z",
                         "freshness": {"generationId": "run-1"}},
-            "sources": [{"sourceKey": "franklin-street", "transaction": "sale", "error": "failed",
+            "sources": [{"sourceKey": "franklin-street", "transaction": transaction, "error": "failed",
                          "retainedObservations": [page]}],
             "listings": [], "brokers": [], "totalListings": 0}
 
@@ -27,6 +28,19 @@ def test_projection_bridges_exact_private_bytes():
     assert result["artifact_sha256"] == hashlib.sha256(raw).hexdigest()
     assert len(result["projection"]["listings"]) == 1
     assert result["projection"]["listings"][0]["franklinSiteGenerationId"] == "run-1"
+
+
+def test_projection_stages_explicit_sublease_with_retained_source_offer():
+    from cre_franklin_site_sql import stage
+
+    raw = json.dumps(artifact("lease", "SUBLEASE")).encode()
+    projection = project(raw, "run-1", {"PATH": os.environ["PATH"]})["projection"]
+    assert projection["coverage"] == "partial_unknown"
+    assert projection["held"] == []
+    staged = stage(projection["listings"])
+    assert staged[0]["external_id"] == "franklin-site:lease:12345678-1234-5123-8123-123456789abc"
+    assert staged[0]["transaction_type"] == "lease"
+    assert staged[0]["observation"]["card"]["attributes"]["data-offer-type"] == "SUBLEASE"
 
 
 def test_projection_rejects_changed_hash_and_invalid_generation():

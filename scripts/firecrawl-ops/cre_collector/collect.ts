@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { observePages, readObservationInput } from "./lib/page-observations/index.js";
+import { captureBergerObservationForCaller, fetchBergerObservationDoc } from "./sources/berger-public-observation.js";
 import { captureBuildoutObservationForCaller } from "./sources/pure/buildout-property-observations/index.js";
 // collect.ts - extracted verbatim from collect.ts (see tasks/tmp backup)
 import {
@@ -21,10 +22,9 @@ import {
 import { AvisonYoungUnsettledError } from "./sources/avison-young-transport.js";
 import { brokerIndex, brokers } from "./lib/broker.js";
 import {
-  BUILDOUT_SOURCE_INVENTORY_OPTS,
   srcBuildout,
+  strictBuildoutInventoryOpts,
 } from "./sources/buildout.js";
-import { registeredBuildoutFirmFor } from "./sources/buildout-registry.js";
 import { allBuildoutFeeds, buildoutFeedFor } from "./sources/buildout-feeds/index.js";
 import { srcCbre } from "./sources/cbre.js";
 import { srcCbreDealflow } from "./sources/cbre-dealflow.js";
@@ -38,7 +38,9 @@ import { API_URL, OUT_PATH, PAGE_CAP, flags } from "./lib/config.js";
 import { isolateCushmanHeldKeys, srcCushman } from "./sources/cushman-wakefield.js";
 import { srcDaumCommercial } from "./sources/daum-commercial.js";
 import { srcEssexRealty } from "./sources/essex-realty.js";
-import { srcFoundryCommercial } from "./sources/foundry-commercial.js";
+import { providerOutcome, ProviderCleanupUnknown, ProviderDeferred,
+  SETTLED_PROVIDER_STOP_EXIT, PROVIDER_CLEANUP_UNKNOWN_EXIT } from "./lib/provider-outcome.js";
+import { foundryRunFacets, srcFoundryCommercial } from "./sources/foundry-commercial.js";
 import { srcFranklinStreet } from "./sources/franklin-street.js";
 import { srcHanley } from "./sources/hanley.js";
 import { srcInterraRealty } from "./sources/interra-realty.js";
@@ -57,6 +59,7 @@ import { srcMarcusMillichap } from "./sources/marcus-millichap.js";
 import { MatthewsPartialOutcomeError, srcMatthews, validateMatthewsTargetedRefresh } from "./sources/matthews.js";
 import { MatthewsRedirectCleanupUnknown, MATTHEWS_REDIRECT_CLEANUP_UNKNOWN_EXIT } from "./sources/matthews-transport.js";
 import { srcNaiGlobal } from "./sources/nai-global.js";
+import { NEWMARK_NIM_HELD_IDENTITY_SCHEMA } from "./sources/pure/newmark-nim-identity.js";
 import { srcNewmark } from "./sources/newmark.js";
 import { srcPyramidBrokerage, PyramidAccessDenied, PYRAMID_DENIED_EXIT } from "./sources/pyramid-brokerage.js";
 import { srcSavills } from "./sources/savills.js";
@@ -124,19 +127,23 @@ const UNSUPPORTED: Record<string, string> = {};
 
 // ---------- main ----------
 
+const foundryFacets = foundryRunFacets();
+let providerExit: number | undefined;
+
 async function runSource(key: SourceKey, tx: Tx, max: number, monitor: boolean,
   spools: Partial<Record<PartialPageSource, PartialPageSpool>>): Promise<SourceResult> {
   const cbreSpool = spools.cbre;
-  const registeredBuildoutFirm = registeredBuildoutFirmFor(key);
-  if (registeredBuildoutFirm) {
+  // Franklin has no default feed and keeps its transaction-specific adapter.
+  const buildoutFeed = buildoutFeedFor(key);
+  if (buildoutFeed) {
     return srcBuildout(
-      registeredBuildoutFirm.company,
-      registeredBuildoutFirm.pluginKey,
-      registeredBuildoutFirm.listingsPage,
+      buildoutFeed.company,
+      buildoutFeed.pluginKey,
+      buildoutFeed.listingsPage,
       tx,
       max,
       monitor,
-      registeredBuildoutFirm.inventoryOpts
+      strictBuildoutInventoryOpts(buildoutFeed)
     );
   }
   switch (key) {
@@ -199,20 +206,6 @@ async function runSource(key: SourceKey, tx: Tx, max: number, monitor: boolean,
         Boolean(OUT_PATH) && requestedSources.length === 1 && process.env.AVISON_YOUNG_DETAIL_TRANSPORT === "direct");
     case "savills":
       return srcSavills(tx, max, monitor);
-    case "svn":
-    case "lee-associates": {
-      const feed = buildoutFeedFor(key);
-      if (!feed) throw new Error(`missing Buildout coordinates for ${key}`);
-      return srcBuildout(
-        feed.company,
-        feed.pluginKey,
-        feed.listingsPage,
-        tx,
-        max,
-        monitor,
-        BUILDOUT_SOURCE_INVENTORY_OPTS[key]
-      );
-    }
     case "nai-global":
       return srcNaiGlobal(tx, max, monitor, Boolean(OUT_PATH) && requestedSources.length === 1);
     case "transwestern":
@@ -236,7 +229,7 @@ async function runSource(key: SourceKey, tx: Tx, max: number, monitor: boolean,
     case "daum-commercial":
       return srcDaumCommercial(tx, max, monitor, Boolean(OUT_PATH) && requestedSources.length === 1);
     case "foundry-commercial":
-      return srcFoundryCommercial(tx, max, monitor);
+      return srcFoundryCommercial(tx, max, monitor, foundryFacets);
     case "lyon-stahl":
       if (!monitor && tx === "sale" && spools["lyon-stahl"]) return srcLyonSearchPartial(spools["lyon-stahl"]);
       return srcLyonStahl(tx, max, monitor);
@@ -367,18 +360,22 @@ async function main() {
           }
           break;
         }
-        if (key === "kidder-mathews" && err instanceof KidderInventoryCleanupUnknown) {
-          console.error(`  ${key}/${tx} FAILED: inventory response cleanup unknown`);
-          process.exitCode = KIDDER_CLEANUP_UNKNOWN_EXIT;
-          return;
-        }
-        if (key === "kidder-mathews" && err instanceof KidderSettledInventoryDenial) {
-          console.error(`  ${key}/${tx} FAILED: inventory HTTP ${err.status}`);
-          if (requestedSources.length === 1) {
-            process.exitCode = KIDDER_INVENTORY_TERMINAL_EXIT[err.status];
-            return;
+        if (key === "kidder-mathews" &&
+            (err instanceof KidderInventoryCleanupUnknown || err instanceof KidderSettledInventoryDenial)) {
+          const unknown = err instanceof KidderInventoryCleanupUnknown;
+          const message = unknown ? "inventory response cleanup unknown" : `inventory HTTP ${err.status}`;
+          console.error(`  ${key}/${tx} FAILED: ${message}`);
+          sources.push({ sourceKey: key, transaction: tx, supported: true, error: message,
+            ...(err.retainedObservations ? { retainedObservations: err.retainedObservations } : {}) });
+          if (unknown || err.nativeCaptureFailed || requestedSources.length === 1) {
+            providerExit = unknown ? KIDDER_CLEANUP_UNKNOWN_EXIT : KIDDER_INVENTORY_TERMINAL_EXIT[err.status];
+            if (!err.retainedObservations) {
+              process.exitCode = providerExit;
+              return;
+            }
+            terminalCaptureFailure = unknown || err.nativeCaptureFailed;
+            break sourceLoop;
           }
-          sources.push({ sourceKey: key, transaction: tx, supported: true, error: `inventory HTTP ${err.status}` });
           break;
         }
         if (key === "matthews" && (err instanceof MatthewsRedirectCleanupUnknown ||
@@ -386,6 +383,14 @@ async function main() {
           console.error("  matthews: redirect response cleanup unknown; source dispatch stopped");
           process.exitCode = MATTHEWS_REDIRECT_CLEANUP_UNKNOWN_EXIT;
           return;
+        }
+        const stopped = providerOutcome(err);
+        if (stopped instanceof ProviderCleanupUnknown) {
+          providerExit = PROVIDER_CLEANUP_UNKNOWN_EXIT;
+          sources.push({ sourceKey: key, transaction: tx, supported: true, error: "provider_cleanup_unknown",
+            ...(err instanceof RetainedSourceError ? { retainedObservations: err.retainedObservations } : {}) });
+          terminalCaptureFailure = true;
+          break sourceLoop;
         }
         if (err instanceof NativeEvidenceTerminalError) {
           sources.push({ sourceKey: key, transaction: tx, supported: true, error: "native_capture_failed" });
@@ -451,6 +456,10 @@ async function main() {
           ...(key === "matthews" && err instanceof RetainedSourceError &&
             err.cause instanceof MatthewsPartialOutcomeError ? { matthewsPartialOutcome: err.cause.outcome } : {}),
         });
+        if (stopped instanceof ProviderDeferred) {
+          if (requestedSources.length === 1) providerExit = SETTLED_PROVIDER_STOP_EXIT;
+          break;
+        }
         if (key === "avison-young" &&
             (err instanceof AvisonYoungAccessDeniedError || err instanceof AvisonYoungUnsettledError)) {
           if (requestedSources.length === 1) {
@@ -507,7 +516,7 @@ async function main() {
     sources.filter((s) => s.listingsCollected > 0).map((s) => s.sourceKey)
   ).size;
   const evidenceOnly = !MONITOR && listings.length === 0 &&
-    (partialSourceFailed || sources.some((source) => Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0));
+    (providerExit !== undefined || partialSourceFailed || sources.some((source) => Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0));
   let avisonTerminal404 = false;
   if (listings.length === 0) {
     if (
@@ -580,7 +589,7 @@ async function main() {
       pageCap: PAGE_CAP,
       mode: MONITOR ? "monitor" : "full",
       ...(terminalCaptureFailure ? { terminalCaptureFailure: true } : {}),
-      ...(evidenceOnly || jllTerminalRejection
+      ...(evidenceOnly || jllTerminalRejection || providerExit !== undefined
         ? { evidenceOnly: true, evidencePurpose: "private_unqualified_source_observations" }
         : {}),
       startedAt,
@@ -608,8 +617,16 @@ async function main() {
     // writer accepts partial mode only under an existing source-specific claim.
     Object.assign(out.runMeta, { mode: "partial", evidenceOnly: true, evidencePurpose: "avison_young_inventory_holds" });
   }
+  if (sources.some(source => source.sourceKey === "newmark" &&
+      source.retainedObservations?.some((receipt: any) => receipt?.schema === NEWMARK_NIM_HELD_IDENTITY_SCHEMA))) {
+    Object.assign(out.runMeta, { evidenceOnly: true, evidencePurpose: "newmark_nim_identity_holds" });
+  }
+  const localSample = process.env.CRE_LOCAL_SAMPLE === "1";
+  if (localSample && !out.runMeta.evidenceOnly) {
+    Object.assign(out.runMeta, { evidenceOnly: true, evidencePurpose: "local_feed_sample" });
+  }
   const json = JSON.stringify(out);
-  const privateEvidence = avisonPrivateEvidence || partialCaptureAttached || sources.some((source) => Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0) ||
+  const privateEvidence = localSample || providerExit !== undefined || avisonPrivateEvidence || partialCaptureAttached || sources.some((source) => Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0) ||
     listings.some((listing) => listing.srsRawRetention || listing.buildoutRawRetention || listing.kidderRawRetention || listing.newmarkNimRawRetention);
   const franklinFallback = !partialCaptureAttached && sources.some(source => source.sourceKey === "franklin-street" &&
       Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0) &&
@@ -796,6 +813,10 @@ async function main() {
   if (OUT_PATH && !outputCollision) {
     console.error(`wrote ${OUT_PATH} (${(json.length / 1e6).toFixed(1)} MB)`);
   }
+  if (providerExit !== undefined) {
+    process.exitCode = providerExit;
+    return;
+  }
   if (terminalCaptureFailure) process.exitCode = 1;
   if (avisonBlockedExit !== undefined) {
     process.exitCode = avisonBlockedExit;
@@ -831,12 +852,9 @@ const ENRICH_COMPANY: Partial<Record<SourceKey, string>> = {
   "marcus-millichap": "Marcus & Millichap",
   "avison-young": "Avison Young",
   savills: "Savills",
-  svn: "SVN",
   "nai-global": "NAI Global",
-  "lee-associates": "Lee & Associates",
   transwestern: "Transwestern",
   matthews: "Matthews",
-  "franklin-street": "Franklin Street",
   srs: "SRS Real Estate Partners",
   hanley: "Hanley Investment Group",
   "kidder-mathews": "Kidder Mathews",
@@ -870,7 +888,7 @@ async function enrichMain(claimPath: string): Promise<void> {
   }
   const companyFor = (key: string) =>
     ENRICH_COMPANY[key as SourceKey] ??
-    registeredBuildoutFirmFor(key as SourceKey)?.company ??
+    allBuildoutFeeds.find((feed) => feed.sourceKey === key)?.company ??
     key;
   const { sources, listings, terminalCaptureFailure } = await runEnrichGroups(groups, resolveEnricher, companyFor, context);
   if (context) validateMatthewsTargetedRefresh(context);
@@ -938,7 +956,10 @@ async function dispatch(): Promise<void> {
       try { reservePrivateCollectorDirectory(OUT_PATH); }
       catch { throw new Error("unable to reserve private observation output"); }
       try {
-        const result = await observePages(items, undefined, captureBuildoutObservationForCaller);
+        const fetchDoc = items[0].sourceKey === "berger-commercial" ? (url: string) => fetchBergerObservationDoc(url) : undefined;
+        const result = await observePages(items, fetchDoc, (source, url, doc) =>
+          source === "berger-commercial" ? captureBergerObservationForCaller(source, url, doc)
+            : captureBuildoutObservationForCaller(source, url, doc));
         const names = result.parts.map((_, index) => `part-${String(index + 1).padStart(4, "0")}.json`);
         for (let i = 0; i < result.parts.length; i++)
           writeCollectorArtifact(join(OUT_PATH, names[i]), JSON.stringify(result.parts[i]), true);
@@ -965,5 +986,5 @@ async function dispatch(): Promise<void> {
 
 dispatch().catch((err) => {
   console.error(err);
-  process.exit(avisonBlockedExit ?? 1);
+  process.exit(providerExit ?? avisonBlockedExit ?? 1);
 });

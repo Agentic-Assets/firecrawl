@@ -115,10 +115,18 @@ export class AvisonYoungTerminalDetailError extends Error {
 
 // These holds never authorize a complete source result or a database write.
 type AvisonRedirectObservation = { requestedUrl: string | null; finalUrl: string | null; urlsSanitized: true };
+type AvisonPostalCodeConflict = {
+  sourceUrl: string;
+  observedAt: string;
+  inventoryPostalCode: string;
+  detailPostalCode: string;
+  qualification: "unverified_official_detail";
+};
 export class AvisonYoungRecordDetailError extends Error {
   readonly validatedOfficialPages!: Array<{ url: string; doc: ScrapedDoc; observedAt: string }>;
   constructor(message: string, readonly redirectObservations: AvisonRedirectObservation[] = [],
-    validatedOfficialPages: Array<{ url: string; doc: ScrapedDoc; observedAt: string }> = []) {
+    validatedOfficialPages: Array<{ url: string; doc: ScrapedDoc; observedAt: string }> = [],
+    readonly postalCodeConflict?: AvisonPostalCodeConflict) {
     super(message);
     // Do not make raw page content enumerable on the error or expose it in logs.
     Object.defineProperty(this, "validatedOfficialPages", { value: validatedOfficialPages, enumerable: false });
@@ -430,7 +438,8 @@ export function assertAvisonYoungDetailDoc(
   doc: ScrapedDoc,
   requestedUrl: string,
   base: any,
-  officialFeedIdentity?: AvisonYoungOfficialFeedIdentityContext
+  officialFeedIdentity?: AvisonYoungOfficialFeedIdentityContext,
+  onPostalCodeConflict?: (conflict: AvisonPostalCodeConflict) => void
 ): any | null {
   const status = Number(doc.metadata?.statusCode);
   if ([401, 403, 429].includes(status)) {
@@ -783,15 +792,36 @@ export function assertAvisonYoungDetailDoc(
   );
   const record = records[0];
   const addresses = [record?.address, record?.propertyListing?.address].filter(Boolean);
-  const structuredIdentityMatches = records.length === 1
+  const structuredAddressMatches = records.length === 1
     && subjectMatches(record?.name)
     && sameIdentityUrl(record?.url, requested)
     && addresses.length > 0 && addresses.every((address) =>
       normalizeStreet(address.streetAddress) === street
       && normalizeCity(address.addressLocality) === city
-      && normalizeState(address.addressRegion) === state
-      && (!clean(address.postalCode) || !clean(base?.postalCode)
-        || clean(address.postalCode) === clean(base?.postalCode)));
+      && normalizeState(address.addressRegion) === state);
+  const structuredIdentityMatches = structuredAddressMatches && addresses.every((address) =>
+    !clean(address.postalCode) || !clean(base?.postalCode)
+      || clean(address.postalCode) === clean(base?.postalCode));
+  // Retain only the postal assertions from a uniquely owned official URL whose
+  // structured subject, street and locality match. Admission still uses the
+  // full validator, including the original postal-code comparison.
+  if (onPostalCodeConflict && status >= 200 && status < 300
+      && isRegisteredOfficialWrapper && structuredAddressMatches && street && city && state) {
+    const sourceUrl = avisonYoungOfficialUrlKey(requestedUrl);
+    const finalUrl = avisonYoungOfficialUrlKey(doc.metadata?.url ?? doc.metadata?.sourceURL);
+    const sourceOwner = officialFeedIdentity?.matchingExternalUrlRowIds;
+    const inventoryPostalCode = clean(base?.postalCode);
+    const detailPostalCodes = [...new Set(addresses.map((address) => clean(address.postalCode)).filter(Boolean))];
+    const detailPostalCode = detailPostalCodes.length === 1 ? detailPostalCodes[0] : undefined;
+    const zip = /^\d{5}(?:-\d{4})?$/;
+    if (sourceUrl && sourceUrl === finalUrl && sourceUrl === avisonYoungOfficialUrlKey(base?.externalUrl)
+        && !/[?#]/.test(sourceUrl) && sourceOwner?.length === 1 && sourceOwner[0] === clean(base?.id)
+        && inventoryPostalCode && detailPostalCode && inventoryPostalCode !== detailPostalCode
+        && zip.test(inventoryPostalCode) && zip.test(detailPostalCode)) {
+      onPostalCodeConflict({ sourceUrl, observedAt: observationNow(), inventoryPostalCode,
+        detailPostalCode, qualification: "unverified_official_detail" });
+    }
+  }
   const descriptionIdentity = descriptionNodes.length > 0
     && descriptionSelectors.every((selector) => $(selector).length <= 1)
     && descriptionNodes.every((element) => descriptionMatches(element));
@@ -2550,6 +2580,7 @@ export async function enrichAvisonYoungListing(
   let nativeIdentityMismatch = false;
   let settledDetailErrors = 0;
   const redirectObservations: AvisonRedirectObservation[] = [];
+  let postalCodeConflict: AvisonPostalCodeConflict | undefined;
   const missingDetails: AvisonYoungTerminalDetailFailure[] = [];
   for (const url of detailUrls) {
     assertAvisonYoungTransportSettled();
@@ -2568,16 +2599,20 @@ export async function enrichAvisonYoungListing(
               ...(requireLiveDetails ? { maxAge: 0 } : {}),
             });
       deniedResponseUrl = doc.metadata?.url ?? doc.metadata?.sourceURL;
+      let conflict: AvisonPostalCodeConflict | undefined;
       try {
-        assertAvisonYoungDetailDoc(doc, url, base, officialFeedIdentity);
+        assertAvisonYoungDetailDoc(doc, url, base, officialFeedIdentity, (observed) => { conflict = observed; });
       } catch (error) {
         if (error instanceof Error && [
           "Avison Young detail identity does not match the requested property",
           "Avison Young detail structure was not recognized",
         ].includes(error.message)) {
-          throw new AvisonYoungRecordDetailError(error.message);
+          throw new AvisonYoungRecordDetailError(error.message, [], [], conflict);
         }
         throw error;
+      }
+      if (conflict) {
+        throw new AvisonYoungRecordDetailError("Avison Young official detail ZIP conflicts with inventory", [], [], conflict);
       }
       docs.push({ url, doc, observedAt: observationNow() });
     } catch (err) {
@@ -2636,6 +2671,7 @@ export async function enrichAvisonYoungListing(
         nativeIdentityMismatch ||= url === clean(base.sharpLaunchUrl) &&
           err.message === "Avison Young detail identity does not match the requested property";
         redirectObservations.push(...err.redirectObservations);
+        postalCodeConflict ??= err.postalCodeConflict;
       } else if (!(err instanceof AvisonYoungHttpStatusError && err.status === 404)) settledDetailErrors++;
       const error = `${url}: ${String(err)}`;
       if (err instanceof AvisonYoungHttpStatusError && err.status === 404) {
@@ -2660,6 +2696,9 @@ export async function enrichAvisonYoungListing(
   }
   // A validated alternate must not conceal another URL's ordinary failure.
   // Keep this row held; the complete validated peers can still be spooled.
+  const disputedPostalFields = postalCodeConflict
+    ? { postalCode: undefined, avisonPostalCodeConflict: postalCodeConflict }
+    : {};
   const officialUrl = clean(base.externalUrl);
   const independentlyValidatedOfficial = Boolean(officialUrl && avisonYoungOfficialUrlKey(officialUrl)
     && docs.some(({ url }) => url === officialUrl));
@@ -2678,13 +2717,18 @@ export async function enrichAvisonYoungListing(
       try { const parsed = new URL(url); return parsed.protocol === "https:" && parsed.hostname === "www.avisonyoung.us"
         && !parsed.username && !parsed.password && !parsed.port; } catch { return false; }
     })());
-    throw new AvisonYoungRecordDetailError(errors.join("; "), redirectObservations, officialPages);
+    throw new AvisonYoungRecordDetailError(errors.join("; "), redirectObservations, officialPages, postalCodeConflict);
   }
   if (!docs.length) {
     if (requireLiveDetails && missingDetails.length === detailUrls.length) {
       throw new AvisonYoungTerminalDetailError(missingDetails[0]!);
     }
-    return prune({ ...base, detailError: errors.join("; ") || "no detail pages scraped" });
+    return prune({
+      ...base,
+      ...disputedPostalFields,
+      preserveChildCollections: postalCodeConflict ? true : base.preserveChildCollections,
+      detailError: errors.join("; ") || "no detail pages scraped",
+    });
   }
   if (strict && docs.length !== detailUrls.length) {
     throw new Error(
@@ -2739,6 +2783,7 @@ export async function enrichAvisonYoungListing(
 
   const result = prune({
     ...base,
+    ...disputedPostalFields,
     name: clean(listingLd?.name) ?? base.name,
     description: clean(listingLd?.description) ?? base.description,
     lastUpdated: clean(listingLd?.datePosted)?.slice(0, 10) ?? base.lastUpdated,
@@ -3057,7 +3102,7 @@ export async function srcAvisonYoung(tx: Tx, max: number, monitor: boolean,
     }
     return enriched;
   };
-  const outcomes: Array<{ id: string | null; state: string; sourceOrdinal?: number; reason?: string; redirectObservations?: AvisonRedirectObservation[]; feedObservation?: unknown; validatedOfficialDetail?: unknown }> = selectedProviderIds.map((id, index) => ({
+  const outcomes: Array<{ id: string | null; state: string; sourceOrdinal?: number; reason?: string; redirectObservations?: AvisonRedirectObservation[]; feedObservation?: unknown; validatedOfficialDetail?: unknown; postalCodeConflict?: AvisonPostalCodeConflict }> = selectedProviderIds.map((id, index) => ({
     id, state: "unattempted", ...(partialRowMode ? { sourceOrdinal: selected[index]!.sourceOrdinal } : {}),
   }));
   const evidenceRows = [...selectedRows];
@@ -3094,6 +3139,9 @@ export async function srcAvisonYoung(tx: Tx, max: number, monitor: boolean,
       outcomes[index]!.state = error instanceof AvisonYoungTerminalDetailError ? "required_detail_404" : "failed";
       if (requireLiveDetails && !strict && error instanceof AvisonYoungRecordDetailError) {
         outcomes[index]!.reason = "required_detail_unverified";
+        if (error.postalCodeConflict && apiKey && !containsCredential(JSON.stringify(error.postalCodeConflict), apiKey)) {
+          outcomes[index]!.postalCodeConflict = error.postalCodeConflict;
+        }
         if (error.redirectObservations.length) {
           outcomes[index]!.reason = "unbound_final_url";
           outcomes[index]!.redirectObservations = error.redirectObservations;

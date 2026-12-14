@@ -186,7 +186,7 @@ test("Foundry retries bounded transient failures but not arbitrary fetch errors"
         assert.equal(firstBodyCancelled, true, `HTTP ${status} body must settle before retry`);
         return new Response("<html>ready</html>", { headers: { "content-type": "text/html" } });
       },
-      1_000,
+      5_000, // accommodates the provider-local 429 backoff
       1_000,
       2
     );

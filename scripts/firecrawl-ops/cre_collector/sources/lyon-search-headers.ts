@@ -32,8 +32,13 @@ export async function lyonSearchHeaders(fetchImpl: (input: string | URL | Reques
       settled = await Promise.race([outcome, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 1000); })]);
     } finally { if (timer) clearTimeout(timer); }
     if (!settled) throw new NativeEvidenceTerminalError("Lyon Stahl search header request did not settle");
-    if (settled.kind === "response" && !await cancelResponseBody(settled.response.body, 1000)) {
-      throw new NativeEvidenceTerminalError("Lyon Stahl late search response did not settle");
+    if (settled.kind === "response") {
+      if (!await cancelResponseBody(settled.response.body, 1000)) {
+        throw new NativeEvidenceTerminalError("Lyon Stahl late search response did not settle");
+      }
+      // A discarded body can hide a challenge even on HTTP 200. Never turn
+      // a late response into a transport-only timeout and advance this host.
+      throw new LyonSearchAccessError("Lyon Stahl response arrived after deadline", settled.response.status);
     }
     throw new Error("Lyon Stahl search header deadline exceeded");
   } finally { signal.removeEventListener("abort", onAbort); }

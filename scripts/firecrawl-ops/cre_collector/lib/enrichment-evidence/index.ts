@@ -27,11 +27,20 @@ function witness(item: EnrichmentClaim) {
 export function captureEnrichmentEvidence(item: EnrichmentClaim, doc: ScrapedDoc, capturedAt: string | null,
   options: { pageUrl?: string; kind?: "generic" | "buildout";
     qualification?: "usable_detail" | "rejected_missing_detail_shell" | "rejected_unqualified_detail";
-    sourceObservation?: unknown; sourceObservationIncomplete?: boolean; sourceObservationError?: "capture_failed" } = {}) {
-  const { pageUrl = item.url, kind = "generic", qualification } = options;
+    sourceObservation?: unknown; sourceObservationIncomplete?: boolean; sourceObservationError?: "capture_failed";
+    sourceProjectionOnly?: boolean } = {}) {
+  const { pageUrl = item.url, kind = "generic", qualification, sourceProjectionOnly = false } = options;
   const fields: Record<string, unknown> = {};
   const omissions: Record<string, string> = {};
-  for (const key of ["rawHtml", "markdown", "links", "images", "attributes", "metadata", "detailObservation"] as const) {
+  const docKeys = ["rawHtml", "markdown", "links", "images", "attributes", "metadata", "detailObservation"] as const;
+  if (sourceProjectionOnly) {
+    const statusCode = doc.metadata?.statusCode;
+    if (typeof statusCode === "number" && Number.isInteger(statusCode) && statusCode >= 100 && statusCode <= 599) {
+      fields.metadata = { statusCode };
+    }
+    omissions.scrapedDoc = "source_projection_only";
+  }
+  for (const key of sourceProjectionOnly ? [] : docKeys) {
     if (!Object.prototype.hasOwnProperty.call(doc, key)) continue;
     try {
       const original = doc[key];
@@ -57,7 +66,8 @@ export function captureEnrichmentEvidence(item: EnrichmentClaim, doc: ScrapedDoc
     } catch { omissions.sourceObservation = "not_json_serializable"; }
   }
   let pageContext: ReturnType<typeof captureSourcePageContext> | null = null;
-  if (typeof doc.rawHtml === "string") {
+  if (sourceProjectionOnly) omissions.pageContext = "source_projection_only";
+  else if (typeof doc.rawHtml === "string") {
     if (Buffer.byteLength(doc.rawHtml, "utf8") > HTML_CONTEXT_BYTES) omissions.pageContext = "html_byte_limit";
     else {
       try {

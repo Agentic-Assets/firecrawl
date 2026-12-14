@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { allBuildoutFeeds, buildoutFeedFor, registeredBuildoutTuples } from "../../../sources/buildout-feeds/index.js";
+import { BUILDOUT_ENRICH_CONFIG, strictBuildoutInventoryOpts } from "../../../sources/buildout.js";
 import { franklinStreetBuildoutConfig } from "../../../sources/franklin-street.js";
 
 test("shared registry preserves 26 registered tuples and exposes 30 distinct feeds", () => {
@@ -36,6 +37,31 @@ test("core SVN and Lee bindings exactly match the existing collection routes", (
     sourceKey: "lee-associates", company: "Lee & Associates", pluginKey: "9a64a93980aeae8db347e72cdfa8ca61017acc9a",
     listingsPage: "https://www.lee-associates.com/properties/", detailHost: "www.lee-associates.com", feedKey: "lee-associates",
   });
+});
+
+test("SVN and Lee retain strict inventory settings and their pinned detail hosts", () => {
+  for (const [sourceKey, pageConcurrency] of [["svn", 1], ["lee-associates", 3]] as const) {
+    const feed = buildoutFeedFor(sourceKey)!;
+    assert.deepEqual(strictBuildoutInventoryOpts(feed), {
+      preferDirectJson: true,
+      directReferer: feed.listingsPage,
+      inventorySort: "created_at asc, id asc",
+      pageConcurrency,
+      requireCompletePages: true,
+      cacheSlug: sourceKey,
+      usePageCache: true,
+      recoveryPasses: 1,
+      recoveryCooldownMs: 15000,
+      maxRecoveryPages: 60,
+    });
+    assert.deepEqual(BUILDOUT_ENRICH_CONFIG[sourceKey], {
+      pluginKey: feed.pluginKey,
+      host: feed.detailHost,
+      listingHosts: [feed.detailHost],
+      company: feed.company,
+    });
+  }
+  assert.deepEqual(Object.keys(BUILDOUT_ENRICH_CONFIG), ["svn", "lee-associates"]);
 });
 
 test("Franklin sale and lease maintain distinct public feeds and original pacing", () => {

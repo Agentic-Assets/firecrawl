@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test, { type TestContext } from "node:test";
 import { brokers, resetBrokerStateForTests } from "../../../lib/broker.js";
 import {
+  LYON_SEARCH_URLS,
   assertLyonStahlUniqueProviderIds,
   classifyLyonStahlAvailability,
   lyonStahlAssetUrl,
@@ -962,4 +964,279 @@ test("Lyon Stahl source rejects duplicate emitted shortlink IDs across different
     () => withLyonClock(t, () => srcLyonStahl("sale", Infinity, false)),
     /duplicate provider ID 41001/
   );
+});
+
+test("Lyon diagnostic samples both filters through one paced transport and preserves explicit offers", async t => {
+  const { sampleFirstPage } = await import("../../../sources/first-page-sample.js");
+  const starts: number[] = [];
+  const calls: string[] = [];
+  const url = "https://lyonstahl.com/properties/314-n-wilmington-blvd-915-w-c-st-wilmington-ca-90744/";
+  const detail = readFileSync(new URL("../../fixtures/lyon-stahl-dual-offer.html", import.meta.url), "utf8");
+  t.mock.method(globalThis, "fetch", async (input: string) => {
+    starts.push(Date.now());
+    calls.push(input);
+    if (input === LYON_SEARCH_URLS.sale || input === LYON_SEARCH_URLS.lease) {
+      return Response.json([{ permalink: url, status: null, sale_price: "$2,125,000" },
+        { permalink: "https://lyonstahl.com/properties/not-selected/" }]);
+    }
+    assert.equal(input, url);
+    return new Response(detail, { headers: { "content-type": "text/html" } });
+  });
+  const result = await withLyonClock(t, () => sampleFirstPage("lyon-stahl", 1));
+  assert.equal(result.runMeta.evidenceOnly, true);
+  assert.deepEqual(result.listings, []);
+  const page = result.sources[0].retainedObservations[0];
+  assert.deepEqual(page.passes.map(pass =>
+    [pass.transaction, pass.pageRowCount, pass.combinedProviderTotal, pass.sampleCount]), [
+    ["sale", 2, null, 1], ["lease", 2, null, 1],
+  ]);
+  assert.equal(page.passes[1].filterEvidence?.cardEvidence[0].fields.status, null);
+  assert.equal(page.passes[1].filterEvidence?.cardEvidence[0].detailIdentity?.lyonStahlPostId, "40528");
+  assert.deepEqual(page.samples.map(sample => (sample as { transactionType: string }).transactionType), ["Sale", "Lease"]);
+  assert.equal((page.samples[1] as { salePriceUsd?: number }).salePriceUsd, undefined);
+  assert.deepEqual(calls, [LYON_SEARCH_URLS.sale, LYON_SEARCH_URLS.lease, url, url]);
+  assert.ok(starts.slice(1).every((start, i) => start - starts[i] >= 10_000));
+});
+
+test("Lyon diagnostic preserves observed lease cards without treating their prices as lease Offers", async t => {
+  const { sampleFirstPage } = await import("../../../sources/first-page-sample.js");
+  const leaseCard = "https://lyonstahl.com/properties/lease-card/";
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string) => {
+    calls.push(input);
+    if (input === LYON_SEARCH_URLS.sale) return Response.json([]);
+    if (input === LYON_SEARCH_URLS.lease) {
+      return Response.json([{ permalink: leaseCard, sale_price: "$5,300,000", status: null }]);
+    }
+    assert.equal(input, leaseCard);
+    // The public detail has identity and visible sale text but no current lease Offer.
+    return new Response(`<title>Investment property</title><link rel="canonical" href="${leaseCard}"><link rel="shortlink" href="https://lyonstahl.com/?p=44759">
+      <div class="row marginsm"><div class="singleLeftProperties"><div class="propertyShortDesc">
+        <h2>3062-3074 W 8th St, Los Angeles, CA 90005</h2><i class="fa fa-map-marker"></i><strong>Los Angeles, CA</strong>
+      </div>
+      <div class="description-text"><p>Fully leased. Long-term tenants on NNN leases.</p>
+        <p hidden>Available for lease</p></div>
+      <section class="highlights"><h3>Investment Highlights</h3><ul>
+        <li>Fully occupied 8-tenant center.</li><li>Long-Term Tenants on NNN lease structure.</li>
+        <li hidden>In-place annual base rental income of $200,000.</li>
+      </ul></section>
+      <section class="description"><div><h3>Executive Summary</h3></div><div>
+        Example broker Alex Sample reports in-place annual base rental income of $321,000.25.
+      </div></section></div>
+      <aside><section class="description"><h3>Executive Summary</h3>In-place annual base rental income of $10,000.</section></aside>
+      <ul class="property-features-sec"><li><strong>Sale Price:</strong> $5,300,000</li></ul></div>`, {
+      headers: { "content-type": "text/html" },
+    });
+  });
+  const result = await withLyonClock(t, () => sampleFirstPage("lyon-stahl", 10));
+  const page = result.sources[0].retainedObservations[0];
+  assert.deepEqual(calls, [LYON_SEARCH_URLS.sale, LYON_SEARCH_URLS.lease, leaseCard]);
+  assert.deepEqual(page.samples, []);
+  assert.deepEqual(page.passes.map(pass => [pass.transaction, pass.pageRowCount]), [["sale", 0], ["lease", 1]]);
+  assert.equal(page.passes[1].filterEvidence?.cardEvidence[0].fields.sale_price, "$5,300,000");
+  assert.equal(page.passes[1].filterEvidence?.cardEvidence[0].detailIdentity?.lyonStahlPostId, "44759");
+  const observation = page.passes[1].filterEvidence?.detailObservations[0];
+  assert.equal(observation?.title, "3062-3074 W 8th St, Los Angeles, CA 90005");
+  assert.equal(observation?.location, "Los Angeles, CA");
+  assert.equal(observation?.currentMarketStatus, null);
+  assert.equal(observation?.oppositeFilterEvidence, true);
+  assert.deepEqual(observation?.visibleTransactionEvidence,
+    [{ source: "property_features", transaction: "sale", text: "Sale Price: $5,300,000" }]);
+  assert.deepEqual(observation?.tenantIncomeEvidence, [
+    { source: "property_highlights", kind: "occupancy", text: "Fully occupied 8-tenant" },
+    { source: "property_highlights", kind: "existing_tenant_lease_structure", text: "Long-Term Tenants on NNN lease structure" },
+    { source: "property_description", kind: "in_place_rental_income", text: "in-place annual base rental income of $321,000.25" },
+  ]);
+  assert.deepEqual(page.heldOccurrences, [{
+    transaction: "lease", url: leaseCard, reason: "detail_not_qualified",
+    detail: { kind: "rejected", reason: "missing RealEstateListing JSON-LD" },
+  }]);
+});
+
+test("Lyon diagnostic separates lease rate text from known status and excludes mismatched detail identity", async t => {
+  const { sampleFirstPage } = await import("../../../sources/first-page-sample.js");
+  const leaseUrl = "https://lyonstahl.com/properties/lease-rate/";
+  const wrong = "https://lyonstahl.com/properties/wrong-canonical/";
+  const unknown = "https://lyonstahl.com/properties/rental/";
+  t.mock.method(globalThis, "fetch", async (input: string) => {
+    if (input === LYON_SEARCH_URLS.sale) return Response.json([]);
+    if (input === LYON_SEARCH_URLS.lease) return Response.json([leaseUrl, wrong, unknown].map(permalink => ({ permalink })));
+    const canonical = input === wrong ? leaseUrl : input;
+    return new Response(`<title>Fixture office</title><link rel="canonical" href="${canonical}">
+      <link rel="shortlink" href="https://lyonstahl.com/?p=${input === unknown ? 51012 : 51010}">
+      <div class="row marginsm"><div class="singleLeftProperties">
+        <div class="propertyShortDesc"><h2>Fixture office</h2></div>
+        <div class="description-text">${input === unknown
+          ? "This property is no longer available for lease."
+          : "Freestanding office building available for lease in Inglewood."}</div>
+      </div>
+      <ul class="property-features-sec"><li><strong>Sale Price:</strong> ${input === unknown ? "Rental" : "$2.95/RSF NNN monthly"}</li></ul>
+      </div>`, { headers: { "content-type": "text/html" } });
+  });
+  const result = await withLyonClock(t, () => sampleFirstPage("lyon-stahl", 3));
+  const page = result.sources[0].retainedObservations[0];
+  const observations = page.passes[1].filterEvidence?.detailObservations;
+  assert.deepEqual(observations?.map(({ url, currentMarketStatus }) => [url, currentMarketStatus]), [
+    [leaseUrl, null], [unknown, null],
+  ]);
+  assert.deepEqual(observations?.[0].visibleTransactionEvidence, [
+    { source: "property_features", transaction: "lease", text: "Sale Price: $2.95/RSF NNN monthly" },
+    { source: "property_description", transaction: "lease", text: "Freestanding office building available for lease in Inglewood." },
+  ]);
+  assert.deepEqual(observations?.[1].visibleTransactionEvidence, [
+    { source: "property_features", transaction: null, text: "Sale Price: Rental" },
+    { source: "property_description", transaction: null, text: "This property is no longer available for lease." },
+  ]);
+  assert.deepEqual(page.samples, []);
+  assert.deepEqual(page.heldOccurrences[1], {
+    transaction: "lease", url: wrong, reason: "detail_not_qualified",
+    detail: { kind: "rejected", reason: "canonical or WordPress shortlink identity mismatch" },
+  });
+});
+
+test("Lyon holds conflicting WordPress IDs across accepted and unqualified details while keeping unique peers", async t => {
+  const { sampleFirstPage } = await import("../../../sources/first-page-sample.js");
+  const sale = "https://lyonstahl.com/properties/sale/";
+  const alias = "https://lyonstahl.com/properties/sale-alias/";
+  const unique = "https://lyonstahl.com/properties/unique/";
+  const lease = "https://lyonstahl.com/properties/lease/";
+  t.mock.method(globalThis, "fetch", async (input: string) => {
+    if (input === LYON_SEARCH_URLS.sale) return Response.json([sale, alias, unique].map(permalink => ({ permalink })));
+    if (input === LYON_SEARCH_URLS.lease) return Response.json([{ permalink: lease }]);
+    const property = '<div class="singleLeftProperties"><div class="propertyShortDesc"><h2>Fixture property</h2></div></div>';
+    const path = new URL(input).pathname.split("/")[2];
+    const html = input === lease ? `<title>Fixture property</title><link rel="canonical" href="${input}">
+      <link rel="shortlink" href="https://lyonstahl.com/?p=51011">
+      ${property}` : lyonFixture({ path, id: input === unique ? "51012" : "51011" }).replace("</body>", `${property}</body>`);
+    return new Response(html, { headers: { "content-type": "text/html" } });
+  });
+  const result = await withLyonClock(t, () => sampleFirstPage("lyon-stahl", 3));
+  const page = result.sources[0].retainedObservations[0];
+  assert.deepEqual(page.passes.map(pass => pass.filterEvidence?.detailObservations.map(observation => observation.url)), [[unique], []]);
+  assert.deepEqual(page.samples.map(sample => (sample as { url: string }).url), [unique]);
+  const holds = page.heldOccurrences as Array<{ reason: string; observation?: { url: string }; listing?: { url: string } }>;
+  assert.deepEqual(holds.flatMap(hold => hold.observation ? [hold.observation.url] : []), [sale, alias, lease]);
+  assert.deepEqual(holds.flatMap(hold => hold.listing ? [hold.listing.url] : []), [sale, alias]);
+});
+
+for (const settles of [true, false]) {
+  test(`Lyon diagnostic ${settles ? "continues after a settled" : "stops after an unsettled"} 404`, async t => {
+    const { sampleFirstPage } = await import("../../../sources/first-page-sample.js");
+    const first = "https://lyonstahl.com/properties/one/";
+    const peer = "https://lyonstahl.com/properties/two/";
+    const request = t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === LYON_SEARCH_URLS.sale) return Response.json([{ permalink: first }, { permalink: peer }]);
+      if (url === LYON_SEARCH_URLS.lease) return Response.json([]);
+      if (url === first) {
+        const body = settles ? null : new ReadableStream({ cancel() { throw new Error("cleanup failed"); } });
+        return new Response(body, { status: 404 });
+      }
+      assert.equal(url, peer);
+      return new Response(lyonFixture({ id: "50002", path: "two" }), { headers: { "content-type": "text/html" } });
+    });
+
+    const result = await withLyonClock(t, () => sampleFirstPage("lyon-stahl", 2));
+    const page = result.sources[0].retainedObservations[0];
+    assert.equal(request.mock.callCount(), settles ? 4 : 3);
+    assert.equal(page.samples.length, settles ? 1 : 0);
+    assert.deepEqual(page.heldOccurrences, [
+      { transaction: "sale", url: first, reason: "detail_request_failed", ...(settles ? { status: 404 } : {}) },
+      ...(settles ? [] : [{ transaction: "sale", url: peer, reason: "detail_not_attempted" }]),
+    ]);
+  });
+}
+
+test("Lyon samples both inventories and alternates detail requests before a provider pause", async t => {
+  const { sampleFirstPage } = await import("../../../sources/first-page-sample.js");
+  const sale = "https://lyonstahl.com/properties/sale/";
+  const lease = "https://lyonstahl.com/properties/lease/";
+  const next = "https://lyonstahl.com/properties/another-sale/";
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    calls.push(url);
+    if (url === LYON_SEARCH_URLS.sale) return Response.json([{ permalink: sale }, { permalink: next }]);
+    if (url === LYON_SEARCH_URLS.lease) return Response.json([{ permalink: lease }]);
+    return new Response(null, { status: url === sale ? 404 : 429 });
+  });
+  const result = await withLyonClock(t, () => sampleFirstPage("lyon-stahl", 6));
+  const page = result.sources[0].retainedObservations[0];
+  assert.deepEqual(calls, [LYON_SEARCH_URLS.sale, LYON_SEARCH_URLS.lease, sale, lease]);
+  assert.deepEqual(page.passes.map(pass => pass.pageRowCount), [2, 1]);
+  assert.deepEqual(page.heldOccurrences.at(-1), { transaction: "sale", url: next, reason: "detail_not_attempted" });
+});
+
+test("Lyon continues past a settled transient detail failure without repeating the request", async t => {
+  const { sampleFirstPage } = await import("../../../sources/first-page-sample.js");
+  const first = "https://lyonstahl.com/properties/first/";
+  const peer = "https://lyonstahl.com/properties/two/";
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    calls.push(url);
+    if (url === LYON_SEARCH_URLS.sale) return Response.json([{ permalink: first }, { permalink: peer }]);
+    if (url === LYON_SEARCH_URLS.lease) return Response.json([]);
+    if (url === first) throw new TypeError("fetch failed", { cause: { code: "ECONNRESET" } });
+    return new Response(lyonFixture({ id: "50002", path: "two" }), { headers: { "content-type": "text/html" } });
+  });
+  const result = await withLyonClock(t, () => sampleFirstPage("lyon-stahl", 6));
+  const page = result.sources[0].retainedObservations[0];
+  assert.deepEqual(calls, [LYON_SEARCH_URLS.sale, LYON_SEARCH_URLS.lease, first, peer]);
+  assert.equal(page.samples.length, 1);
+  assert.deepEqual(page.heldOccurrences, [{ transaction: "sale", url: first, reason: "detail_request_failed" }]);
+});
+
+for (const [status, headers] of [
+  [429, { "retry-after": "60" }], [403, {}], [302, {}],
+  [503, { "retry-after": "60" }], [200, { "cf-mitigated": "challenge" }],
+] as const) {
+  test(`Lyon preserves a late HTTP ${status} and stops after cancelling its body`, async t => {
+    const { sampleFirstPage } = await import("../../../sources/first-page-sample.js");
+    const first = "https://lyonstahl.com/properties/one/";
+    const peer = "https://lyonstahl.com/properties/two/";
+    let cancelled = 0;
+    const request = t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === LYON_SEARCH_URLS.sale) return Response.json([{ permalink: first }, { permalink: peer }]);
+      if (url === LYON_SEARCH_URLS.lease) return Response.json([]);
+      if (url !== first) return new Response(null, { status: 404 });
+      return new Promise<Response>(resolve => init?.signal?.addEventListener("abort", () => {
+        const body = new ReadableStream({ cancel() { cancelled++; } });
+        resolve(new Response(body, { status, headers }));
+      }, { once: true }));
+    });
+    const result = await withLyonClock(t, () => sampleFirstPage("lyon-stahl", 2));
+    assert.equal(cancelled, 1);
+    assert.equal(request.mock.callCount(), 3);
+    assert.deepEqual(result.sources[0].retainedObservations[0].heldOccurrences, [
+      { transaction: "sale", url: first, reason: "detail_request_failed", status },
+      { transaction: "sale", url: peer, reason: "detail_not_attempted" },
+    ]);
+  });
+}
+
+test("Lyon limits requests without discarding unvisited or repeated card evidence", async t => {
+  const { sampleFirstPage } = await import("../../../sources/first-page-sample.js");
+  const first = "https://lyonstahl.com/properties/first/";
+  const next = "https://lyonstahl.com/properties/next/";
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    calls.push(url);
+    if (url === LYON_SEARCH_URLS.sale) return Response.json([
+      { permalink: first }, { permalink: next, sale_price: "$100", secret: "omit-me" },
+      { permalink: next, sale_price: "$200" }, { permalink: "bad", title: "Orphan" },
+    ]);
+    if (url === LYON_SEARCH_URLS.lease) return Response.json([]);
+    return new Response(null, { status: 404 });
+  });
+  const result = await withLyonClock(t, () => sampleFirstPage("lyon-stahl", 1));
+  assert.deepEqual(calls, [LYON_SEARCH_URLS.sale, LYON_SEARCH_URLS.lease, first]);
+  const page = result.sources[0].retainedObservations[0];
+  const card = page.passes[0].filterEvidence!.cardEvidence[1];
+  assert.deepEqual(card.cardIndexes, [1, 2]);
+  assert.equal(card.fields.sale_price, "$100");
+  assert.deepEqual(card.repeatedFields, [{ sale_price: "$200" }]);
+  assert.equal(card.detailIdentity, null);
+  assert.deepEqual(page.heldOccurrences[0], {
+    transaction: "sale", cardIndex: 3, reason: "invalid_permalink", fields: { title: "Orphan" },
+  });
+  assert.doesNotMatch(JSON.stringify(result), /omit-me/);
+  assert.deepEqual(page.samples, []);
 });

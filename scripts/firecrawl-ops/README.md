@@ -12,6 +12,19 @@ more detailed operator guide.
 > use `firecrawl_healthcheck.sh`, `cre_status.sh`, and the exact checkpoint
 > manifest. Historical schedules and row counts are not deployment proof.
 
+## CRE terminal dashboard
+
+From the repository root, run `./scripts/firecrawl-ops/cre-watch.command`
+in a terminal. Leave it open across local sample runs. Add `--candidates` for
+candidate brokerages or `--once` for a snapshot. The [dashboard guide](cre_collector/README.md#watch-local-feed-checks)
+covers controls, custom boards and the separate checkpoint-series watcher.
+
+## Shared decision tools
+
+[The optional Jev client](jev/README.md) supports typed questions through
+Vercel AI Gateway. Its terminal command validates inputs offline by default.
+Routine CRE collection has no dependency on this package or its credentials.
+
 ## What Lives Here
 
 There are two main workstreams:

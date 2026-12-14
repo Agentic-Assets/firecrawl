@@ -1222,6 +1222,13 @@ export function parseColliersMainAddress(addr: string | null): {
     splitHead(withZip[1].trim());
     return out;
   }
+  const stateAndZip = out.country === "US" && s.match(/^(.*?),\s*([A-Za-z]+(?: [A-Za-z]+)*),\s*(\d{5}(?:-\d{4})?)\s*$/);
+  if (stateAndZip) {
+    out.state = stateAndZip[2];
+    out.postalCode = stateAndZip[3];
+    splitHead(stateAndZip[1].trim());
+    return out;
+  }
   const noZip = s.match(/^(.*?),\s*([A-Za-z]{2})\s*$/);
   if (noZip) {
     out.state = noZip[2].toUpperCase();
@@ -1233,18 +1240,44 @@ export function parseColliersMainAddress(addr: string | null): {
   return out;
 }
 
-export function colliersMainJsonLd(rawHtml: string): any | null {
+function colliersMainStructuredDetail(
+  rawHtml: string,
+  detail?: { entry: ColliersMainEntry; finalUrl: unknown; httpStatus: unknown }
+): { listing: any; pageName?: string } | null {
+  const graphListings: Array<{ listing: any; nodes: any[] }> = [];
   for (const m of rawHtml.matchAll(/<script[^>]*application\/ld\+json[^>]*>([\s\S]*?)<\/script>/g)) {
     try {
       const obj = JSON.parse(m[1].trim());
       const arr = Array.isArray(obj) ? obj : [obj];
       const found = arr.find((o: any) => o && o["@type"] === "RealEstateListing");
-      if (found) return found;
+      if (found) return { listing: found };
+      if (Array.isArray(obj?.["@graph"])) {
+        for (const node of obj["@graph"]) {
+          if (node?.["@type"] === "RealEstateListing") graphListings.push({ listing: node, nodes: obj["@graph"] });
+        }
+      }
     } catch {
       // skip malformed block
     }
   }
-  return null;
+  const [graph] = graphListings;
+  if (!graph || !detail) return graph ?? null;
+  const expectedUrl = new URL(detail.entry.url);
+  const matchesUrl = (value: unknown) =>
+    typeof value === "string" && URL.canParse(value) && new URL(value).href === expectedUrl.href;
+  if (graphListings.length !== 1 || detail.httpStatus !== 200 ||
+      expectedUrl.origin !== COLLIERS_MAIN_HOST || expectedUrl.username || expectedUrl.password ||
+      expectedUrl.search || expectedUrl.hash || colliersMainIdFromUrl(expectedUrl.href) !== detail.entry.id ||
+      clean(graph.listing.identifier)?.toLowerCase() !== detail.entry.id ||
+      !matchesUrl(graph.listing.url) || !matchesUrl(detail.finalUrl)) {
+    throw new Error("Colliers main detail JSON-LD graph lacks exact listing identity");
+  }
+  const pages = graph.nodes.filter((node: any) => node?.["@type"] === "WebPage" && matchesUrl(node.url));
+  return { listing: graph.listing, pageName: pages.length === 1 ? clean(pages[0].name) ?? undefined : undefined };
+}
+
+export function colliersMainJsonLd(rawHtml: string): any | null {
+  return colliersMainStructuredDetail(rawHtml)?.listing ?? null;
 }
 
 type ColliersMainLightBoxDetail = {
@@ -1280,73 +1313,46 @@ export function parseColliersMainDetail(entry: ColliersMainEntry, doc: ScrapedDo
   const md = doc.markdown ?? "";
   const httpStatus = doc.metadata?.statusCode;
   const title = clean(doc.metadata?.title) ?? "";
-  if (requireFreshDetails()) {
-    if (httpStatus === 404 || httpStatus === 410) {
-      return {
-        id: entry.id,
-        url: entry.url,
-        skip: "not_found",
-        lastUpdated: entry.lastmod ? entry.lastmod.slice(0, 10) : null,
-      };
-    }
-    if (colliersMainIsChallenge(doc)) {
-      throw new Error(
-        `Colliers main detail still challenged (status ${httpStatus ?? "?"}, title "${title.slice(0, 60)}")`
-      );
-    }
+  if (colliersMainIsChallenge(doc)) {
+    throw new Error(
+      `Colliers main detail still challenged (status ${httpStatus ?? "?"}, title "${title.slice(0, 60)}")`
+    );
   }
-  const ld = colliersMainJsonLd(raw);
-  const lightBox = ld ? null : colliersMainLightBoxDetail(raw, title);
-  if (!ld && !lightBox) {
-    // Live listings always carry a RealEstateListing JSON-LD block. Pages
-    // without one fall into three cases, handled distinctly:
-    if (requireFreshDetails()) {
-      // Strict refreshes may cache only transport-proven 404/410 tombstones.
-      // Unknown 200 templates, consent pages, and newly shaped challenge shells
-      // remain retryable so they cannot silently remove a live sitemap listing.
-      throw new Error(
-        `Colliers main HTTP ${httpStatus ?? "?"} detail lacks validated RealEstateListing JSON-LD`
-      );
+  if (httpStatus === 404 || httpStatus === 410) {
+    const expected = new URL(entry.url).href;
+    const sameUrl = (value: unknown) =>
+      typeof value === "string" && URL.canParse(value) && new URL(value).href === expected;
+    if (!sameUrl(doc.metadata?.sourceURL) || !sameUrl(doc.metadata?.url)) {
+      throw new Error("Colliers main detail not-found response lacks exact listing URL");
     }
-    const notFound =
-      /property not found|page not found|410 gone/i.test(title) ||
-      /Property Not Found/i.test(md.slice(0, 3000)) ||
-      httpStatus === 404 ||
-      httpStatus === 410;
-    if (notFound) {
-      // 1) Expired/removed listing (the sitemap lags). Tombstone so we neither
-      //    re-fetch it nor emit it.
-      return {
-        id: entry.id,
-        url: entry.url,
-        skip: "not_found",
-        lastUpdated: entry.lastmod ? entry.lastmod.slice(0, 10) : null,
-      };
-    }
-    if (colliersMainIsChallenge(doc)) {
-      // 2) Still a Cloudflare challenge after the retry wrapper exhausted its
-      //    attempts. Throw so it is retried (un-cached) on the next pass.
-      throw new Error(
-        `Colliers main detail still challenged (status ${httpStatus ?? "?"}, title "${title.slice(0, 60)}")`
-      );
-    }
-    // 3) A real 200 page that lacks the standard RealEstateListing JSON-LD
-    //    (rare alternate template, e.g. "Powered by LightBox"). Permanent, so
-    //    tombstone to avoid re-fetching it every run. ~0.1% in sampling.
     return {
       id: entry.id,
       url: entry.url,
-      skip: "no_structured_data",
+      skip: "not_found",
+      detailHttpStatus: httpStatus,
       lastUpdated: entry.lastmod ? entry.lastmod.slice(0, 10) : null,
     };
+  }
+  if (httpStatus === 401 || httpStatus === 403) {
+    throw new Error(`Colliers main detail access denied (HTTP ${httpStatus})`);
+  }
+  const structured = colliersMainStructuredDetail(raw, { entry, finalUrl: doc.metadata?.url, httpStatus });
+  const ld = structured?.listing;
+  const lightBox = ld ? null : colliersMainLightBoxDetail(raw, title);
+  if (!ld && !lightBox) {
+    // An unrecognized page cannot prove retirement or pass the runtime canary.
+    throw new Error(
+      `Colliers main HTTP ${httpStatus ?? "?"} detail lacks validated RealEstateListing JSON-LD or LightBox fields`
+    );
   }
   const ldName: string | null = clean(ld?.name) ?? lightBox?.name ?? null;
 
   // ldName: "Office For sale — 11701 I-30, Little Rock, AR 72209, USA | United States | Colliers"
   let typeWord: string | null = lightBox?.propertyType ?? null;
   let addrStr: string | null = lightBox?.address ?? null;
-  if (ld && ldName) {
-    const beforePipe = ldName.split("|")[0].trim();
+  const addressName = structured?.pageName ?? ldName;
+  if (ld && addressName) {
+    const beforePipe = addressName.split("|")[0].trim();
     const dash = beforePipe.split(/\s[—–-]\s/);
     if (dash.length >= 2) {
       typeWord = clean(
@@ -1509,6 +1515,7 @@ export function parseColliersMainDetail(entry: ColliersMainEntry, doc: ScrapedDo
       detailTemplate: lightBox ? "lightbox" : "real_estate_listing_json_ld",
       sublease: tx.sublease,
       jsonLdName: ldName,
+      jsonLdPageName: structured?.pageName,
       docCount: docs.length,
       photoCount: photos.length,
       contactCount: contactsDetailed.length,
@@ -1549,13 +1556,9 @@ export function appendColliersMainCache(path: string, listing: any): void {
 
 export function colliersMainCachedListingIsCurrent(entry: ColliersMainEntry, listing: any): boolean {
   if (!generationMatches(listing?.freshnessProvenance?.generationId)) return false;
-  if (
-    requireFreshDetails() &&
-    listing?.skip &&
-    listing.skip !== "not_found"
-  ) {
-    return false;
-  }
+  // Legacy cache rows can claim a tombstone based on page text alone.
+  if (listing?.skip && (listing.skip !== "not_found" ||
+      (listing.detailHttpStatus !== 404 && listing.detailHttpStatus !== 410))) return false;
   const sourceRevision = clean(entry.lastmod);
   const cachedRevision = clean(listing?.freshnessProvenance?.sourceRevision);
   // When the source publishes lastmod, it is the admission boundary for cache
@@ -1749,7 +1752,6 @@ export async function srcColliersMain(tx: Tx, max: number, monitor: boolean): Pr
     listing?.colliersMainRetainedObservation ? [listing.colliersMainRetainedObservation] : []);
   const pathConflicts = all.filter((listing) => listing?.skip === "path_conflict").length;
   const unconfirmedIndexOmissions = all.filter((listing) => listing?.skip === "unconfirmed_index_omission").length;
-  const noData = all.filter((l) => l?.skip === "no_structured_data").length;
   const errored = all.filter((l) => l?.detailError).length;
   const wantSale = (l: any) => l.transactionType === "Sale" || l.transactionType === "Sale/Lease";
   const wantLease = (l: any) => l.transactionType === "Lease" || l.transactionType === "Sale/Lease";
@@ -1770,7 +1772,7 @@ export async function srcColliersMain(tx: Tx, max: number, monitor: boolean): Pr
     ),
     note:
       `Main colliers.com folded into the colliers brokerage as colliers-main with main: id prefix; SalesTracker rows untouched. ` +
-      `${ok.length} live detail-enriched listing(s) of ${all.length} sitemap URL(s) scanned, ${notFound} expired/not-found and ${noData} no-structured-data (tombstoned), ${errored} detail error(s). ` +
+      `${ok.length} live detail-enriched listing(s) of ${all.length} sitemap URL(s) scanned, ${notFound} not-found and ${errored} detail error(s). ` +
       (pathConflicts ? `${pathConflicts} Coveo path conflict(s) held with source evidence. ` : "") +
       (unconfirmedIndexOmissions ? `${unconfirmedIndexOmissions} Coveo index omissions held without confirmation. ` : "") +
       `Sale pass returns Sale + Sale/Lease; lease pass returns Lease + Sale/Lease. ` +

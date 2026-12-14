@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { NativeEvidenceTerminalError } from "../../../lib/source-evidence/terminal-error.js";
+import { RetainedSourceError } from "../../../lib/source-observations.js";
 import {
   createPerformanceRecorder,
   resetPerformanceRecorderForTests,
@@ -419,6 +420,114 @@ test("Essex transport enforces host, byte bound, and Crawl-delay serially", asyn
   }
 });
 
+for (const result of ["settled_404", "retry_after_503", "unsettled_404", "unsettled_limit"] as const) {
+  test(`Essex dispatch honors response settlement and provider delay (${result})`, async () => {
+    const root = "https://essexrealtygroup.com/properties/";
+    const slugs = ["a-ready", "b-held", "c-later"];
+    const urls = slugs.map(slug => root + slug + "/");
+    const closed = root + "closed/";
+    const sitemap = "https://essexrealtygroup.com/properties-sitemap.xml";
+    const calls: string[] = [];
+    let cancellationStarted = false;
+    let cancellationSettled = false;
+    const transport = createEssexTransport(async (input) => {
+      const url = String(input);
+      calls.push(url);
+      if (url === root) return new Response(archive(slugs.map(slug => card(slug, "ON MARKET"))));
+      if (url === root + "?sale_deal_status_id=3") return new Response(archive([card("closed", "CLOSED")]));
+      if (url === sitemap) return new Response(`<urlset>${[...urls, closed].map(member => `<url><loc>${member}</loc></url>`).join("")}</urlset>`);
+      if (url === urls[0]) return new Response(detail(1, "ON MARKET", slugs[0]));
+      if (url === urls[1]) {
+        const body = new ReadableStream<Uint8Array>({ async cancel() {
+          cancellationStarted = true;
+          if (result.startsWith("unsettled_")) throw new Error("offline cleanup refused");
+          await Promise.resolve();
+          cancellationSettled = true;
+        } });
+        if (result === "retry_after_503") return new Response(body, { status: 503, headers: { "Retry-After": "60" } });
+        if (result === "unsettled_limit") return new Response(body, { headers: { "Content-Length": "20000000" } });
+        return new Response(body, { status: 404 });
+      }
+      assert.equal(url, urls[2]);
+      assert.equal(cancellationSettled, true, "latter detail must wait for provider response cleanup");
+      return new Response(detail(3, "ON MARKET", slugs[2]));
+    }, async () => {}, 0);
+    await assert.rejects(srcEssexRealty("sale", 3, false, transport), (error: unknown) => {
+      if (result.startsWith("unsettled_")) {
+        assert.ok(error instanceof NativeEvidenceTerminalError);
+        assert.match(error.message, /cleanup unsettled/);
+      } else {
+        assert.ok(error instanceof RetainedSourceError);
+        const retained = error.retainedObservations[0] as {notAttempted: number; candidates: Array<{url: string}>};
+        assert.equal(retained.notAttempted, result === "settled_404" ? 0 : 1);
+        assert.deepEqual(retained.candidates.map(candidate => candidate.url), result === "settled_404" ? [urls[0], urls[2]] : [urls[0]]);
+      }
+      return true;
+    });
+    assert.equal(cancellationStarted, true);
+    assert.equal(cancellationSettled, !result.startsWith("unsettled_"));
+    assert.deepEqual(calls.slice(3), result === "settled_404" ? urls : urls.slice(0, 2));
+  });
+}
+
+test("Essex waits for the provider and crawl spacing on retries, then continues with the next detail", async (t) => {
+  let clock = 10_000;
+  t.mock.method(Date, "now", () => clock);
+  const root = "https://essexrealtygroup.com/properties/";
+  const calls: Array<{url: string; at: number}> = [];
+  const delays: number[] = [];
+  let cancelled = false;
+  const transport = createEssexTransport(async (input) => {
+    calls.push({ url: String(input), at: clock });
+    if (calls.length === 1) {
+      const body = new ReadableStream<Uint8Array>({ cancel() { cancelled = true; } });
+      return new Response(body, { status: 503, headers: { "Retry-After": "12" } });
+    }
+    assert.equal(cancelled, true);
+    if (calls.length === 2) return new Response("rate limited", { status: 429 });
+    return new Response("ok");
+  }, async (delayMs) => { delays.push(delayMs); clock += delayMs; });
+  assert.equal(await transport.getText(root + "first/"), "ok");
+  assert.equal(await transport.getText(root + "next/"), "ok");
+  assert.deepEqual(delays, [12_000, 10_000, 10_000]);
+  assert.deepEqual(calls, [
+    { url: root + "first/", at: 10_000 },
+    { url: root + "first/", at: 22_000 },
+    { url: root + "first/", at: 32_000 },
+    { url: root + "next/", at: 42_000 },
+  ]);
+});
+
+test("Essex preserves a hard denial as the cause after an earlier detail error in a mismatched archive", async () => {
+  const root = "https://essexrealtygroup.com/properties/";
+  const slugs = ["a-absent", "b-denied", "c-later", "archive-only"];
+  const urls = slugs.map(slug => root + slug + "/");
+  const sitemap = "https://essexrealtygroup.com/properties-sitemap.xml";
+  const calls: string[] = [];
+  const transport = createEssexTransport(async (input) => {
+    const url = String(input);
+    calls.push(url);
+    if (url === root) return new Response(archive(slugs.map(slug => card(slug, "ON MARKET"))));
+    if (url === root + "?sale_deal_status_id=3") return new Response(archive([card("closed", "CLOSED")]));
+    if (url === sitemap) return new Response(`<urlset>${[...urls.slice(0, 3), root + "closed/"].map(member => `<url><loc>${member}</loc></url>`).join("")}</urlset>`);
+    if (url === urls[0]) return new Response("Missing", { status: 404 });
+    if (url === urls[1]) return new Response("Denied", { status: 403, headers: { "Retry-After": "1" } });
+    assert.fail("must not dispatch or retry after a hard denial");
+  }, async () => {}, 0);
+  await assert.rejects(srcEssexRealty("sale", 4, false, transport), (error: unknown) => {
+    assert.ok(error instanceof RetainedSourceError);
+    assert.match(error.message, /HTTP 403/);
+    assert.match(String(error.cause), /HTTP 403/);
+    assert.ok(error.retainedObservations.some(item => JSON.stringify(item).includes("archive-only")));
+    const details = error.retainedObservations.at(-1) as {notAttempted: number; held: Array<{reason: string}>};
+    assert.equal(details.notAttempted, 1);
+    assert.match(details.held[0].reason, /HTTP 404/);
+    assert.match(details.held[1].reason, /HTTP 403/);
+    return true;
+  });
+  assert.deepEqual(calls.slice(3), urls.slice(0, 2));
+});
+
 test("Essex transport records bounded direct outcomes and pacing without changing errors", async () => {
   const dir = mkdtempSync(join(tmpdir(), "essex-direct-performance-"));
   const path = join(dir, "performance.json");
@@ -727,3 +836,43 @@ test("Essex requires one unambiguous positive WordPress property page identity",
   assert.throws(() => parseEssexDetail(primary.replace("postid-15709", "postid-15709 postid-15875"), url, "under_contract"), /WordPress/);
 
 });
+
+for (const direction of ["archive_only", "sitemap_only"] as const) {
+  test(`Essex retains validated peers and holds detail lifecycle conflicts on ${direction}`, async () => {
+    const archiveUrl = "https://essexrealtygroup.com/properties/";
+    const peerSlugs = ["conflict", "healthy"];
+    const current = archive([
+      ...peerSlugs.map(slug => card(slug, "UNDER CONTRACT")),
+      ...(direction === "archive_only" ? [card("left-only", "ON MARKET")] : []),
+    ]);
+    const sitemap = `<urlset>${[...peerSlugs, "closed", ...(direction === "sitemap_only" ? ["right-only"] : [])]
+      .map(slug => `<url><loc>${archiveUrl}${slug}/</loc></url>`).join("")}</urlset>`;
+    const responses = new Map([
+      [archiveUrl, current],
+      [`${archiveUrl}?sale_deal_status_id=3`, archive([card("closed", "CLOSED")])],
+      ["https://essexrealtygroup.com/properties-sitemap.xml", sitemap],
+      [`${archiveUrl}conflict/`, detail(123, "ON MARKET", "conflict")],
+      [`${archiveUrl}healthy/`, detail(456, "UNDER CONTRACT", "healthy")],
+    ]);
+    const calls: string[] = [];
+    await assert.rejects(srcEssexRealty("sale", Infinity, false, { async getText(url) {
+      calls.push(url);
+      assert.ok(responses.has(url));
+      return responses.get(url)!;
+    } }), (error: any) => {
+      const [discrepancy, peers] = error.retainedObservations;
+      assert.match(error.message, /reconciliation failed/);
+      assert.deepEqual(discrepancy.archiveOnly, direction === "archive_only" ? [`${archiveUrl}left-only/`] : []);
+      assert.deepEqual(discrepancy.sitemapOnly, direction === "sitemap_only" ? [`${archiveUrl}right-only/`] : []);
+      assert.equal(peers.coverage, "partial_unknown");
+      assert.deepEqual(peers.candidates.map((row: any) => row.id), ["properties/healthy"]);
+      assert.equal(peers.held.length, 1);
+      assert.equal(peers.held[0].wordpressPageId, "123");
+      assert.equal(peers.held[0].archiveLifecycle, "under_contract");
+      assert.equal(peers.held[0].detailLifecycle, "on_market");
+      assert.match(peers.held[0].responseTextSha256, /^[a-f0-9]{64}$/);
+      return true;
+    });
+    assert.deepEqual(calls, [...responses.keys()]);
+  });
+}

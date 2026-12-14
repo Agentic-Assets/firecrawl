@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  fetchMarcusDetailHtml, marcusPost, enrichMarcusListing,
+  fetchMarcusDetailHtml, marcusPost, enrichMarcusListing, MARCUS_DETAIL_CACHE_SCHEMA_VERSION,
   prepareMarcusDetailCache, appendMarcusDetailCache, readMarcusDetailCache,
+  srcMarcusMillichap,
 } from "../../../sources/marcus-millichap.js";
 import { summarizeListingFreshness } from "../../../lib/freshness.js";
 import { createPerformanceRecorder, setPerformanceRecorderForTests, resetPerformanceRecorderForTests } from "../../../lib/performance.js";
 
-const URL = "https://www.marcusmillichap.com/properties/fixture";
+const URL = "https://www.marcusmillichap.com/properties/311372/fixture";
+const OTHER_URL = "https://www.marcusmillichap.com/properties/311955/other";
 const DEADLINE = 37;
 const HTML = `<html><main><h1>Recovered property</h1>
 <div class="score-hero-body"><p>10 Main Street, Dallas, TX 75201</p></div>
@@ -18,6 +20,11 @@ const HTML = `<html><main><h1>Recovered property</h1>
 <div class="mm-property-documents-button"><a href="https://public.example/om.pdf">Offering memorandum</a></div>
 <img src="https://mmimageservice.azurewebsites.net/api/image/property/fixture.jpg">
 <iframe src="https://www.youtube.com/embed/fixture"></iframe></main></html>`;
+const responseAt = (url = URL, body: BodyInit = HTML) => {
+  const response = new Response(body);
+  Object.defineProperty(response, "url", { value: url });
+  return response;
+};
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
 
 function fakeClock(t: TestContext) {
@@ -51,14 +58,14 @@ for (const stage of ["headers", "body"] as const) {
     const urls: string[] = [];
     globalThis.fetch = (async (url, init) => {
       urls.push(String(url)); calls++; active++; maximum = Math.max(maximum, active);
-      if (calls === 2) { active--; return new Response(HTML); }
+      if (calls === 2) { active--; return responseAt(); }
       const stalled = new Promise<string>((_, reject) => {
         init!.signal!.addEventListener("abort", () => {
           aborts++; active--; reject(new DOMException("aborted", "AbortError"));
         }, { once: true });
       });
       if (stage === "headers") return stalled.then(() => new Response("unused"));
-      const response = new Response("unused"); response.text = () => stalled;
+      const response = responseAt(URL, "unused"); response.text = () => stalled;
       return response;
     }) as typeof fetch;
     const result = observe(fetchMarcusDetailHtml(URL, DEADLINE));
@@ -97,7 +104,7 @@ test("Marcus waits for delayed local settlement and records only a permitted rep
   let calls = 0, active = 0, maximum = 0;
   globalThis.fetch = ((_url, init) => {
     calls++; active++; maximum = Math.max(maximum, active);
-    if (calls === 2) { active--; return Promise.resolve(new Response(HTML)); }
+    if (calls === 2) { active--; return Promise.resolve(responseAt()); }
     return new Promise<Response>((_, reject) => init!.signal!.addEventListener("abort", () => {
       setTimeout(() => { active--; reject(new DOMException("settled", "AbortError")); }, 500);
     }, { once: true }));
@@ -118,7 +125,7 @@ for (const stage of ["headers", "body", "body_cancel_stalls"] as const) {
     globalThis.fetch = (async () => {
       calls++;
       if (stage === "headers") return new Promise<Response>(() => {});
-      const response = new Response(new ReadableStream({
+      const response = responseAt(URL, new ReadableStream({
         cancel() { if (stage === "body_cancel_stalls") return new Promise<void>(() => {}); },
       }));
       response.text = () => new Promise<string>(() => {});
@@ -137,7 +144,7 @@ test("Marcus settlement after the one-second wait cannot dispatch a late replace
   const result = observe(fetchMarcusDetailHtml(URL, DEADLINE));
   await flush(); await advance(t, DEADLINE); await untilSettled(t, result, 1100);
   assert.ok(result() && "error" in result()!);
-  resolve(new Response(HTML)); await flush(); await advance(t, 5000);
+  resolve(responseAt()); await flush(); await advance(t, 5000);
   assert.equal(calls, 1);
 });
 
@@ -146,7 +153,7 @@ for (const status of [200, 403, 429]) {
     fakeClock(t); let resolve!: (response: Response) => void, calls = 0;
     globalThis.fetch = (() => {
       calls++;
-      if (calls > 1) return Promise.resolve(new Response(HTML));
+      if (calls > 1) return Promise.resolve(responseAt());
       return new Promise<Response>(r => { resolve = r; });
     }) as typeof fetch;
     const result = observe(fetchMarcusDetailHtml(URL, DEADLINE));
@@ -162,11 +169,11 @@ for (const stage of ["late_headers", "known_body"] as const) {
   test(`Marcus ${stage} with unsettled body cancellation never permits a replacement`, async t => {
     fakeClock(t);
     let calls = 0, cancellations = 0, resolveHeaders!: (response: Response) => void;
-    const response = new Response("provider body");
+    const response = responseAt(URL, "provider body");
     response.body!.cancel = () => { cancellations++; return new Promise<void>(() => {}); };
     globalThis.fetch = ((_url, init) => {
       calls++;
-      if (calls > 1) return Promise.resolve(new Response(HTML));
+      if (calls > 1) return Promise.resolve(responseAt());
       if (stage === "late_headers") return new Promise<Response>(r => { resolveHeaders = r; });
       response.text = () => new Promise<string>((_, reject) => init!.signal!.addEventListener("abort",
         () => reject(new DOMException("body settled", "AbortError")), { once: true }));
@@ -187,8 +194,8 @@ test("Marcus known-body cancellation settling within grace permits one later rep
   let calls = 0, cancellations = 0;
   globalThis.fetch = ((_url, init) => {
     calls++;
-    if (calls > 1) return Promise.resolve(new Response(HTML));
-    const response = new Response("provider body");
+    if (calls > 1) return Promise.resolve(responseAt());
+    const response = responseAt(URL, "provider body");
     response.body!.cancel = () => {
       cancellations++;
       return new Promise<void>(resolve => setTimeout(resolve, 500));
@@ -204,12 +211,45 @@ test("Marcus known-body cancellation settling within grace permits one later rep
   assert.deepEqual(result(), { value: HTML }); assert.equal(calls, 2); assert.equal(cancellations, 1);
 });
 
-for (const status of [403, 404, 429, 503]) {
+for (const status of [403, 404, 429, 500, 503]) {
   test(`Marcus detail HTTP${status} is not a deadline retry`, async t => {
     fakeClock(t); let calls = 0;
     globalThis.fetch = (async () => { calls++; return new Response("refused", { status }); }) as typeof fetch;
     await assert.rejects(fetchMarcusDetailHtml(URL, DEADLINE), new RegExp(`HTTP ${status}`));
     assert.equal(calls, 1);
+  });
+}
+
+for (const outcome of ["canceled", "stalled", "rejected"] as const) {
+  test(`Marcus redirect with ${outcome} body cleanup never retries`, async t => {
+    fakeClock(t);
+    let calls = 0, cancellations = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      return new Response(new ReadableStream({
+        cancel() {
+          cancellations++;
+          if (outcome === "rejected") return Promise.reject(new Error("cancellation failed"));
+          return new Promise<void>(resolve => {
+            if (outcome === "canceled") setTimeout(resolve, DEADLINE - 1);
+          });
+        },
+      }), { status: 307, headers: { location: OTHER_URL } });
+    }) as typeof fetch;
+    const result = observe(fetchMarcusDetailHtml(URL, DEADLINE));
+    await flush();
+    if (outcome !== "rejected") {
+      assert.equal(result(), undefined);
+      await advance(t, outcome === "canceled" ? DEADLINE - 1 : DEADLINE);
+    }
+    assert.ok(result() && "error" in result()!);
+    const { error } = result() as { error: Error };
+    assert.match(error.message, outcome === "canceled"
+      ? /HTTP 307 redirect refused$/
+      : /HTTP 307 redirect body cleanup could not be confirmed/);
+    await advance(t, 5000);
+    assert.equal(calls, 1);
+    assert.equal(cancellations, 1);
   });
 }
 
@@ -231,12 +271,16 @@ test("Marcus POST timeout remains one request even when its abort settles", asyn
   assert.ok(result() && "error" in result()!); assert.equal(calls, 1);
 });
 
-test("Marcus initial detail success keeps its original request and single attempt", async t => {
+test("Marcus public detail uses the default fetch user agent on its first request", async t => {
   fakeClock(t); let calls = 0;
   globalThis.fetch = (async (url, init) => {
     calls++; assert.equal(String(url), URL); assert.equal(init!.method, undefined);
-    assert.deepEqual(init!.headers, { accept: "text/html,*/*", referer: "https://www.marcusmillichap.com/properties", "user-agent": "Mozilla/5.0 CRE collector" });
-    return new Response(HTML);
+    const headers = new Headers(init!.headers);
+    assert.equal(headers.get("accept"), "text/html,*/*");
+    assert.equal(headers.get("referer"), "https://www.marcusmillichap.com/properties");
+    return headers.has("user-agent")
+      ? new Response("The page cannot be displayed because an internal server error has occurred.", { status: 500 })
+      : responseAt();
   }) as typeof fetch;
   assert.equal(await fetchMarcusDetailHtml(URL, DEADLINE), HTML); assert.equal(calls, 1);
 });
@@ -248,7 +292,7 @@ test("Marcus recovered detail preserves rich enrichment and same-generation succ
   t.after(() => { if (previous === undefined) delete process.env.CRE_REFRESH_GENERATION; else process.env.CRE_REFRESH_GENERATION = previous; });
   globalThis.fetch = ((_url, init) => {
     calls++;
-    if (calls === 2) return Promise.resolve(new Response(HTML));
+    if (calls === 2) return Promise.resolve(responseAt());
     return new Promise<Response>((_, reject) => init!.signal!.addEventListener("abort",
       () => reject(new DOMException("aborted", "AbortError")), { once: true }));
   }) as typeof fetch;
@@ -269,11 +313,19 @@ test("Marcus recovered detail preserves rich enrichment and same-generation succ
   prepareMarcusDetailCache(path, generation); appendMarcusDetailCache(path, generation, base, row);
   assert.deepEqual(readMarcusDetailCache(path, generation, [base]).get("fixture"), row);
   assert.equal(readMarcusDetailCache(path, "different-generation", [base]).size, 0);
+  const currentCache = readFileSync(path, "utf8");
+  writeFileSync(path, currentCache.replaceAll(`"schemaVersion":${MARCUS_DETAIL_CACHE_SCHEMA_VERSION}`, '"schemaVersion":2'));
+  assert.equal(readMarcusDetailCache(path, generation, [base]).size, 0);
 });
 
 test("Marcus enrichment fixture is already usable with its original resources", async t => {
   fakeClock(t); let calls = 0;
-  globalThis.fetch = (async () => { calls++; return new Response(HTML); }) as typeof fetch;
+  globalThis.fetch = (async () => {
+    calls++;
+    const path = new globalThis.URL(URL).pathname;
+    const head = `<head><link href="${path}" rel="canonical"><meta property="og:url" content="${path}"></head>`;
+    return responseAt(URL, HTML.replace("<main>", `${head}<main>`));
+  }) as typeof fetch;
   const row = await enrichMarcusListing({ id: "fixture", url: URL });
   assert.equal(row.detailError, undefined); assert.equal(calls, 1);
   assert.equal(row.street, "10 Main Street");
@@ -282,12 +334,45 @@ test("Marcus enrichment fixture is already usable with its original resources", 
   assert.ok(row.media.some((d: any) => d.url.includes("youtube.com")));
 });
 
+test("Marcus holds the tile for an unexpected final route or an out-and-back redirect", async t => {
+  const finalUrls = [OTHER_URL, "https://www.marcusmillichap.com/properties?error=SelectedPropertyNotFound", URL];
+  for (const finalUrl of finalUrls) {
+    const response = responseAt(finalUrl);
+    Object.defineProperty(response, "redirected", { value: finalUrl === URL });
+    const request = t.mock.method(globalThis, "fetch", async () => response);
+    const base = { id: "311372", url: URL, name: "Original tile" };
+    const row = await enrichMarcusListing(base);
+    assert.match(row.detailError, /response URL did not match/);
+    assert.equal(row.name, base.name);
+    assert.equal(row.detailObservedAt, undefined);
+    assert.equal(request.mock.callCount(), 1);
+    request.mock.restore();
+  }
+});
+
+test("Marcus holds the tile when canonical or Open Graph markup names a different property", async t => {
+  for (const witness of ["canonical", "og:url"]) {
+    const marker = witness === "canonical"
+      ? `<link rel="canonical" href="${OTHER_URL}"><meta property="og:url" content="${URL}">`
+      : `<link rel="canonical" href="${URL}"><meta property="og:url" content="${OTHER_URL}">`;
+    const request = t.mock.method(globalThis, "fetch", async () =>
+      responseAt(URL, HTML.replace("<main>", `<head>${marker}</head><main>`)));
+    const base = { id: "311372", url: URL, name: "Original tile" };
+    const row = await enrichMarcusListing(base);
+    assert.match(row.detailError, /published property URL did not match/);
+    assert.equal(row.name, base.name);
+    assert.equal(row.detailObservedAt, undefined);
+    assert.equal(request.mock.callCount(), 1);
+    request.mock.restore();
+  }
+});
+
 test("Marcus failed detail remains an error and never enters success cache", async t => {
   fakeClock(t); let calls = 0;
-  globalThis.fetch = (async () => { calls++; return new Response("captcha verify you are human"); }) as typeof fetch;
+  globalThis.fetch = (async () => { calls++; return responseAt(URL, "captcha verify you are human"); }) as typeof fetch;
   const base = { id: "failed", activityId: "failed", url: URL };
   const row = await enrichMarcusListing(base);
-  assert.ok(row.detailError); assert.equal(calls, 1);
+  assert.match(row.detailError, /detail HTML did not contain a verified/); assert.equal(calls, 1);
   assert.equal(summarizeListingFreshness([row]).detailErrors, 1);
   const dir = mkdtempSync(join(tmpdir(), "marcus-failed-cache-")); t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "cache.jsonl"); prepareMarcusDetailCache(path, "attempt");
@@ -295,9 +380,56 @@ test("Marcus failed detail remains an error and never enters success cache", asy
   assert.equal(readMarcusDetailCache(path, "attempt", [base]).size, 0);
 });
 
+test("Marcus holds redirected and failed details while enriching the eligible peer", async t => {
+  const cwd = process.cwd();
+  const dir = mkdtempSync(join(tmpdir(), "marcus-partial-coverage-"));
+  process.chdir(dir);
+  t.after(() => { process.chdir(cwd); rmSync(dir, { recursive: true, force: true }); });
+
+  const detailRequests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string | URL | Request, options?: RequestInit) => {
+    const path = new globalThis.URL(String(url)).pathname;
+    if (path === "/api/contentsearch/properties") {
+      return Response.json({ Results: { TotalCount: 3, Properties: [{ ActivityId: "failed" }] } });
+    }
+    if (path === "/api/contentsearch/mapproperties") {
+      return Response.json({ Results: ["failed", "redirected", "peer"].map(ActivityId => ({ ActivityId })) });
+    }
+    if (path === "/api/contentsearch/mappropertydetail") {
+      const { activityId } = JSON.parse(String(options?.body));
+      return Response.json({ Results: {
+        PropertyUrl: `/properties/${activityId}`,
+        PropertyDetail: `<div class="mm-tile" data-dealid="${activityId}"><h2>Tile ${activityId}</h2></div>`,
+      } });
+    }
+    detailRequests.push(path);
+    if (path === "/properties/failed") return new Response(null, { status: 500 });
+    if (path === "/properties/redirected") return Response.redirect(OTHER_URL, 302);
+    if (path === "/properties/peer") return responseAt(String(url));
+    throw new Error("Unexpected Marcus request");
+  });
+  const progress = t.mock.method(console, "error", () => {});
+  const result = await srcMarcusMillichap("sale", Infinity, false);
+  assert.equal(result.totalAvailable, 3);
+  assert.equal(result.truncated, true);
+  assert.match(result.note ?? "", /Kept 2 tile rows?/);
+  const [failed, redirected, peer] = result.listings;
+  assert.equal(failed.name, "Tile failed");
+  assert.match(failed.detailError, /HTTP 500/);
+  assert.equal(failed.freshnessProvenance.detailScope, "inventory_feed");
+  assert.equal(redirected.name, "Tile redirected");
+  assert.match(redirected.detailError, /HTTP 302 redirect refused/);
+  assert.equal(redirected.freshnessProvenance.detailScope, "inventory_feed");
+  assert.equal(redirected.detailObservedAt, undefined);
+  assert.equal(peer.name, "Recovered property");
+  assert.equal(peer.freshnessProvenance.detailScope, "detail_page");
+  assert.deepEqual(detailRequests.sort(), ["/properties/failed", "/properties/peer", "/properties/redirected"]);
+  assert.ok(progress.mock.calls.some(({ arguments: args }) => String(args[0]).includes("3/3, 2 failed")));
+});
+
 test("Marcus invalid timeout is refused before transport", async t => {
   fakeClock(t); let calls = 0;
-  globalThis.fetch = (async () => { calls++; return new Response(HTML); }) as typeof fetch;
+  globalThis.fetch = (async () => { calls++; return responseAt(); }) as typeof fetch;
   for (const timeout of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
     await assert.rejects(fetchMarcusDetailHtml(URL, timeout), RangeError);
   }

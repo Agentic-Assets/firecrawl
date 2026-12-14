@@ -35,3 +35,14 @@ DOCUMENT_BENCH_MAX_ID_CHARS = 80
 # Use the same 4 MiB ceiling as the series status reader; smaller receipts keep
 # their own existing read bounds.
 CRE_NOTIFICATION_PIPELINE_CHILD_MANIFEST_MAX_BYTES = 4 * 1024 * 1024
+
+# Jev handles one short advisory decision at a time. Leave room for Gateway
+# latency, never replay a potentially billed call, and reject oversized input
+# explicitly. The byte bound is a local safety ceiling, not a token estimate.
+JEV_TIMEOUT_MS = 30_000
+JEV_MAX_RETRIES = 0
+JEV_MAX_INPUT_BYTES = 512 * 1024
+# Keep an explicitly reviewed excerpt to a short passage, never a full document.
+JEV_REVIEW_EXCERPT_MAX_CHARS = 2_000
+# Bound unique paid decisions and the size of the local per-item report.
+JEV_REVIEW_BATCH_MAX_ROWS = 256

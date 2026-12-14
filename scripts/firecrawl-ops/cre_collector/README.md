@@ -2,11 +2,111 @@
 
 This directory contains the active collector and ingestor for the shared CRE listing database. Use this map to find the right code; use fresh run receipts and scheduler readback for current operating status.
 
+## Watch local feed checks
+
+From the repository root, open a **Codex terminal** and leave one of these
+commands running. Use a shell prompt, not a browser address bar.
+
+```sh
+./scripts/firecrawl-ops/cre-watch.command
+./scripts/firecrawl-ops/cre-watch.command --candidates
+```
+
+The first command follows registered feed samples. The second follows
+candidate brokerages in a separate terminal. The [launcher](../cre-watch.command)
+runs the [Python dashboard](reporting/fleet_watch.py). Both are tracked in Git.
+The dashboard only needs Python 3. It reads the local summary once a second
+and follows later runs on the same board. Leave it open between runs. In a
+noninteractive shell, or with `--once`, it prints a single snapshot.
+
+If the agent runs the [sampler](cre_sample.py) in a separate clone or uses
+`--board`, run its **Watch with** command from your permanent checkout's
+repository root. Only the board path is absolute. To keep using an
+already open viewer, have that sampler publish to the same board using its
+absolute path. A timestamped run directory pins the view to that single run.
+The dashboard does not start a collection or monitor production. For a
+checkpoint series use [the series watcher](START_HERE.md) instead.
+
+From the collector directory, the equivalent registered-feed command is
+
+```sh
+python3 -m reporting.fleet_watch
+```
+
+The display waits for the first summary, then shows the latest update time.
+Use **n** and **p** for pages, **q** to leave, or add `--once` for a snapshot.
+The progress bar and counts cover only the latest run. “Returned rows” includes
+flagged samples with data. Earlier results marked with `*` are listed separately.
+Pass a specific run directory to pin the display to it.
+
+To start a check, follow [local setup](SETUP.md) in a standalone test clone.
+Use the local Firecrawl stack for adapters that need it. In a second terminal
+in the same collector directory, choose eligible keys. Use `--all` only when every site permits the check.
+
+```sh
+python3 cre_sample.py svn pyramid-brokerage
+python3 cre_sample.py --max-items 6 lyon-stahl
+python3 cre_sample.py --inventory berger-commercial franklin-street daum-commercial newmark
+```
+
+To sample the additional brokerages without changing the registered feed
+dashboard, use the separate candidate board. These commands keep first-page
+evidence for review. They do not register sources or ingest listings.
+
+```sh
+python3 cre_sample.py --candidates tok-commercial blanca-commercial bwe dahlem
+python3 -m reporting.fleet_watch --candidates
+```
+
+The default is six rows per transaction where supported. Use `--max-items 1`
+through `10`. Buildout reads one shared page per brokerage, DAUM, Pyramid and
+JLL Investor check details from the first page, and Lyon Stahl checks up to six
+details per public sale and lease filter with ten seconds between starts.
+The Lyon check keeps returned cards beyond the detail cap and separates identity-matched page observations, visible terms
+and structured offers. A lease filter can include a sale investment.
+Franklin checks public cards and Berger
+observes one whole public page. Other adapters run the capped collector and may still
+enumerate inventory or use cached Firecrawl responses. Allow up to 210 seconds
+per feed (240 for Lyon Stahl). The sampler runs up to five checks at once. Two workers handle known
+direct feeds and two handle the remaining sites, including Firecrawl users.
+Sister feeds for CBRE, Colliers and JLL stay together in sequence. One dedicated
+worker handles Buildout serially with bounded provider backoff. Long provider holds defer the remaining shared
+requests. Run one sampler at a time per dashboard.
+
+Use `--inventory` separately from `--max-items` for deeper local diagnosis.
+Berger and Franklin Street use the published IntellCRE inventory request.
+Berger compares up to three ACTIVE and three CLOSED cards against their
+detail pages, ten seconds apart. A matched ID connects only the two IntellCRE
+observations. Each original label stays separate from the detail deal stage.
+Only selected public fields are retained. Filter labels and numeric sort
+values do not establish market status, pricing units, or historical identity.
+DAUM retains at most 12 pages per pass. When page boundaries repeat listings
+it can read up to three passes at the normal pace. The dashboard counts
+distinct URLs across passes and flags the result for review even when it
+matches the advertised total. Newmark already enumerates every inventory
+page, so this option keeps all mapped rows. Website identity conflicts and
+staging links stay separate. These checks produce private observations only.
+
+| Status | Meaning |
+| --- | --- |
+| Sample | The selected path returned rows. A row can represent a sold listing. |
+| Review | Partial evidence or a mapping issue needs attention. See the private artifact. |
+| Check | No usable sample, interrupted check or provider deferral. Inspect the local log. |
+
+The sampler exits with 1 when any selected feed needs attention. It keeps the
+private artifacts and logs under a fresh timestamped directory in
+`.scratch/cre-feed-watch` at the repo root. Override the run path with
+`--out NEW_DIRECTORY` or point a test clone at an existing local display with
+`--board DASHBOARD_DIRECTORY`. The viewer reads only the compact summary.
+This tool does not start scheduled jobs, write to the database, certify full
+coverage, or establish disappearance. Keep raw observations private.
+
 ## Find the right area
 
 | Work | Start here |
 | --- | --- |
 | Brokerage inventory and listing detail | [sources/](sources/) and [collect.ts](collect.ts); shared scraping and parsing live in [lib/](lib/) |
+| Find brokerages to test | [Candidate brokerage catalog](../../../docs/firecrawl-ops/references/cre-brokerage-candidates.md) |
 | Normalize and save listings | [cre_ingest.py](cre_ingest.py); existing listing validation is in [cre_validate.py](cre_validate.py) |
 | Run a refresh on Windows | [guarded incremental tiers and Windows launcher](../../../docs/firecrawl-ops/references/guarded-incremental-tiers.md); the shared refresh and series entrypoints are [cre_checkpoint_refresh.py](cre_checkpoint_refresh.py) and [cre_checkpoint_series.py](cre_checkpoint_series.py) |
 | Source health and partial-result qualification | [reporting/](reporting/); series, health, and notification code share source-bound proof checks |

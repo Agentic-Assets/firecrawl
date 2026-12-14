@@ -1,6 +1,10 @@
 import { buildoutRawScope, captureBuildoutRaw, preserveBuildoutRaw } from "./pure/buildout-raw-retention.js";
 import { buildoutCanonicalAttributeMap, buildoutFieldObservations, MAX_BUILDOUT_FIELD_ATTRIBUTES, safeBuildoutSpaceLiteral } from "./buildout-field-observations.js";
 import { observationNow } from "../lib/observation-clock.js";
+import { ProviderCleanupUnknown, ProviderDeferred } from "../lib/provider-outcome.js";
+import { providerRetryDelayMs } from "../lib/provider-delay.js";
+import { cancelResponseBody } from "../lib/response-body.js";
+import { possibleChallengeHeader } from "../lib/page-observations/index.js";
 // sources/buildout.ts - extracted verbatim from collect.ts (see tasks/tmp backup)
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -8,7 +12,11 @@ import { createHash } from "node:crypto";
 import * as cheerio from "cheerio";
 import { Marked } from "marked";
 import { brokerRef } from "../lib/broker.js";
-import { allBuildoutFeeds } from "./buildout-feeds/index.js";
+import {
+  allBuildoutFeeds,
+  buildoutFeedFor,
+  type BuildoutFeedCoordinates,
+} from "./buildout-feeds/index.js";
 import { CONCURRENCY } from "../lib/config.js";
 import { parseJsonBody, scrapeDoc, scrapeJson } from "../lib/scrape.js";
 import { BuildoutCurrentInventoryProof, BuildoutInventoryProofPage, SourceResult, Tx } from "../types.js";
@@ -58,36 +66,24 @@ export type BuildoutInventoryOpts = {
   jsonBackoffMs?: number;
 };
 
-// Buildout's implicit order can shift or repeat rows at page boundaries while
-// inventory changes. Both strict feeds therefore use the provider-supported
-// created_at + id order so new rows append deterministically; exact metadata,
-// page-shape, and unique-ID reconciliation still fail closed on source drift.
-export const BUILDOUT_SOURCE_INVENTORY_OPTS = {
-  svn: {
+// Stable provider ordering reduces drift at page boundaries. Exact metadata,
+// page shape and unique-ID checks still determine completeness.
+export function strictBuildoutInventoryOpts(
+  feed: Pick<BuildoutFeedCoordinates, "sourceKey" | "feedKey" | "listingsPage">
+): BuildoutInventoryOpts {
+  return {
     preferDirectJson: true,
-    directReferer: "https://svn.com/properties/",
+    directReferer: feed.listingsPage,
     inventorySort: BUILDOUT_STABLE_INVENTORY_SORT,
-    pageConcurrency: 1,
+    pageConcurrency: feed.sourceKey === "lee-associates" ? 3 : 1,
     requireCompletePages: true,
-    cacheSlug: "svn",
+    cacheSlug: feed.feedKey,
     usePageCache: true,
     recoveryPasses: 1,
     recoveryCooldownMs: 15000,
-    maxRecoveryPages: 60,
-  },
-  "lee-associates": {
-    preferDirectJson: true,
-    directReferer: "https://www.lee-associates.com/properties/",
-    inventorySort: BUILDOUT_STABLE_INVENTORY_SORT,
-    pageConcurrency: 3,
-    requireCompletePages: true,
-    cacheSlug: "lee-associates",
-    usePageCache: true,
-    recoveryPasses: 1,
-    recoveryCooldownMs: 15000,
-    maxRecoveryPages: 60,
-  },
-} as const satisfies Record<"svn" | "lee-associates", BuildoutInventoryOpts>;
+    maxRecoveryPages: feed.sourceKey === "franklin-street" ? 30 : 60,
+  };
+}
 
 export function buildoutInventoryUrl(
   pluginKey: string,
@@ -450,7 +446,38 @@ export async function sleepBuildoutJitter(): Promise<void> {
   await new Promise((r) => setTimeout(r, ms));
 }
 
-export async function directBuildoutJson(url: string, referer: string, timeoutMs = 15000): Promise<any> {
+const BUILDOUT_DIRECT_BUDGET_MS = 15_000;
+
+function isProviderHold(error: unknown): error is ProviderDeferred | ProviderCleanupUnknown {
+  return error instanceof ProviderDeferred || error instanceof ProviderCleanupUnknown;
+}
+
+class BuildoutDirectBackpressure extends ProviderDeferred {
+  readonly headers = new Headers();
+  constructor(readonly status: number, retryAfter: string | null) {
+    super(`direct GET ${status} (Buildout requested a retry delay)`);
+    if (retryAfter !== null) this.headers.set("retry-after", retryAfter);
+  }
+}
+
+type BuildoutRequestControl = { notBefore: number; hold?: ProviderDeferred | ProviderCleanupUnknown };
+
+async function awaitBuildoutRequestWindow(control: BuildoutRequestControl, deadline = Infinity): Promise<void> {
+  for (;;) {
+    if (control.hold) throw control.hold;
+    const waitMs = Math.ceil(control.notBefore - performance.now());
+    if (waitMs <= 0) return;
+    if (performance.now() + waitMs >= deadline) {
+      control.hold = new ProviderDeferred("Buildout provider retry delay exceeds the direct request budget");
+      throw control.hold;
+    }
+    await new Promise<void>(resolve => setTimeout(resolve, waitMs));
+  }
+}
+
+export async function directBuildoutJson(
+  url: string, referer: string, timeoutMs = BUILDOUT_DIRECT_BUDGET_MS
+): Promise<any> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -463,8 +490,19 @@ export async function directBuildoutJson(url: string, referer: string, timeoutMs
         referer,
       },
     });
+    const denied = [401, 403, 451].includes(res.status);
+    const ratePressure = res.status === 429 || (!res.ok && res.headers.has("retry-after"));
+    if (denied || ratePressure) {
+      const settled = await cancelResponseBody(res.body, Math.min(1000, timeoutMs));
+      if (!settled) throw new ProviderCleanupUnknown(`direct GET ${res.status} response did not settle`);
+      if (denied) throw new ProviderDeferred(`direct GET ${res.status} (Buildout access refused)`);
+      throw new BuildoutDirectBackpressure(res.status, res.headers.get("retry-after"));
+    }
     const body = await res.text();
     const parsed = parseJsonBody(body);
+    if (parsed === null && body.trimStart().startsWith("<") && possibleChallengeHeader(body)) {
+      throw new ProviderDeferred(`direct GET ${res.status} (Buildout access challenge)`);
+    }
     if (res.ok && parsed !== null) return observeBuildoutPage(parsed, res.url || url, "direct_json");
     const contentType = res.headers.get("content-type") ?? "unknown";
     const shape = parsed === null ? "non-json" : "json-error-status";
@@ -474,12 +512,47 @@ export async function directBuildoutJson(url: string, referer: string, timeoutMs
   }
 }
 
+async function directBuildoutInventoryPage(url: string, referer: string, control: BuildoutRequestControl): Promise<any> {
+  const deadline = performance.now() + BUILDOUT_DIRECT_BUDGET_MS;
+  let pressure: BuildoutDirectBackpressure | undefined;
+  for (let attempt = 1; ; attempt++) {
+    await awaitBuildoutRequestWindow(control, deadline);
+    if (control.hold) throw control.hold;
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0 && pressure) {
+      control.hold = pressure;
+      throw control.hold;
+    }
+    try {
+      return await directBuildoutJson(url, referer, Math.max(1, remaining));
+    } catch (error) {
+      if (error instanceof ProviderCleanupUnknown) control.hold = error;
+      if (control.hold) throw control.hold;
+      if (error instanceof BuildoutDirectBackpressure) {
+        pressure = error;
+        const delayMs = providerRetryDelayMs(error.headers, error.status, deadline - performance.now(), attempt);
+        if (delayMs !== null) {
+          control.notBefore = Math.max(control.notBefore, performance.now() + delayMs);
+          await sleepBuildoutJitter();
+          continue;
+        }
+      }
+      if (error instanceof BuildoutRepresentationError) throw error;
+      const hold = isProviderHold(error) ? error : pressure;
+      if (!hold) throw error;
+      control.hold = hold;
+      throw hold;
+    }
+  }
+}
+
 export async function fetchBuildoutInventoryPage(
   company: string,
   pluginKey: string,
   page: number,
   opts: BuildoutInventoryOpts,
-  expected: BuildoutInventoryPageExpectation | null = null
+  expected: BuildoutInventoryPageExpectation | null = null,
+  control: BuildoutRequestControl = { notBefore: 0 }
 ): Promise<any> {
   assertBuildoutCaptureScope(pluginKey, opts.cacheSlug);
   const url = buildoutInventoryUrl(pluginKey, page, opts.inventorySort);
@@ -500,15 +573,17 @@ export async function fetchBuildoutInventoryPage(
   let directSucceeded = false;
   if (opts.preferDirectJson) {
     try {
-      data = await directBuildoutJson(url, opts.directReferer ?? "https://buildout.com/");
+      data = await directBuildoutInventoryPage(url, opts.directReferer ?? "https://buildout.com/", control);
       directSucceeded = true;
       if (page === 0) console.error(`  ${company}: direct Buildout JSON available`);
     } catch (err) {
-      if (err instanceof BuildoutRepresentationError) throw err;
+      if (err instanceof BuildoutRepresentationError || isProviderHold(err)) throw err;
       console.error(`  ${company}: direct Buildout JSON failed for page ${page} (${err}); falling back to Firecrawl`);
     }
   }
   const directObservation = buildoutPageObservation(data);
+  if (data == null) await awaitBuildoutRequestWindow(control);
+  if (control.hold) throw control.hold;
   data ??= await scrapeJson(url, {
     timeout: 60000,
     jsonAttempts: opts.jsonAttempts,
@@ -559,7 +634,12 @@ export async function buildoutInventory(
   if (cached) buildoutCache.delete(memoryCacheKey);
   const cachedFailure = buildoutFailureCache.get(memoryCacheKey);
   if (cachedFailure) throw cachedFailure;
-  const first = await fetchBuildoutInventoryPage(company, pluginKey, 0, opts);
+  const control: BuildoutRequestControl = { notBefore: 0 };
+  const first = await fetchBuildoutInventoryPage(company, pluginKey, 0, opts, null, control)
+    .catch(error => {
+      if (isProviderHold(error)) buildoutFailureCache.set(memoryCacheKey, error);
+      throw error;
+    });
   const firstPage = assertBuildoutInventoryPage(first, 0, null, requireComplete);
   const total: number | null = requireComplete ? firstPage.total :
     Number.isInteger(first?.meta?.total) && first.meta.total >= 0 ? first.meta.total : null;
@@ -604,7 +684,7 @@ export async function buildoutInventory(
     let done = 1;
     let aborting = false;
     await pmap(pageNums, pageConcurrency, async (p) => {
-      if (aborting) {
+      if (aborting || control.hold) {
         unattemptedPages.add(p);
         return;
       }
@@ -615,7 +695,8 @@ export async function buildoutInventory(
           pluginKey,
           p,
           opts,
-          requireComplete ? firstPage : null
+          requireComplete ? firstPage : null,
+          control
         );
         assertBuildoutInventoryPage(d, p, firstPage, requireComplete);
         observedPages.set(p, d);
@@ -623,6 +704,7 @@ export async function buildoutInventory(
         done++;
         if (done % 25 === 0) console.error(`  ${company}: inventory page ${done}/${pages}`);
       } catch (err) {
+        if (isProviderHold(err)) return;
         if (err instanceof BuildoutNativeCaptureError || err instanceof BuildoutRepresentationError) throw err;
         failedPages.add(p);
         console.error(`  ${company}: inventory page ${p} FAILED after retries: ${err}`);
@@ -630,8 +712,15 @@ export async function buildoutInventory(
           aborting = true;
         }
       }
+    }).catch(error => {
+      // A sibling may discover an unsettled response while pmap drains.
+      if (!control.hold) throw error;
     });
 
+    if (control.hold) {
+      buildoutFailureCache.set(memoryCacheKey, control.hold);
+      throw control.hold;
+    }
     const recoveryPasses = assembleFromCache ? 0 : opts.recoveryPasses ?? 0;
     const maxRecoveryPages = opts.maxRecoveryPages ?? failureLimit;
     for (let pass = 1; pass <= recoveryPasses && failedPages.size > 0; pass++) {
@@ -647,13 +736,14 @@ export async function buildoutInventory(
           let directRecovered = false;
           if (opts.preferDirectJson) {
             try {
-              d = await directBuildoutJson(
+              d = await directBuildoutInventoryPage(
                 buildoutInventoryUrl(pluginKey, p, opts.inventorySort),
-                opts.directReferer ?? "https://buildout.com/"
+                opts.directReferer ?? "https://buildout.com/",
+                control
               );
               directRecovered = true;
             } catch (err) {
-              if (err instanceof BuildoutRepresentationError) throw err;
+              if (err instanceof BuildoutRepresentationError || isProviderHold(err)) throw err;
               d = await fetchBuildoutInventoryPage(
                 company,
                 pluginKey,
@@ -663,7 +753,8 @@ export async function buildoutInventory(
                   jsonAttempts: opts.jsonAttempts ?? 4,
                   jsonBackoffMs: opts.jsonBackoffMs ?? 12000,
                 },
-                requireComplete ? firstPage : null
+                requireComplete ? firstPage : null,
+                control
               );
             }
           } else {
@@ -676,7 +767,8 @@ export async function buildoutInventory(
                 jsonAttempts: opts.jsonAttempts ?? 4,
                 jsonBackoffMs: opts.jsonBackoffMs ?? 12000,
               },
-              requireComplete ? firstPage : null
+              requireComplete ? firstPage : null,
+              control
             );
           }
           if (directRecovered) captureBuildoutParsedPage(pluginKey, p, opts, d, "live", "direct_json");
@@ -696,6 +788,10 @@ export async function buildoutInventory(
           failedPages.delete(p);
           console.error(`  ${company}: recovered Buildout inventory page ${p}`);
         } catch (err) {
+          if (isProviderHold(err)) {
+            buildoutFailureCache.set(memoryCacheKey, err);
+            throw err;
+          }
           if (err instanceof BuildoutNativeCaptureError || err instanceof BuildoutRepresentationError) throw err;
           console.error(`  ${company}: inventory page ${p} still failed on recovery pass ${pass}: ${err}`);
         }
@@ -804,19 +900,20 @@ export type BuildoutDetailConfig = {
   company: string;
 };
 
+function coreBuildoutDetailConfig(sourceKey: "svn" | "lee-associates"): BuildoutDetailConfig {
+  const feed = buildoutFeedFor(sourceKey);
+  if (!feed) throw new Error(`missing Buildout coordinates for ${sourceKey}`);
+  return {
+    pluginKey: feed.pluginKey,
+    host: feed.detailHost,
+    listingHosts: [feed.detailHost],
+    company: feed.company,
+  };
+}
+
 export const BUILDOUT_ENRICH_CONFIG: Record<string, BuildoutDetailConfig> = {
-  svn: {
-    pluginKey: "b933480474026c41d248b77156c84aef37dcac68",
-    host: "svn.com",
-    listingHosts: ["svn.com"],
-    company: "SVN",
-  },
-  "lee-associates": {
-    pluginKey: "9a64a93980aeae8db347e72cdfa8ca61017acc9a",
-    host: "www.lee-associates.com",
-    listingHosts: ["www.lee-associates.com"],
-    company: "Lee & Associates",
-  },
+  svn: coreBuildoutDetailConfig("svn"),
+  "lee-associates": coreBuildoutDetailConfig("lee-associates"),
 };
 
 // Pull the Buildout property slug (the show_link `?propertyId=` value) off a
@@ -1165,7 +1262,48 @@ export async function srcBuildout(
 ): Promise<SourceResult> {
   // Enumeration-only source: the Buildout inventory API has no per-listing detail
   // render, so monitor output == full output (status/price/id are all in-feed).
-  const { items, total, proofPages, incomplete } = await buildoutInventory(company, pluginKey, inventoryOpts);
+  const inventory = await buildoutInventory(company, pluginKey, inventoryOpts);
+  return mapBuildoutInventory(company, pluginKey, listingsPage, tx, max, inventoryOpts, inventory);
+}
+
+/** One direct public page for a bounded diagnostic, returned in sale then lease order. */
+export async function sampleBuildout(key: string, max: number): Promise<Array<SourceResult & {
+  transaction: Tx;
+  pageRowCount: number;
+}>> {
+  const feed = buildoutFeedFor(key);
+  if (!feed || key === "berger-commercial") throw new Error(`no default Buildout sample feed for ${key}`);
+  if (!Number.isSafeInteger(max) || max < 1) throw new Error("Buildout sample requires a positive listing cap");
+
+  const options = strictBuildoutInventoryOpts(feed);
+  const endpoint = buildoutInventoryUrl(feed.pluginKey, 0, options.inventorySort);
+  const data = await directBuildoutInventoryPage(endpoint, options.directReferer ?? feed.listingsPage, { notBefore: 0 });
+  if (buildoutPageObservation(data)?.endpoint !== endpoint) {
+    throw new Error("Buildout diagnostic response did not match the requested feed endpoint");
+  }
+  const { total } = assertBuildoutInventoryPage(data, 0, null, true);
+  const items = buildoutInventoryRows(data);
+  assertBuildoutInventoryReconciled(items, items.length, true);
+  const inventory = { items, total, incomplete: true };
+
+  return (["sale", "lease"] as const).map(tx => ({
+    ...mapBuildoutInventory(feed.company, feed.pluginKey, feed.listingsPage, tx, max, options, inventory),
+    transaction: tx,
+    pageRowCount: items.length,
+    method: "Buildout first-page diagnostic (direct JSON)",
+    note: "Provider total is advertised for the combined feed. The first page is a sample of each transaction.",
+  }));
+}
+
+function mapBuildoutInventory(
+  company: string,
+  pluginKey: string,
+  listingsPage: string,
+  tx: Tx,
+  max: number,
+  inventoryOpts: BuildoutInventoryOpts,
+  { items, total, proofPages, incomplete }: BuildoutInventoryResult
+): SourceResult {
   const eligibleItems = items.filter((x) => {
     if (x.closed === true) return false;
     const isSale = x.sale === true;

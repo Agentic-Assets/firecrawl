@@ -11,6 +11,11 @@ import { captureEnrichmentEvidence, failedEnrichmentEvidence, limitEnrichmentObs
 const INPUT_BYTES = 4 * 1024 * 1024;
 const CONTEXT_BYTES = 64 * 1024;
 const MAX_ITEMS = 100;
+function isBergerUrl(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  try { return /(^|\.)bergercommercial\.com\.?$/i.test(new URL(value).hostname); }
+  catch { return false; }
+}
 type PageItem = { sourceKey: SourceKey; url: string; sourceId?: string | null; context?: unknown };
 
 export function possibleChallengeHeader(rawHtml: unknown): boolean {
@@ -97,10 +102,19 @@ export async function observePages(items: PageItem[], fetchDoc: typeof scrapeDoc
       try { capturedAt = observationNow(); } catch { /* No source timestamp is invented. */ }
       let captured: { value: unknown; incomplete: boolean } | undefined;
       let sourceObservationError: "capture_failed" | undefined;
-      try { captured = captureSourceObservation?.(item.sourceKey, item.url, doc); }
+      const berger = item.sourceKey === "berger-commercial" ||
+        [item.url, doc.metadata?.url, doc.metadata?.sourceURL, doc.metadata?.sourceUrl].some(isBergerUrl);
+      try {
+        if (!berger || item.sourceKey === "berger-commercial") {
+          captured = captureSourceObservation?.(item.sourceKey, item.url, doc);
+        }
+      }
       catch { sourceObservationError = "capture_failed"; }
       evidence = captureEnrichmentEvidence(claim, doc, capturedAt,
-        { sourceObservation: captured?.value, sourceObservationIncomplete: captured?.incomplete, sourceObservationError });
+        {
+          sourceObservation: captured?.value, sourceObservationIncomplete: captured?.incomplete, sourceObservationError,
+          sourceProjectionOnly: berger,
+        });
       if (Object.keys((evidence as {omissions: object}).omissions).length) { hasOmissions = true; omitted = true; }
       const status = doc.metadata?.statusCode;
       if ([401, 403, 429, 451].includes(status)) stop = "access_denial";

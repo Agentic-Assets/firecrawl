@@ -1,3 +1,4 @@
+import { cancelResponseBody } from "../lib/response-body.js";
 import { publishPyramidPage } from "../lib/source-evidence/pyramid-page.js";
 import { recordDirectProviderAttemptStarted, recordDirectProviderAttemptCompleted } from "../lib/performance.js";
 import { observationNow } from "../lib/observation-clock.js";
@@ -60,7 +61,7 @@ export type PyramidDetail = {
   }>;
 };
 
-function pyramidAbsoluteUrl(value: unknown): string | null {
+export function pyramidAbsoluteUrl(value: unknown): string | null {
   const raw = clean(value);
   if (!raw || /^(?:javascript|mailto|tel):/i.test(raw)) return null;
   try {
@@ -153,9 +154,10 @@ export class PyramidAccessDenied extends Error {
     super(`Pyramid access denied: HTTP ${status}`);
   }
 }
-type PyramidAccess = { denial?: PyramidAccessDenied };
+type PyramidAccess = { denial?: PyramidAccessDenied; unsettled?: Error };
 function checkAccess(access: PyramidAccess): void {
   if (access.denial) throw access.denial;
+  if (access.unsettled) throw access.unsettled;
 }
 
 export async function pyramidFetch(
@@ -194,6 +196,12 @@ export async function pyramidFetch(
           access.denial ??= new PyramidAccessDenied(status);
           controller.abort();
           throw access.denial;
+        }
+        // Do not redirect, retry, or advance to a peer on an unclosed body.
+        if ((!response.ok || access.denial || access.unsettled) &&
+            !await cancelResponseBody(response.body, timeoutMs)) {
+          controller.abort();
+          access.unsettled ??= new Error(`Pyramid HTTP ${status} response body did not settle`);
         }
         checkAccess(access);
         if (response.status >= 300 && response.status < 400) {
@@ -589,7 +597,7 @@ function pyramidShortlinkPostId(value: unknown): number | null {
   }
 }
 
-function pyramidTransaction(row: any): Tx {
+export function pyramidTransaction(row: any): Tx {
   const term = Number(Array.isArray(row?.["sale-type"]) ? row["sale-type"][0] : NaN);
   if (term === PYRAMID_SALE_TERM_ID) return "sale";
   if (term === PYRAMID_LEASE_TERM_ID) return "lease";

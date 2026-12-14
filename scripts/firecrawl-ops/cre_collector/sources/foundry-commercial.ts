@@ -5,6 +5,8 @@ import {
   ResponseBodyLimitError,
   settleResponseBodyRead,
 } from "../lib/response-body.js";
+import { isProviderAccessWall, ProviderDeferred, ProviderCleanupUnknown } from "../lib/provider-outcome.js";
+import { providerRetryDelayMs } from "../lib/provider-delay.js";
 import { observationNow } from "../lib/observation-clock.js";
 import { RetainedSourceError } from "../lib/source-observations.js";
 import * as cheerio from "cheerio";
@@ -15,8 +17,8 @@ import { clean, pmap, prune } from "../lib/util.js";
 import type { SourceResult, Tx } from "../types.js";
 import {
   foundryPropertySitemaps,
+  foundryPropertyEntries,
   foundryPropertyNotes,
-  foundryPropertyUrls,
   foundryProviderIdentity,
   foundryListingId,
   foundryUrl,
@@ -30,6 +32,7 @@ import {
   foundryTitleTenure,
   type FoundryStatusDecision,
 } from "./pure/foundry-status.js";
+import { facetTenures, isFoundryFacetUrl, readFoundryFacets, type FoundryFacet } from "./pure/foundry-facets.js";
 import { captureFoundryPageContext } from "./pure/foundry-observation.js";
 import { isSourceChallengeShell } from "../lib/source-page-context/index.js";
 
@@ -54,6 +57,7 @@ export type FoundryParseContext = {
   inventoryObservedAt?: string;
   detailObservedAt?: string;
   strict?: boolean;
+  facets?: ReadonlyMap<string, FoundryFacet | null>;
 };
 
 type FoundryHeldObservation = {
@@ -263,13 +267,17 @@ export function parseFoundryCommercialDetail(
   const entity = listing?.mainEntity ?? {};
   const address = foundryAddress(entity?.address);
   const noteTenures = status.tenures.length ? status.tenures : explicitFoundryTenures(notes);
-  const titleTenure = !noteTenures.length && status.status === "available"
+  const available = !noteTenures.length && status.status === "available"
     && heading && headings.length === 1 && clean(listing?.name) === heading
     && listingNodes.length === 1 && listingUrl && foundryUrl(listingUrl, "detail")
-    && samePage(listingUrl, requestedUrl)
-    ? foundryTitleTenure(heading, notes, address)
-    : null;
-  const tenures = titleTenure ? [titleTenure] : noteTenures;
+    && samePage(listingUrl, requestedUrl);
+  const titleTenure = available ? foundryTitleTenure(heading, notes, address) : null;
+  // A filter supplies tenure only. Fully leased properties also appear on the map.
+  const facet = available && !titleTenure && !observationShell
+    && $("body").hasClass("postid-" + identity)
+    && !/\b(?:sale|lease|sublease|sold|leased|closed|withdrawn|pending|contract|unavailable|off.market|not.available)\b/i.test([heading, ...notes].join(" "))
+    ? context.facets?.get(identity) : null;
+  const tenures = facet ? facetTenures(facet) : titleTenure ? [titleTenure] : noteTenures;
   if (!tenures.length) {
     return heldOutcome(`${status.reason}; no explicit sale or lease tenure found`);
   }
@@ -365,7 +373,8 @@ export function parseFoundryCommercialDetail(
     statusBadge: status.status,
     extraFacts: {
       providerStatus: status.status,
-      providerTenureSource: titleTenure ? "property_title" : undefined,
+      providerTenureSource: facet ? "property_filter" : titleTenure ? "property_title" : undefined,
+      ...(facet ? { providerTenureEvidence: facet, propertyNotes: notes } : {}),
     },
     brochures,
     photos,
@@ -377,7 +386,7 @@ export function parseFoundryCommercialDetail(
   return { kind: "accepted", listing: listingRow, status: status.status ?? "active" };
 }
 
-type FetchKind = "html" | "xml";
+type FetchKind = "html" | "xml" | "facet";
 
 const FOUNDRY_RETRYABLE_NATIVE_CODES = new Set([
   "ETIMEDOUT",
@@ -410,8 +419,10 @@ function foundryIsTransientTransportFailure(error: unknown, timedOut: boolean): 
 async function foundryCancelBody(
   body: { cancel(): Promise<unknown> } | null,
   timeoutMs = 1_000
-): Promise<boolean> {
-  return cancelResponseBody(body, Math.min(timeoutMs, 1_000));
+): Promise<void> {
+  if (!await cancelResponseBody(body, Math.min(timeoutMs, 1_000))) {
+    throw new ProviderCleanupUnknown("Foundry response body cancellation did not settle");
+  }
 }
 
 async function foundryBoundedResponseText(
@@ -433,9 +444,7 @@ async function foundryBoundedResponseText(
   } catch (error) {
     // A deterministic size refusal remains terminal even if cleanup aborts.
     if (error instanceof ResponseBodyLimitError) {
-      if (!await foundryCancelBody(reader, timeoutMs)) {
-        throw new Error("Foundry response body did not settle after exceeding its size limit", { cause: error });
-      }
+      await foundryCancelBody(reader, timeoutMs);
       throw new Error(`Foundry response exceeds ${maxBytes} bytes`, { cause: error });
     }
     const timedOut = error instanceof ResponseBodyDeadlineError || controller.signal.aborted;
@@ -443,7 +452,7 @@ async function foundryBoundedResponseText(
       ? new Error(`Foundry response body timed out after ${timeoutMs}ms`, { cause: error }) : error;
     if (error instanceof ResponseBodyDeadlineError) controller.abort(cause);
     if (!await settleResponseBodyRead(reader, error, Math.min(timeoutMs, 1_000))) {
-      throw new Error(timedOut
+      throw new ProviderCleanupUnknown(timedOut
         ? `Foundry response body timed out after ${timeoutMs}ms and did not cancel`
         : "Foundry response body read failed and did not cancel", { cause });
     }
@@ -455,23 +464,38 @@ async function foundryBoundedResponseText(
   }
 }
 
+// Only sibling requests in this Foundry pass share provider backpressure.
+type FoundryPacing = { resumeAt: number; stopped?: ProviderDeferred | ProviderCleanupUnknown };
+
 export async function foundryFetchText(
   url: string,
   kind: FetchKind,
   fetchImpl: FetchLike = fetch,
   timeoutMs = FOUNDRY_FETCH_TIMEOUT_MS,
   maxBytes = FOUNDRY_MAX_RESPONSE_BYTES,
-  attempts = 3
+  attempts = 3,
+  pacing: FoundryPacing = { resumeAt: 0 },
 ): Promise<string> {
   let lastError: unknown = null;
-  for (let attempt = 1; attempt <= attempts; attempt++) {
+  const rateDeadline = performance.now() + timeoutMs;
+  attemptLoop: for (let attempt = 1; attempt <= attempts; attempt++) {
     const deadlineAt = performance.now() + timeoutMs;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       let current = url;
       for (let redirect = 0; redirect <= 3; redirect++) {
-        const allowed = foundryUrl(current, kind === "html" ? "detail" : "sitemap");
+        while (pacing.resumeAt > performance.now() && !pacing.stopped) {
+          if (pacing.resumeAt >= rateDeadline) throw new ProviderDeferred("Foundry provider delay exceeds budget");
+          await new Promise(resolve => setTimeout(resolve, Math.ceil(pacing.resumeAt - performance.now())));
+        }
+        if (pacing.stopped) throw pacing.stopped;
+        if (pacing.resumeAt && performance.now() >= rateDeadline) {
+          throw new ProviderDeferred("Foundry provider delay exhausted budget");
+        }
+        const allowed = kind === "facet"
+          ? (current === url && isFoundryFacetUrl(current) ? current : null)
+          : foundryUrl(current, kind === "html" ? "detail" : "sitemap");
         if (!allowed) throw new Error(`Foundry refused unsafe ${kind} URL`);
         const strict = requireFreshDetails();
         let response: Response;
@@ -481,7 +505,7 @@ export async function foundryFetchText(
             signal: controller.signal,
             headers: {
               "User-Agent": "Mozilla/5.0 CRE collector",
-              Accept: kind === "html" ? "text/html,application/xhtml+xml" : "application/xml,text/xml,text/plain",
+              Accept: kind !== "xml" ? "text/html,application/xhtml+xml" : "application/xml,text/xml,text/plain",
               ...(strict ? { "Cache-Control": "no-cache" } : {}),
             },
             ...(strict ? { cache: "no-store" as const } : {}),
@@ -506,18 +530,21 @@ export async function foundryFetchText(
             await foundryCancelBody(response.body);
             throw new Error(`Foundry redirect ${response.status} has invalid Location`);
           }
-          if (!await foundryCancelBody(response.body, timeoutMs)) {
-            throw new Error("Foundry redirect body did not settle before the next request");
-          }
+          await foundryCancelBody(response.body, timeoutMs);
           current = next;
           continue;
         }
         if (!response.ok) {
           const status = response.status;
           const hasRetryAfter = response.headers.has("retry-after");
-          const cancelled = await foundryCancelBody(response.body, timeoutMs);
-          if (!cancelled) throw new Error(`Foundry HTTP ${status} response body did not settle`);
-          if (FOUNDRY_RETRYABLE_HTTP_STATUSES.has(status) && !hasRetryAfter) {
+          await foundryCancelBody(response.body, timeoutMs);
+          if (hasRetryAfter || [401, 403, 429, 451].includes(status)) {
+            const delay = providerRetryDelayMs(response.headers, status, rateDeadline - performance.now(), attempt);
+            if (delay === null || attempt === attempts) throw new ProviderDeferred(`Foundry HTTP ${status}`);
+            pacing.resumeAt = Math.max(pacing.resumeAt, performance.now() + delay);
+            continue attemptLoop;
+          }
+          if (FOUNDRY_RETRYABLE_HTTP_STATUSES.has(status)) {
             throw new FoundryRetryableFetchError(`Foundry HTTP ${status}`);
           }
           throw new Error(`Foundry HTTP ${status}`);
@@ -529,7 +556,7 @@ export async function foundryFetchText(
         }
         if (
           contentType
-          && kind === "html"
+          && kind !== "xml"
           && !contentType.includes("text/html")
           && !contentType.includes("application/xhtml+xml")
         ) {
@@ -537,12 +564,18 @@ export async function foundryFetchText(
           throw new Error(`Foundry detail returned ${contentType}`);
         }
         const body = await foundryBoundedResponseText(response, maxBytes, timeoutMs, controller, deadlineAt);
+        if (isProviderAccessWall(body)) {
+          throw new ProviderDeferred("Foundry provider returned a challenge");
+        }
         if (!body.trim()) throw new Error(`Foundry returned empty ${kind}`);
         return body;
       }
       throw new Error("Foundry exceeded redirect cap");
     } catch (error) {
       lastError = error;
+      if (error instanceof ProviderCleanupUnknown || (error instanceof ProviderDeferred && !pacing.stopped)) {
+        pacing.stopped = error;
+      }
       if (!(error instanceof FoundryRetryableFetchError) || attempt >= attempts) break;
       await new Promise((resolve) => setTimeout(resolve, 250 * attempt));
     } finally {
@@ -552,12 +585,35 @@ export async function foundryFetchText(
   throw lastError;
 }
 
+// One lookup per collector invocation. Both transaction passes need the same evidence.
+export function foundryRunFacets() {
+  let snapshot: { total: number; result: ReturnType<typeof readFoundryFacets> } | undefined;
+  return async (total: number) => {
+    snapshot ??= {
+      total,
+      result: readFoundryFacets(total, url => foundryFetchText(url, "facet", fetch, 15_000, 2_000_000, 3), observationNow),
+    };
+    try {
+      return snapshot.total === total ? await snapshot.result : undefined;
+    } catch (error) {
+      // Do not continue on an unsettled reader or a refused provider request.
+      if (error instanceof ProviderCleanupUnknown || error instanceof ProviderDeferred) throw error;
+      console.error("  foundry-commercial: filters unavailable, using detail evidence only");
+      return undefined;
+    }
+  };
+}
+
 export async function srcFoundryCommercial(
   tx: Tx,
   max: number,
-  _monitor: boolean
+  monitor: boolean,
+  getFacets?: ReturnType<typeof foundryRunFacets>,
 ): Promise<SourceResult> {
-  const indexXml = await foundryFetchText(FOUNDRY_SITEMAP_URL, "xml");
+  const pacing: FoundryPacing = { resumeAt: 0 };
+  const get = (url: string, kind: FetchKind) =>
+    foundryFetchText(url, kind, fetch, FOUNDRY_FETCH_TIMEOUT_MS, FOUNDRY_MAX_RESPONSE_BYTES, 3, pacing);
+  const indexXml = await get(FOUNDRY_SITEMAP_URL, "xml");
   const propertySitemaps = foundryPropertySitemaps(indexXml);
   if (!propertySitemaps.length) {
     throw new Error("Foundry: sitemap index has no same-host property sitemap");
@@ -565,25 +621,39 @@ export async function srcFoundryCommercial(
   const propertyXml = await pmap(
     propertySitemaps,
     Math.min(propertySitemaps.length, 2),
-    (url) => foundryFetchText(url, "xml")
-  );
+    (url) => get(url, "xml")
+  ).catch(error => {
+    // pmap drains in-flight siblings before rethrowing the first error.
+    throw pacing.stopped ?? error;
+  });
   const propertySnapshots = propertyXml.map((xml, index) => {
     try {
-      return foundryPropertyUrls(xml);
+      return foundryPropertyEntries(xml);
     } catch (error) {
       throw new Error(`Foundry property sitemap ${propertySitemaps[index]} is invalid: ${String(error)}`);
     }
   });
-  const urls = dedupeStrings(propertySnapshots.flat());
+  const lastModifiedByUrl = new Map<string, number>();
+  for (const { url, lastModifiedAt } of propertySnapshots.flat()) {
+    if (!lastModifiedByUrl.has(url)) lastModifiedByUrl.set(url, lastModifiedAt);
+  }
+  const urls = [...lastModifiedByUrl.keys()];
 
+  const facets = monitor ? undefined : await getFacets?.(urls.length);
   const inventoryObservedAt = observationNow();
+  const sampleRecent = max < urls.length && !monitor && !requireFreshDetails() && !refreshGenerationId();
+  // Use sitemap dates only to choose diagnostic candidates. The detail still proves tenure and status.
+  if (sampleRecent) {
+    urls.sort((left, right) => lastModifiedByUrl.get(right)! - lastModifiedByUrl.get(left)!);
+  }
   const take = Number.isFinite(max) ? urls.slice(0, Math.max(0, max)) : urls;
   let fetchFailures = 0;
   const outcomes = await pmap(take, FOUNDRY_DETAIL_CONCURRENCY, async (url) => {
+    if (pacing.stopped) return { kind: "rejected", reason: "provider requested stop" } as FoundryParseOutcome;
     try {
-      const html = await foundryFetchText(url, "html");
+      const html = await get(url, "html");
       const outcome = parseFoundryCommercialDetail(html, url, tx, {
-        inventoryObservedAt,
+        facets, inventoryObservedAt,
         detailObservedAt: observationNow(),
       });
       if (outcome.kind === "held") {
@@ -614,6 +684,10 @@ export async function srcFoundryCommercial(
       reason: outcome.reason, pageContext: outcome.pageContext,
     });
   }
+  if (pacing.stopped) throw new RetainedSourceError(pacing.stopped, [
+    ...retainedObservations,
+    ...listings.map(observation => ({ event: "foundry_interrupted_detail", observation })),
+  ]);
   try {
     assertFoundryUniqueProviderIds(listings);
   } catch (error) {
@@ -637,7 +711,7 @@ export async function srcFoundryCommercial(
   const finiteCap = take.length !== urls.length;
   const truncated = finiteCap || held > 0 || rejected > 0 || fetchFailures > 0;
   const notes = [
-    finiteCap ? `Selected ${take.length}/${urls.length} property sitemap URL(s)` : null,
+    finiteCap ? `Selected ${take.length}/${urls.length} property sitemap URL(s)${sampleRecent ? " by latest sitemap modification" : ""}` : null,
     held ? `${held} detail page(s) held for unknown or ambiguous status` : null,
     otherTenure ? `${otherTenure} detail page(s) belong only to the other transaction` : null,
     terminal ? `${terminal} terminal detail page(s) excluded` : null,

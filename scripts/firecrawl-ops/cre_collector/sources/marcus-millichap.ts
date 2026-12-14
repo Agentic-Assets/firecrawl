@@ -82,7 +82,8 @@ async function marcusResponse<T>(
   let response: Response | undefined;
   let complete = false;
   let lateResponse = false;
-  let bodyCancellation: Promise<void> | undefined;
+  let bodyCancellation: Promise<boolean> | undefined;
+  let redirectCleanupError: Error | undefined;
   let markSettled!: () => void;
   const operationSettled = new Promise<void>(resolve => { markSettled = resolve; });
   const retryReady = operationSettled.then(async () => {
@@ -93,12 +94,13 @@ async function marcusResponse<T>(
     // Native fetch abort closes a locked body; cancel also handles unread and
     // late responses. Neither a locked nor a stuck cancel may extend deadline.
     // Cache only an actual cancellation: absent headers must not hide a later body.
-    bodyCancellation ??= response?.body?.cancel().catch(() => {});
+    bodyCancellation ??= response?.body?.cancel().then(() => true, () => false);
+    return bodyCancellation;
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
-      reject(new MarcusRequestTimeoutError(`${errorPrefix} timed out after ${timeoutMs}ms`, retryReady));
+      reject(redirectCleanupError ?? new MarcusRequestTimeoutError(`${errorPrefix} timed out after ${timeoutMs}ms`, retryReady));
       controller.abort();
       cancelBody();
     }, timeoutMs);
@@ -111,6 +113,13 @@ async function marcusResponse<T>(
           lateResponse = true;
           cancelBody();
           throw new Error(`${errorPrefix} response arrived after its deadline`);
+        }
+        if (init.redirect === "manual" && [301, 302, 303, 307, 308].includes(response.status)) {
+          const reason = `${errorPrefix} HTTP ${response.status} redirect`;
+          // Even if cancellation reaches the deadline, this is a known redirect.
+          redirectCleanupError = new Error(`${reason} body cleanup could not be confirmed`);
+          if (await cancelBody() === false) throw redirectCleanupError;
+          throw new Error(`${reason} refused`);
         }
         if (!response.ok) throw new Error(`${errorPrefix} HTTP ${response.status}`);
         // Keep the existing response methods: matched-capacity observers wrap
@@ -333,16 +342,39 @@ export function marcusCapTruncated(
   return Number.isFinite(max) && selected < knownInventory;
 }
 
+function marcusDetailPath(url: string, base?: string): string | null {
+  try {
+    const parsed = new URL(url, base);
+    const path = parsed.pathname.replace(/\/$/, "");
+    if (
+      parsed.protocol !== "https:" ||
+      !["www.marcusmillichap.com", "marcusmillichap.com"].includes(parsed.host) ||
+      parsed.username || parsed.password || !path.startsWith("/properties/")
+    ) return null;
+    return path;
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchMarcusDetailHtml(
   url: string, timeoutMs = MARCUS_FETCH_TIMEOUT_MS
 ): Promise<string> {
+  const expectedPath = marcusDetailPath(url);
+  if (!expectedPath) throw new Error("Marcus & Millichap detail URL is outside the property route");
+  // The public HTML handler returned HTTP 500 with the collector User-Agent.
   const request = () => marcusResponse(url, {
+    redirect: "manual",
     headers: {
       accept: "text/html,*/*",
       referer: MARCUS_PROPERTIES_URL,
-      "user-agent": "Mozilla/5.0 CRE collector",
     },
-  }, "Marcus & Millichap detail", response => response.text(), timeoutMs);
+  }, "Marcus & Millichap detail", response => {
+    if (response.redirected || marcusDetailPath(response.url) !== expectedPath) {
+      throw new Error("Marcus & Millichap detail response URL did not match the requested property");
+    }
+    return response.text();
+  }, timeoutMs);
   try {
     return await request();
   } catch (error) {
@@ -629,7 +661,7 @@ export function marcusListingCacheKey(listing: any): string | null {
   return clean(String(listing?.id ?? listing?.activityId ?? listing?.url ?? ""));
 }
 
-export const MARCUS_DETAIL_CACHE_SCHEMA_VERSION = 2;
+export const MARCUS_DETAIL_CACHE_SCHEMA_VERSION = 3;
 
 export function marcusListingCacheIdentity(listing: any): string | null {
   const key = marcusListingCacheKey(listing);
@@ -754,8 +786,16 @@ export async function enrichMarcusListing(base: any): Promise<any> {
     if (!marcusDetailHtmlIsUsable(html)) {
       throw new Error("detail HTML did not contain a verified Marcus & Millichap property page");
     }
-    const observed = detailObservation("marcus_detail_page", "live");
     const $ = cheerio.load(html);
+    const expectedPath = marcusDetailPath(base.url);
+    const publishedUrls = $('head link[rel~="canonical"], head meta[property="og:url"]').toArray();
+    for (const element of publishedUrls) {
+      const url = $(element).attr(element.name === "link" ? "href" : "content")?.trim();
+      if (!url || marcusDetailPath(url, base.url) !== expectedPath) {
+        throw new Error("Marcus & Millichap detail published property URL did not match the requested property");
+      }
+    }
+    const observed = detailObservation("marcus_detail_page", "live");
     const address = parseMarcusAddress(clean($(".score-hero-body p").first().text()));
     const specs = parseMarcusSpecifications($);
     const priceText =
@@ -965,14 +1005,16 @@ export async function srcMarcusMillichap(tx: Tx, max: number, monitor: boolean):
     console.error(`  marcus-millichap/sale: loaded ${cachedDetails.size} cached detail row(s) from ${cachePath}`);
   }
   let done = 0;
+  let detailFailures = 0;
   const listings = await pmap(baseListings, CONCURRENCY, async (row) => {
     const key = marcusListingCacheKey(row);
     const cached = key ? cachedDetails.get(key) : null;
     const enriched = cached ?? (await enrichMarcusListing(row));
     if (!cached) appendMarcusDetailCache(cachePath, cacheAttemptId, row, enriched);
+    if (enriched.detailError) detailFailures++;
     done++;
     if (done % 10 === 0 || done === baseListings.length) {
-      console.error(`  marcus-millichap/sale: detail enriched ${done}/${baseListings.length}`);
+      console.error(`  marcus-millichap/sale: property details processed ${done}/${baseListings.length}, ${detailFailures} failed`);
     }
     return enriched;
   });
@@ -983,8 +1025,9 @@ export async function srcMarcusMillichap(tx: Tx, max: number, monitor: boolean):
       "Public POST /api/contentsearch/mapproperties ActivityIds, mappropertydetail tiles, and direct public detail HTML enrichment",
     totalAvailable: total,
     listings,
-    truncated,
+    truncated: truncated || detailFailures > 0,
     note:
-      "Public sale inventory only. The list endpoint still caps unfiltered visible rows at the newest 100, so discovery uses public map ActivityIds plus mappropertydetail tiles. Lease remains skipped because no public lease UI mode or endpoint has been proven.",
+      "Public sale inventory only. The list endpoint still caps unfiltered visible rows at the newest 100, so discovery uses public map ActivityIds plus mappropertydetail tiles. Lease remains skipped because no public lease UI mode or endpoint has been proven." +
+      (detailFailures ? ` Kept ${detailFailures} tile row(s) whose property detail could not be verified.` : ""),
   };
 }

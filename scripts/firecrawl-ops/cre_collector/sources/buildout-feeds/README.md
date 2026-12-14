@@ -6,9 +6,12 @@ The 26 registered brokerage tuples and four core SVN, Lee and Franklin
 feed tuples form one read-only registry. Franklin's sale and lease feeds have
 distinct feed keys under the same source key. The helper validates tuple shapes,
 known source keys, clean HTTPS listing hosts and unique feed and plugin keys.
-It does not fetch providers, change pacing or qualify inventory; all transport,
-freshness and source policies remain with their existing owners.
+The collector dispatches default feeds through one inventory route. Franklin
+chooses its feed by transaction and retains its source-page evidence fallback.
+Both routes derive the referer and cache namespace from the selected feed.
+SVN and Lee also use the registry for their existing detail iframe coordinates.
+The coordinates alone establish neither freshness nor complete inventory.
 
-This consolidation and its private-capture integration remain unverified under
-the operator's test and service hold. No live source access or deployment follows
-from the registry entries.
+First-page diagnostics record the returned page count and the advertised total
+for the combined feed alongside the sale and lease samples. They establish
+partial source observations for private review.
