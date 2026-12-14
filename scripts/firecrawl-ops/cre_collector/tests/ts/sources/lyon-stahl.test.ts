@@ -994,7 +994,7 @@ test("Lyon diagnostic samples both filters through one paced transport and prese
   assert.equal(page.passes[1].filterEvidence?.cardEvidence[0].detailIdentity?.lyonStahlPostId, "40528");
   assert.deepEqual(page.samples.map(sample => (sample as { transactionType: string }).transactionType), ["Sale", "Lease"]);
   assert.equal((page.samples[1] as { salePriceUsd?: number }).salePriceUsd, undefined);
-  assert.deepEqual(calls, [LYON_SEARCH_URLS.sale, url, LYON_SEARCH_URLS.lease, url]);
+  assert.deepEqual(calls, [LYON_SEARCH_URLS.sale, LYON_SEARCH_URLS.lease, url, url]);
   assert.ok(starts.slice(1).every((start, i) => start - starts[i] >= 10_000));
 });
 
@@ -1124,7 +1124,7 @@ for (const settles of [true, false]) {
 
     const result = await withLyonClock(t, () => sampleFirstPage("lyon-stahl", 2));
     const page = result.sources[0].retainedObservations[0];
-    assert.equal(request.mock.callCount(), settles ? 4 : 2);
+    assert.equal(request.mock.callCount(), settles ? 4 : 3);
     assert.equal(page.samples.length, settles ? 1 : 0);
     assert.deepEqual(page.heldOccurrences, [
       { transaction: "sale", url: first, reason: "detail_request_failed", ...(settles ? { status: 404 } : {}) },
@@ -1132,3 +1132,22 @@ for (const settles of [true, false]) {
     ]);
   });
 }
+
+test("Lyon samples both inventories and alternates detail requests before a provider pause", async t => {
+  const { sampleFirstPage } = await import("../../../sources/first-page-sample.js");
+  const sale = "https://lyonstahl.com/properties/sale/";
+  const lease = "https://lyonstahl.com/properties/lease/";
+  const next = "https://lyonstahl.com/properties/another-sale/";
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    calls.push(url);
+    if (url === LYON_SEARCH_URLS.sale) return Response.json([{ permalink: sale }, { permalink: next }]);
+    if (url === LYON_SEARCH_URLS.lease) return Response.json([{ permalink: lease }]);
+    return new Response(null, { status: url === sale ? 404 : 429 });
+  });
+  const result = await withLyonClock(t, () => sampleFirstPage("lyon-stahl", 6));
+  const page = result.sources[0].retainedObservations[0];
+  assert.deepEqual(calls, [LYON_SEARCH_URLS.sale, LYON_SEARCH_URLS.lease, sale, lease]);
+  assert.deepEqual(page.passes.map(pass => pass.pageRowCount), [2, 1]);
+  assert.deepEqual(page.heldOccurrences.at(-1), { transaction: "sale", url: next, reason: "detail_not_attempted" });
+});

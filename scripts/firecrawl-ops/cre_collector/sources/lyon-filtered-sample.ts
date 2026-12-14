@@ -83,6 +83,8 @@ function observeVisibleDetail(html: string, url: string, transaction: Tx, lyonSt
 export async function sampleLyonStahl(max: number) {
   const paced = lyonStahlPacedFetch();
   const results = [];
+  const details = [];
+  let stopped = false;
   const held: unknown[] = [];
   const urlsByNativeIdentity = new Map<string, Set<string>>();
   const detailLimit = Math.min(max, DETAIL_LIMIT_PER_FILTER);
@@ -97,6 +99,7 @@ export async function sampleLyonStahl(max: number) {
       });
       if (error instanceof LyonSearchHttpError) continue;
       // Do not try another route after a refusal or unknown settlement.
+      stopped = true;
       break;
     }
     let projected;
@@ -118,51 +121,6 @@ export async function sampleLyonStahl(max: number) {
 
     const listings: SourceResult["listings"] = [];
     const detailObservations: NonNullable<ReturnType<typeof observeVisibleDetail>>[] = [];
-    let stopped = false;
-    for (const [index, candidate] of selected.entries()) {
-      const row = { transaction: tx, url: candidate.url };
-      if (stopped) {
-        held.push({ ...row, reason: "detail_not_attempted" });
-        continue;
-      }
-      if (candidate.identityConflict || candidate.sourceIdentity.kind !== "property_path") {
-        held.push({ ...row, reason: "detail_path_unresolved" });
-        continue;
-      }
-      let html: string;
-      try {
-        html = await lyonStahlFetchText(candidate.url, "sample_detail", paced, REQUEST_DEADLINE_MS, undefined, 1);
-      } catch (error) {
-        const status = error instanceof LyonSearchHttpError || error instanceof LyonSearchAccessError ? error.status : undefined;
-        held.push({ ...row, reason: "detail_request_failed", ...(status === undefined ? {} : { status }) });
-        stopped = !(error instanceof LyonSearchHttpError && [404, 410].includes(error.status));
-        continue;
-      }
-      if (isSourceChallengeShell(html)) {
-        held.push({ ...row, reason: "detail_challenge_or_error" });
-        stopped = true;
-        continue;
-      }
-      const detailObservedAt = observationNow();
-      const lyonStahlPostId = lyonStahlProviderIdentity(html, candidate.url);
-      if (lyonStahlPostId) {
-        cardEvidence[index].detailIdentity = { lyonStahlPostId, detailObservedAt };
-        const urls = urlsByNativeIdentity.get(lyonStahlPostId) ?? new Set<string>();
-        urls.add(candidate.url);
-        urlsByNativeIdentity.set(lyonStahlPostId, urls);
-        const observation = observeVisibleDetail(html, candidate.url, tx, lyonStahlPostId, detailObservedAt);
-        if (observation) detailObservations.push(observation);
-      }
-      let detail;
-      try {
-        detail = parseLyonStahlDetail(html, candidate.url, tx, { inventoryObservedAt: observedAt, detailObservedAt, strict: true });
-      } catch {
-        held.push({ ...row, reason: "detail_not_qualified" });
-        continue;
-      }
-      if (detail.kind === "accepted") listings.push(detail.listing);
-      else held.push({ ...row, reason: "detail_not_qualified", detail });
-    }
     results.push({
       transaction: tx,
       method: "Lyon Stahl public property filter and selected details",
@@ -171,7 +129,56 @@ export async function sampleLyonStahl(max: number) {
       filterEvidence: { endpoint, observedAt, responseTextSha256, cardEvidence, detailObservations },
       listings,
     });
-    if (stopped) break;
+    details.push(selected.map((candidate, index) => ({
+      tx, candidate, card: cardEvidence[index], observedAt, listings, detailObservations, index,
+    })));
+  }
+  // Capture both inventories first, then alternate details so a slow or
+  // refused property cannot hide all evidence from the second filter.
+  const work = details.flat().sort((a, b) => a.index - b.index);
+  for (const { tx, candidate, card, observedAt, listings, detailObservations } of work) {
+    const row = { transaction: tx, url: candidate.url };
+    if (stopped) {
+      held.push({ ...row, reason: "detail_not_attempted" });
+      continue;
+    }
+    if (candidate.identityConflict || candidate.sourceIdentity.kind !== "property_path") {
+      held.push({ ...row, reason: "detail_path_unresolved" });
+      continue;
+    }
+    let html: string;
+    try {
+      html = await lyonStahlFetchText(candidate.url, "sample_detail", paced, REQUEST_DEADLINE_MS, undefined, 1);
+    } catch (error) {
+      const status = error instanceof LyonSearchHttpError || error instanceof LyonSearchAccessError ? error.status : undefined;
+      held.push({ ...row, reason: "detail_request_failed", ...(status === undefined ? {} : { status }) });
+      stopped = !(error instanceof LyonSearchHttpError && [404, 410].includes(error.status));
+      continue;
+    }
+    if (isSourceChallengeShell(html)) {
+      held.push({ ...row, reason: "detail_challenge_or_error" });
+      stopped = true;
+      continue;
+    }
+    const detailObservedAt = observationNow();
+    const lyonStahlPostId = lyonStahlProviderIdentity(html, candidate.url);
+    if (lyonStahlPostId) {
+      card.detailIdentity = { lyonStahlPostId, detailObservedAt };
+      const urls = urlsByNativeIdentity.get(lyonStahlPostId) ?? new Set<string>();
+      urls.add(candidate.url);
+      urlsByNativeIdentity.set(lyonStahlPostId, urls);
+      const observation = observeVisibleDetail(html, candidate.url, tx, lyonStahlPostId, detailObservedAt);
+      if (observation) detailObservations.push(observation);
+    }
+    let detail;
+    try {
+      detail = parseLyonStahlDetail(html, candidate.url, tx, { inventoryObservedAt: observedAt, detailObservedAt, strict: true });
+    } catch {
+      held.push({ ...row, reason: "detail_not_qualified" });
+      continue;
+    }
+    if (detail.kind === "accepted") listings.push(detail.listing);
+    else held.push({ ...row, reason: "detail_not_qualified", detail });
   }
   for (const result of results) {
     const { transaction, filterEvidence } = result;
