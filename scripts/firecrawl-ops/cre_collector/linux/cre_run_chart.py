@@ -7,7 +7,7 @@ import os
 import shutil
 import struct
 import subprocess
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from itertools import count, groupby
@@ -146,73 +146,67 @@ def _estimate(value: str, size: int) -> float:
 def _labels(rows: list[ChartRow]) -> list[str]:
     partial_marker = STATES["Partial"][2]
 
-    def fit(name: str, suffix: str) -> str:
-        available = LABEL_WIDTH - _estimate(suffix + partial_marker, LABEL_SIZE)
-        while _estimate(name.rstrip(), LABEL_SIZE) > available:
+    def fit(name: str, width: float) -> str:
+        while name and _estimate(name.rstrip(), LABEL_SIZE) > width:
             name = name[:-1]
-        return name.rstrip() + suffix
+        return name.rstrip()
 
-    def abbreviate(name: str) -> str:
-        if _estimate(name, LABEL_SIZE) <= LABEL_WIDTH:
-            return name
-        return " ".join(SHORT_WORDS.get(word, word) for word in name.split())
+    def label_for(name: str, ordinal: str = "") -> str:
+        reserved = _estimate(ordinal + partial_marker, LABEL_SIZE)
+        width = LABEL_WIDTH - reserved if ordinal else LABEL_WIDTH
+        if _estimate(name, LABEL_SIZE) <= width:
+            return name + ordinal
 
-    def shorten(name: str) -> str:
-        if _estimate(name, LABEL_SIZE) <= LABEL_WIDTH:
-            return name
-        prefix = fit(name, "…")
-        head, _, last = name.rpartition(" ")
-        before_penultimate = head.rpartition(" ")[0]
-        suffix = f"… {last}"
-        # Keep a distant office token when the readable prefix never reaches
-        # the end of the name and the brokerage name still fits.
-        if (
-            before_penultimate
-            and not prefix.startswith(before_penultimate + " ")
-            and _estimate(name.split()[0] + suffix + partial_marker, LABEL_SIZE)
-            <= LABEL_WIDTH
-        ):
-            return fit(head, suffix)
-        return prefix
+        words = [SHORT_WORDS.get(word, word) for word in name.split()]
+        shortened = " ".join(words)
+        if _estimate(shortened, LABEL_SIZE) <= width:
+            return shortened + ordinal
 
-    labels = {row.key: shorten(abbreviate(" ".join(row.name.split()))) for row in rows}
+        width = LABEL_WIDTH - reserved
+        if len(words) == 1:
+            return fit(words[0], width - _estimate("…", LABEL_SIZE)) + "…" + ordinal
+
+        # Retain the last identifying word and the office or feed initial.
+        # A trailing number is already a compact identifier.
+        first, last = words[0], words[-1]
+        tail_width = width - _estimate(first[:4] + " ", LABEL_SIZE)
+        if len(words) > 2 and not last.isdecimal():
+            initial = " " + last[0]
+            detail = (
+                fit(words[-2], tail_width - _estimate(initial, LABEL_SIZE)) + initial
+            )
+            middle = words[1:-2]
+        else:
+            detail = fit(last, tail_width)
+            middle = words[1:-1]
+        lead = " ".join([first, *(word[0] for word in middle)])
+        return (
+            fit(lead, width - _estimate(" " + detail, LABEL_SIZE))
+            + " "
+            + detail
+            + ordinal
+        )
+
+    names = {row.key: " ".join(row.name.split()) for row in rows}
+    labels = {key: label_for(name) for key, name in names.items()}
     groups = defaultdict(list)
     for key, label in labels.items():
         groups[label.casefold()].append(key)
 
     # Reserve curated names even when their feed is out of scope for this chart.
-    aliases = {
-        shorten(abbreviate(name)).casefold(): key for key, name in DISPLAY_NAMES.items()
-    }
+    aliases = {label_for(name).casefold(): key for key, name in DISPLAY_NAMES.items()}
     taken = set(groups) | set(aliases)
     ordinals = count(1)
     for label, keys in sorted(groups.items()):
         owner = aliases.get(label)
         if len(keys) == 1 and (owner is None or owner == keys[0]):
             continue
-        tokens = {key: key.split("-") for key in keys}
-        frequency = Counter(token for parts in tokens.values() for token in set(parts))
         for key in sorted(keys):
             if key == owner:
                 continue
-            name = labels[key].rstrip("…")
-            for token in reversed(tokens[key]):
-                if not token or frequency[token] != 1 or token in label.split():
-                    continue
-                suffix = f"… {token.title()}"
-                if (
-                    _estimate(name[:4] + suffix + partial_marker, LABEL_SIZE)
-                    <= LABEL_WIDTH
-                ):
-                    candidate = fit(name, suffix)
-                    if candidate.casefold() not in taken:
-                        break
-            else:
-                # Number only names that cannot be distinguished by a readable
-                # token. One sequence spans every group, including after trimming.
-                candidate = fit(name, f"… [{next(ordinals)}]")
-                while candidate.casefold() in taken:
-                    candidate = fit(name, f"… [{next(ordinals)}]")
+            candidate = label_for(names[key], f" [{next(ordinals)}]")
+            while candidate.casefold() in taken:
+                candidate = label_for(names[key], f" [{next(ordinals)}]")
             labels[key] = candidate
             taken.add(candidate.casefold())
     return [

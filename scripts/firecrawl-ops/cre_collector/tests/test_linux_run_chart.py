@@ -114,8 +114,31 @@ def test_labels_keep_office_names_when_long_labels_share_a_brokerage():
     keys = ("cbre-east-arizona-office", "cbre-east-texas-office")
     rows = chart.build_chart_rows(keys, {})
     arizona, texas = chart._labels(rows)
-    assert arizona.startswith("CBRE East Ariz")
-    assert texas.startswith("CBRE East Texa")
+    assert arizona.startswith("CBRE") and "Arizona" in arizona
+    assert texas.startswith("CBRE") and "Texas" in texas
+
+
+@pytest.mark.parametrize(
+    ("original", "sibling", "sibling_geography"),
+    [
+        (
+            "regional-brokerage-arizona-office",
+            "regional-brokerage-texas-office",
+            "Texas",
+        ),
+        ("cbre-east-arizona-office", "cbre-east-arizona-retail", "Arizona"),
+    ],
+)
+def test_long_feed_labels_keep_geography_when_siblings_join(
+    original, sibling, sibling_geography
+):
+    before = chart._labels(chart.build_chart_rows([original], {}))[0]
+    rows = chart.build_chart_rows([original, sibling], {})
+    labels = dict(zip((row.key for row in rows), chart._labels(rows), strict=True))
+    assert labels[original] == before
+    assert "Arizona" in before and before.endswith(" O")
+    assert sibling_geography in labels[sibling]
+    assert labels[sibling] != before
 
 
 def test_labels_keep_identifying_tokens_for_previously_colliding_digests():
