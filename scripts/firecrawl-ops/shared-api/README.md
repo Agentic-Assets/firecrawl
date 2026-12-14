@@ -61,7 +61,7 @@ node_modules/.bin/cf deploy --dry-run --secrets-file "$KEY_DIR/gateway.json"
 Confirm the intended account and worker name before deploying without
 `--dry-run`. Only the SHA-256 lookup table goes to the gateway. Supply
 a dedicated runner with just its runner credential, the exact HTTPS
-gateway origin and the matching comma-separated host list. Keep each client
+gateway origin and the matching comma-separated host list. All clients share one network allowlist, including redirects and sitemap discovery. Use separate engines for distinct network policies. Direct scrapes do not enforce robots rules. Keep each client
 key in its own server secret store. For local stdio clients, install
 `agent.sh`, `mcp.mjs`, `client.mjs`, `limits.mjs` and `contract.mjs` in a
 private, stable directory alongside an `endpoint` file and only the applicable
@@ -88,15 +88,16 @@ sh engine/prepare.sh "$NEW_BUILD_DIR"
 
 On a dedicated Linux host create a root-owned release directory below
 `/opt/aa-firecrawl`. Install the resulting `firecrawl-local`, verified Node 24
-executable as `node`, plus `worker.mjs`, `contract.mjs`, `client.mjs` and
+executable as `node`, `engine/start.sh` as `start.sh`, plus `worker.mjs`, `contract.mjs`, `client.mjs` and
 `limits.mjs`. Make binaries executable and modules readable by the dynamic
 service users. Point `/opt/aa-firecrawl/current` to that directory. Keep
-`/etc/aa-firecrawl` root-only with three mode 0600 files.
+`/etc/aa-firecrawl` root-only with four mode 0600 files.
 
 | File | Content |
 | --- | --- |
 | hosts | `SHARED_HOSTS=example.com,www.iana.org` or the approved set |
 | gateway | `SHARED_URL=https://<approved-origin>` |
+| engine | Independent loopback secret from `openssl rand -hex 32` on the host |
 | runner | Raw runner credential only, supplied via systemd LoadCredential |
 
 Install the [service units](systemd/) under `/etc/systemd/system`.

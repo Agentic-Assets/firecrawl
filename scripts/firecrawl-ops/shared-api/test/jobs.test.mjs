@@ -253,3 +253,18 @@ test("empty or restricted discovery never falls through to a direct seed", async
   await assert.rejects(run({ ...submit.job, operation: "crawl" }), /empty/);
   assert.deepEqual(calls, ["http://127.0.0.1:3002/v2/map"]);
 });
+
+test("uses an independent token only for loopback and refuses redirects", async (t) => {
+  const key = "1".repeat(64);
+  assert.throws(() => engine("http://127.0.0.1:3002", client.hosts, ""));
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(url, "http://127.0.0.1:3002/v2/scrape");
+    assert.equal(options.redirect, "error");
+    assert.equal(options.headers.Authorization, "Bearer " + key);
+    return new Response(null, { status: 401 });
+  });
+  await assert.rejects(
+    engine("http://127.0.0.1:3002", client.hosts, key)(submit.job),
+    /blocked/,
+  );
+});

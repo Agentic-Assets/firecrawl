@@ -9,6 +9,7 @@ WorkingDirectory=/opt/aa-firecrawl/current
 EnvironmentFile=/etc/aa-firecrawl/hosts
 EnvironmentFile=/etc/aa-firecrawl/gateway
 Environment=ENGINE_URL=http://127.0.0.1:35303
+LoadCredential=engine:/etc/aa-firecrawl/engine
 LoadCredential=runner:/etc/aa-firecrawl/runner
 ExecStart=/opt/aa-firecrawl/current/node /opt/aa-firecrawl/current/worker.mjs
 Restart=always

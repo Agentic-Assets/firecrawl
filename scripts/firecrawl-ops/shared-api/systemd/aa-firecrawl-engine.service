@@ -7,8 +7,8 @@ Wants=network-online.target
 DynamicUser=yes
 WorkingDirectory=/opt/aa-firecrawl/current
 EnvironmentFile=/etc/aa-firecrawl/hosts
-Environment=FIRECRAWL_CLOUD=off
-ExecStart=/opt/aa-firecrawl/current/firecrawl-local serve --host 127.0.0.1 --port 35303 --browser never
+LoadCredential=engine:/etc/aa-firecrawl/engine
+ExecStart=/opt/aa-firecrawl/current/start.sh
 Restart=always
 RestartSec=5
 NoNewPrivileges=true

@@ -10,7 +10,9 @@ function checkStatus(status) {
   if (!(status >= 200 && status < 300)) throw new Error("blocked");
 }
 
-export function engine(endpoint, hosts) {
+export function engine(endpoint, hosts, token) {
+  if (token !== undefined && !/^[a-f0-9]{64}$/.test(token))
+    throw new Error("invalid_engine_key");
   const base = new URL(endpoint);
   if (
     base.origin + "/" !== base.href ||
@@ -33,7 +35,10 @@ export function engine(endpoint, hosts) {
       body: JSON.stringify(body),
       redirect: "error",
       signal: AbortSignal.timeout(L.engineTimeoutMs),
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...(token && { Authorization: "Bearer " + token }),
+      },
     }).catch((error) => {
       if (error.name === "TimeoutError") throw error;
       throw new Error("unavailable");
@@ -164,6 +169,12 @@ if (
   const execute = engine(
     process.env.ENGINE_URL,
     process.env.SHARED_HOSTS.split(","),
+    process.env.CREDENTIALS_DIRECTORY
+      ? readFileSync(
+          process.env.CREDENTIALS_DIRECTORY + "/engine",
+          "utf8",
+        ).trim()
+      : process.env.FIRECRAWL_LOCAL_TOKEN,
   );
   do {
     try {
