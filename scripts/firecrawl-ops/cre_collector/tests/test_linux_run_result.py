@@ -173,6 +173,7 @@ def test_thread_splits_once_and_preserves_notes_only_where_available():
             },
         ],
         "failed_source_keys": ["jll"],
+        "unverifiable_source_keys": ["jll"],
         "pending_source_keys": ["srs"],
         "complete": False,
     }
@@ -180,6 +181,7 @@ def test_thread_splits_once_and_preserves_notes_only_where_available():
     parent, issues, healthy, metrics = (card["text"] for card in cards)
     assert "25 verified brokerage listings" in parent and "CBRE" not in parent
     assert "13 sale only  ·  4 lease only  ·  3 both  ·  5 unknown" in parent
+    assert "JLL Main  ·  Unverified (incomplete evidence)" in issues
     assert issues.count("• ") == 3 and "2 held for review" in issues
     assert "CBRE  ·  20 total  ·  13 sale only  ·  4 lease only  ·  3 both" in healthy
     assert "Startup checks" in metrics and "private data" not in str(cards)

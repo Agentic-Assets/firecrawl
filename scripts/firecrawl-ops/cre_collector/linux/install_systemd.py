@@ -294,7 +294,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data-age-on-calendar", action="append")
     parser.add_argument("--data-age-max-hours", type=int, default=cre_data_age_check.DEFAULT_MAX_AGE_HOURS)
     parser.add_argument("--notify-env-file",
-                        help="absolute path of a root-readable file holding SLACK_WEBHOOK_URL; "
+                        help="absolute path of a root-readable file holding SLACK_BOT_TOKEN or SLACK_WEBHOOK_URL; "
                              "reports series starts, results and data-age failures to Slack")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--output-dir", type=Path, help="write rendered files here for review")
@@ -414,7 +414,7 @@ def write_create_only(directory: Path, units: dict[str, str]) -> list[Path]:
     return written
 
 
-def _check_notify_env_file(path: str) -> None:
+def _check_notify_env_file(path: str, service_uid: int) -> None:
     """Check metadata without reading the webhook before enabling notices."""
     try:
         info = os.lstat(path)
@@ -422,7 +422,9 @@ def _check_notify_env_file(path: str) -> None:
         raise InstallerError("--notify-env-file does not exist") from None
     if not stat.S_ISREG(info.st_mode):
         raise InstallerError("--notify-env-file must be a regular file, not a link")
-    if info.st_mode & 0o077:
+    if info.st_nlink != 1 or info.st_uid not in {0, service_uid}:
+        raise InstallerError("--notify-env-file must be private to root or the service user")
+    if stat.S_IMODE(info.st_mode) not in {0o600, 0o400}:
         raise InstallerError("--notify-env-file must be mode 0600 or 0400")
 
 
@@ -452,7 +454,7 @@ def main(argv: list[str] | None = None) -> int:
         if account.pw_uid == 0:
             raise InstallerError("the service user must not be uid 0")
         if plan.notify_env_file:
-            _check_notify_env_file(plan.notify_env_file)
+            _check_notify_env_file(plan.notify_env_file, account.pw_uid)
         for path in write_create_only(args.systemd_dir, units):
             print(f"installed {path}")
         _systemctl("daemon-reload")

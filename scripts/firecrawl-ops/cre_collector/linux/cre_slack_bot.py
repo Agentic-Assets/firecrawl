@@ -91,10 +91,11 @@ def send_thread(token: str, cards: list[dict]) -> str:
         raise BotError("Invalid Slack summary")
     deadline = time.monotonic() + DELIVERY_SECONDS
     parent = ""
+    index = 0
     try:
         if _call("auth.test", token, {}, deadline).get("team_id") != TEAM_ID:
             raise BotError("Unexpected Slack workspace")
-        for card in cards:
+        for index, card in enumerate(cards):
             body = {
                 "channel": CHANNEL_ID,
                 "text": card["text"],
@@ -117,5 +118,15 @@ def send_thread(token: str, cards: list[dict]) -> str:
             if not parent:
                 parent = ts
         return parent
-    except (OSError, http.client.HTTPException, ValueError, TypeError, RecursionError):
-        raise BotError("Slack delivery unconfirmed") from None
+    except (
+        BotError,
+        OSError,
+        http.client.HTTPException,
+        ValueError,
+        TypeError,
+        RecursionError,
+    ) as exc:
+        detail = str(exc) if isinstance(exc, BotError) else "Slack delivery unconfirmed"
+        if parent:
+            detail = f"Parent {parent} accepted, reply {index} unconfirmed. {detail}"
+        raise BotError(detail) from None

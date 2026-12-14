@@ -232,7 +232,12 @@ def _result(audit, result, failed, context, *, threaded=False):
         lines.append(
             EXITS.get(audit["wrapperExitCode"], "The run ended with an error.")
         )
-    problems = [f"• {_label(k)}  ·  Unverified" for k in missing]
+    unverifiable = set(result.get("unverifiable_source_keys", ()))
+    problems = [
+        f"• {_label(k)}  ·  Unverified"
+        + (" (incomplete evidence)" if k in unverifiable else "")
+        for k in missing
+    ]
     problems.extend(f"• {_label(k)}  ·  Pending" for k in pending)
     problems.extend(partial)
     if not done:

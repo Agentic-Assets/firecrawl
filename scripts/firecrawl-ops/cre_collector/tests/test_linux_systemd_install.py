@@ -230,13 +230,15 @@ def test_install_adds_the_template_but_enable_never_enables_it(no_host_systemd, 
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="the service account must be non-root")
-@pytest.mark.parametrize("problem", ["missing", "world-readable"])
+@pytest.mark.parametrize("problem", ["missing", "world-readable", "executable", "unreadable", "linked"])
 def test_install_refuses_an_unusable_notify_env_file(no_host_systemd, tmp_path, capsys, problem):
     user = pwd.getpwuid(os.geteuid()).pw_name
     env_file = tmp_path / "notify.env"
-    if problem == "world-readable":
+    if problem != "missing":
         env_file.write_text("", encoding="utf-8")
-        env_file.chmod(0o644)
+        env_file.chmod({"world-readable": 0o644, "executable": 0o700, "unreadable": 0, "linked": 0o600}[problem])
+        if problem == "linked":
+            os.link(env_file, tmp_path / "other")
     units_dir = tmp_path / "units"
     argv = [*BASE[:2], "--user", user, *BASE[4:], "--notify-env-file", str(env_file),
             "--install", "--systemd-dir", str(units_dir), "--", *LAUNCHER_ARGS]

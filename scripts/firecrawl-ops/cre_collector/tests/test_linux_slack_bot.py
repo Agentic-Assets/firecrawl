@@ -135,6 +135,8 @@ def test_rate_limit_does_not_exceed_delivery_budget(wire, monkeypatch):
 def test_failed_reply_reports_failure_without_reposting_parent(wire):
     requests, _, responses = wire
     responses.extend([AUTH, POST, {"ok": False, "error": "not_in_channel"}])
-    with pytest.raises(bot.BotError, match="not_in_channel"):
+    with pytest.raises(
+        bot.BotError, match="Parent .* accepted, reply 1 unconfirmed.*not_in_channel"
+    ):
         bot.send_thread(TOKEN, CARDS)
     assert len(requests) == 3
