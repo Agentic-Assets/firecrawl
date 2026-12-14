@@ -41,8 +41,9 @@ For the Linux chart, give the notifier's bot `files:write` and retain
 directories on the notifier's `PATH`. The collector does not need these
 dependencies. The regular channel post shows the chart below the result
 summary and any warning. Replies carry the complete feed names, per-feed
-counts and coverage, and run diagnostics. The chart uses one row through 52
-feeds and balances larger rosters across rows with a common scale.
+counts and coverage, and run diagnostics. Every chart uses two balanced rows
+with a common scale and one legend. An odd roster puts its extra feed in the
+first row. A single-feed roster leaves the second row empty.
 
 The bot [uploads privately](https://docs.slack.dev/reference/methods/files.completeUploadExternal/)
 and adds the Slack file ID to the regular message. Keep Slack credentials in

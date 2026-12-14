@@ -17,7 +17,6 @@ from limits_and_budgets import (
     CRE_CHART_MAX_CAPTION_CHARS,
     CRE_CHART_MAX_COUNT,
     CRE_CHART_MAX_FEEDS,
-    CRE_CHART_MAX_FEEDS_PER_ROW,
     CRE_CHART_MAX_PIXELS,
     CRE_CHART_MAX_PNG_BYTES,
     CRE_CHART_MAX_WIDTH,
@@ -196,16 +195,19 @@ def _svg(rows: list[ChartRow], caption: str = "") -> tuple[bytes, int, int]:
         f"Verified listings across {len(rows)} {'feed' if len(rows) == 1 else 'feeds'}"
     )
     selected = sum(row.state not in {"Held", "Not selected"} for row in rows)
-    subtitle = f"{sum(totals):,} verified brokerage listings · {len(numeric)} feeds with verified results · {selected} selected"
-    footer_text = "Blank slots have no verified count. Full feed names and coverage are in the thread."
+    verified_feeds = "feed" if len(numeric) == 1 else "feeds"
+    subtitle = (
+        f"{sum(totals):,} verified brokerage listings · "
+        f"{len(numeric)} {verified_feeds} with verified results · {selected} selected"
+    )
+    footer_text = "Both rows use the same scale. Blank slots have no verified count. Full feed names and coverage are in the thread."
     mix_labels = [
         (f"{category} {count:,}", color)
         for (category, color), count in zip(MIX, totals, strict=True)
         if count or category != "Unknown"
     ]
     mix_width = sum(_estimate(label, 36) + 77 for label, _ in mix_labels)
-    panels = math.ceil(len(rows) / CRE_CHART_MAX_FEEDS_PER_ROW)
-    columns = math.ceil(len(rows) / panels)
+    columns = (len(rows) + 1) // 2
     width = math.ceil(
         max(
             1320,
@@ -221,8 +223,9 @@ def _svg(rows: list[ChartRow], caption: str = "") -> tuple[bytes, int, int]:
     if width > CRE_CHART_MAX_WIDTH:
         raise ChartError("Chart exceeds width limit")
     label_room = math.ceil(max(_estimate(name, LABEL_SIZE) for name in labels) * 0.91)
-    panel_height = 540 + label_room
-    footer = 748 + (panels - 1) * panel_height + label_room + 40
+    first_top, plot_height = 408, 382
+    row_spacing = plot_height + label_room + 175
+    footer = first_top + row_spacing + plot_height + label_room + 40
     height = footer + 73
     density = min(
         2,
@@ -266,9 +269,19 @@ def _svg(rows: list[ChartRow], caption: str = "") -> tuple[bytes, int, int]:
         text(x + 43, legend_y, legend, 36, bold=True)
         x += _estimate(legend, 36) + 77
 
-    def plot(panel_rows, panel_labels, top):
-        bottom = top + 382
-        plot_width = step * len(panel_rows)
+    def plot(start, end, top):
+        panel_rows = rows[start:end]
+        panel_labels = labels[start:end]
+        bottom = top + plot_height
+        plot_width = step * columns
+        if start == end:
+            heading = "No additional feeds"
+        elif start + 1 == end:
+            heading = f"Feed {end:02d}"
+        else:
+            heading = f"Feeds {start + 1:02d}–{end:02d}"
+        rect(44, top - 145, width - 88, 2, GRID)
+        text(44, top - 112, heading, 30, MUTED, bold=True)
         group_x = left
         short_groups = []
         for state, group in groupby(panel_rows, key=lambda row: row.state):
@@ -301,7 +314,9 @@ def _svg(rows: list[ChartRow], caption: str = "") -> tuple[bytes, int, int]:
                 short_groups.append(f"{marker or '✓'} {state}")
             group_x += group_width
         if short_groups:
-            text(left, top - 105, "   ".join(short_groups), 25, MUTED)
+            text(
+                width - 44, top - 112, "   ".join(short_groups), 25, MUTED, anchor="end"
+            )
 
         for value in range(0, ceiling + 1, tick):
             y = bottom - (bottom - top) * value / ceiling
@@ -337,12 +352,8 @@ def _svg(rows: list[ChartRow], caption: str = "") -> tuple[bytes, int, int]:
             text(0, 0, name, LABEL_SIZE, color, anchor="end", bold=True)
             parts.append("</g>")
 
-    for panel_index, offset in enumerate(range(0, len(rows), columns)):
-        plot(
-            rows[offset : offset + columns],
-            labels[offset : offset + columns],
-            366 + panel_index * panel_height,
-        )
+    plot(0, columns, first_top)
+    plot(columns, len(rows), first_top + row_spacing)
 
     rect(44, footer, width - 88, 2, GRID)
     text(44, footer + 43, footer_text, 28, MUTED)

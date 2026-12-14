@@ -68,18 +68,32 @@ def test_long_labels_are_distinct_and_resist_svg_injection():
     assert any(node.text == "Cushman & Wake." for node in root.iter(f"{SVG}text"))
 
 
-def test_two_panels_share_scale_and_keep_one_slot_per_feed():
-    keys = [f"feed-{i}" for i in range(74)]
+@pytest.mark.parametrize("size", [1, 2, 5, 52, 72, 74, chart.CRE_CHART_MAX_FEEDS])
+def test_chart_always_uses_two_balanced_rows_with_one_scale(size):
+    keys = [f"feed-{i}" for i in range(size)]
     counts = {key: (50_000 - i * 99, i, i, i) for i, key in enumerate(keys)}
     svg, width, height = chart._svg(chart.build_chart_rows(keys, counts))
-    root = ElementTree.fromstring(svg)
-    text = list(root.iter(f"{SVG}text"))
-    assert [node.text for node in text].count("37 Verified") == 2
-    assert [node.text for node in text].count("52,000") == 2
-    assert [node.text for node in text].count("0") == 2
-    assert len([node for node in text if node.text.startswith("Feed ")]) == 74
-    assert len([node for node in text if node.text.startswith("Sale only ")]) == 1
+    text = [node.text for node in ElementTree.fromstring(svg).iter(f"{SVG}text")]
+    first = (size + 1) // 2
+    second = size - first
+    assert ("Feed 01" if first == 1 else f"Feeds 01–{first:02d}") in text
+    if second == 0:
+        assert "No additional feeds" in text
+    else:
+        assert (
+            f"Feed {size:02d}" if second == 1 else f"Feeds {first + 1:02d}–{size:02d}"
+        ) in text
+    assert text.count("0") == 2
+    assert text.count("52,000") == 2
+    assert all(text.count(f"Feed {i}") == 1 for i in range(size))
+    assert sum(label.startswith("Sale only ") for label in text) == 1
     assert width * height <= chart.CRE_CHART_MAX_PIXELS
+
+
+def test_roster_above_resource_limit_is_rejected():
+    keys = [f"feed-{i}" for i in range(chart.CRE_CHART_MAX_FEEDS + 1)]
+    with pytest.raises(chart.ChartError, match="Invalid chart rows"):
+        chart.build_chart_rows(keys, {})
 
 
 def test_actual_renderer_strips_environment_and_handles_current_registry(monkeypatch):

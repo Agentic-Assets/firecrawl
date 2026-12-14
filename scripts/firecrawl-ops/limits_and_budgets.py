@@ -80,7 +80,6 @@ SHARED_API = {
 
 # Result charts use a bounded raster surface and leave time for text delivery.
 CRE_CHART_MAX_FEEDS = 100
-CRE_CHART_MAX_FEEDS_PER_ROW = 52
 CRE_CHART_MAX_PIXELS = 32_000_000
 CRE_CHART_MAX_CAPTION_CHARS = 160
 CRE_CHART_MAX_COUNT = 99_999_999
