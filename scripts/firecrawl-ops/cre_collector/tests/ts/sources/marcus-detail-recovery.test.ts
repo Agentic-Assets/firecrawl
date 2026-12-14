@@ -205,7 +205,7 @@ test("Marcus known-body cancellation settling within grace permits one later rep
   assert.deepEqual(result(), { value: HTML }); assert.equal(calls, 2); assert.equal(cancellations, 1);
 });
 
-for (const status of [403, 404, 429, 503]) {
+for (const status of [403, 404, 429, 500, 503]) {
   test(`Marcus detail HTTP${status} is not a deadline retry`, async t => {
     fakeClock(t); let calls = 0;
     globalThis.fetch = (async () => { calls++; return new Response("refused", { status }); }) as typeof fetch;
@@ -232,12 +232,16 @@ test("Marcus POST timeout remains one request even when its abort settles", asyn
   assert.ok(result() && "error" in result()!); assert.equal(calls, 1);
 });
 
-test("Marcus initial detail success keeps its original request and single attempt", async t => {
+test("Marcus public detail uses the default fetch user agent on its first request", async t => {
   fakeClock(t); let calls = 0;
   globalThis.fetch = (async (url, init) => {
     calls++; assert.equal(String(url), URL); assert.equal(init!.method, undefined);
-    assert.deepEqual(init!.headers, { accept: "text/html,*/*", referer: "https://www.marcusmillichap.com/properties", "user-agent": "Mozilla/5.0 CRE collector" });
-    return new Response(HTML);
+    const headers = new Headers(init!.headers);
+    assert.equal(headers.get("accept"), "text/html,*/*");
+    assert.equal(headers.get("referer"), "https://www.marcusmillichap.com/properties");
+    return headers.has("user-agent")
+      ? new Response("The page cannot be displayed because an internal server error has occurred.", { status: 500 })
+      : new Response(HTML);
   }) as typeof fetch;
   assert.equal(await fetchMarcusDetailHtml(URL, DEADLINE), HTML); assert.equal(calls, 1);
 });

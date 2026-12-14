@@ -336,11 +336,11 @@ export function marcusCapTruncated(
 export async function fetchMarcusDetailHtml(
   url: string, timeoutMs = MARCUS_FETCH_TIMEOUT_MS
 ): Promise<string> {
+  // The public HTML handler returned HTTP 500 with the collector User-Agent.
   const request = () => marcusResponse(url, {
     headers: {
       accept: "text/html,*/*",
       referer: MARCUS_PROPERTIES_URL,
-      "user-agent": "Mozilla/5.0 CRE collector",
     },
   }, "Marcus & Millichap detail", response => response.text(), timeoutMs);
   try {

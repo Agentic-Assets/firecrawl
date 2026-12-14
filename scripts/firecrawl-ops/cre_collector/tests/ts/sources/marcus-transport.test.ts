@@ -103,7 +103,7 @@ for (const kind of ["post", "detail"] as const) {
       assert.equal(observedInit?.method, "POST");
       assert.equal(observedInit?.body, JSON.stringify(marcusSearchBody(2)));
       assert.deepEqual(observedInit?.headers, marcusHeaders());
-    } else assert.deepEqual(observedInit?.headers, { accept: "text/html,*/*", referer: "https://www.marcusmillichap.com/properties", "user-agent": "Mozilla/5.0 CRE collector" });
+    } else assert.deepEqual(observedInit?.headers, { accept: "text/html,*/*", referer: "https://www.marcusmillichap.com/properties" });
     assert.ok(signal);
     await new Promise(resolve => setTimeout(resolve, DEADLINE + 5));
     assert.equal(signal.aborted, false, "success must clear its abort deadline");

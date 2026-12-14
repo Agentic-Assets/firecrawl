@@ -61,6 +61,18 @@ function sourceLabel(value: unknown): string | null {
   return typeof value === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(value) ? value : null;
 }
 
+// Retain public location facts only. The hydration object also contains
+// bootstrap credentials and must never be copied into the artifact.
+function publicLocation(row: Record<string, unknown> | undefined) {
+  const { address, lat, lng } = row ?? {};
+  return {
+    ...(typeof address === "string" && /^[\p{L}\p{N} .,'’#&()/-]{1,256}$/u.test(address) && address.trim()
+      ? { address } : {}),
+    ...(typeof lat === "number" && Math.abs(lat) <= 90 && typeof lng === "number" && Math.abs(lng) <= 180
+      ? { latitude: lat, longitude: lng } : {}),
+  };
+}
+
 /** Project the public renderer's identity and status labels for private inspection. */
 export function captureBergerObservationForCaller(sourceKey: string, url: string, doc: ScrapedDoc) {
   if (sourceKey !== "berger-commercial") return undefined;
@@ -133,6 +145,7 @@ export function captureBergerObservationForCaller(sourceKey: string, url: string
     }
     return [{
       occurrence, providerListingId: id, brokerUrl: ORIGIN + listingPath,
+      ...publicLocation(row),
       offerType: sourceLabel(row?.offerType),
       rendererFilterStatus: sourceLabel(record(row?.filter)?.status),
       detailDealStatus: sourceLabel(row?.dealStatus),

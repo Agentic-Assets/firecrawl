@@ -1,3 +1,4 @@
+import { NEWMARK_HELD_BYTES, NEWMARK_ROW_BYTES } from "../lib/evidence-limits.js";
 import { captureNewmarkNimRaw, preserveNewmarkNimRaw } from "./pure/newmark-nim-raw-retention.js";
 import { NEWMARK_NIM_HELD_IDENTITY_SCHEMA, newmarkNimCanonicalIdentity, NewmarkNimStagingWebsiteUrl } from "./pure/newmark-nim-identity.js";
 export { newmarkNimCanonicalIdentity } from "./pure/newmark-nim-identity.js";
@@ -1009,7 +1010,9 @@ export async function srcNewmark(
 
   const inventoryObservedAt = observationNow();
   const usListings: any[] = [];
-  let heldCount = 0;
+  // Keep every held identity. Share the old eight 1 MB snapshots' budget
+  // across the actual observations instead of dropping everything after #8.
+  let remainingBytes = NEWMARK_HELD_BYTES;
   const heldRecords: Array<{ providerId: string | null; rawRecord?: unknown }> = [];
   for (const record of globalRows) {
     try {
@@ -1017,14 +1020,17 @@ export async function srcNewmark(
       if (listing !== null) usListings.push(listing);
     } catch (error) {
       if (!(error instanceof NewmarkNimStagingWebsiteUrl)) throw error;
-      heldCount++;
-      if (heldRecords.length >= 8) continue;
       const held: (typeof heldRecords)[number] = { providerId: clean(record?.id) };
-      try { held.rawRecord = snapshotJsonValue(record, 1_000_000); }
+      try {
+        const raw = snapshotJsonValue(record, Math.min(remainingBytes, NEWMARK_ROW_BYTES));
+        remainingBytes -= Buffer.byteLength(JSON.stringify(raw));
+        held.rawRecord = raw;
+      }
       catch { /* A missing snapshot marks an invalid or oversized source row. */ }
       heldRecords.push(held);
     }
   }
+  const heldCount = heldRecords.length;
   const uniqueSlugs = new Set(usListings.map((listing) => listing.id));
   if (strict && uniqueSlugs.size !== usListings.length) {
     throw new Error(

@@ -1,3 +1,4 @@
+import { DAUM_REJECTED_PASS_BYTES } from "../lib/evidence-limits.js";
 import { createHash } from "node:crypto";
 import { observationNow } from "../lib/observation-clock.js";
 import * as cheerio from "cheerio";
@@ -487,6 +488,25 @@ export function assertDaumUniqueProviderIds(listings: Array<{ id?: unknown; daum
 type DaumSearchTransport = Pick<DaumPoliteTransport, "post">;
 type DaumRejectedInventoryContext = { generationId: string; generationStartedAt: string };
 
+/** Retain page hashes and disclose omissions even for unexpectedly large cards. */
+export function daumRejectedPages(
+  receipts: DaumInventoryPass["pages"], pages: DaumPage[], remaining = DAUM_REJECTED_PASS_BYTES,
+) {
+  return receipts.map(({ members, ...receipt }, index) => {
+    const page = { page: index + 1, ...receipt };
+    const inventory = pages[index].rows;
+    const memberBytes = Buffer.byteLength(JSON.stringify(members));
+    if (memberBytes > remaining) {
+      return { ...page, omittedMembers: members.length, omittedInventory: inventory.length };
+    }
+    remaining -= memberBytes;
+    const bytes = Buffer.byteLength(JSON.stringify(inventory));
+    if (bytes > remaining) return { ...page, members, omittedInventory: inventory.length };
+    remaining -= bytes;
+    return { ...page, members, inventory };
+  });
+}
+
 async function fetchDaumSnapshotPass(
   transport: DaumSearchTransport, index: number, rejectedInventory?: DaumRejectedInventoryContext
 ): Promise<{
@@ -517,10 +537,10 @@ async function fetchDaumSnapshotPass(
     if (rejectedInventory && error instanceof DaumDuplicateInventoryUrl) {
       const { url, first: firstPosition, repeat } = error;
       throw new RetainedSourceError(error, [{
-        schema: "daum-rejected-duplicate-inventory-pass-v1", sourceKey: "daum-commercial",
+        schema: "daum-rejected-duplicate-inventory-pass-v2", sourceKey: "daum-commercial",
         ...rejectedInventory, pass: index, wholeSourceCoverage: false,
         duplicate: { url, first: firstPosition, repeat },
-        pages: [firstPosition.page, repeat.page].map(page => ({ page, ...receipts[page - 1] })),
+        pages: daumRejectedPages(receipts, pages),
       }]);
     }
     throw error;

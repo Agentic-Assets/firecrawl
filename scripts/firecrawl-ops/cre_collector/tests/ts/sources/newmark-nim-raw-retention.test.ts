@@ -83,11 +83,12 @@ test("a staging website holds its row privately while valid Newmark peers are re
       slug: "unverified-staging-slug",
       externalWebsiteUrl: "https://staging.rcm1.com/handler/modern.aspx?pv=synthetic",
     };
+    const rows = Array.from({ length: 12 }, (_, i) => ({ ...held, id: `held-${i}` }));
     writeFileSync(preload, `globalThis.fetch = async (url, init) => {
       if (new URL(url).hostname !== "api-public.nim.nmrk.com" || init?.method !== "POST") {
         throw Error("unexpected network blocked");
       }
-      return new Response(JSON.stringify(${JSON.stringify({ total: 2, data: [held, row] })}), { status: 200 });
+      return new Response(JSON.stringify(${JSON.stringify({ total: rows.length + 1, data: [...rows, row] })}), { status: 200 });
     };`, { mode: 0o600 });
     const started = new Date(Date.now() - 1000).toISOString();
     const env = {
@@ -113,8 +114,8 @@ test("a staging website holds its row privately while valid Newmark peers are re
       const [observation] = artifact.sources[0].retainedObservations;
       assert.equal(observation.schema, "newmark-nim-held-identity-v1");
       assert.equal(observation.transaction, "sale");
-      assert.equal(observation.heldCount, 1);
-      assert.deepEqual(observation.heldRecords, [{ providerId: held.id, rawRecord: held }]);
+      assert.equal(observation.heldCount, rows.length);
+      assert.deepEqual(observation.heldRecords, rows.map(rawRecord => ({ providerId: rawRecord.id, rawRecord })));
       assert.deepEqual(artifact.listings.map((listing: any) => listing.id), [row.slug]);
       assert.deepEqual(artifact.listings[0].rawNewmarkNimRecord, row);
       if (mode === "full") {

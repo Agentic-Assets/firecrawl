@@ -963,3 +963,48 @@ test("Lyon Stahl source rejects duplicate emitted shortlink IDs across different
     /duplicate provider ID 41001/
   );
 });
+
+test("Lyon diagnostic paces only the first sitemap and capped details", async t => {
+  const { sampleFirstPage } = await import("../../../sources/first-page-sample.js");
+  const starts: number[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string) => {
+    starts.push(Date.now());
+    if (input.endsWith("/sitemap.xml")) return new Response("<sitemapindex><sitemap><loc>https://lyonstahl.com/properties-sitemap1.xml</loc></sitemap><sitemap><loc>https://lyonstahl.com/properties-sitemap2.xml</loc></sitemap></sitemapindex>");
+    if (input.endsWith("sitemap1.xml")) return new Response("<urlset><url><loc>https://lyonstahl.com/properties/one/</loc></url><url><loc>https://lyonstahl.com/properties/two/</loc></url></urlset>");
+    assert.equal(input, "https://lyonstahl.com/properties/one/");
+    return new Response(lyonFixture({ id: "50001", path: "one" }), { headers: { "content-type": "text/html" } });
+  });
+  const result = await withLyonClock(t, () => sampleFirstPage("lyon-stahl", 1));
+  assert.equal(result.runMeta.evidenceOnly, true);
+  assert.deepEqual(result.listings, []);
+  assert.equal(result.sources[0].retainedObservations[0].samples.length, 1);
+  assert.equal(starts.length, 3);
+  assert.ok(starts.slice(1).every((start, i) => start - starts[i] >= 10_000));
+});
+
+for (const settles of [true, false]) {
+  test(`Lyon diagnostic ${settles ? "continues after a settled" : "stops after an unsettled"} 404`, async t => {
+    const { sampleFirstPage } = await import("../../../sources/first-page-sample.js");
+    const first = "https://lyonstahl.com/properties/one/";
+    const peer = "https://lyonstahl.com/properties/two/";
+    const request = t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url.endsWith("/sitemap.xml")) return new Response("<sitemapindex><sitemap><loc>https://lyonstahl.com/properties-sitemap1.xml</loc></sitemap></sitemapindex>");
+      if (url.endsWith("sitemap1.xml")) return new Response(`<urlset><url><loc>${first}</loc></url><url><loc>${peer}</loc></url></urlset>`);
+      if (url === first) {
+        const body = settles ? null : new ReadableStream({ cancel() { throw new Error("cleanup failed"); } });
+        return new Response(body, { status: 404 });
+      }
+      assert.equal(url, peer);
+      return new Response(lyonFixture({ id: "50002", path: "two" }), { headers: { "content-type": "text/html" } });
+    });
+
+    const result = await withLyonClock(t, () => sampleFirstPage("lyon-stahl", 2));
+    const page = result.sources[0].retainedObservations[0];
+    assert.equal(request.mock.callCount(), settles ? 4 : 3);
+    assert.equal(page.samples.length, settles ? 1 : 0);
+    assert.deepEqual(page.heldOccurrences, [
+      { row: first, reason: "detail_request_failed" },
+      ...(settles ? [] : [{ row: peer, reason: "not_attempted" }]),
+    ]);
+  });
+}

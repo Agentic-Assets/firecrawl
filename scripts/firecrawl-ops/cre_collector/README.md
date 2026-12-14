@@ -12,8 +12,9 @@ python3 -m reporting.fleet_watch
 
 The display follows new local sample runs in this checkout. It waits when idle.
 Use **n** and **p** for pages, **q** to leave, or add `--once` for a snapshot.
-The progress bar covers the latest run. Counts include earlier results marked
-with `*`. Pass a specific run directory to pin the display to it.
+The progress bar and counts cover only the latest run. “Returned rows” includes
+flagged samples with data. Earlier results marked with `*` are listed separately.
+Pass a specific run directory to pin the display to it.
 
 To start a check, follow [local setup](SETUP.md) in a standalone test clone.
 Use the local Firecrawl stack for adapters that need it. In a second terminal
@@ -25,12 +26,15 @@ python3 cre_sample.py --all
 ```
 
 The default is two rows per transaction where supported. Use `--max-items 1`
-through `10`. Buildout reads one shared page per brokerage, DAUM and Pyramid
-check selected details, Franklin checks public cards, and Berger observes one
-whole public page. Other adapters run the capped collector and may still
+through `10`. Buildout reads one shared page per brokerage, DAUM, Pyramid and
+JLL Investor check details from the first page, and Lyon Stahl checks sale
+details from one property sitemap. Franklin checks public cards and Berger
+observes one whole public page. Other adapters run the capped collector and may still
 enumerate inventory or use cached Firecrawl responses. Allow up to 210 seconds
-per feed. Buildout requests run serially with bounded provider backoff,
-independently of other sites. Long provider holds defer the remaining shared
+per feed. The sampler runs up to five checks at once. Two workers handle known
+direct feeds and two handle the remaining sites, including Firecrawl users.
+Sister feeds for CBRE, Colliers and JLL stay together in sequence. One dedicated
+worker handles Buildout serially with bounded provider backoff. Long provider holds defer the remaining shared
 requests. Run one sampler at a time per dashboard.
 
 | Status | Meaning |

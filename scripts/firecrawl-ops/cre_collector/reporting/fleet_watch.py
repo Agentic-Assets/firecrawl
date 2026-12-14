@@ -125,7 +125,9 @@ def render(
         return [(text[:width], role) for text, role in lines], 0, 1
 
     current = [feed for feed in feeds if not feed.earlier]
-    counts = Counter(feed.state for feed in feeds)
+    earlier = [feed for feed in feeds if feed.earlier]
+    counts = Counter(feed.state for feed in current)
+    with_rows = sum(bool(feed.rows) for feed in current)
     checked = sum(feed.state in ("Sample", "Review", "Check") for feed in current)
     limit = max(1, height - 7) if height is not None else max(1, len(feeds))
     pages = max(1, (len(feeds) + limit - 1) // limit)
@@ -135,28 +137,35 @@ def render(
     counts_line = "   ".join(
         f"{counts[state]} {label}"
         for state, label in (
-            ("Sample", "sampled"),
+            ("Sample", "unflagged"),
             ("Review", "review"),
-            ("Check", "issues"),
+            ("Check", "issue" if counts["Check"] == 1 else "issues"),
             ("Running", "running"),
             ("Waiting", "waiting"),
         )
-        if state != "Waiting" or counts[state]
+        if state not in ("Running", "Waiting") or counts[state]
     )
     progress = f"{checked}/{len(current)} checked"
-    if len(current) < len(feeds):
+    if width >= 55:
         progress = "Latest run " + progress
+    if width >= len(progress) + 20:
+        progress += f"   {with_rows} returned rows"
     size = max(0, min(width - len(progress) - 3, 45))
     filled = size * checked // max(1, len(current))
     bar = "=" * filled + "-" * (size - filled)
     heading = "CRE  /  LOCAL FEED CHECK"
-    if len(feeds) > len(current):
-        heading += f"   * {len(feeds) - len(current)} earlier"
+    history = ""
+    if earlier:
+        heading += f"   {len(feeds)} feeds"
+        history = f"* {len(earlier)} earlier, excluded from this run"
+        names = ", ".join(row.name for row in earlier)
+        if len(history) + len(names) + 5 <= width:
+            history += "  /  " + names
     lines = [
         (heading, "title"),
         (f"{progress}   {bar}", "progress"),
         (counts_line, "title"),
-        ("", ""),
+        (history, ""),
         (header, "title"),
     ]
     for feed in feeds[page * limit : (page + 1) * limit]:

@@ -204,3 +204,15 @@ test("Berger cancels redirect bodies and never follows them or publishes their t
   assert.equal(evidence.sourceObservation, undefined);
   assert.doesNotMatch(JSON.stringify(result), /fixture-.*credential/);
 });
+
+test("Berger keeps bounded public location fields without copying the renderer payload", () => {
+  const location = { address: "123 O'Brien Road, Suite #4", lat: 26.3, lng: -80.1, token: "fixture-private-credential" };
+  const capture = (fields: object) => captureBergerObservationForCaller("berger-commercial", origin + path,
+    page(path, [{ ...first, ...fields }]))!.value.renderedCards[0];
+  const baseline = capture({});
+  assert.deepEqual(capture(location), {
+    ...baseline, address: location.address, latitude: location.lat, longitude: location.lng,
+  });
+  assert.deepEqual(capture({ ...location, lat: 91, address: "https://example.org/?token=fixture" }), baseline);
+  assert.deepEqual(capture({ ...location, lng: null, address: { text: "unexpected" } }), baseline);
+});

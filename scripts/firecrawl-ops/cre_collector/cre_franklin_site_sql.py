@@ -27,6 +27,7 @@ from cre_ingest import (
 
 _ID = re.compile(r"franklin-site:(sale|lease):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\Z")
 _PATH = re.compile(r"/properties/for-(sale|lease)/[a-z0-9]+(?:[-a-z0-9]*[a-z0-9])?/?\Z")
+_OFFERS = {"sale": ("FOR_SALE",), "lease": ("FOR_LEASE", "SUBLEASE")}
 
 
 def stage(listings):
@@ -53,7 +54,7 @@ def stage(listings):
                 or item.get("transactionMode") != match[1] or item.get("canonicalUrl") != url
                 or item.get("preserveChildCollections") is not True
                 or not isinstance(attrs, dict) or str(attrs.get("data-listing-id", "")).lower() != match[2]
-                or attrs.get("data-offer-type") != ("FOR_SALE" if match[1] == "sale" else "FOR_LEASE")
+                or attrs.get("data-offer-type") not in _OFFERS[match[1]]
                 or observed.get("coverage") != "partial_unknown"
                 or observed.get("sourceUrl") != f"https://franklinst.com/properties/for-{match[1]}/"
                 or not isinstance(observed.get("observedAt"), str)
