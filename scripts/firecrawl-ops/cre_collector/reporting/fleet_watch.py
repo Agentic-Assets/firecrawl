@@ -19,12 +19,15 @@ except ImportError:  # Windows Python can always use the plain snapshot.
     curses = None
 
 DEFAULT_BOARD = Path(__file__).resolve().parents[4] / ".scratch" / "cre-feed-watch"
+CANDIDATE_BOARD = DEFAULT_BOARD.with_name("cre-candidate-watch")
 STATUS_COLOR = {"Check": 1, "Review": 3, "Running": 6, "Sample": 2, "Waiting": 7}
 MAX_SUMMARY_CHARS = 256 * 1024
 FEED_KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,79}")
 NOTE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .,/&()+'%:!-]{0,99}")
 DISPLAY_NAMES = {
     "33-realty": "33 Realty",
+    "tok-commercial": "TOK Commercial",
+    "bwe": "BWE",
     "cbre-dealflow": "CBRE Deal Flow",
     "colliers": "Colliers SalesTracker",
     "jll": "JLL Main",
@@ -245,15 +248,19 @@ def _watch(screen, run_dir: Path) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    board = parser.add_mutually_exclusive_group()
+    board.add_argument(
+        "--candidates", action="store_true", help="follow the separate candidate board"
+    )
+    board.add_argument(
         "run_dir",
         type=Path,
         nargs="?",
-        default=DEFAULT_BOARD,
         help="pin to a run folder (default follows new samples)",
     )
     parser.add_argument("--once", action="store_true", help="print one plain snapshot")
     args = parser.parse_args(argv)
+    run_dir = args.run_dir or (CANDIDATE_BOARD if args.candidates else DEFAULT_BOARD)
     if (
         not args.once
         and curses is not None
@@ -262,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
         and sys.stdout.isatty()
     ):
         try:
-            curses.wrapper(_watch, args.run_dir)
+            curses.wrapper(_watch, run_dir)
             return 0
         except KeyboardInterrupt:
             return 0
@@ -270,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
             pass
 
     width = min(112, shutil.get_terminal_size((100, 30)).columns)
-    lines, _, _ = render(read_summary(args.run_dir), width)
+    lines, _, _ = render(read_summary(run_dir), width)
     print("\n".join(text for text, _ in lines))
     return 0
 

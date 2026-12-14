@@ -2,6 +2,12 @@
 
 For a short map of active code, tests, operations, and historical material, see [README.md](README.md).
 
+**Watching a run?** Open a terminal at the repository root and run
+`./scripts/firecrawl-ops/cre-watch.command` for local feed checks. Add
+`--candidates` for the candidate board. See [the dashboard guide](README.md#watch-local-feed-checks)
+for reruns, isolated clones and controls. For a checkpoint series, run
+`python3 cre_series_status.py --watch 5` from the collector directory.
+
 For a reviewed Windows/Ubuntu **code-only handoff**, follow the maintained
 [checkout and runtime handoff procedure](../../../docs/firecrawl-ops/references/development-and-runtime-checkouts.md#moving-a-reviewed-build-to-a-runtime).
 The foreground tooling defaults to offline preview. Observation, independent

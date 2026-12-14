@@ -2,6 +2,10 @@
 
 This guide describes this fork's local self-hosted setup: Docker Compose, the v2 API, local agent skills, and guarded operator handoffs for model or OCR changes. The Mac quickstart below uses OrbStack. For Windows, use the [Docker Desktop onboarding guide](docs/firecrawl-ops/references/windows-docker-desktop-onboarding.md); its host settings and PowerShell commands are separate from the Mac workflow.
 
+To watch local CRE listing checks, run `./scripts/firecrawl-ops/cre-watch.command`
+from the repository root. See [CRE terminal dashboard](scripts/firecrawl-ops/cre_collector/README.md#watch-local-feed-checks)
+for candidate samples and how to follow reruns.
+
 For CRE PostgreSQL failures from Ubuntu/WSL, use the
 [Supabase connection troubleshooting guide](docs/firecrawl-ops/references/wsl-supabase-connection-troubleshooting.md):
 IPv6 routing, IPv4 session pooling, verified TLS and checkpoint target identity

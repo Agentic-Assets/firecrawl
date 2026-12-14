@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import subprocess
 import threading
 import time
@@ -14,7 +15,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
-from reporting.fleet_watch import DEFAULT_BOARD, Feed, read_summary
+from reporting.fleet_watch import CANDIDATE_BOARD, DEFAULT_BOARD, Feed, read_summary
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
@@ -339,11 +340,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.inventory and (args.all or args.candidates or set(args.keys) - INVENTORY):
         parser.error("--inventory supports only " + ", ".join(sorted(INVENTORY)))
-    default_board = (
-        DEFAULT_BOARD.with_name("cre-candidate-watch")
-        if args.candidates
-        else DEFAULT_BOARD
-    )
+    default_board = CANDIDATE_BOARD if args.candidates else DEFAULT_BOARD
     board = (args.board or default_board).resolve()
     board.mkdir(mode=0o700, parents=True, exist_ok=True)
     previous = read_summary(board)
@@ -417,7 +414,15 @@ def main(argv: list[str] | None = None) -> int:
 
     snapshot()
     print(f"Local results in {out}", flush=True)
-    print(f"Watch with python3 -m reporting.fleet_watch {board}", flush=True)
+    launcher = ROOT.parent / "cre-watch.command"
+    watch = (
+        subprocess.list2cmdline(
+            ["python", str(ROOT / "reporting/fleet_watch.py"), str(board)]
+        )
+        if os.name == "nt"
+        else shlex.join([str(launcher), str(board)])
+    )
+    print(f"Watch with {watch}", flush=True)
     # Group sister feeds before scheduling so a busy site never ties up
     # another worker waiting on a provider lock. Buildout owns one paced lane.
     groups: dict[str, list[str]] = {}

@@ -4,13 +4,35 @@ This directory contains the active collector and ingestor for the shared CRE lis
 
 ## Watch local feed checks
 
-From this directory, leave this command open in a terminal.
+From the repository root, open a **Codex terminal** and leave one of these
+commands running. Use a shell prompt, not a browser address bar.
+
+```sh
+./scripts/firecrawl-ops/cre-watch.command
+./scripts/firecrawl-ops/cre-watch.command --candidates
+```
+
+The first command follows registered feed samples. The second follows
+candidate brokerages in a separate terminal. The [launcher](../cre-watch.command)
+runs the [Python dashboard](reporting/fleet_watch.py). Both are tracked in Git.
+The dashboard only needs Python 3. It reads the local summary once a second
+and follows later runs on the same board. Leave it open between runs. In a
+noninteractive shell, or with `--once`, it prints a single snapshot.
+
+If the agent runs the [sampler](cre_sample.py) in a separate clone or uses
+`--board`, use the exact **Watch with** command it prints. To keep using an
+already open viewer, have that sampler publish to the same board using its
+absolute path. A timestamped run directory pins the view to that single run.
+The dashboard does not start a collection or monitor production. For a
+checkpoint series use [the series watcher](START_HERE.md) instead.
+
+From the collector directory, the equivalent registered-feed command is
 
 ```sh
 python3 -m reporting.fleet_watch
 ```
 
-The display follows new local sample runs in this checkout. It waits when idle.
+The display waits for the first summary, then shows the latest update time.
 Use **n** and **p** for pages, **q** to leave, or add `--once` for a snapshot.
 The progress bar and counts cover only the latest run. “Returned rows” includes
 flagged samples with data. Earlier results marked with `*` are listed separately.
@@ -32,7 +54,7 @@ evidence for review. They do not register sources or ingest listings.
 
 ```sh
 python3 cre_sample.py --candidates tok-commercial blanca-commercial bwe dahlem
-python3 -m reporting.fleet_watch ../../../.scratch/cre-candidate-watch
+python3 -m reporting.fleet_watch --candidates
 ```
 
 The default is six rows per transaction where supported. Use `--max-items 1`
