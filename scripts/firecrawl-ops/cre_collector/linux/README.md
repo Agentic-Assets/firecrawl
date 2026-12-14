@@ -150,10 +150,17 @@ python3 linux/cre_series_launcher.py --expected-sha <full-reviewed-sha> \
   --sources cushman-wakefield,lee-associates,svn --pipeline
 ```
 
-Pipeline options match Windows: `--pipeline`, `--source-workers 1-4` (default
-2), `--concurrency 1-6` (default 1), `--page-cap`, `--attempts-per-source`
-(default 3), repeatable `--admit-current-inventory-source KEY` and the
-Savills-only `--admit-baseline-hold-additively`.
+On native Linux, `--pipeline` defaults to **four collection slots and one
+database writer**. The [resource checks](../START_HERE.md#opt-in-stage-overlap)
+can limit new starts to three or two. The launcher audit records the ceiling
+as `sourceWorkers`. Check observed overlap and sampled available memory in the
+run report. To return to two on a fresh run, use `--pipeline --source-workers 2`.
+Already running work and explicit unit settings stay unchanged.
+
+The other controls are `--source-workers 1-4`, `--concurrency 1-6` (default 1
+per source), `--page-cap`, `--attempts-per-source` (default 3), repeatable
+`--admit-current-inventory-source KEY` and the Savills-only
+`--admit-baseline-hold-additively`.
 
 ### Keeping long feeds off the end of the queue
 
@@ -169,8 +176,9 @@ previous job failed. Never alter an in-progress generation or replay a
 committed job to change its position.
 
 For a supervised dispatch comparison on the approved disposable target, add
-`--duration-priority` to a fresh `--pipeline` run with two workers and no page
-cap. The launcher records the choice as `durationPriority` in its audit. The
+`--duration-priority` to a fresh `--pipeline` run without a page cap. This
+experiment defaults to two slots and rejects other explicit widths. The
+launcher records the choice as `durationPriority` in its audit. The
 runner moves the longest measured feed forward and favors short work next.
 It uses only matching settled history with verified, single-attempt timings.
 Unknown feeds keep their positions, so a failed slow feed at the end can

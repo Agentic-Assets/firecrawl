@@ -62,6 +62,8 @@ def test_blocked_keys_are_registry_keys_and_default_selection_excludes_them():
     assert launcher.CLOUD_BLOCKED_SOURCE_KEYS <= set(registry)
     invocation = launcher.parse_invocation(_series_argv())
     assert invocation.sources_defaulted
+    assert invocation.source_workers == 1
+    assert "--source-workers" not in invocation.series_command(sys.executable, COLLECTOR_DIR)
     assert invocation.sources == tuple(k for k in registry if k not in launcher.CLOUD_BLOCKED_SOURCE_KEYS)
     assert not set(invocation.sources) & launcher.CLOUD_BLOCKED_SOURCE_KEYS
 
@@ -141,10 +143,21 @@ def test_invalid_invocations_refuse_before_any_side_effect(argv):
     ("--pipeline", "--page-cap", "1"),
     ("--pipeline", "--source-workers", "1"),
     ("--pipeline", "--source-workers", "3"),
+    ("--pipeline", "--source-workers", "4"),
 ])
 def test_duration_priority_requires_an_uncapped_two_worker_pipeline(extra):
     with pytest.raises(launcher.LauncherUsageError, match="fresh uncapped two-worker pipeline"):
         launcher.parse_invocation(_series_argv("/x", "--duration-priority", *extra))
+
+
+@pytest.mark.parametrize("slots", [1, 2, 3, 4])
+def test_explicit_ceiling_reaches_runner_and_audit(slots):
+    invocation = launcher.parse_invocation(
+        _series_argv("/x", "--pipeline", "--source-workers", str(slots))
+    )
+    command = invocation.series_command(sys.executable, COLLECTOR_DIR)
+    assert command[command.index("--source-workers") + 1] == str(slots)
+    assert invocation.audit_fields()["sourceWorkers"] == slots
 
 
 def test_dispatch_pins_match_the_windows_series_launcher():
@@ -400,6 +413,8 @@ def test_admitted_series_dispatches_pinned_runner_and_propagates_exit(
     monkeypatch.setenv("SLACK_WEBHOOK_URL", "inherited-secret-notifier")
     monkeypatch.setattr(safe, "_process_identity", lambda pid: {"pid": pid, "start_ticks": 123})
     argv = _series_argv(str(collector.env_file), "--sources", "svn,srs", "--pipeline", "--concurrency", "4")
+    monkeypatch.setattr("cre_platform.sys.platform", "linux")
+    monkeypatch.setattr("cre_platform.windows_wsl", lambda: False)
     if duration_priority:
         argv.append("--duration-priority")
     assert launcher.main(argv) == code
@@ -419,6 +434,9 @@ def test_admitted_series_dispatches_pinned_runner_and_propagates_exit(
     [audit] = collector.audits()
     assert (audit["status"], audit["nativeExitCode"], audit["wrapperExitCode"]) == ("returned", code, code)
     assert audit["durationPriority"] is duration_priority
+    slots = 2 if duration_priority else 4
+    assert audit["sourceWorkers"] == slots
+    assert worker["argv"][worker["argv"].index("--source-workers") + 1] == str(slots)
     assert audit["systemdInvocationId"] == "a" * 32
     assert audit["runnerOwner"] == {"pid": worker["pid"], "start_ticks": 123}
     assert 0 < audit["dispatchUnixMs"] <= worker["started"]

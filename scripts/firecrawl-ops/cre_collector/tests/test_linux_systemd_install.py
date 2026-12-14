@@ -69,6 +69,9 @@ def test_series_unit_is_a_bounded_oneshot_without_restart_loops():
     for word in ["--expected-sha", SHA, "--env-file", "/home/cre/.config/cre/equire.env"]:
         assert f'"{word}"' in exec_start
     assert "POSTGRES" not in service
+    assert '"--pipeline"' in exec_start and "--source-workers" not in exec_start
+    rollback = _units(launcher_args=[*LAUNCHER_ARGS, "--source-workers", "2"])
+    assert '"--source-workers" "2"' in rollback["cre-series-daily.service"]
 
 
 @pytest.mark.parametrize("extra, persistent", [((), "true"), (("--no-persistent",), "false")])

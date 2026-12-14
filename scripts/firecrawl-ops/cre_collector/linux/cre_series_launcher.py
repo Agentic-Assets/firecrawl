@@ -43,8 +43,10 @@ from cre_linux_telemetry import (
     LinuxMemorySampler,
     LinuxTelemetryError,
     cpu_percent,
+    effective_available_bytes,
     read_cpu_ticks,
 )
+from cre_platform import default_pipeline_workers
 from scheduling.source_dependencies import requires_scraping_stack
 
 SERIES_ENTRYPOINT = "cre_checkpoint_series.py"
@@ -121,7 +123,6 @@ WORK_DEADLINE_BOUNDS = (30, 86400)  # matches the runner's control budget
 CONCURRENCY_BOUNDS = (1, 6)
 DEFAULT_CONCURRENCY = 1
 SOURCE_WORKER_BOUNDS = (1, 4)
-DEFAULT_PIPELINE_SOURCE_WORKERS = 2
 DEFAULT_ATTEMPTS_PER_SOURCE = 3
 MAX_ATTEMPTS_PER_SOURCE = 2147483647
 MEMORY_FLOOR_GIB_BOUNDS = (1.0, 64.0)
@@ -274,7 +275,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--page-cap", type=int, default=0)
     parser.add_argument("--attempts-per-source", type=int)
     parser.add_argument("--pipeline", action="store_true")
-    parser.add_argument("--source-workers", type=int)
+    parser.add_argument("--source-workers", type=int,
+                        help="collection ceiling 1-4 (native Linux pipeline default 4, duration comparison 2)")
     parser.add_argument("--duration-priority", action="store_true",
                         help="use prior collection times to order a fresh uncapped two-worker pipeline")
     parser.add_argument("--admit-current-inventory-source", action="append", default=[])
@@ -343,7 +345,8 @@ def parse_invocation(argv: list[str] | None, collector_dir: Path | None = None) 
     workers = 1
     if args.pipeline:
         workers = (
-            DEFAULT_PIPELINE_SOURCE_WORKERS if args.source_workers is None else args.source_workers
+            default_pipeline_workers(duration_priority=args.duration_priority)
+            if args.source_workers is None else args.source_workers
         )
         _bounded("source-workers", workers, SOURCE_WORKER_BOUNDS)
     if args.duration_priority and (not args.pipeline or args.page_cap or workers != 2):
@@ -523,14 +526,7 @@ def sample_host_admission(min_available_gib: float, *, cpu_sample_seconds: float
     if sample is None:
         raise LinuxTelemetryError("Linux memory sample missing")
     available = sample["host"]["memory_available_bytes"]
-    headroom = min(
-        [available]
-        + [
-            max(0, group["limit_bytes"] - group["current_bytes"])
-            for group in sample["cgroups"]
-            if group["limit_bytes"] is not None
-        ]
-    )
+    headroom = effective_available_bytes(sample)
     cpu = None
     if cpu_sample_seconds > 0:
         first = read_cpu_ticks(PROC_ROOT / "stat")
