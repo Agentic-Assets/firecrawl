@@ -2,6 +2,51 @@
 
 This directory contains the active collector and ingestor for the shared CRE listing database. Use this map to find the right code; use fresh run receipts and scheduler readback for current operating status.
 
+## Watch local feed checks
+
+From this directory, leave this command open in a terminal.
+
+```sh
+python3 -m reporting.fleet_watch
+```
+
+The display follows new local sample runs in this checkout. It waits when idle.
+Use **n** and **p** for pages, **q** to leave, or add `--once` for a snapshot.
+The progress bar covers the latest run. Counts include earlier results marked
+with `*`. Pass a specific run directory to pin the display to it.
+
+To start a check, follow [local setup](SETUP.md) in a standalone test clone.
+Use the local Firecrawl stack for adapters that need it. In a second terminal
+in the same collector directory, choose a few keys or the whole registry.
+
+```sh
+python3 cre_sample.py svn pyramid-brokerage
+python3 cre_sample.py --all
+```
+
+The default is two rows per transaction where supported. Use `--max-items 1`
+through `10`. Buildout reads one shared page per brokerage, DAUM and Pyramid
+check selected details, Franklin checks public cards, and Berger observes one
+whole public page. Other adapters run the capped collector and may still
+enumerate inventory or use cached Firecrawl responses. Allow up to 210 seconds
+per feed. Buildout requests run serially with bounded provider backoff,
+independently of other sites. Long provider holds defer the remaining shared
+requests. Run one sampler at a time per dashboard.
+
+| Status | Meaning |
+| --- | --- |
+| Sample | The selected path returned rows. A row can represent a sold listing. |
+| Review | Partial evidence or a mapping issue needs attention. See the private artifact. |
+| Check | No usable sample, interrupted check or provider deferral. Inspect the local log. |
+
+The sampler exits with 1 when any selected feed needs attention. It keeps the
+private artifacts and logs under a fresh timestamped directory in
+`.scratch/cre-feed-watch` at the repo root. Override the run path with
+`--out NEW_DIRECTORY` or point a test clone at an existing local display with
+`--board DASHBOARD_DIRECTORY`. The viewer reads only the compact summary.
+This tool does not start scheduled jobs, write to the database, certify full
+coverage, or establish disappearance. Keep raw observations private.
+
 ## Find the right area
 
 | Work | Start here |

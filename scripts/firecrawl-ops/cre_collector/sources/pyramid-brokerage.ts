@@ -60,7 +60,7 @@ export type PyramidDetail = {
   }>;
 };
 
-function pyramidAbsoluteUrl(value: unknown): string | null {
+export function pyramidAbsoluteUrl(value: unknown): string | null {
   const raw = clean(value);
   if (!raw || /^(?:javascript|mailto|tel):/i.test(raw)) return null;
   try {
@@ -589,7 +589,7 @@ function pyramidShortlinkPostId(value: unknown): number | null {
   }
 }
 
-function pyramidTransaction(row: any): Tx {
+export function pyramidTransaction(row: any): Tx {
   const term = Number(Array.isArray(row?.["sale-type"]) ? row["sale-type"][0] : NaN);
   if (term === PYRAMID_SALE_TERM_ID) return "sale";
   if (term === PYRAMID_LEASE_TERM_ID) return "lease";

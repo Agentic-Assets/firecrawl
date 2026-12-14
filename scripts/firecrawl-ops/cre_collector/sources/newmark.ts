@@ -1,8 +1,9 @@
 import { captureNewmarkNimRaw, preserveNewmarkNimRaw } from "./pure/newmark-nim-raw-retention.js";
-import { newmarkNimCanonicalIdentity } from "./pure/newmark-nim-identity.js";
+import { NEWMARK_NIM_HELD_IDENTITY_SCHEMA, newmarkNimCanonicalIdentity, NewmarkNimStagingWebsiteUrl } from "./pure/newmark-nim-identity.js";
 export { newmarkNimCanonicalIdentity } from "./pure/newmark-nim-identity.js";
 import { publishNativeJsonFeed, nativeJsonFeedCaptureEnabled, NativeJsonFeedCaptureError } from "../lib/source-evidence/native-json-feed.js";
 import { observationNow } from "../lib/observation-clock.js";
+import { snapshotJsonValue } from "../lib/json-value.js";
 // sources/newmark.ts - extracted verbatim from collect.ts (see tasks/tmp backup)
 import { CONCURRENCY } from "../lib/config.js";
 import { detailObservation, requireFreshDetails } from "../lib/freshness.js";
@@ -1007,11 +1008,23 @@ export async function srcNewmark(
   }
 
   const inventoryObservedAt = observationNow();
-  const usListings = globalRows
-    .map((record) =>
-      mapNewmarkNimListing(record, tx, inventoryObservedAt, strict)
-    )
-    .filter((listing): listing is any => listing !== null);
+  const usListings: any[] = [];
+  let heldCount = 0;
+  const heldRecords: Array<{ providerId: string | null; rawRecord?: unknown }> = [];
+  for (const record of globalRows) {
+    try {
+      const listing = mapNewmarkNimListing(record, tx, inventoryObservedAt, strict);
+      if (listing !== null) usListings.push(listing);
+    } catch (error) {
+      if (!(error instanceof NewmarkNimStagingWebsiteUrl)) throw error;
+      heldCount++;
+      if (heldRecords.length >= 8) continue;
+      const held: (typeof heldRecords)[number] = { providerId: clean(record?.id) };
+      try { held.rawRecord = snapshotJsonValue(record, 1_000_000); }
+      catch { /* A missing snapshot marks an invalid or oversized source row. */ }
+      heldRecords.push(held);
+    }
+  }
   const uniqueSlugs = new Set(usListings.map((listing) => listing.id));
   if (strict && uniqueSlugs.size !== usListings.length) {
     throw new Error(
@@ -1028,8 +1041,19 @@ export async function srcNewmark(
     sourceUrl: "https://nim.nmrk.com/properties?mode=external",
     method:
       "Newmark NIM public search API (complete ascending pagination; US inventory filtered after global reconciliation)",
-    totalAvailable: usListings.length,
+    totalAvailable: heldCount > 0 ? null : usListings.length,
     listings: capped,
-    truncated: capped.length < usListings.length,
+    truncated: heldCount > 0 || capped.length < usListings.length,
+    ...(heldCount > 0 ? {
+      note: `${heldCount} inventory row(s) held due to a staging website URL`,
+      retainedObservations: [{
+        schema: NEWMARK_NIM_HELD_IDENTITY_SCHEMA,
+        reason: "staging_website_url",
+        transaction: tx,
+        inventoryObservedAt,
+        heldCount,
+        heldRecords,
+      }],
+    } : {}),
   };
 }

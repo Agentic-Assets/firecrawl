@@ -122,10 +122,18 @@ def test_buildout_sources_are_known_to_the_canonical_registry():
     assert cre_ingest.BUILDOUT_SOURCE_KEYS <= set(_typescript_source_keys())
 
 
-def test_every_source_has_an_explicit_adapter_or_registered_buildout_fallback():
-    assert set(_typescript_source_keys()) == (
-        _collector_switch_source_keys() | set(_registered_buildout_source_keys())
+def test_every_source_has_exactly_one_collection_route():
+    core_feeds = json.loads(
+        (COLLECTOR / "data/cre-buildout-core-feeds.json").read_text()
     )
+    # Franklin's pair of transaction-specific feeds routes through its own adapter.
+    default_feeds = set(_registered_buildout_source_keys()) | {
+        source for source, _, _, _, _, feed in core_feeds if source == feed
+    }
+    adapter_keys = _collector_switch_source_keys()
+    assert adapter_keys.isdisjoint(default_feeds)
+    assert "franklin-street" in adapter_keys
+    assert set(_typescript_source_keys()) == adapter_keys | default_feeds
 
 
 def test_registered_buildout_registry_keeps_the_historical_firms_and_adds_mcgraw():

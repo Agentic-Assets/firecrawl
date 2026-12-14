@@ -72,3 +72,79 @@ test("normal and monitor CLI require private exclusive output before acquisition
     const link=join(dir,"link.json");symlinkSync(out,link);assert.notEqual(run(link).status,0);assert.equal(readFileSync(out,"utf8"),original);
   } finally {rmSync(dir,{recursive:true,force:true});}
 });
+
+test("a staging website holds its row privately while valid Newmark peers are retained", () => {
+  const dir = mkdtempSync(join(tmpdir(), "newmark-nim-identity-hold-"));
+  try {
+    const preload = join(dir, "fetch.mjs");
+    const held = {
+      ...row,
+      id: "held-provider-id",
+      slug: "unverified-staging-slug",
+      externalWebsiteUrl: "https://staging.rcm1.com/handler/modern.aspx?pv=synthetic",
+    };
+    writeFileSync(preload, `globalThis.fetch = async (url, init) => {
+      if (new URL(url).hostname !== "api-public.nim.nmrk.com" || init?.method !== "POST") {
+        throw Error("unexpected network blocked");
+      }
+      return new Response(JSON.stringify(${JSON.stringify({ total: 2, data: [held, row] })}), { status: 200 });
+    };`, { mode: 0o600 });
+    const started = new Date(Date.now() - 1000).toISOString();
+    const env = {
+      PATH: process.env.PATH,
+      CRE_REQUIRE_FRESH_DETAILS: "1",
+      CRE_REFRESH_GENERATION: "newmark-nim-test",
+      CRE_REFRESH_STARTED_AT: started,
+    };
+    for (const mode of ["full", "monitor"]) {
+      const out = join(dir, `${mode}.json`);
+      const child = spawnSync(process.execPath, ["--import", "tsx", "--import", preload,
+        "collect.ts", "--source=newmark", "--transaction=sale", `--out=${out}`,
+        ...(mode === "monitor" ? ["--monitor"] : [])], { encoding: "utf8", env });
+      assert.equal(child.status, 0, child.stderr);
+      assert.equal(child.stdout, "");
+      assert.equal(child.stderr.includes(held.externalWebsiteUrl), false);
+      assert.equal(statSync(out).mode & 0o777, 0o600);
+      const artifact = JSON.parse(readFileSync(out, "utf8"));
+      assert.equal(artifact.runMeta.evidenceOnly, true);
+      assert.equal(artifact.runMeta.evidencePurpose, "newmark_nim_identity_holds");
+      assert.equal(artifact.sources[0].truncated, true);
+      assert.equal(artifact.sources[0].totalAvailableOnSource, null);
+      const [observation] = artifact.sources[0].retainedObservations;
+      assert.equal(observation.schema, "newmark-nim-held-identity-v1");
+      assert.equal(observation.transaction, "sale");
+      assert.equal(observation.heldCount, 1);
+      assert.deepEqual(observation.heldRecords, [{ providerId: held.id, rawRecord: held }]);
+      assert.deepEqual(artifact.listings.map((listing: any) => listing.id), [row.slug]);
+      assert.deepEqual(artifact.listings[0].rawNewmarkNimRecord, row);
+      if (mode === "full") {
+        const guard = spawnSync("python3", ["-c", `
+import json, sys
+from pathlib import Path
+from cre_artifact_scope import require_canonical_artifact
+from cre_checkpoint_refresh import ArtifactValidationError, validate_source_artifact
+
+path = Path(sys.argv[1])
+artifact = json.loads(path.read_text())
+try:
+    require_canonical_artifact(artifact)
+except ValueError as error:
+    assert 'not a canonical inventory artifact' in str(error)
+else:
+    raise AssertionError('ingest guard accepted evidence-only Newmark artifact')
+try:
+    validate_source_artifact(path, 'newmark', sys.argv[2], require_strict_freshness=True,
+        expected_generation_id='newmark-nim-test', expected_generation_started_at=sys.argv[2],
+        expected_transactions=('sale',))
+except ArtifactValidationError as error:
+    assert 'newmark/sale reported truncated=true' in str(error), str(error)
+else:
+    raise AssertionError('strict checkpoint accepted the held Newmark pass')
+`, out, started], { encoding: "utf8", env });
+        assert.equal(guard.status, 0, guard.stderr);
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

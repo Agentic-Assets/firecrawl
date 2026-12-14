@@ -250,7 +250,8 @@ closed/missing lifecycle changes.
 Berger Commercial's public `/property-search/` page publishes an IntellCRE
 renderer, with separate public index identifiers and rendered cards.
 `collect.ts --observe-input` can retain them for the exact owned search or
-detail link. The renderer's public `?pg=N` links bind the requested page
+detail link. It reads the owned HTML directly with one bounded, no-redirect
+request per page. The renderer's public `?pg=N` links bind the requested page
 number and publisher page size to the corresponding UUID slice. The
 projection keeps corroborated cards and records whether their order and count
 match the slice. Evidence carries the broker site's canonical path, the
@@ -581,8 +582,9 @@ classified follows the bounded deadline policy above. Existing retry
 telemetry counts the replacement with
 zero deliberate backoff; cleanup wait is not reported as backoff.
 Only successful enrichment supplies fresh provenance and enters the existing
-same-generation, identity-bound cache. Persistent failures retain detailError
-and still reject the strict whole-source artifact; never promote failed rows,
+same-generation, identity-bound cache. Persistent detail failures retain the
+tile row and its `detailError`, mark the source pass truncated, and reject the
+strict whole-source artifact; never promote failed rows,
 replay an old generation, or weaken full-detail evidence to recover a timeout.
 The guarded owner's overall work deadline remains a separate bound.
 Strict map inventory recognizes the native `Results: [...]` envelope as well
@@ -1360,6 +1362,13 @@ then filters US geography and caps output. Strict mode additionally reconciles
 complete provider counts and identities; non-strict mode does not certify that
 global reconciliation. `--max-items` does not bound inventory requests. The explicitly
 named Algolia legacy implementation is separate from this current dispatch.
+
+A NIM row with a safe HTTPS `staging.rcm1.com` external website URL is held
+without fetching the URL or assigning a fallback listing ID. Both collection
+modes retain eligible peers and mark that pass truncated. The private artifact
+records the hold count and up to eight bounded parsed row snapshots per pass.
+The artifact is evidence only and remains outside canonical ingest and whole-source
+acceptance. Other invalid identity forms retain the existing rejection behavior.
 
 `CRE_NEWMARK_PUBLISHED_DETAIL=1` is an explicit experimental enrichment
 route, not source permission or an authentication assertion. It resolves only

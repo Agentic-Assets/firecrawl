@@ -12,7 +12,11 @@ import { createHash } from "node:crypto";
 import * as cheerio from "cheerio";
 import { Marked } from "marked";
 import { brokerRef } from "../lib/broker.js";
-import { allBuildoutFeeds } from "./buildout-feeds/index.js";
+import {
+  allBuildoutFeeds,
+  buildoutFeedFor,
+  type BuildoutFeedCoordinates,
+} from "./buildout-feeds/index.js";
 import { CONCURRENCY } from "../lib/config.js";
 import { parseJsonBody, scrapeDoc, scrapeJson } from "../lib/scrape.js";
 import { BuildoutCurrentInventoryProof, BuildoutInventoryProofPage, SourceResult, Tx } from "../types.js";
@@ -62,36 +66,24 @@ export type BuildoutInventoryOpts = {
   jsonBackoffMs?: number;
 };
 
-// Buildout's implicit order can shift or repeat rows at page boundaries while
-// inventory changes. Both strict feeds therefore use the provider-supported
-// created_at + id order so new rows append deterministically; exact metadata,
-// page-shape, and unique-ID reconciliation still fail closed on source drift.
-export const BUILDOUT_SOURCE_INVENTORY_OPTS = {
-  svn: {
+// Stable provider ordering reduces drift at page boundaries. Exact metadata,
+// page shape and unique-ID checks still determine completeness.
+export function strictBuildoutInventoryOpts(
+  feed: Pick<BuildoutFeedCoordinates, "sourceKey" | "feedKey" | "listingsPage">
+): BuildoutInventoryOpts {
+  return {
     preferDirectJson: true,
-    directReferer: "https://svn.com/properties/",
+    directReferer: feed.listingsPage,
     inventorySort: BUILDOUT_STABLE_INVENTORY_SORT,
-    pageConcurrency: 1,
+    pageConcurrency: feed.sourceKey === "lee-associates" ? 3 : 1,
     requireCompletePages: true,
-    cacheSlug: "svn",
+    cacheSlug: feed.feedKey,
     usePageCache: true,
     recoveryPasses: 1,
     recoveryCooldownMs: 15000,
-    maxRecoveryPages: 60,
-  },
-  "lee-associates": {
-    preferDirectJson: true,
-    directReferer: "https://www.lee-associates.com/properties/",
-    inventorySort: BUILDOUT_STABLE_INVENTORY_SORT,
-    pageConcurrency: 3,
-    requireCompletePages: true,
-    cacheSlug: "lee-associates",
-    usePageCache: true,
-    recoveryPasses: 1,
-    recoveryCooldownMs: 15000,
-    maxRecoveryPages: 60,
-  },
-} as const satisfies Record<"svn" | "lee-associates", BuildoutInventoryOpts>;
+    maxRecoveryPages: feed.sourceKey === "franklin-street" ? 30 : 60,
+  };
+}
 
 export function buildoutInventoryUrl(
   pluginKey: string,
@@ -908,19 +900,20 @@ export type BuildoutDetailConfig = {
   company: string;
 };
 
+function coreBuildoutDetailConfig(sourceKey: "svn" | "lee-associates"): BuildoutDetailConfig {
+  const feed = buildoutFeedFor(sourceKey);
+  if (!feed) throw new Error(`missing Buildout coordinates for ${sourceKey}`);
+  return {
+    pluginKey: feed.pluginKey,
+    host: feed.detailHost,
+    listingHosts: [feed.detailHost],
+    company: feed.company,
+  };
+}
+
 export const BUILDOUT_ENRICH_CONFIG: Record<string, BuildoutDetailConfig> = {
-  svn: {
-    pluginKey: "b933480474026c41d248b77156c84aef37dcac68",
-    host: "svn.com",
-    listingHosts: ["svn.com"],
-    company: "SVN",
-  },
-  "lee-associates": {
-    pluginKey: "9a64a93980aeae8db347e72cdfa8ca61017acc9a",
-    host: "www.lee-associates.com",
-    listingHosts: ["www.lee-associates.com"],
-    company: "Lee & Associates",
-  },
+  svn: coreBuildoutDetailConfig("svn"),
+  "lee-associates": coreBuildoutDetailConfig("lee-associates"),
 };
 
 // Pull the Buildout property slug (the show_link `?propertyId=` value) off a
@@ -1269,7 +1262,48 @@ export async function srcBuildout(
 ): Promise<SourceResult> {
   // Enumeration-only source: the Buildout inventory API has no per-listing detail
   // render, so monitor output == full output (status/price/id are all in-feed).
-  const { items, total, proofPages, incomplete } = await buildoutInventory(company, pluginKey, inventoryOpts);
+  const inventory = await buildoutInventory(company, pluginKey, inventoryOpts);
+  return mapBuildoutInventory(company, pluginKey, listingsPage, tx, max, inventoryOpts, inventory);
+}
+
+/** One direct public page for a bounded diagnostic, returned in sale then lease order. */
+export async function sampleBuildout(key: string, max: number): Promise<Array<SourceResult & {
+  transaction: Tx;
+  pageRowCount: number;
+}>> {
+  const feed = buildoutFeedFor(key);
+  if (!feed || key === "berger-commercial") throw new Error(`no default Buildout sample feed for ${key}`);
+  if (!Number.isSafeInteger(max) || max < 1) throw new Error("Buildout sample requires a positive listing cap");
+
+  const options = strictBuildoutInventoryOpts(feed);
+  const endpoint = buildoutInventoryUrl(feed.pluginKey, 0, options.inventorySort);
+  const data = await directBuildoutInventoryPage(endpoint, options.directReferer ?? feed.listingsPage, { notBefore: 0 });
+  if (buildoutPageObservation(data)?.endpoint !== endpoint) {
+    throw new Error("Buildout diagnostic response did not match the requested feed endpoint");
+  }
+  const { total } = assertBuildoutInventoryPage(data, 0, null, true);
+  const items = buildoutInventoryRows(data);
+  assertBuildoutInventoryReconciled(items, items.length, true);
+  const inventory = { items, total, incomplete: true };
+
+  return (["sale", "lease"] as const).map(tx => ({
+    ...mapBuildoutInventory(feed.company, feed.pluginKey, feed.listingsPage, tx, max, options, inventory),
+    transaction: tx,
+    pageRowCount: items.length,
+    method: "Buildout first-page diagnostic (direct JSON)",
+    note: "Provider total is advertised for the combined feed. The first page is a sample of each transaction.",
+  }));
+}
+
+function mapBuildoutInventory(
+  company: string,
+  pluginKey: string,
+  listingsPage: string,
+  tx: Tx,
+  max: number,
+  inventoryOpts: BuildoutInventoryOpts,
+  { items, total, proofPages, incomplete }: BuildoutInventoryResult
+): SourceResult {
   const eligibleItems = items.filter((x) => {
     if (x.closed === true) return false;
     const isSale = x.sale === true;

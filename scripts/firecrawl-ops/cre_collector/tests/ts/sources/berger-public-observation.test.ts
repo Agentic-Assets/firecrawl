@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { observePages } from "../../../lib/page-observations/index.js";
 import type { ScrapedDoc } from "../../../types.js";
-import { captureBergerObservationForCaller } from "../../../sources/berger-public-observation.js";
+import { captureBergerObservationForCaller, fetchBergerObservationDoc } from "../../../sources/berger-public-observation.js";
 
 const origin = "https://bergercommercial.com";
 const path = "/property-search";
@@ -163,4 +163,44 @@ test("Berger rejects pagination redirects, mismatched hydration and unverified q
   for (const suffix of ["?pg=02", "?pg=0", "?pg=2&pg=2", "?pg=2&signature=fixture", "/plaza?pg=2"]) {
     assert.equal(captureBergerObservationForCaller("berger-commercial", origin + path + suffix, doc), undefined);
   }
+});
+
+test("Berger reads native HTML only from the exact owned renderer and retains the private projection", async () => {
+  const url = origin + path + "/";
+  let calls = 0;
+  const nativeFetch: typeof fetch = async (request, options) => {
+    calls++;
+    assert.equal(request, url);
+    assert.equal(options?.redirect, "manual");
+    assert.equal(options?.cache, "no-store");
+    assert.ok(options?.signal);
+    const response = new Response(page().rawHtml, { headers: { "content-type": "text/html; charset=UTF-8" } });
+    Object.defineProperty(response, "url", { value: url });
+    return response;
+  };
+  for (const invalid of [origin + path + "?token=fixture-credential", "https://www.bergercommercial.com" + path]) {
+    await assert.rejects(fetchBergerObservationDoc(invalid, nativeFetch), /outside the owned renderer/);
+  }
+  const result = await observePages([{ sourceKey: "berger-commercial", url }],
+    (requested) => fetchBergerObservationDoc(requested, nativeFetch), captureBergerObservationForCaller);
+  assert.equal(calls, 1);
+  const evidence = (result.parts[0].sources[0].retainedObservations[0] as any).evidence;
+  assert.equal(evidence.sourceObservation.renderedCards.length, 1);
+  assert.deepEqual(evidence.scrapedDoc, { metadata: { statusCode: 200 } });
+  assert.doesNotMatch(JSON.stringify(result), /fixture-.*credential/);
+});
+
+test("Berger cancels redirect bodies and never follows them or publishes their targets", async () => {
+  const url = origin + path;
+  let cancelled = false;
+  const nativeFetch: typeof fetch = async () => new Response(new ReadableStream({
+    cancel() { cancelled = true; },
+  }), { status: 302, headers: { location: "https://example.org/?token=fixture-redirect-credential" } });
+  const result = await observePages([{ sourceKey: "berger-commercial", url }],
+    (requested) => fetchBergerObservationDoc(requested, nativeFetch), captureBergerObservationForCaller);
+  assert.equal(cancelled, true);
+  const evidence = (result.parts[0].sources[0].retainedObservations[0] as any).evidence;
+  assert.deepEqual(evidence.scrapedDoc, { metadata: { statusCode: 302 } });
+  assert.equal(evidence.sourceObservation, undefined);
+  assert.doesNotMatch(JSON.stringify(result), /fixture-.*credential/);
 });

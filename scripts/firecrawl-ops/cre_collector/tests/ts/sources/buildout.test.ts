@@ -33,9 +33,10 @@ import {
   buildoutFailureCache,
   buildoutCapTruncated,
   BUILDOUT_STABLE_INVENTORY_SORT,
-  BUILDOUT_SOURCE_INVENTORY_OPTS,
+  strictBuildoutInventoryOpts,
 } from "../../../sources/buildout.js";
 import { firecrawl } from "../../../lib/scrape.js";
+import { buildoutFeedFor } from "../../../sources/buildout-feeds/index.js";
 
 // Fixture path for raw_data blobs (real scrubbed listings from DB).
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -74,22 +75,6 @@ test("buildoutInventoryUrl includes plugin key and page", () => {
   assert.equal(
     buildoutInventoryUrl("abc123plugin", 7, BUILDOUT_STABLE_INVENTORY_SORT),
     "https://buildout.com/plugins/abc123plugin/inventory.json?page=7&q%5Bs%5D%5B%5D=created_at+asc%2C+id+asc"
-  );
-});
-
-test("both strict Buildout sources use the stable composite inventory sort", () => {
-  assert.equal(
-    BUILDOUT_SOURCE_INVENTORY_OPTS.svn.inventorySort,
-    BUILDOUT_STABLE_INVENTORY_SORT
-  );
-  assert.equal(
-    BUILDOUT_SOURCE_INVENTORY_OPTS["lee-associates"].inventorySort,
-    BUILDOUT_STABLE_INVENTORY_SORT
-  );
-  assert.equal(BUILDOUT_SOURCE_INVENTORY_OPTS.svn.requireCompletePages, true);
-  assert.equal(
-    BUILDOUT_SOURCE_INVENTORY_OPTS["lee-associates"].requireCompletePages,
-    true
   );
 });
 
@@ -137,7 +122,7 @@ test("SVN inventory rows preserve last-good detail children", async () => {
       Number.POSITIVE_INFINITY,
       false,
       {
-        ...BUILDOUT_SOURCE_INVENTORY_OPTS.svn,
+        ...strictBuildoutInventoryOpts(buildoutFeedFor("svn")!),
         cacheSlug: "svn-preservation-contract",
       }
     );

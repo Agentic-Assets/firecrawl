@@ -1,10 +1,14 @@
 import { createHash } from "node:crypto";
 import * as cheerio from "cheerio";
+import { cancelResponseBody, readBoundedUtf8, settleResponseBodyRead } from "../lib/response-body.js";
 import type { ScrapedDoc } from "../types.js";
 
 const ORIGIN = "https://bergercommercial.com";
 const INDEX_PATH = "/property-search";
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const MAX_BODY_BYTES = 2_000_000;
+const REQUEST_TIMEOUT_MS = 15_000;
+const BODY_CLEANUP_TIMEOUT_MS = 1_000;
 
 function propertyPath(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -19,6 +23,33 @@ function requestedPropertyPage(value: unknown): { path: string; indexPage: numbe
   const path = propertyPath(match ? match[1] : value);
   if (!path || (match && path !== INDEX_PATH)) return null;
   return { path, indexPage: path === INDEX_PATH ? Number(match?.[2] ?? 1) : null };
+}
+
+/** Read the owned native renderer in memory without sending its bootstrap to the scraper. */
+export async function fetchBergerObservationDoc(url: string, fetchImpl: typeof fetch = fetch): Promise<ScrapedDoc> {
+  if (!requestedPropertyPage(url)) throw new Error("Berger observation URL is outside the owned renderer");
+  const deadlineAt = performance.now() + REQUEST_TIMEOUT_MS;
+  const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  const response = await fetchImpl(url, {
+    redirect: "manual", cache: "no-store", signal, headers: { Accept: "text/html" },
+  });
+  const doc = { rawHtml: "", markdown: "", links: [], metadata: { url: response.url, statusCode: response.status } };
+  if (response.status !== 200 || !response.body || !/^text\/html(?:;|$)/i.test(response.headers.get("content-type") ?? "")) {
+    if (!await cancelResponseBody(response.body, BODY_CLEANUP_TIMEOUT_MS)) {
+      throw new Error("Berger observation response cleanup could not be confirmed");
+    }
+    return doc;
+  }
+  const reader = response.body.getReader();
+  try {
+    doc.rawHtml = await readBoundedUtf8(reader, { maxBytes: MAX_BODY_BYTES, signal, deadlineAt });
+  } catch (error) {
+    if (!await settleResponseBodyRead(reader, error, BODY_CLEANUP_TIMEOUT_MS)) {
+      throw new Error("Berger observation response cleanup could not be confirmed");
+    }
+    throw new Error("Berger observation body could not be read within bounds");
+  }
+  return doc;
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -43,7 +74,7 @@ export function captureBergerObservationForCaller(sourceKey: string, url: string
     const finalPage = requestedPropertyPage(finalUrl);
     if (finalPage?.path !== path || finalPage.indexPage !== requested.indexPage) return undefined;
   }
-  if (Buffer.byteLength(doc.rawHtml, "utf8") > 2_000_000) throw new Error("Berger public page exceeds observation bound");
+  if (Buffer.byteLength(doc.rawHtml, "utf8") > MAX_BODY_BYTES) throw new Error("Berger public page exceeds observation bound");
 
   const $ = cheerio.load(doc.rawHtml);
   const canonical = $('link[rel="canonical"]');

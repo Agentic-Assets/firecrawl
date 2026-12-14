@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   fetchMarcusDetailHtml, marcusPost, enrichMarcusListing,
   prepareMarcusDetailCache, appendMarcusDetailCache, readMarcusDetailCache,
+  srcMarcusMillichap,
 } from "../../../sources/marcus-millichap.js";
 import { summarizeListingFreshness } from "../../../lib/freshness.js";
 import { createPerformanceRecorder, setPerformanceRecorderForTests, resetPerformanceRecorderForTests } from "../../../lib/performance.js";
@@ -293,6 +294,48 @@ test("Marcus failed detail remains an error and never enters success cache", asy
   const path = join(dir, "cache.jsonl"); prepareMarcusDetailCache(path, "attempt");
   appendMarcusDetailCache(path, "attempt", base, row);
   assert.equal(readMarcusDetailCache(path, "attempt", [base]).size, 0);
+});
+
+test("Marcus full inventory with a detail HTTP 500 keeps both rows and reports partial detail coverage", async t => {
+  const cwd = process.cwd();
+  const dir = mkdtempSync(join(tmpdir(), "marcus-partial-coverage-"));
+  process.chdir(dir);
+  t.after(() => { process.chdir(cwd); rmSync(dir, { recursive: true, force: true }); });
+
+  const detailRequests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string | URL | Request, options?: RequestInit) => {
+    const path = new globalThis.URL(String(url)).pathname;
+    if (path === "/api/contentsearch/properties") {
+      return Response.json({ Results: { TotalCount: 2, Properties: [{ ActivityId: "failed" }] } });
+    }
+    if (path === "/api/contentsearch/mapproperties") {
+      return Response.json({ Results: ["failed", "peer"].map(ActivityId => ({ ActivityId })) });
+    }
+    if (path === "/api/contentsearch/mappropertydetail") {
+      const { activityId } = JSON.parse(String(options?.body));
+      return Response.json({ Results: {
+        PropertyUrl: `/properties/${activityId}`,
+        PropertyDetail: `<div class="mm-tile" data-dealid="${activityId}"><h2>Tile ${activityId}</h2></div>`,
+      } });
+    }
+    detailRequests.push(path);
+    if (path === "/properties/failed") return new Response(null, { status: 500 });
+    if (path === "/properties/peer") return new Response(HTML);
+    throw new Error("Unexpected Marcus request");
+  });
+  const progress = t.mock.method(console, "error", () => {});
+  const result = await srcMarcusMillichap("sale", Infinity, false);
+  assert.equal(result.totalAvailable, 2);
+  assert.equal(result.truncated, true);
+  assert.match(result.note ?? "", /Kept 1 tile row/);
+  const [failed, peer] = result.listings;
+  assert.equal(failed.name, "Tile failed");
+  assert.match(failed.detailError, /HTTP 500/);
+  assert.equal(failed.freshnessProvenance.detailScope, "inventory_feed");
+  assert.equal(peer.name, "Recovered property");
+  assert.equal(peer.freshnessProvenance.detailScope, "detail_page");
+  assert.deepEqual(detailRequests.sort(), ["/properties/failed", "/properties/peer"]);
+  assert.ok(progress.mock.calls.some(({ arguments: args }) => String(args[0]).includes("2/2, 1 failed")));
 });
 
 test("Marcus invalid timeout is refused before transport", async t => {

@@ -59,7 +59,7 @@ test("normal CLI preserves both transaction paths and exact feed variants", () =
     const preload = join(dir,"fetch.mjs");
     const rows = [row, {...row,id:124,sale:false,show_link:"https://example.test/?propertyId=124-lease"}, {...row,id:125,closed:true}];
     writeFileSync(preload, `globalThis.fetch = async (url) => { if (!String(url).startsWith('https://buildout.com/')) throw Error('unexpected network blocked'); return new Response(JSON.stringify(${JSON.stringify({inventory:rows,meta:{total:3,limit:3}})}),{status:200}); };`, {mode:0o600});
-    for (const source of ["svn","cawley-chicago","franklin-street"]) {
+    for (const source of ["svn","lee-associates","cawley-chicago","franklin-street"]) {
       const out=join(dir,`${source}.json`);
       const result=spawnSync(process.execPath,["--import","tsx","--import",preload,"collect.ts",`--source=${source}`,"--transaction=both",`--out=${out}`],{
         encoding:"utf8",env:{PATH:process.env.PATH,BUILDOUT_CACHE_DIR:join(dir,"cache"),BUILDOUT_PAGE_JITTER_MS:"0"}});
