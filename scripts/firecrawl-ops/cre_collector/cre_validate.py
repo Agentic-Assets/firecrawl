@@ -777,6 +777,8 @@ live_inventory AS (
     FROM credeals.cre_listings l
     JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
     WHERE l.deleted_at IS NULL
+    -- Keep the source-key expression out of the per-row index lookup.
+    OFFSET 0
   ) canonical
   LEFT JOIN LATERAL (
     SELECT si.last_enumerated_at
@@ -788,47 +790,32 @@ live_inventory AS (
     LIMIT 1
   ) source_identity ON true
 ),
+-- Roll up once before checking registry membership. Include unclassified
+-- listings in coverage even though they have no per-source output row.
+by_source AS (
+  SELECT source_id, count(*) AS row_count,
+         max(row_updated_at) AS updated_at, max(observation_at) AS observed_at
+  FROM live_inventory
+  GROUP BY source_id
+),
 inventory_coverage AS (
   SELECT
-    count(*) AS active_row_count,
-    count(*) FILTER (
-      WHERE EXISTS (
-        SELECT 1
-        FROM required_sources
-        WHERE required_sources.source_id = live_inventory.source_id
-      )
-    ) AS classified_row_count,
-    count(*) FILTER (
-      WHERE NOT EXISTS (
-        SELECT 1
-        FROM required_sources
-        WHERE required_sources.source_id = live_inventory.source_id
-      )
-    ) AS unclassified_row_count
-  FROM live_inventory
+    coalesce(sum(row_count), 0) AS active_row_count,
+    coalesce(sum(row_count) FILTER (WHERE r.source_id IS NOT NULL), 0) AS classified_row_count,
+    coalesce(sum(row_count) FILTER (WHERE r.source_id IS NULL), 0) AS unclassified_row_count
+  FROM by_source LEFT JOIN required_sources r USING (source_id)
 )
 SELECT
   required_sources.source_id AS source_key,
-  count(live_inventory.source_id)::text AS row_count,
+  coalesce(by_source.row_count, 0)::text AS row_count,
   inventory_coverage.active_row_count::text AS active_row_count,
   inventory_coverage.classified_row_count::text AS classified_row_count,
   inventory_coverage.unclassified_row_count::text AS unclassified_row_count,
-  to_char(
-    max(live_inventory.row_updated_at) AT TIME ZONE 'UTC',
-    'YYYY-MM-DD HH24:MI:SS"Z"'
-  ) AS max_row_updated_at,
-  to_char(
-    max(live_inventory.observation_at) AT TIME ZONE 'UTC',
-    'YYYY-MM-DD HH24:MI:SS"Z"'
-  ) AS max_observation_at
+  to_char(by_source.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS"Z"') AS max_row_updated_at,
+  to_char(by_source.observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS"Z"') AS max_observation_at
 FROM required_sources
-LEFT JOIN live_inventory USING (source_id)
+LEFT JOIN by_source USING (source_id)
 CROSS JOIN inventory_coverage
-GROUP BY
-  required_sources.source_id,
-  inventory_coverage.active_row_count,
-  inventory_coverage.classified_row_count,
-  inventory_coverage.unclassified_row_count
 ORDER BY required_sources.source_id;
 """,
     "freshness_generations": f"""
@@ -1086,7 +1073,7 @@ ORDER BY source_key;
 WITH active AS (
   SELECT
     {SOURCE_KEY_SQL} AS source_key,
-    l.*
+    l.brokerage_id, l.external_id, l.source_url
   FROM credeals.cre_listings l
   JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
   WHERE l.deleted_at IS NULL
