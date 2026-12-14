@@ -288,14 +288,13 @@ def _settlement(data, binding, result, target, attempt_id, allow_exact_rollback)
             or type(result.get("mismatches")) is not int):
         raise ValueError("Avison settlement counts missing")
     identity = {"database_target_sha256": target, "attempt_id": attempt_id}
-    if allow_exact_rollback:
-        # The job insert shares the listings transaction. After the process exits
-        # and the lifecycle lock is acquired, absence of BOTH unique keys proves
-        # rollback. A mismatched/occupied key is never evidence of absence.
-        if result == {"occupied": 0, "receipt": None, "saved": None, "mismatches": 0}:
-            return {**identity, "ok": False, "outcome": "exact_rollback", "kind": SCOPE,
-                    "whole_source_coverage": False, "generation_id": binding["generation_id"],
-                    "artifact_sha256": binding["artifact_sha256"]}
+    # The job insert shares the listings transaction. After the process exits
+    # and the lifecycle lock is acquired, absence of BOTH unique keys proves
+    # rollback. A mismatched/occupied key is never evidence of absence.
+    if allow_exact_rollback and result == {"occupied": 0, "receipt": None, "saved": None, "mismatches": 0}:
+        return {**identity, "ok": False, "outcome": "exact_rollback", "kind": SCOPE,
+                "whole_source_coverage": False, "generation_id": binding["generation_id"],
+                "artifact_sha256": binding["artifact_sha256"]}
     if result["occupied"] != 1 or type(result.get("saved")) is not int:
         raise ValueError("Avison attempt identity is ambiguous")
     return {**check_result(data, binding, result), **identity, **({"outcome": "exact_commit"} if allow_exact_rollback else {})}

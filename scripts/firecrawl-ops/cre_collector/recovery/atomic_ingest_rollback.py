@@ -122,7 +122,10 @@ def verified_rollback(run_dir, manifest, source):
 
 def verified_subset_rollback(run_dir, manifest, source, scope, label):
     """Requalify the coordinator's sealed zero-write proof after a settled error."""
-    from cre_checkpoint_refresh import manifest_database_target_sha256, subset_ingest_arguments
+    from cre_checkpoint_refresh import (
+        manifest_database_target_sha256,
+        subset_ingest_arguments,
+    )
     from source_evidence.automatic import _read_private
 
     try:

@@ -6897,7 +6897,9 @@ def ingest_source(
         save_manifest(run_dir, manifest)
         if dealflow_shortfall_candidate(manifest, source) or avison_positive_candidate(manifest, source):
             from recovery.atomic_ingest_rollback import verified_rollback
-            from source_fields.cbre_dealflow_checkpoint import run_readback as dealflow_readback
+            from source_fields.cbre_dealflow_checkpoint import (
+                run_readback as dealflow_readback,
+            )
 
             is_avison = avison_positive_candidate(manifest, source)
             run_readback = avison_positive_readback if is_avison else dealflow_readback
