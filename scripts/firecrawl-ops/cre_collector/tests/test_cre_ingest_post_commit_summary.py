@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+from functools import partial
 from pathlib import Path
 
-import cre_ingest as ci
 import pytest
+
+import cre_ingest as ci
 
 OBSERVED_AT = "2026-09-13T20:00:00+00:00"
 SUMMARY_SEPARATOR = "\n\\echo ''\n\\echo '=== credeals.cre_listings after ingest ==='"
@@ -94,6 +97,27 @@ def test_summary_skip_changes_only_sql_after_commit(
     assert default_sql[: len(transaction_sql)] == skipped_sql[: len(transaction_sql)]
     assert "GROUP BY 1 ORDER BY 1;" in summary_sql
     assert "credeals.cre_listings after ingest" not in skipped_sql
+
+
+def test_streamed_sql_matches_builder_and_survives_interrupted_replacement(tmp_path):
+    path = tmp_path / "ingest.sql"
+    rows = [_listing_row("svn", 1, "sale")]
+    rows[0]["title"] = "Café 🏢\tSuite 2\nWest"
+    generate = partial(ci.build_sql, rows, _job_meta(rows), OBSERVED_AT, set())
+    expected = generate().replace("\n", os.linesep).encode()
+    ci._stream_sql(path, generate)
+    assert path.read_bytes() == expected
+    if os.name == "posix":
+        assert path.stat().st_mode & 0o077 == 0
+
+    def interrupted(*, write_line):
+        write_line("BEGIN;")
+        raise ValueError("invalid later row")
+
+    with pytest.raises(ValueError, match="invalid later row"):
+        ci._stream_sql(path, interrupted)
+    assert list(tmp_path.iterdir()) == [path]
+    assert path.read_bytes() == expected
 
 
 def _write_artifact(path: Path) -> None:
