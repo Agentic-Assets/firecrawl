@@ -1,6 +1,7 @@
 /** Private, attempt-bound observations. They do not authorize ingestion. */
-import { createHash } from "node:crypto";
-import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, openSync, statfsSync, writeSync } from "node:fs";
+import { PERFORMANCE_FLUSH_INTERVAL_MS } from "./performance.js";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, openSync, statfsSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
 
 export const PARTIAL_PAGE_SOURCES = ["cbre", "colliers", "avison-young", "lyon-stahl", "matthews"] as const;
@@ -30,6 +31,7 @@ export class PartialPageSpool {
   // Counts JSONL observations, including retries and raw plus parsed records, not unique pages.
   private observationRecords = 0;
   private failed = false;
+  private lastProgress = -Infinity;
 
   get writable(): boolean { return this.fd !== null && !this.failed; }
 
@@ -80,7 +82,35 @@ export class PartialPageSpool {
   record(page: PartialPageObservation): void {
     if (this.failed) return;
     this.write({ ...page, kind: page.kind ?? (this.sourceKey === "colliers" ? "parsed_page" : "validated_page") });
-    if (!this.failed) this.observationRecords++;
+    if (this.failed) return;
+    this.observationRecords++;
+  }
+
+  // Display only. A settled URL, such as a confirmed alias, may have no evidence row.
+  detailProgress(transaction: "sale" | "lease", completed: number, total: number, observedAt: string): void {
+    if (!this.writable || this.sourceKey !== "matthews") return;
+    const now = performance.now();
+    if (completed !== 1 && completed !== total && now - this.lastProgress < PERFORMANCE_FLUSH_INTERVAL_MS) return;
+    this.lastProgress = now;
+    let temporary: string | undefined;
+    try {
+      const path = this.path + ".progress";
+      const tmp = path + "." + randomUUID();
+      const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+      temporary = tmp;
+      try {
+        writeFileSync(fd, JSON.stringify({
+          schema: "partial-progress/v1", sourceKey: this.sourceKey,
+          generation: this.generation, attempt: this.attempt,
+          observationRecords: this.observationRecords, observedAt, detail: { transaction, completed, total },
+        }));
+      } finally { closeSync(fd); }
+      renameSync(tmp, path);
+    } catch {
+      if (temporary) {
+        try { unlinkSync(temporary); } catch { /* telemetry must never stop collection */ }
+      }
+    }
   }
 
   markFailure(): void { this.failed = true; }

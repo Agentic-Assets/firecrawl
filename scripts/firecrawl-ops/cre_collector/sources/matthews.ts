@@ -770,6 +770,7 @@ export async function srcMatthews(tx: Tx, max: number, monitor: boolean, spool?:
   let heldHttpFailures = 0;
   let cleanupUnknown: MatthewsRedirectCleanupUnknown | undefined;
   let spoolFailureReported = false;
+  let settledDetails = 0;
   const record = (observation: unknown) => {
     if (!spool || spoolFailureReported) return;
     spool.record({ transaction: tx, pass: 1, page: 0, observedAt: observationNow(),
@@ -914,6 +915,8 @@ export async function srcMatthews(tx: Tx, max: number, monitor: boolean, spool?:
         throw err;
       }
       return { listing: null, providerNotFound: false, permanentRedirectAlias: false };
+    } finally {
+      spool?.detailProgress(tx, ++settledDetails, take.length, observationNow());
     }
   }).catch(error => retain(cleanupUnknown ?? error));
   if (heldRedirects || heldDetailFailures || heldHttpFailures) {
