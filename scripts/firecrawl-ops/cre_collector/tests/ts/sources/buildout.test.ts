@@ -203,7 +203,10 @@ test("Buildout page cache is admitted only within its refresh generation", () =>
     process.env.CRE_REFRESH_GENERATION = "generation-a";
     const data = { inventory: [{ id: 1 }], meta: { total: 1, limit: 30 } };
     writeBuildoutPageCache("SVN", "plugin-key", 0, {}, data);
-    assert.equal(readBuildoutPageCache("SVN", "plugin-key", 0, {})?.inventory.length, 1);
+    const path = buildoutPageCachePath("SVN", "plugin-key", 0, {});
+    const cached = readFileSync(path, "utf8");
+    assert.equal(cached, JSON.stringify(JSON.parse(cached)));
+    assert.deepEqual(readBuildoutPageCache("SVN", "plugin-key", 0, {}), data);
     process.env.CRE_REFRESH_GENERATION = "generation-b";
     assert.equal(readBuildoutPageCache("SVN", "plugin-key", 0, {}), null);
   } finally {
