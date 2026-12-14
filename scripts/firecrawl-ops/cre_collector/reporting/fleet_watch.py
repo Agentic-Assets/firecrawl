@@ -1,4 +1,4 @@
-"""Read-only terminal dashboard for a local fleet smoke run's summary.json."""
+"""Read-only terminal dashboard and history for local CRE feed checks."""
 
 from __future__ import annotations
 
@@ -7,10 +7,14 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import time
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from heapq import nlargest
 from pathlib import Path
 
 try:
@@ -22,6 +26,10 @@ DEFAULT_BOARD = Path(__file__).resolve().parents[4] / ".scratch" / "cre-feed-wat
 CANDIDATE_BOARD = DEFAULT_BOARD.with_name("cre-candidate-watch")
 STATUS_COLOR = {"Check": 1, "Review": 3, "Running": 6, "Sample": 2, "Waiting": 7}
 MAX_SUMMARY_CHARS = 256 * 1024
+HISTORY_LIMIT = 10
+RUN_FOLDER = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9]{6}")
+REVISION = re.compile(r"[0-9a-fA-F]{40}")
+RUN_PLATFORMS = {"darwin", "linux", "win32"}
 FEED_KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,79}")
 NOTE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .,/&()+'%:!-]{0,99}")
 DISPLAY_NAMES = {
@@ -56,10 +64,12 @@ class Feed:
         )
 
 
-def read_summary(run_dir: Path) -> list[Feed] | None:
-    """Read a single atomically published snapshot, ignoring unrelated fields."""
+def _read_snapshot(run_dir: Path) -> dict | None:
+    path = run_dir / "summary.json"
     try:
-        with (run_dir / "summary.json").open(encoding="utf-8") as source:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return None
+        with path.open(encoding="utf-8") as source:
             raw = source.read(MAX_SUMMARY_CHARS + 1)
         if len(raw) > MAX_SUMMARY_CHARS:
             return None
@@ -68,7 +78,16 @@ def read_summary(run_dir: Path) -> list[Feed] | None:
         return None
     if not isinstance(summary, dict) or not isinstance(summary.get("feeds"), list):
         return None
+    return summary
 
+
+def read_summary(run_dir: Path) -> list[Feed] | None:
+    """Read a single atomically published snapshot, ignoring unrelated fields."""
+    summary = _read_snapshot(run_dir)
+    return None if summary is None else _read_feeds(summary)
+
+
+def _read_feeds(summary: dict) -> list[Feed]:
     order = {state: index for index, state in enumerate(STATUS_COLOR)}
     feeds = []
     for record in summary["feeds"]:
@@ -100,6 +119,93 @@ def read_summary(run_dir: Path) -> list[Feed] | None:
             )
         )
     return sorted(feeds, key=lambda feed: (feed.earlier, order[feed.state], feed.name))
+
+
+def _run_timestamp(started_utc: object, folder: str) -> datetime | None:
+    if isinstance(started_utc, str):
+        if started_utc.endswith("Z"):
+            started_utc = started_utc[:-1] + "+00:00"
+        try:
+            stamp = datetime.fromisoformat(started_utc)
+            if stamp.tzinfo is not None:
+                return stamp.astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            pass
+    if RUN_FOLDER.fullmatch(folder):
+        try:
+            return datetime.strptime(f"{folder}+0000", "%Y%m%d-%H%M%S-%f%z")
+        except ValueError:
+            pass
+    return None
+
+
+def _history_runs(
+    board: Path, feed_key: str | None
+) -> Iterator[tuple[datetime, str, str, str, list[Feed]]]:
+    try:
+        if board.is_symlink():
+            return
+        children = list(board.iterdir())
+    except OSError:
+        return
+    for run_dir in children:
+        try:
+            if not stat.S_ISDIR(run_dir.lstat().st_mode):
+                continue
+        except OSError:
+            continue
+        summary = _read_snapshot(run_dir)
+        if summary is None:
+            continue
+        stamp = _run_timestamp(summary.get("started_utc"), run_dir.name)
+        if stamp is None:
+            continue
+        feeds = [
+            feed
+            for feed in _read_feeds(summary)
+            if not feed.earlier and (feed_key is None or feed.key == feed_key)
+        ]
+        if feeds:
+            revision = summary.get("revision")
+            short_rev = (
+                revision[:8].lower()
+                if isinstance(revision, str) and REVISION.fullmatch(revision)
+                else "?"
+            )
+            platform = summary.get("platform")
+            host = (
+                platform
+                if isinstance(platform, str) and platform in RUN_PLATFORMS
+                else "?"
+            )
+            cap = summary.get("max_items")
+            mode = "inventory" if summary.get("mode") == "inventory" else "?"
+            if summary.get("mode") == "sample" and type(cap) is int and 1 <= cap <= 10:
+                mode = f"sample/{cap}"
+            yield stamp, short_rev, host, mode, feeds
+
+
+def _print_history(board: Path, feed_key: str | None) -> None:
+    runs = nlargest(
+        HISTORY_LIMIT, _history_runs(board, feed_key), key=lambda run: run[0]
+    )
+    if not runs:
+        print("No matching feed-check runs.")
+        return
+    print(
+        f"{'STARTED (UTC)':20} {'REVISION':8} {'PLATFORM':8} {'FEED':22} "
+        f"{'STATE':8} {'ROWS':>6} {'TIME':>8}  {'MODE':9} NOTE"
+    )
+    for stamp, revision, platform, mode, feeds in runs:
+        timestamp = stamp.isoformat(timespec="seconds").replace("+00:00", "Z")
+        for feed in feeds:
+            rows = "-" if feed.rows is None else str(feed.rows)
+            elapsed = "-" if feed.seconds is None else f"{feed.seconds:.1f}s"
+            line = (
+                f"{timestamp} {revision:8} {platform:8} {feed.key:22} "
+                f"{feed.state:8} {rows:>6} {elapsed:>8}  {mode:9} {feed.note}"
+            )
+            print(line.rstrip())
 
 
 def _duration(seconds: float | None) -> str:
@@ -256,11 +362,24 @@ def main(argv: list[str] | None = None) -> int:
         "run_dir",
         type=Path,
         nargs="?",
-        help="pin to a run folder (default follows new samples)",
+        help="follow this folder, or read its saved runs with --history",
     )
     parser.add_argument("--once", action="store_true", help="print one plain snapshot")
+    parser.add_argument(
+        "--history",
+        action="store_true",
+        help=f"show the {HISTORY_LIMIT} most recent matching runs on the board",
+    )
+    parser.add_argument("--feed", metavar="KEY", help="show only this feed in history")
     args = parser.parse_args(argv)
+    if args.feed is not None and (
+        not args.history or not FEED_KEY.fullmatch(args.feed)
+    ):
+        parser.error("--feed requires --history and a valid feed key")
     run_dir = args.run_dir or (CANDIDATE_BOARD if args.candidates else DEFAULT_BOARD)
+    if args.history:
+        _print_history(run_dir, args.feed)
+        return 0
     if (
         not args.once
         and curses is not None

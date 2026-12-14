@@ -204,7 +204,7 @@ def _supports_provider_pacing_exit(source: str) -> bool:
     # Every caller of the shared transport can emit these signals, including
     # the three custom Buildout dispatch paths outside current-inventory admission.
     return source in BUILDOUT_SOURCE_KEYS or source in {
-        "foundry-commercial", "essex-realty", "daum-commercial",
+        "foundry-commercial", "essex-realty", "daum-commercial", "colliers-main",
     }
 
 

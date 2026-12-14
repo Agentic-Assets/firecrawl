@@ -8,7 +8,9 @@ import { brokerRef } from "../lib/broker.js";
 import { CONCURRENCY } from "../lib/config.js";
 import { decodeHtmlEntities, dedupeStrings, extractSitemapUrlEntries } from "../lib/html.js";
 import { classifyDocument, harvestDetail } from "../lib/harvest.js";
-import { scrapeDoc, scrapeRaw } from "../lib/scrape.js";
+import { isProviderAccessWall, ProviderCleanupUnknown, ProviderDeferred } from "../lib/provider-outcome.js";
+import { classifyPerformanceError, recordRetry } from "../lib/performance.js";
+import { scrapeDoc, scrapeRawWithObservation } from "../lib/scrape.js";
 import { ScrapeOpts, ScrapedDoc, SourceResult, Tx } from "../types.js";
 import { parseLeaseRate, parseMoney } from "../lib/parse.js";
 import { boundedInt, clean, num, pmap, prune } from "../lib/util.js";
@@ -688,8 +690,8 @@ export class ColliersMainBootstrapDeniedError extends Error {
 export class ColliersMainRateLimitedError extends Error {
   readonly code = "COLLIERS_MAIN_HTTP_429";
 
-  constructor(readonly stage: "bootstrap" | "transport" | "inner") {
-    super(`Colliers browser ${stage} returned HTTP 429`);
+  constructor(readonly stage: "bootstrap" | "transport" | "inner" | "sitemap") {
+    super(`Colliers ${stage === "sitemap" ? stage : "browser " + stage} returned HTTP 429`);
     this.name = "ColliersMainRateLimitedError";
   }
 }
@@ -1085,8 +1087,27 @@ export function extractSitemapLocs(xml: string): string[] {
   return [...xml.matchAll(/<loc>\s*([^<]+?)\s*<\/loc>/g)].map((m) => decodeHtmlEntities(m[1]).trim());
 }
 
+// A successful local API call may contain a denied or throttled target response.
+// Keep the provider status even on an empty body, before any XML interpretation.
+async function readColliersSitemap(
+  url: string,
+  opts: ScrapeOpts & { maxAge?: number },
+): Promise<string> {
+  const { rawHtml, metadata } = await scrapeRawWithObservation(url, {
+    ...opts, singleAttempt: true, allowEmptyBody: true,
+  });
+  const { status } = classifyPerformanceError(metadata);
+  if (status !== 429 && isProviderAccessWall(rawHtml.slice(0, 12000))) {
+    throw Object.assign(new ProviderDeferred("Colliers sitemap access wall"), { status });
+  }
+  if (status !== null && status >= 400) {
+    throw Object.assign(new Error(`Colliers sitemap HTTP ${status}`), { status });
+  }
+  return rawHtml;
+}
+
 export async function fetchColliersMainEntries(
-  raw: (url: string, opts: typeof COLLIERS_MAIN_SCRAPE_OPTS & { maxAge?: number }) => Promise<string> = scrapeRaw,
+  raw: (url: string, opts: typeof COLLIERS_MAIN_SCRAPE_OPTS & { maxAge?: number }) => Promise<string> = readColliersSitemap,
   wait: Sleep = sleep
 ): Promise<ColliersMainEntry[]> {
   if (colliersMainSitemapCache) return colliersMainSitemapCache;
@@ -1094,24 +1115,18 @@ export async function fetchColliersMainEntries(
     ...COLLIERS_MAIN_SCRAPE_OPTS,
     ...(requireFreshDetails() ? { maxAge: 0 } : {}),
   };
-  let lastError: unknown = null;
-  for (let attempt = 1; attempt <= COLLIERS_MAIN_SITEMAP_RETRIES; attempt++) {
+  let indexVerified = colliersMainCoveoEnabled();
+  for (let attempt = 1; ; attempt++) {
     try {
-      // A Cloudflare/interstitial response can be nonempty, so scrapeRaw's
-      // transport retry correctly returns it but cannot prove this source's
-      // sitemap contract. Retry the complete index -> child sequence instead
-      // of treating a transient semantic failure as empty inventory.
-      let propsSitemap = COLLIERS_MAIN_PROPERTIES_SITEMAP;
-      if (!colliersMainCoveoEnabled()) {
+      if (!indexVerified) {
         const indexXml = await raw(COLLIERS_MAIN_SITEMAP_INDEX, scrapeOpts);
-        const childLocs = extractSitemapLocs(indexXml);
-        const discovered = childLocs.find((l) => /\/en\/sitemap\?type=properties\b/i.test(l));
-        if (!discovered) {
+        if (!extractSitemapLocs(indexXml).includes(COLLIERS_MAIN_PROPERTIES_SITEMAP)) {
           throw new Error("Colliers main: en ?type=properties sitemap not found in sitemap index");
         }
-        propsSitemap = discovered;
+        // A slow child must not cause a second request for an already validated index.
+        indexVerified = true;
       }
-      const propsXml = await raw(propsSitemap, scrapeOpts);
+      const propsXml = await raw(COLLIERS_MAIN_PROPERTIES_SITEMAP, scrapeOpts);
       const seen = new Set<string>();
       const entries: ColliersMainEntry[] = [];
       const inventoryObservedAt = observationNow();
@@ -1138,15 +1153,29 @@ export async function fetchColliersMainEntries(
         throw new Error("Colliers main: ?type=properties sitemap had no usa####### detail URLs");
       }
       console.error(`  colliers-main: sitemap exposed ${entries.length} US property detail URL(s)`);
+      if (attempt > 1) console.error(JSON.stringify({ event: "colliers_sitemap_recovered" }));
       colliersMainSitemapCache = entries;
       return entries;
     } catch (err) {
-      lastError = err;
-      console.error(`  colliers-main: sitemap discovery attempt ${attempt} failed: ${err}`);
-      if (attempt < COLLIERS_MAIN_SITEMAP_RETRIES) await wait(2500 * attempt);
+      const { status, remoteSettlementUnknown } = classifyPerformanceError(err);
+      const stage = indexVerified ? "properties" : "index";
+      const refused = status !== null && status >= 400 && status < 500;
+      const stop = refused || err instanceof ProviderDeferred || remoteSettlementUnknown || attempt >= COLLIERS_MAIN_SITEMAP_RETRIES;
+      // Firecrawl does not expose the publisher's Retry-After. Hand explicit
+      // rate limits to the coordinator. Retry transient server errors locally.
+      const delay = status === 503 ? colliersMainChallengeCooldownMs() : 2500 * attempt;
+      console.error(JSON.stringify({
+        event: "colliers_sitemap_request_failed", stage, attempt, status,
+        retry_ms: stop ? null : delay, settlement_unknown: remoteSettlementUnknown, access_wall: err instanceof ProviderDeferred,
+      }));
+      if (remoteSettlementUnknown) throw new ProviderCleanupUnknown("Colliers sitemap request unsettled", { cause: err });
+      if (status === 429) throw new ColliersMainRateLimitedError("sitemap");
+      if (status === 401 || status === 403) throw new ProviderDeferred(`Colliers sitemap HTTP ${status}`);
+      if (stop) throw err;
+      recordRetry("http_helper", delay, true);
+      await wait(delay);
     }
   }
-  throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
 
 // Classify transaction from the JSON-LD name first, then markdown header, then

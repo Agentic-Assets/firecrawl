@@ -7,12 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from reporting.fleet_watch import read_summary, render
+from reporting.fleet_watch import main, read_summary, render
 
 
-def _publish(run_dir: Path, feeds: list[dict]) -> None:
+def _publish(run_dir: Path, feeds: list[dict], **metadata) -> None:
     temporary = run_dir / "summary.pending"
-    temporary.write_text(json.dumps({"feeds": feeds}), encoding="utf-8")
+    temporary.write_text(json.dumps({"feeds": feeds, **metadata}), encoding="utf-8")
     temporary.replace(run_dir / "summary.json")
 
 
@@ -187,3 +187,118 @@ def test_candidate_board_is_separate_and_cannot_override_a_pinned_run(
     assert "BWE" in capsys.readouterr().out
     with pytest.raises(SystemExit):
         fleet_watch.main(["--candidates", str(tmp_path)])
+
+
+def test_history_lists_new_and_legacy_runs_without_rolling_rows(tmp_path, capsys):
+    _publish(tmp_path, [_feed("rolling-board", "Sample")])
+    old = tmp_path / "20261212-202000-000001"
+    old.mkdir()
+    _publish(old, [_feed("svn", "Sample", rows=2, seconds=0.3, note="Sale sample")])
+    new = tmp_path / "custom-run"
+    new.mkdir()
+    _publish(
+        new,
+        [
+            _feed("svn", "Check", rows=0, seconds=2.5, note="Sample timeout"),
+            _feed("jll", "Sample", rows=8),
+            _feed("rolled-forward", "Review", earlier=True),
+        ],
+        started_utc="2026-12-14T09:30:00-05:00",
+        revision="0123456789abcdef" * 2 + "01234567",
+        platform="darwin",
+        mode="sample",
+        max_items=6,
+    )
+    (new / "raw.log").write_text("Private raw body", encoding="utf-8")
+
+    assert main([str(tmp_path), "--history"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[1].split() == [
+        "2026-12-14T14:30:00Z",
+        "01234567",
+        "darwin",
+        "svn",
+        "Check",
+        "0",
+        "2.5s",
+        "sample/6",
+        "Sample",
+        "timeout",
+    ]
+    assert lines[2].split()[3:7] == ["jll", "Sample", "8", "-"]
+    assert lines[3].split()[:7] == [
+        "2026-12-12T20:20:00Z",
+        "?",
+        "?",
+        "svn",
+        "Sample",
+        "2",
+        "0.3s",
+    ]
+    assert len(lines) == 4
+
+
+def test_history_feed_filter_is_applied_before_the_run_limit(tmp_path, capsys):
+    for day in range(1, 13):
+        run = tmp_path / f"202612{day:02}-202000-000001"
+        run.mkdir()
+        _publish(run, [_feed("svn", "Sample", rows=day), _feed("jll", "Check")])
+    newest = tmp_path / "20261213-202000-000001"
+    newest.mkdir()
+    _publish(newest, [_feed("jll", "Sample"), _feed("svn", "Check", earlier=True)])
+
+    assert main([str(tmp_path), "--history", "--feed", "svn"]) == 0
+    lines = capsys.readouterr().out.splitlines()[1:]
+    assert len(lines) == 10
+    assert [line.split()[3:6] for line in lines] == [
+        ["svn", "Sample", str(day)] for day in range(12, 2, -1)
+    ]
+
+
+def test_history_skips_bad_snapshots_and_sanitizes_metadata(tmp_path, capsys):
+    broken = tmp_path / "20261212-202000-000001"
+    broken.mkdir()
+    (broken / "summary.json").write_text("{", encoding="utf-8")
+    run = tmp_path / "20261214-202000-000001"
+    run.mkdir()
+    _publish(
+        run,
+        [_feed("svn", "Check", note="Private\nbody", seconds=True, rows=-1)],
+        started_utc="Private date",
+        revision="Private revision",
+        platform=["Private platform"],
+    )
+
+    assert main([str(tmp_path), "--history"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 2
+    assert lines[1].split() == [
+        "2026-12-14T20:20:00Z",
+        "?",
+        "?",
+        "svn",
+        "Check",
+        "-",
+        "-",
+        "?",
+    ]
+    assert main([str(tmp_path), "--history", "--feed", "jll"]) == 0
+    assert capsys.readouterr().out == "No matching feed-check runs.\n"
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="symlink creation requires privileges"
+)
+def test_history_ignores_symlinked_run_directories_and_summaries(tmp_path, capsys):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _publish(outside, [_feed("svn", "Sample")])
+    board = tmp_path / "board"
+    board.mkdir()
+    (board / "20261212-202000-000001").symlink_to(outside, target_is_directory=True)
+    run = board / "20261213-202000-000001"
+    run.mkdir()
+    (run / "summary.json").symlink_to(outside / "summary.json")
+
+    assert main([str(board), "--history"]) == 0
+    assert capsys.readouterr().out == "No matching feed-check runs.\n"

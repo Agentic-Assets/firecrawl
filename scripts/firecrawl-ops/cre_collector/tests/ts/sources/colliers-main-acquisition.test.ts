@@ -15,7 +15,7 @@ const ids=Array.from({length:mode.startsWith('many-')?20:3},(_,index)=>'usa'+(10
 const urls=ids.map((id,index)=>'https://www.colliers.com/en/properties/'+(index===1?'retail’s-listing/':'synthetic/')+id);
 const calls={scrape:0,batch:0,detail:0,waits:[],stopOnRateLimit:[]};
 const real=globalThis.setTimeout;
-globalThis.setTimeout=(fn,ms,...args)=>{if([2500,5000,15000,30000].includes(ms)){calls.waits.push(ms);return real(fn,0,...args);}return real(fn,ms,...args);};
+globalThis.setTimeout=(fn,ms,...args)=>{if(mode==="sitemap-timeout" && ms>=120000)return real(fn,1,...args);if([2500,5000,15000,30000].includes(ms)){calls.waits.push(ms);return real(fn,0,...args);}return real(fn,ms,...args);};
 globalThis.fetch=async(input,options)=>{
  const url=String(input);
  if(url.endsWith('/v2/scrape')){
@@ -28,6 +28,11 @@ globalThis.fetch=async(input,options)=>{
    return new Response(JSON.stringify({success:true,data:{rawHtml:"<main>Property Not Found</main>",markdown:"Property Not Found",metadata}}));
   }
   calls.scrape++;
+  if(mode==="sitemap-denied")return new Response(JSON.stringify({success:true,data:{metadata:{statusCode:403}}}));
+  if(mode==="sitemap-wall")return new Response(JSON.stringify({success:true,data:{metadata:{statusCode:200},rawHtml:"<title>Access Denied</title>"}}));
+  if(mode==="sitemap-timeout")return new Promise(()=>{});
+  if(mode==="sitemap-api-limit")return new Response(JSON.stringify({success:false,error:"rate limited"}),{status:429});
+  if(mode==="sitemap-target-limit")return new Response(JSON.stringify({success:true,data:{metadata:{statusCode:429}}}));
   const rawHtml=mode==='discovery-failure'?'not a sitemap':'<urlset>'+urls.map(url=>'<url><loc>'+url+'</loc></url>').join('')+'</urlset>';
   return new Response(JSON.stringify({success:true,data:{rawHtml}}));
  }
@@ -300,3 +305,29 @@ test("Main retains the exact shared rejection while a fresh generation or max ca
   assert.equal(observed.batch,9);
  } finally {rmSync(dir,{recursive:true,force:true});}
 });
+
+
+for (const mode of ["sitemap-api-limit", "sitemap-target-limit"]) {
+ test(`Main acquisition stops immediately on ${mode}`, () => {
+  const x=run(mode);
+  assert.equal(x.status,88,x.stderr);
+  assert.equal(x.calls.scrape,1);
+  assert.equal(x.calls.batch,0);
+  assert.deepEqual(x.calls.waits,[]);
+  assert.equal(x.artifact,null);
+  assert.match(x.stderr,/"stage":"sitemap"/);
+  assert.doesNotMatch(x.stderr,/collecting colliers-main\/lease/);
+ });
+}
+
+for (const [mode,code] of [["sitemap-denied",104],["sitemap-wall",104],["sitemap-timeout",105]] as const) {
+ test(`Main acquisition reports ${mode} once across both transactions`, () => {
+  const x=run(mode);
+  assert.equal(x.status,code,x.stderr);
+  assert.equal(x.calls.scrape,1);
+  assert.equal(x.calls.batch,0);
+  assert.deepEqual(x.calls.waits,[]);
+  assert.doesNotMatch(x.stderr,/collecting colliers-main\/lease|terminal_bootstrap_denial/);
+  assert.ok(!x.artifact || x.artifact.runMeta.evidenceOnly);
+ });
+}
