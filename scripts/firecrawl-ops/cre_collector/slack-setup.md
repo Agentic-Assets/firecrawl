@@ -29,6 +29,50 @@ The sender checks the workspace, pins the channel and uses the parent
 timestamp returned by [chat.postMessage](https://docs.slack.dev/reference/methods/chat.postMessage/)
 for each reply. Never use a personal Slack token.
 
+### Live progress on Linux
+
+The Linux launcher's bot start service uses `--starting --follow`. It posts
+once, keeps the acknowledged Slack timestamp in memory and edits that message
+with [chat.update](https://docs.slack.dev/reference/methods/chat.update/).
+The bot uses the same `chat:write` scope. There is no progress timer to install.
+
+```text
+CRE listings | Running
+█████████░░░░░░░   28 of 48 selected feeds finished
+24 complete  ·  3 partial  ·  1 failed
+Cloud  ·  30 min elapsed  ·  Checked 15:51 UTC
+```
+
+The denominator is the run's selection. Partial and failed outcomes advance
+the bar. It measures feed outcomes, not listing totals or time remaining.
+The observer checks local run records once a minute and combines changes
+into one edit. It refreshes the check time after 15 quiet minutes. The time
+shows when the observer checked, not when the last listing was saved.
+Missing evidence is reported as unavailable. On exit, look for the separate
+chart or warning and the verified breakdown in its thread.
+
+Use the matching Linux launcher and rendered start service in
+[PR #579](https://github.com/Agentic-Assets/firecrawl/pull/579). The start
+service runs alongside collection, pins the producer with a Linux process
+descriptor and uses the invocation ID, private receipt and lock to check
+ownership. No database, listing artifacts or external feed requests are needed.
+If the run ends before binding, only the result is expected. If the observer
+fails, check its journal and the independent result. A stale edit is never
+a reason to replay a write. For an immediate manual restart, let the prior
+observer exit first if you need a new progress post.
+
+To roll back, omit `--follow` from the start service for future runs.
+Plain `--starting` and webhook-only delivery retain one start post.
+Verify an authorized run by checking that the start timestamp stays the same
+through edits and that the final result has its own thread. Preview offline
+from the collector directory with synthetic counts.
+
+```sh
+PYTHONPATH=linux:.. python3 -c 'from cre_run_progress import card; print(card((48,24,3,1), 1800)["text"])'
+```
+
+### Delivery fallbacks
+
 For legacy single-message delivery, use a different file containing only
 `SLACK_WEBHOOK_URL=<incoming webhook for the intended channel>`. The bot
 takes priority when configured. A bot error never triggers a webhook repost.
