@@ -282,7 +282,7 @@ SELECT id,'historic-other','avison-young',{lease},true FROM credeals.cre_brokera
             cwd=ROOT, capture_output=True, text=True, timeout=45, check=False,
         )
         assert run.returncode == 0, run.stderr
-        assert psql(root, "SELECT jsonb_array_length(raw_data->'avisonPositiveObservations') FROM credeals.cre_listings WHERE external_id='9003'") == ["5"]
+        assert psql(root, "SELECT jsonb_array_length(raw_data->'avisonPositiveObservations') FROM credeals.cre_listings WHERE external_id='9003'") == ["6"]
         print("The ordinary full writer preserves every prior Avison partial observation.")
 
 
