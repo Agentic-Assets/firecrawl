@@ -361,8 +361,9 @@ export function assertCushmanDetailDoc(doc: ScrapedDoc, expected: any): any {
     }
   }
 
+  const $ = cheerio.load(doc.rawHtml);
   const normalizedText = clean(
-    cheerio.load(doc.rawHtml)("body").text()
+    $("body").text()
     || doc.markdown
   )?.toLowerCase() ?? "";
   const identityValues = [
@@ -375,7 +376,6 @@ export function assertCushmanDetailDoc(doc: ScrapedDoc, expected: any): any {
   const contentMatches = identityValues.some((value) =>
     normalizedText.includes(value)
   );
-  const $ = cheerio.load(doc.rawHtml);
   const hasListingStructure = Boolean(
     listing
     || clean($("h1").first().text())
@@ -740,21 +740,31 @@ export async function enrichCushmanListing(
         })
       )
       .filter((v: number | null): v is number => v !== null);
+    // Related property cards repeat the same fact labels as the subject.
+    const facts = doc.markdown.split(/^[ \t#*]*(?:related|similar) properties[ \t:*]*\r?$/im, 1)[0];
     const buildingSizeText =
-      markdownLabel(doc.markdown, "Building Size") ?? markdownLabel(doc.markdown, "Available Space");
-    const lotSizeText = markdownLabel(doc.markdown, "Lot Size");
-    const salePriceText = markdownLabel(doc.markdown, "Sale Price");
-    const leaseRateText =
-      markdownLabel(doc.markdown, "Rental Price") ?? markdownLabel(doc.markdown, "Lease Rate");
+      markdownLabel(facts, "Building Size") ?? markdownLabel(facts, "Available Space");
+    const lotSizeText = markdownLabel(facts, "Lot Size");
+    const salePriceText = markdownLabel(facts, "Sale Price");
+    // Suite cards can change order between visits. Only promote a single
+    // unambiguous label, retaining every distinct offer and the original page.
+    const rates = new Set<string>();
+    if (tx === "lease") {
+      for (const match of facts.matchAll(/^[ \t*]*(?:Rental Price|Lease Rate)[:* \t]*\r?\n\s*([^\r\n]+)/gim)) {
+        const value = clean(match[1]);
+        if (value) rates.add(value);
+      }
+    }
+    const leaseRateText = rates.size === 1 ? [...rates][0] : null;
     const yearText =
-      markdownLabel(doc.markdown, "Year Built/Renovated") ??
-      markdownLabel(doc.markdown, "Built") ??
-      markdownLabel(doc.markdown, "Year Built");
+      markdownLabel(facts, "Year Built/Renovated") ??
+      markdownLabel(facts, "Built") ??
+      markdownLabel(facts, "Year Built");
     // Stranded labeled structured fields lifted onto existing cre_listings cols
     // (only when clearly labeled on the detail markdown).
-    const occupancyText = markdownLabel(doc.markdown, "Occupancy") ?? markdownLabel(doc.markdown, "Percent Leased");
+    const occupancyText = markdownLabel(facts, "Occupancy") ?? markdownLabel(facts, "Percent Leased");
     const occupancyPct = occupancyText && /%/.test(occupancyText) ? firstNumberText(occupancyText) : null;
-    const zoning = markdownLabel(doc.markdown, "Zoning");
+    const zoning = markdownLabel(facts, "Zoning");
     // Capture-everything: harvest video/tour media, outbound links, and any
     // ADDITIONAL classified documents from the rendered detail page. The asset-
     // derived documents/photos keep their existing channels (with titles); only
@@ -769,8 +779,6 @@ export async function enrichCushmanListing(
     const leaseRateMin = parsedRate?.min ?? null;
     const leaseRateMax = parsedRate?.max ?? null;
     const leaseRateType = parsedRate?.type ?? null;
-
-    // extraFacts inherits from base (sublease + is_investment_property), already computed there.
 
     const observed = detailObservation("cushman_detail", "live");
     return prune({
@@ -787,7 +795,10 @@ export async function enrichCushmanListing(
       description: clean(listingLd?.description) ?? clean(doc.markdown.match(/Overview\s*-+\s*([\s\S]{1,2500}?)(?:\n[A-Z][A-Za-z ]+\n-+|\n#{1,6}\s|\nCONTACT|\nLOCATION|$)/i)?.[1]),
       salePriceUsd: tx === "sale" ? parseMoney(salePriceText) : null,
       salePriceText: tx === "sale" ? salePriceText ?? base.salePriceText : null,
-      leaseRateText: tx === "lease" ? leaseRateText : null,
+      leaseRateText,
+      extraFacts: rates.size > 1
+        ? { ...base.extraFacts, lease_rate_options: [...rates].sort() }
+        : base.extraFacts,
       leaseRateMin: leaseRateMin ?? undefined,
       leaseRateMax: leaseRateMax ?? undefined,
       leaseRateType: leaseRateType ?? undefined,
