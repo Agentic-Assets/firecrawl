@@ -17,6 +17,7 @@ from cre_ingest import (
     stage_json_row,
     to_row,
 )
+from source_fields.partial_identity_sql import child_snapshot_sql
 
 FIELDS = {
     "title": "text", "address": "text", "city": "text", "state": "text", "zip": "text",
@@ -108,33 +109,51 @@ def _historical_url_key(url):
             "'(?i)^https?://(?:www[.])?matthews[.]com/properties/([^/?#]+)/*(?:[?#].*)?$'))")
 
 
-def _children(listing):
-    fields = ", ".join(
-        f"'{name}',COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) "
-        f"FROM credeals.cre_listing_{name} c WHERE c.listing_id={listing}.id),'[]'::jsonb)"
-        for name in ("contacts", "documents", "images", "media", "links")
-    )
-    return f"jsonb_build_object({fields})"
+def _owner_pairs(candidates, *, index):
+    """Match native IDs exactly and historical URLs by slug, once per owner."""
+    table = "cre_source_index" if index else "cre_listings"
+    urls = ("url",) if index else ("source_url", "canonical_url")
+    aliases = ", ".join(f"(false,{_historical_url_key('o.' + url)})" for url in urls)
+    # A row may own several candidates or match one via multiple keys. Keep
+    # one pair per candidate and physical owner, including inactive owners.
+    return f"""
+SELECT DISTINCT c.external_id, o.id
+FROM credeals.{table} o
+JOIN credeals.cre_brokerages b ON b.id=o.brokerage_id AND b.slug='matthews'
+CROSS JOIN LATERAL (VALUES (true,o.external_id), {aliases}) k(native,key)
+JOIN (
+ SELECT c.external_id,v.native,v.key FROM {candidates} c
+ CROSS JOIN LATERAL (VALUES (true,c.external_id),(false,lower(c.external_id))) v(native,key)
+) c USING (native,key)"""
 
 
 def _postimage_query(staged):
     # The binding still covers every staged field. Only identities participate
     # in this join, so avoid shipping and decoding the full payload again.
     payload = sql_lit(json.dumps([row["external_id"] for row in staged], separators=(",", ":")))
-    return f"""SELECT encode(sha256(convert_to(COALESCE(jsonb_agg(jsonb_build_object(
+    return f"""WITH admitted AS MATERIALIZED (
+ SELECT c.identity AS external_id FROM jsonb_array_elements_text({payload}::jsonb) c(identity)
+ WHERE NOT (c.identity IN (SELECT value FROM jsonb_array_elements_text(held) value))
+), index_pairs AS ({_owner_pairs("admitted", index=True)}),
+listing_pairs AS ({_owner_pairs("admitted", index=False)}),
+source_rows AS (
+ SELECT p.external_id,jsonb_agg(to_jsonb(si) ORDER BY si.id) AS records
+ FROM index_pairs p JOIN credeals.cre_source_index si ON si.id=p.id GROUP BY p.external_id
+), legacy_rows AS (
+ SELECT p.external_id,jsonb_agg(to_jsonb(other) ORDER BY other.id) AS records
+ FROM listing_pairs p JOIN credeals.cre_listings other ON other.id=p.id
+ WHERE other.external_id IS DISTINCT FROM p.external_id GROUP BY p.external_id
+)
+SELECT encode(sha256(convert_to(COALESCE(jsonb_agg(jsonb_build_object(
  'parent',to_jsonb(l),
- 'source_index',COALESCE((SELECT jsonb_agg(to_jsonb(si) ORDER BY si.id) FROM credeals.cre_source_index si
-  WHERE si.brokerage_id=l.brokerage_id AND
-  (si.external_id=l.external_id OR {_historical_url_key('si.url')}=lower(l.external_id))),'[]'::jsonb),
- 'legacy_owners',COALESCE((SELECT jsonb_agg(to_jsonb(other) ORDER BY other.id) FROM credeals.cre_listings other
-  WHERE other.brokerage_id=l.brokerage_id AND other.id<>l.id
-  AND lower(l.external_id) IN ({_historical_url_key('other.source_url')},{_historical_url_key('other.canonical_url')})),'[]'::jsonb),
- 'children',{_children('l')}
+ 'source_index',COALESCE(si.records,'[]'::jsonb),
+ 'legacy_owners',COALESCE(legacy.records,'[]'::jsonb),
+ 'children',{child_snapshot_sql('l')}
  ) ORDER BY l.external_id)::text,'[]'),'UTF8')),'hex')
- FROM jsonb_array_elements_text({payload}::jsonb) c(identity)
- JOIN credeals.cre_brokerages b ON b.slug='matthews'
- JOIN credeals.cre_listings l ON l.brokerage_id=b.id AND l.external_id=c.identity
- WHERE NOT (c.identity IN (SELECT value FROM jsonb_array_elements_text(held) value))"""
+ FROM admitted c JOIN credeals.cre_brokerages b ON b.slug='matthews'
+ JOIN credeals.cre_listings l ON l.brokerage_id=b.id AND l.external_id=c.external_id
+ LEFT JOIN source_rows si ON si.external_id=c.external_id
+ LEFT JOIN legacy_rows legacy ON legacy.external_id=c.external_id"""
 
 
 def _partition_digest(held, reasons, updated):
@@ -182,17 +201,13 @@ DO $$ BEGIN
  OR EXISTS (SELECT 1 FROM _matthews_candidates GROUP BY source_url HAVING count(*)<>1)
  THEN RAISE EXCEPTION 'duplicate Matthews candidate'; END IF;
 END $$;
+CREATE UNIQUE INDEX ON _matthews_candidates(external_id);
 CREATE TEMP TABLE _matthews_index_locked ON COMMIT DROP AS
-SELECT c.external_id, si.id FROM credeals.cre_source_index si
-JOIN credeals.cre_brokerages b ON b.id=si.brokerage_id AND b.slug='matthews'
-JOIN _matthews_candidates c ON c.external_id=si.external_id OR lower(c.external_id)={_historical_url_key('si.url')}
-ORDER BY si.id FOR UPDATE OF si;
+SELECT p.external_id, si.id FROM ({_owner_pairs("_matthews_candidates", index=True)}) p
+JOIN credeals.cre_source_index si ON si.id=p.id ORDER BY si.id FOR UPDATE OF si;
 CREATE TEMP TABLE _matthews_locked ON COMMIT DROP AS
-SELECT c.external_id, l.id FROM credeals.cre_listings l
-JOIN credeals.cre_brokerages b ON b.id=l.brokerage_id AND b.slug='matthews'
-JOIN _matthews_candidates c ON c.external_id=l.external_id OR lower(c.external_id)
- IN ({_historical_url_key('l.source_url')},{_historical_url_key('l.canonical_url')})
-ORDER BY l.id FOR UPDATE OF l;
+SELECT p.external_id, l.id FROM ({_owner_pairs("_matthews_candidates", index=False)}) p
+JOIN credeals.cre_listings l ON l.id=p.id ORDER BY l.id FOR UPDATE OF l;
 CREATE TEMP TABLE _matthews_eligible ON COMMIT DROP AS
 SELECT c.external_id, l.id
 FROM _matthews_candidates c JOIN credeals.cre_brokerages b ON b.slug='matthews'
@@ -200,19 +215,19 @@ JOIN credeals.cre_listings l ON l.brokerage_id=b.id AND l.external_id=c.external
 WHERE l.source_url=c.source_url AND l.deleted_at IS NULL AND l.status='active'
  AND (l.scraped_at IS NULL OR (isfinite(l.scraped_at) AND l.scraped_at <= c.detail_observed_at))
  AND (l.canonical_url IS NULL OR l.canonical_url=c.source_url)
- AND NOT EXISTS (SELECT 1 FROM credeals.cre_listings other
-   WHERE other.brokerage_id=b.id AND other.id<>l.id
-   AND lower(c.external_id) IN ({_historical_url_key('other.source_url')},{_historical_url_key('other.canonical_url')}))
- AND NOT EXISTS (SELECT 1 FROM credeals.cre_source_index si
-   WHERE si.brokerage_id=b.id AND ((si.external_id=c.external_id
-     AND (si.source_key IS DISTINCT FROM 'matthews' OR si.url IS DISTINCT FROM c.source_url
-       OR si.soft_deleted IS TRUE OR si.observation_present IS FALSE
-       OR (si.last_seen IS NOT NULL AND (NOT isfinite(si.last_seen) OR si.last_seen > c.inventory_observed_at))
-       OR (si.last_enumerated_at IS NOT NULL AND (NOT isfinite(si.last_enumerated_at) OR si.last_enumerated_at > c.inventory_observed_at))))
-     OR (si.external_id<>c.external_id AND lower(c.external_id)={_historical_url_key('si.url')})));
+ AND NOT EXISTS (SELECT 1 FROM _matthews_locked other
+                 WHERE other.external_id=c.external_id AND other.id<>l.id)
+ AND NOT EXISTS (SELECT 1 FROM _matthews_index_locked p
+   JOIN credeals.cre_source_index si ON si.id=p.id
+   WHERE p.external_id=c.external_id AND (si.external_id<>c.external_id
+     OR si.source_key IS DISTINCT FROM 'matthews' OR si.url IS DISTINCT FROM c.source_url
+     OR si.soft_deleted IS TRUE OR si.observation_present IS FALSE
+     OR (si.last_seen IS NOT NULL AND (NOT isfinite(si.last_seen) OR si.last_seen > c.inventory_observed_at))
+     OR (si.last_enumerated_at IS NOT NULL AND (NOT isfinite(si.last_enumerated_at) OR si.last_enumerated_at > c.inventory_observed_at))));
+CREATE UNIQUE INDEX ON _matthews_eligible(external_id);
 CREATE TEMP TABLE _matthews_before ON COMMIT DROP AS
 SELECT l.id, to_jsonb(l) AS full_row, to_jsonb(l) - ARRAY[{excluded}]::text[] AS parent,
- {_children('l')} AS children
+ {child_snapshot_sql('l')} AS children
 FROM credeals.cre_listings l JOIN _matthews_eligible e ON e.id=l.id;
 CREATE TEMP TABLE _matthews_held ON COMMIT DROP AS
 SELECT c.external_id, CASE WHEN EXISTS (SELECT 1 FROM _matthews_locked l WHERE l.external_id=c.external_id)
@@ -241,7 +256,7 @@ DO $$ BEGIN
  JOIN _matthews_candidates c ON c.external_id=l.external_id
  LEFT JOIN _matthews_held h ON h.external_id=c.external_id
  WHERE ({field_checks}) OR to_jsonb(l) - ARRAY[{excluded}]::text[] IS DISTINCT FROM p.parent
- OR {_children('l')} IS DISTINCT FROM p.children)
+ OR {child_snapshot_sql('l')} IS DISTINCT FROM p.children)
  THEN RAISE EXCEPTION 'Matthews preserved parent or children changed'; END IF;
 END $$;
 INSERT INTO credeals.cre_scrape_jobs

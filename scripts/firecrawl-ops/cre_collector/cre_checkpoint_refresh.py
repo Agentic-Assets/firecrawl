@@ -7556,9 +7556,7 @@ def ingest_admitted_sources(
                     and (source not in {"matthews", "avison-young"} or not isinstance(exc, SettledIngestFailure))):
                 raise GlobalStageError("multi-source serial rollback requires reconciliation") from exc
             owner_check()
-            if isinstance(exc, SettledIngestFailure) and source == "matthews":
-                rollback_verified = verified_matthews_partial_rollback(run_dir, manifest)
-            elif isinstance(exc, SettledIngestFailure):
+            if isinstance(exc, SettledIngestFailure):
                 from recovery.atomic_ingest_rollback import verified_rollback as verified_atomic_rollback
                 rollback_verified = verified_atomic_rollback(run_dir, manifest, source)
             else:
@@ -8132,27 +8130,31 @@ def verified_matthews_partial_rollback(run_dir, manifest):
     """Recheck the settled-owner exact-rollback evidence before peers continue."""
     checkpoint = manifest["sources"]["matthews"]
     recovery, ingest = checkpoint.get("ingest_recovery") or {}, checkpoint.get("ingest") or {}
-    relative = recovery.get("validation_path")
-    if (recovery.get("outcome") != "exact_rollback" or recovery.get("readback_ok") is not True
+    relative = "recovery/matthews-partial-validation.json"
+    if (checkpoint.get("state") != "settled_ingest_failed"
+            or recovery.get("reason") != "settled_matthews_partial_ingest"
+            or recovery.get("outcome") != "exact_rollback" or recovery.get("readback_ok") is not True
             or type(ingest.get("rc")) is not int or ingest["rc"] == 0 or not ingest.get("finished_at")
-            or not isinstance(relative, str)):
-        return False
-    path = Path(relative)
-    if path.is_absolute() or ".." in path.parts or not path.parts or path.parts[0] != "recovery":
+            or type(recovery.get("subprocess_rc")) is not int or recovery["subprocess_rc"] != ingest["rc"]
+            or recovery.get("validation_path") != relative):
         return False
     try:
-        evidence_path = run_dir / path
-        if evidence_path.is_symlink() or sha256_file(evidence_path) != recovery.get("validation_sha256"):
-            return False
-        evidence = _load_json(evidence_path)
         from matthews_partial.checkpoint import _read_private
         from matthews_partial.worker import context
+        raw = _read_private(run_dir / relative)
+        if hashlib.sha256(raw).hexdigest() != recovery.get("validation_sha256"):
+            return False
+        evidence = json.loads(raw)
+        if not isinstance(evidence, dict):
+            return False
         arguments = subset_ingest_arguments(run_dir, manifest, "matthews")
-        envelope = json.loads(_read_private(Path(arguments[1])))
+        claims = _read_private(Path(arguments[1]))
+        if hashlib.sha256(claims).hexdigest() != checkpoint["matthews_partial_claims"]["sha256"]:
+            return False
+        envelope = json.loads(claims)
         code, dirty = git_identity()
         context(run_dir / checkpoint["artifact"]["path"], envelope, code_sha=code, dirty=dirty,
                 target_sha256=manifest_database_target_sha256(manifest), attempt_id=checkpoint["subset_ingest_attempt_id"])
-        subset_ingest_arguments(run_dir, manifest, "matthews")
         return (all(type(evidence.get(key)) is int and evidence[key] == 0
                     for key in ("occupied_jobs", "matching_jobs", "verified_jobs"))
                 and evidence.get("artifact_sha256") == checkpoint["artifact"]["sha256"]

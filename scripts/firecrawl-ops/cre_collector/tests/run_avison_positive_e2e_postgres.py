@@ -19,7 +19,7 @@ from avison.admission import check_result
 from avison.partition import project, stage
 from avison.sql import build_sql, readback_sql
 from cre_ingest import database_target_fingerprint_from_url, find_psql, sql_lit
-from cre_partial_identity_sql import postimage_digest_sql
+from source_fields.partial_identity_sql import postimage_digest_sql
 from run_franklin_partial_e2e_postgres import disposable_cluster
 from test_avison_property_mode_contract import collect
 from test_avison_settled_rate_limit import bind_capture, spool_from_fixture

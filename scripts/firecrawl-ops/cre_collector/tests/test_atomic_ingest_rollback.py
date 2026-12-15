@@ -10,7 +10,7 @@ from cre_ingest import artifact_run_identity_from_digests
 from cre_validate import FULL_VALIDATION_PROFILE, QUERIES, VALIDATION_AUDIT_SCOPES
 
 
-@pytest.mark.parametrize("source", ["daum-commercial", "cbre"])
+@pytest.mark.parametrize("source", ["daum-commercial", "cbre", "matthews"])
 @pytest.mark.parametrize(
     "fault",
     [

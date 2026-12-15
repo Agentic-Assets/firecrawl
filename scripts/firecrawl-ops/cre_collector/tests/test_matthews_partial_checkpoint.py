@@ -498,9 +498,13 @@ class MatthewsCandidateTest(unittest.TestCase):
                 root=Path(directory); manifest=make_manifest()
                 observed={"occupied_jobs":counts[0],"matching_jobs":counts[1],"verified_jobs":counts[2],
                     "artifact_sha256":"c"*64,"generation_id":"fixture","database_target_sha256":"b"*64,"attempt_id":"d"*32}
-                with patch("cre_checkpoint_refresh.subset_ingest_arguments",return_value=["--matthews-partial-claims",str(root/"claims.json")]), \
-                     patch("matthews_partial.checkpoint._read_private",return_value=b"{}"), \
-                     patch("matthews_partial.worker.context",return_value={}), \
+                root = root.resolve()
+                claims = root / "claims.json"
+                refresh.atomic_write_json(claims, {})
+                manifest["sources"]["matthews"]["matthews_partial_claims"] = {
+                    "path": str(claims), "sha256": refresh.sha256_file(claims), "attempt_id": "d" * 32,
+                }
+                with patch("matthews_partial.worker.context",return_value={}), \
                      patch("cre_checkpoint_refresh.git_identity",return_value=("a"*40,False)), \
                      patch("cre_checkpoint_refresh._run_checkpoint_owned_command",return_value=1), \
                      patch("cre_checkpoint_refresh.matthews_partial_readback",return_value=observed), \
@@ -509,6 +513,27 @@ class MatthewsCandidateTest(unittest.TestCase):
                         with self.assertRaises(refresh.SettledIngestFailure):
                             refresh.ingest_source(root,manifest,"matthews",root/"sources/matthews.json",None)
                         self.assertTrue(refresh.verified_matthews_partial_rollback(root,manifest))
+                        from cre_checkpoint_series import settled_atomic_hold
+                        from scheduling.source_holds import verified_serial_refusal
+
+                        manifest.update(status="failed", serial_guard_holds=["matthews"])
+                        manifest["pipeline"] = {
+                            "units": [{"unit_id": "u", "state": "source_held", "sources": ["matthews"]}],
+                            "source_results": {"matthews": {
+                                "unit_id": "u", "state": "failed", "reason": "settled_ingest_failure",
+                            }},
+                        }
+                        receipt = manifest["sources"]["matthews"]["ingest_recovery"]
+                        original = receipt.copy()
+                        for change in ({}, {"subprocess_rc": 2}, {"validation_sha256": "0" * 64},
+                                       {"validation_path": "recovery/./matthews-partial-validation.json"}):
+                            receipt.update(original | change)
+                            intact = not change
+                            self.assertIs(settled_atomic_hold(manifest, "matthews", root), intact)
+                            self.assertIs(verified_serial_refusal(
+                                refresh.PYRAMID_GUARD_SETTLED_EXIT, "matthews", root, manifest,
+                                manifest["preflight"]["database_target"], fresh=True,
+                            ), intact)
                     elif outcome=="commit":
                         refresh.ingest_source(root,manifest,"matthews",root/"sources/matthews.json",None)
                         self.assertEqual(manifest["sources"]["matthews"]["ingest_recovery"]["outcome"],"exact_commit")
