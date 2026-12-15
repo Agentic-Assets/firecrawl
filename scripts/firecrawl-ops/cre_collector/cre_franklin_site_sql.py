@@ -134,8 +134,24 @@ JOIN credeals.cre_brokerages b ON b.slug='franklin-street'"""
 
 
 def _held_query():
+    # Staged IDs are required and unique per brokerage. A null historical
+    # ID is a competing owner. Keep raw URL equality, including aliases.
     return """SELECT s.external_id FROM _franklin_site s
 LEFT JOIN credeals.cre_listings own ON own.brokerage_id=s.brokerage_id AND own.external_id=s.external_id
+LEFT JOIN (
+  WITH offers AS MATERIALIZED (
+    SELECT c.brokerage_id, c.external_id, k.url
+    FROM _franklin_site c CROSS JOIN LATERAL (VALUES (c.source_url), (c.canonical_url)) k(url)
+  ), owners AS MATERIALIZED (
+    SELECT t.brokerage_id, t.external_id, k.url
+    FROM credeals.cre_listings t
+    CROSS JOIN LATERAL (VALUES (t.source_url), (t.canonical_url)) k(url)
+    WHERE t.brokerage_id IN (SELECT brokerage_id FROM _franklin_site)
+  )
+  SELECT DISTINCT c.brokerage_id, c.external_id
+  FROM offers c JOIN owners t USING (brokerage_id, url)
+  WHERE t.external_id IS DISTINCT FROM c.external_id
+) competing ON competing.brokerage_id=s.brokerage_id AND competing.external_id=s.external_id
 WHERE (own.id IS NOT NULL AND (own.deleted_at IS NOT NULL OR own.source_url IS DISTINCT FROM s.source_url
  OR own.canonical_url IS DISTINCT FROM s.canonical_url
  OR own.raw_data->>'franklinSitePartialVersion' IS DISTINCT FROM '1'
@@ -150,11 +166,7 @@ WHERE (own.id IS NOT NULL AND (own.deleted_at IS NOT NULL OR own.source_url IS D
                AND own.raw_data->'franklinSiteObservations'->-1->'card' IS DISTINCT FROM s.observation->'card')
            )
          ELSE false END))
- OR EXISTS (SELECT 1 FROM credeals.cre_listings other
-            WHERE other.brokerage_id=s.brokerage_id
-              AND (other.source_url IN (s.source_url, s.canonical_url)
-                   OR other.canonical_url IN (s.source_url, s.canonical_url))
-              AND (own.id IS NULL OR other.id<>own.id))"""
+ OR competing.external_id IS NOT NULL"""
 
 
 def identity_probe_sql(listings):

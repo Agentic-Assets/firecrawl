@@ -85,6 +85,15 @@ WITH candidate AS (
 ), scoped AS (
   SELECT c.*, b.id AS brokerage_id FROM candidate c
   JOIN credeals.cre_brokerages b ON b.slug='daum-commercial'
+), owner_native_keys AS MATERIALIZED (
+  SELECT h.brokerage_id, h.external_id, n.value #>> '{{}}' AS native_id
+  FROM credeals.cre_listings h
+  CROSS JOIN LATERAL jsonb_path_query(h.raw_data, '$.**.daumPostId') n(value)
+  WHERE h.brokerage_id IN (SELECT brokerage_id FROM scoped)
+), native_conflicts AS (
+  SELECT DISTINCT s.brokerage_id, s.external_id
+  FROM scoped s JOIN owner_native_keys h USING (brokerage_id, native_id)
+  WHERE h.external_id IS DISTINCT FROM s.external_id
 ), assessed AS (
   SELECT c.*,
     CASE
@@ -92,10 +101,9 @@ WITH candidate AS (
         SELECT 1 FROM credeals.cre_listings other
         WHERE other.brokerage_id=c.brokerage_id
           AND ((other.source_url=c.source_url AND other.external_id IS DISTINCT FROM c.external_id)
-            OR (other.external_id=c.external_id AND other.source_url IS DISTINCT FROM c.source_url)
-            OR (other.external_id IS DISTINCT FROM c.external_id AND EXISTS (
-              SELECT 1 FROM jsonb_path_query(other.raw_data, '$.**.daumPostId') v
-              WHERE v #>> '{{}}' = c.native_id)))
+            OR (other.external_id=c.external_id AND other.source_url IS DISTINCT FROM c.source_url))
+      ) OR EXISTS (
+        SELECT 1 FROM native_conflicts h WHERE h.brokerage_id=c.brokerage_id AND h.external_id=c.external_id
       ) OR EXISTS (
         SELECT 1 FROM credeals.cre_source_index si
         WHERE si.brokerage_id=c.brokerage_id
