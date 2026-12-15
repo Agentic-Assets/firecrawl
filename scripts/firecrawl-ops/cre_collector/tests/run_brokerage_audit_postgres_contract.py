@@ -85,7 +85,16 @@ FAULTS = {
         SELECT source_url FROM credeals.cre_listings WHERE {LISTING.replace("}1", "}2")}) WHERE {LISTING}""",
     "child_counts": f"""DELETE FROM credeals.cre_listing_images WHERE listing_id IN (
         SELECT id FROM credeals.cre_listings WHERE {OWNED} AND external_id IN ('{{feed}}3', '{{feed}}4'))""",
-    "bad_child_urls": f"UPDATE credeals.cre_listing_images SET url = 'bad' WHERE is_primary AND {CHILD}",
+    "bad_child_urls": f"""
+        UPDATE credeals.cre_listing_images SET url = 'bad' WHERE is_primary AND {CHILD};
+        UPDATE credeals.cre_listing_contacts SET profile_url = 'bad', avatar_url = 'bad', vcard_url = 'bad'
+          WHERE is_primary AND {CHILD};
+        INSERT INTO credeals.cre_listing_documents (listing_id, url)
+          SELECT id, 'bad' FROM credeals.cre_listings WHERE {LISTING};
+        INSERT INTO credeals.cre_listing_media (listing_id, url, embed_url)
+          SELECT id, 'https://fixture.test/media', 'bad' FROM credeals.cre_listings WHERE {LISTING};
+        INSERT INTO credeals.cre_listing_links (listing_id, url)
+          SELECT id, 'bad' FROM credeals.cre_listings WHERE {LISTING}""",
     "primary_child_conflicts": f"UPDATE credeals.cre_listing_contacts SET is_primary = true WHERE {CHILD}",
     "orphans": """ALTER TABLE credeals.cre_listing_images DROP CONSTRAINT cre_listing_images_listing_id_fkey;
         INSERT INTO credeals.cre_listing_images (listing_id, url)
@@ -246,6 +255,8 @@ def prove_planted_faults(fixture):
         seen, expected = inside.audit("scoped.json", brokerage=LOADED), inside.audit("full.json")
         found = changes(scoped, seen, family)
         assert found and found == changes(full, expected, family), (family, found)
+        if family == "bad_child_urls":
+            assert len(found) == 7 and set(found.values()) == {1}, found
         verdicts = [
             refresh.compare_validation_quality(scoped, seen, brokerage=LOADED)["failures"],
             refresh.compare_validation_quality(full, expected)["failures"],

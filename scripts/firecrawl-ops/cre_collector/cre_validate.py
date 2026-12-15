@@ -652,6 +652,52 @@ ORDER BY source_key;
 """
 
 
+def _bad_child_urls_sql(owned=None):
+    # A plain join can regex-scan every child before filtering parents. In a
+    # brokerage audit, collect active IDs once and probe the listing_id indexes.
+    ids = "" if owned is None else f"""active_ids AS MATERIALIZED (
+  SELECT id FROM credeals.cre_listings WHERE deleted_at IS NULL AND {owned}
+), """
+
+    def active(alias):
+        if owned is not None:
+            return f"WHERE {alias}.listing_id = ANY(ARRAY(SELECT id FROM active_ids))"
+        return f"JOIN credeals.cre_listings l ON l.id = {alias}.listing_id\nWHERE l.deleted_at IS NULL"
+
+    return f"""
+WITH {ids}contact_urls AS (
+  SELECT count(*) FILTER (WHERE c.profile_url !~* '^https?://') AS profile,
+         count(*) FILTER (WHERE c.avatar_url !~* '^https?://') AS avatar,
+         count(*) FILTER (WHERE c.vcard_url !~* '^https?://') AS vcard
+  FROM credeals.cre_listing_contacts c
+  {active('c')}
+)
+SELECT 'document_bad_url' AS check_name, count(*)::text AS count
+FROM credeals.cre_listing_documents d
+{active('d')} AND d.url !~* '^https?://'
+UNION ALL
+SELECT 'image_bad_url', count(*)::text
+FROM credeals.cre_listing_images i
+{active('i')} AND i.url !~* '^https?://'
+UNION ALL
+SELECT 'media_bad_url', count(*)::text
+FROM credeals.cre_listing_media m
+{active('m')}
+  AND (m.url !~* '^https?://' OR (m.embed_url IS NOT NULL AND m.embed_url !~* '^https?://'))
+UNION ALL
+SELECT 'link_bad_url', count(*)::text
+FROM credeals.cre_listing_links k
+{active('k')} AND k.url !~* '^https?://'
+UNION ALL
+SELECT 'contact_bad_profile_url', profile::text FROM contact_urls
+UNION ALL
+SELECT 'contact_bad_avatar_url', avatar::text FROM contact_urls
+UNION ALL
+SELECT 'contact_bad_vcard_url', vcard::text FROM contact_urls
+ORDER BY check_name;
+"""
+
+
 QUERIES = {
     "lifecycle_schema_contract": """
 WITH contract (contract_item, ok) AS (
@@ -1220,43 +1266,7 @@ SELECT 'transwestern', 'images', '0'
 WHERE NOT EXISTS (SELECT 1 FROM active WHERE source_key = 'transwestern')
 ORDER BY source_key, child_type;
 """,
-    "bad_child_urls": """
-WITH contact_urls AS (
-  SELECT count(*) FILTER (WHERE c.profile_url !~* '^https?://') AS profile,
-         count(*) FILTER (WHERE c.avatar_url !~* '^https?://') AS avatar,
-         count(*) FILTER (WHERE c.vcard_url !~* '^https?://') AS vcard
-  FROM credeals.cre_listing_contacts c
-  JOIN credeals.cre_listings l ON l.id = c.listing_id
-  WHERE l.deleted_at IS NULL
-)
-SELECT 'document_bad_url' AS check_name, count(*)::text AS count
-FROM credeals.cre_listing_documents d
-JOIN credeals.cre_listings l ON l.id = d.listing_id
-WHERE l.deleted_at IS NULL AND d.url !~* '^https?://'
-UNION ALL
-SELECT 'image_bad_url', count(*)::text
-FROM credeals.cre_listing_images i
-JOIN credeals.cre_listings l ON l.id = i.listing_id
-WHERE l.deleted_at IS NULL AND i.url !~* '^https?://'
-UNION ALL
-SELECT 'media_bad_url', count(*)::text
-FROM credeals.cre_listing_media m
-JOIN credeals.cre_listings l ON l.id = m.listing_id
-WHERE l.deleted_at IS NULL
-  AND (m.url !~* '^https?://' OR (m.embed_url IS NOT NULL AND m.embed_url !~* '^https?://'))
-UNION ALL
-SELECT 'link_bad_url', count(*)::text
-FROM credeals.cre_listing_links k
-JOIN credeals.cre_listings l ON l.id = k.listing_id
-WHERE l.deleted_at IS NULL AND k.url !~* '^https?://'
-UNION ALL
-SELECT 'contact_bad_profile_url', profile::text FROM contact_urls
-UNION ALL
-SELECT 'contact_bad_avatar_url', avatar::text FROM contact_urls
-UNION ALL
-SELECT 'contact_bad_vcard_url', vcard::text FROM contact_urls
-ORDER BY check_name;
-""",
+    "bad_child_urls": _bad_child_urls_sql(),
     "primary_child_conflicts": _primary_conflicts(active=True),
     "orphans": """
 SELECT 'contacts' AS child_type, count(*)::text AS orphan_rows
@@ -1340,6 +1350,10 @@ def _scope_to_brokerage(name, sql, brokerage, *, projected=False):
 
     slug = _sql_literal(brokerage)
     owned = f"brokerage_id = (SELECT id FROM credeals.cre_brokerages WHERE slug = {slug})"
+    if name == "bad_child_urls":
+        if sql != QUERIES[name]:
+            raise ValueError(failure)
+        return _bad_child_urls_sql(owned)
     listings = (("ON b.id = l.brokerage_id", 1, f" AND b.slug = {slug}"),)
     primary = (("WHERE is_primary", 2,
                 f" AND listing_id IN (SELECT id FROM credeals.cre_listings WHERE {owned})"),)
@@ -1372,7 +1386,6 @@ def _scope_to_brokerage(name, sql, brokerage, *, projected=False):
             "WHERE NOT EXISTS (SELECT 1 FROM active WHERE source_key = 'transwestern')",
             1, f" AND {slug} = 'transwestern'",
         )),
-        "bad_child_urls": (("WHERE l.deleted_at IS NULL", 5, f" AND l.{owned}"),),
         "primary_child_conflicts": primary,
         "historical_primary_child_conflicts": primary,
     }[name]
