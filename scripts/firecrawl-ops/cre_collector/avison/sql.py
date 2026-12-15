@@ -104,8 +104,6 @@ def build_sql(data, binding, attempt_id):
     assignments = ",\n  ".join(f"{field}={_fill(field)}" for field in FILL_FIELDS)
     projected = ", ".join(FILL_FIELDS)
     input_columns = ", ".join("staged." + field for field in FILL_FIELDS)
-    existing_url, historic_url = _url("other.source_url"), _url("other.canonical_url")
-    index_url = _url("si.url")
     return f"""
 BEGIN;
 SET LOCAL TIME ZONE 'UTC';
@@ -132,21 +130,33 @@ DO $$ BEGIN
     ORDER BY l.id FOR UPDATE;
 END $$;
 CREATE TEMP TABLE _avison_before ON COMMIT DROP AS
+-- Normalize each historical owner once under the same locks and snapshot.
+-- Keep inactive, deleted and unidentified owners in the conflict set.
+WITH owners AS MATERIALIZED (
+  SELECT l.brokerage_id AS firm, l.external_id, {_url('u.url')} AS url
+  FROM credeals.cre_listings l
+  CROSS JOIN LATERAL (VALUES (l.source_url), (l.canonical_url)) u(url)
+  WHERE l.brokerage_id IN (SELECT firm FROM _avison_resolved)
+  UNION ALL
+  SELECT si.brokerage_id, si.external_id, {_url('si.url')}
+  FROM credeals.cre_source_index si
+  WHERE si.brokerage_id IN (SELECT firm FROM _avison_resolved)
+), aliases AS MATERIALIZED (
+  SELECT s.firm, s.external_id, a.url
+  FROM _avison_resolved s
+  CROSS JOIN LATERAL jsonb_array_elements_text(s.payload->'aliases') a(url)
+), conflicts AS (
+  SELECT DISTINCT a.firm, a.external_id
+  FROM aliases a JOIN owners o ON o.firm=a.firm AND o.url COLLATE "C"=a.url
+    AND o.external_id IS DISTINCT FROM a.external_id
+)
 SELECT s.external_id, own.id AS listing_id, to_jsonb(own) AS prior,
        {_table_children("own")} AS children,
-       EXISTS (
-         SELECT 1 FROM credeals.cre_listings other
-         WHERE other.brokerage_id=s.firm AND other.external_id IS DISTINCT FROM s.external_id
-           AND (s.payload->'aliases' ? {existing_url} OR s.payload->'aliases' ? {historic_url})
-       ) OR EXISTS (
+       conflict.firm IS NOT NULL OR EXISTS (
          SELECT 1 FROM credeals.cre_source_index si
-         WHERE si.brokerage_id=s.firm AND (
-            (si.external_id IS DISTINCT FROM s.external_id AND s.payload->'aliases' ? {index_url})
-            OR (si.external_id=s.external_id AND (
-                 si.source_key IS DISTINCT FROM 'avison-young' OR si.soft_deleted IS DISTINCT FROM false
-                 OR own.id IS NULL OR si.url IS DISTINCT FROM s.source_url
-            ))
-         )
+         WHERE si.brokerage_id=s.firm AND si.external_id=s.external_id
+           AND (si.source_key IS DISTINCT FROM 'avison-young' OR si.soft_deleted IS DISTINCT FROM false
+                OR own.id IS NULL OR si.url IS DISTINCT FROM s.source_url)
        ) OR (own.id IS NOT NULL AND (
          own.deleted_at IS NOT NULL OR own.status IS DISTINCT FROM 'active'
          OR own.source_url IS DISTINCT FROM s.source_url
@@ -157,6 +167,7 @@ SELECT s.external_id, own.id AS listing_id, to_jsonb(own) AS prior,
          OR (own.raw_data ? '{HISTORY}' AND jsonb_typeof(own.raw_data->'{HISTORY}') IS DISTINCT FROM 'array')
        )) AS held
 FROM _avison_resolved s
+LEFT JOIN conflicts conflict USING (firm,external_id)
 LEFT JOIN credeals.cre_listings own ON own.brokerage_id=s.firm AND own.external_id=s.external_id;
 CREATE TEMP TABLE _avison_safe ON COMMIT DROP AS
 SELECT s.* FROM _avison_resolved s JOIN _avison_before b USING (external_id) WHERE NOT b.held;
@@ -206,6 +217,7 @@ DO $$ BEGIN
             )))
      ) THEN RAISE EXCEPTION 'Avison prior facts or complete written membership changed'; END IF;
 END $$;
+WITH {_digest_inputs("SELECT id FROM _avison_written")}
 INSERT INTO credeals.cre_scrape_jobs (
   id, brokerage_id, status, started_at, completed_at, listings_discovered,
   listings_scraped, listings_saved, errors_count, notes, artifact_run_key
@@ -228,12 +240,27 @@ COMMIT;
 """
 
 
+def _digest_inputs(ids):
+    """Rebuild normalized keys per statement, retaining original index rows for hashing."""
+    return f"""
+listing_keys AS MATERIALIZED (
+  SELECT l.id, l.brokerage_id, l.external_id,
+         {_url('l.source_url')} AS source, {_url('l.canonical_url')} AS canonical
+  FROM credeals.cre_listings l WHERE l.id IN ({ids})
+), index_keys AS MATERIALIZED (
+  SELECT idx.id, idx.brokerage_id, idx.external_id, {_url('idx.url')} AS url, to_jsonb(idx) AS original
+  FROM credeals.cre_source_index idx
+  WHERE idx.brokerage_id IN (SELECT brokerage_id FROM listing_keys)
+), membership AS MATERIALIZED (
+  SELECT k.id, jsonb_agg(idx.original ORDER BY idx.id) AS records
+  FROM listing_keys k JOIN index_keys idx ON idx.brokerage_id=k.brokerage_id
+    AND (idx.external_id=k.external_id OR idx.url IN (k.source,k.canonical))
+  GROUP BY k.id
+)"""
+
+
 def _postimage_digest(listing):
-    index_rows = ("COALESCE((SELECT jsonb_agg(to_jsonb(idx) ORDER BY idx.id) "
-                  "FROM credeals.cre_source_index idx "
-                  f"WHERE idx.brokerage_id={listing}.brokerage_id "
-                  f"AND (idx.external_id={listing}.external_id OR {_url('idx.url')} "
-                  f"IN ({_url(f'{listing}.source_url')}, {_url(f'{listing}.canonical_url')}))),'[]'::jsonb)")
+    index_rows = f"COALESCE((SELECT records FROM membership WHERE id={listing}.id),'[]'::jsonb)"
     return (f"encode(sha256(convert_to(jsonb_build_object('listing',to_jsonb({listing}),"
             f"'children',{_table_children(listing)},'sourceIndex',{index_rows})::text,'UTF8')),'hex')")
 
@@ -300,7 +327,7 @@ WITH occupied AS (
 ), expected AS (
   SELECT e.value AS entry
   FROM job j CROSS JOIN LATERAL jsonb_array_elements(j.receipt->'written') e(value)
-), current AS (
+), {_digest_inputs("SELECT (entry->>'listing_id')::uuid FROM expected")}, current AS (
   SELECT e.entry,l.id,l.external_id,l.transaction_type,{_postimage_digest("l")} AS digest
   FROM expected e LEFT JOIN credeals.cre_listings l ON l.id=(e.entry->>'listing_id')::uuid
     AND l.external_id=e.entry->>'external_id' AND l.status='active' AND l.deleted_at IS NULL
