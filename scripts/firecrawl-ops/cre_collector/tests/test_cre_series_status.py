@@ -879,6 +879,27 @@ def test_board_colors_verified_and_failed_rows_and_pages(tmp_path):
     assert "1/2 verified" in lines[1][0]
 
 
+@pytest.mark.parametrize("emitted, expected", [(307, 307), (0, 0), (True, None), (-1, None), (None, None)])
+def test_partial_counts_exclude_database_holds_and_preserve_verified_zero(emitted, expected):
+    checkpoint = {"artifact": {"staged_unique": 585}, "readback": {"whole_source_coverage": False}}
+    result = {"partial": True, "emitted_count": emitted, "database_held_count": 278}
+    assert status.verified_pipeline_counts("foundry-commercial", checkpoint, result) == (expected, True)
+    checkpoint["readback"]["expected_staged_unique"] = 585
+    assert status.verified_pipeline_counts("daum-commercial", checkpoint, result) == (None, True)
+
+
+def test_colliers_board_counts_verified_windows_without_claiming_distinct_ids():
+    checkpoint = {"partial_windows": [
+        {"state": "verified", "result": {"emitted_count": 15}},
+        {"state": "verified", "result": {"emitted_count": 8}},
+        {"state": "settled_no_write"},
+    ]}
+    assert status._board_row("verified", checkpoint, {}, source="colliers") == {
+        "phase": "verified", "partial": True, "count": 23,
+    }
+    assert status.verified_pipeline_counts("colliers", checkpoint, {}, unique=True) == (None, True)
+
+
 def test_board_keeps_verified_subset_distinct_and_ignores_bad_recovery():
     from reporting.series_board import render
 

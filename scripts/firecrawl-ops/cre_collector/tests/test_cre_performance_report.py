@@ -294,6 +294,44 @@ def _verified_pipeline_series(tmp_path, *, fault=None, parent_status="failed"):
     return series_dir
 
 
+@pytest.mark.parametrize("tamper", [False, True])
+def test_verified_subset_uses_bound_emissions_instead_of_staged_rows(tmp_path, tamper):
+    from tests.test_lyon_partial_series import RUN_ID, mixed_child
+    from tests.test_pipeline_configuration import PARENT_ATTEMPTS, PARENT_END, PARENT_START
+
+    root = tmp_path / "2026-10-15T115959Z"
+    run = root / "runs" / RUN_ID
+    child = mixed_child(run)
+    child["schema_version"] = 2
+    child["config"]["sources"] = list(child["sources"])
+    child["pipeline"]["source_timings"] = {"lyon-stahl": {
+        "queued_at": PARENT_START, "collection_started_at": child["started_at"],
+        "verified_at": "2026-10-15T12:01:01Z",
+    }}
+    if tamper:
+        child["pipeline"]["source_results"]["lyon-stahl"]["emitted_count"] = 3
+    (run / "manifest.json").write_text(json.dumps(child))
+    (root / "manifest.json").write_text(json.dumps({
+        "schema_version": 1, "series_id": root.name, "collector_git_sha": SHA,
+        "started_at": PARENT_START, "finished_at": PARENT_END, "status": "failed",
+        "database_target": child["preflight"]["database_target"], "config": child["config"],
+        "sources": {s: {"checkpoint_run": f"runs/{RUN_ID}", "attempts": PARENT_ATTEMPTS}
+                    for s in child["sources"]},
+    }))
+    result = report.build_report(root, now=PIPELINE_NOW)
+    row = next(r for r in result["sources"] if r["source"] == "lyon-stahl")
+    assert row["staged_unique"] == 3
+    assert row["verified_current_inventory_unique"] == (None if tamper else 2)
+    assert row["verified_current_inventory_per_minute"] == (None if tamper else 2)
+    if tamper:
+        assert row["verified_current_inventory_basis"] is None
+        assert result["first_positive_readback_from_queue_seconds"] is None
+    else:
+        assert row["status"] == "qualified_partial_subset"
+        assert row["verified_current_inventory_basis"] == "pipeline_verified_subset"
+        assert "Verified subset: 2" in report.render(result)
+
+
 def test_pipeline_performance_report_counts_only_a_source_with_exact_readback(tmp_path):
     series_dir = _verified_pipeline_series(tmp_path)
 

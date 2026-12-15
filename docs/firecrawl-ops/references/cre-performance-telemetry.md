@@ -143,7 +143,7 @@ audits are distinguishable from a faster individual query.
 
 The comparison shows end-to-end wall time separately from summed command
 durations. It supplies an observed elapsed reduction only for matching source
-sets, transaction/freshness scope, staged counts, successful run/source outcomes
+sets, transaction/freshness scope, staged counts, known verified counts, successful run/source outcomes
 and recorded successful readback/no-regression outcomes. Known changed cache
 work also prevents that matched-work percentage; observed cache/retry/backoff
 counts remain visible in JSON. Changed code, configuration, runtime limits or
@@ -184,9 +184,14 @@ original artifacts intact. See [AGENTIC-4799](https://linear.app/agenticassets/i
 For pipeline series, `verified_current_inventory_unique` and
 `verified_current_inventory_per_minute` are populated only when the existing
 per-source pipeline qualifier verifies the full unit report, generation-bound
-artifact, database target and exact readback. The count is staged current
-inventory identities confirmed for that generation; it is not the number of
-new database rows, strict-detail records or a full-registry quality result.
+artifact, database target and exact readback. Ordinary feeds use the canonical
+readback count. A verified partial feed uses the emitted count from its bound
+result and reports `pipeline_verified_subset`. Keep `staged_unique` separate.
+Staging can include held candidates, and some holds occur before staging.
+For example, 585 staged candidates with 278 held by the database yield 307
+verified identities. The dashboard adds confirmed writes across Colliers
+windows. Distinct identities across multiple windows remain unknown.
+Zero verified writes never start the positive-readback clock.
 Unqualified and legacy runs keep these values unknown. Inserted-row and
 strict-detail counts are not inferred by the performance report.
 

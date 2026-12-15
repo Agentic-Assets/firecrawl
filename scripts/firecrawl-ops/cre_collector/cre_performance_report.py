@@ -28,6 +28,7 @@ from cre_series_status import (
     _contained_path,
     _read_regular_file,
     resolve_series_path,
+    verified_pipeline_counts,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -898,17 +899,23 @@ def _source_report(
         if multi_source or _object(manifest.get("config")).get("pipeline") is True
         else _duration(manifest.get("started_at"), manifest.get("finished_at"))
     )
-    subset_qualified = _verified_subset_scope(manifest.get("config") or {}, source) and (
-        manifest.get("status") == "qualified_partial_subset"
-        or _object(_object(_object(manifest.get("pipeline")).get("source_results")).get(source)).get("qualification") == "qualified_partial_subset"
-    )
-    verified_count = (
-        artifact.get("staged_unique")
-        if verified_current_inventory
-        and type(artifact.get("staged_unique")) is int
-        and artifact["staged_unique"] >= 0
-        else None
-    )
+    pipeline = _object(manifest.get("pipeline"))
+    result = _object(_object(pipeline.get("source_results")).get(source))
+    subset_qualified = False
+    verified_count = basis = None
+    if verified_current_inventory:
+        if _object(manifest.get("config")).get("pipeline") is True:
+            verified_count, subset_qualified = verified_pipeline_counts(
+                source, checkpoint, result, unique=True
+            )
+            basis = (
+                "pipeline_verified_subset"
+                if subset_qualified
+                else "pipeline_source_unit_full_readback"
+            )
+        else:
+            verified_count = artifact["staged_unique"]
+            basis = "serial_generation_full_readback"
     return {
         "source": source,
         "run_id": run_dir.name,
@@ -948,12 +955,7 @@ def _source_report(
         and source_elapsed is not None
         and source_elapsed > 0
         else None,
-        "verified_current_inventory_basis": (
-            "pipeline_source_unit_full_readback"
-            if _object(manifest.get("config")).get("pipeline") is True
-            else "serial_generation_full_readback"
-        ) if verified_current_inventory
-        else None,
+        "verified_current_inventory_basis": basis if verified_count is not None else None,
         "raw_emitted_rows": _number(artifact.get("flat_listings")),
         "fresh_qualified_unique": None,
         "ingested_rows": None,
@@ -974,10 +976,7 @@ def _source_report(
             else None
         ),
         "quality_no_regression": True
-        if _object(
-            _object(_object(manifest.get("pipeline")).get("source_results")).get(source)
-        ).get("state")
-        == "verified"
+        if result.get("state") == "verified"
         else _object(manifest.get("validation")).get("quality_no_regression")
         if type(_object(manifest.get("validation")).get("quality_no_regression"))
         is bool
@@ -1283,8 +1282,13 @@ def render(report: Mapping[str, Any]) -> str:
         )
         verified_rate = row.get("verified_current_inventory_per_minute")
         if row.get("verified_current_inventory_unique") is not None:
+            label = (
+                "Verified subset"
+                if row.get("verified_current_inventory_basis") == "pipeline_verified_subset"
+                else "Verified current staged inventory"
+            )
             lines.append(
-                "  Verified current staged inventory: "
+                f"  {label}: "
                 f"{row['verified_current_inventory_unique']} unique identities; "
                 "collection-to-verified rate="
                 f"{_display(verified_rate)}/min. This is not a new-row or strict-detail count."
