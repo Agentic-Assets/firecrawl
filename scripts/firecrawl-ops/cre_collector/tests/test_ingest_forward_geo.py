@@ -69,6 +69,48 @@ def test_zip_plus_four_resolves_like_zip5():
     assert _geo(_row(postalCode="60601-1234"))["cbsa_code"] == "16980"
 
 
+def test_partial_insert_uses_only_eligible_inputs_without_mutating_the_record():
+    row = {"zip": "60601-1234", "state": "Illinois", "_geo_country": "US",
+           "_geo_source_county": "Wrong", "cbsa_code": "wrong", "county": "wrong"}
+    expected = _geo(_row(postalCode="60601", state="IL"))
+    assert ci.partial_insert_geo(row) == expected
+    assert row["cbsa_code"] == row["county"] == "wrong"
+    point = {"lat": 41.8864, "lng": -87.6186, "state": "IL", "country": "United States"}
+    assert ci.partial_insert_geo(point) == {**expected, "geo_source": "crosswalk_latlng"}
+    assert ci.partial_insert_geo({**point, "state": "TX"}) == dict.fromkeys(ci.GEO_COLS)
+    assert point["lat"] == 41.8864
+
+
+@pytest.mark.parametrize("fields", [
+    {}, {"country": "CA", "zip": "60601"}, {"_geo_country": "Mexico", "zip": "60601"},
+    {"country": "PR", "zip": "60601"}, {"_geo_country": "US", "country": "CA", "zip": "60601"},
+    {"state": "NY", "zip": "60601"}, {"state": "ON", "zip": "60601"},
+    {"zip": "60601", "lat": 40.7506, "lng": -73.9972},
+    {"zip": "M5V 2T6", "lat": 40.7506, "lng": -73.9972},
+    {"zip": "ref 60601"}, {"lat": 40.054, "lng": -98.237},
+    {"lat": float("nan"), "lng": -87.6186}, {"lat": 0, "lng": 0},
+])
+def test_partial_insert_never_guesses_a_county_or_market(fields):
+    assert ci.partial_insert_geo(fields) == dict.fromkeys(ci.GEO_COLS)
+
+
+def test_postal_insert_vetoes_truncated_or_unrecognized_location():
+    row = {"zip": "60601-1234  ", "state": None}
+    assert ci.partial_postal_geo(row, {"postalCode": row["zip"]})["cbsa_code"] == "16980"
+    for listing in ({"postalCode": row["zip"] + "X"}, {"postalCode": row["zip"], "state": "ON"}):
+        assert ci.partial_postal_geo(row, listing) == dict.fromkeys(ci.GEO_COLS)
+
+
+def test_partial_insert_keeps_a_nonmetro_county_without_inventing_a_market(monkeypatch):
+    monkeypatch.setattr(ci, "_GEO_CROSSWALK", cre_geo.ZipCbsaCrosswalk(csv_path=_FULL_CSV))
+    assert ci.partial_insert_geo({"zip": "00601", "state": "PR"}) == {
+        "county": "Adjuntas Municipio, PR",
+        "cbsa_code": None,
+        "cbsa_name": None,
+        "geo_source": "crosswalk_zip",
+    }
+
+
 def test_latlng_only_row_gets_crosswalk_latlng_bundle():
     row = _row(latitude=32.7870, longitude=-96.7970, state="TX")
     assert row["zip"] is None

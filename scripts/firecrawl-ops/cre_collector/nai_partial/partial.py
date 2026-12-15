@@ -53,6 +53,12 @@ def _timestamp(value):
     return parsed
 
 
+def _first_location_parts(locations):
+    first = locations[0] if isinstance(locations, list) and locations else None
+    value = (first.get("path") or first.get("name")) if isinstance(first, dict) else None
+    return [part.strip() for part in value.split(",") if part.strip()] if isinstance(value, str) else []
+
+
 def stage_post(listing, generation, *, exact_observation=None):
     """Validate exact source-post identity; retain the complete input record."""
     if not isinstance(listing, dict) or listing.get("sourceKey") != SOURCE:
@@ -149,9 +155,7 @@ def stage_post(listing, generation, *, exact_observation=None):
     location_records = title_record.get("locations") if isinstance(title_record, dict) else None
     if not isinstance(location_records, list) or not location_records:
         location_records = listing["feedRow"].get("locations")
-    first = location_records[0] if isinstance(location_records, list) and location_records else None
-    location_value = (first.get("path") or first.get("name")) if isinstance(first, dict) else None
-    parts = [part.strip() for part in location_value.split(",") if part.strip()] if isinstance(location_value, str) else []
+    parts = _first_location_parts(location_records)
     if not parts or projected["city"] != parts[0]:
         projected["city"] = None
     states = [part for part in parts if re.fullmatch(r"[A-Z]{2}", part)]
@@ -169,11 +173,7 @@ def stage_post(listing, generation, *, exact_observation=None):
             classes.add(match.group(1).upper())
     if len(classes) != 1 or projected["building_class"] not in classes:
         projected["building_class"] = None
-    locations = price_source.get("locations")
-    first_location = locations[0] if isinstance(locations, list) and locations else None
-    location_path = (first_location.get("path") or first_location.get("name")) if isinstance(first_location, dict) else None
-    explicit_us = (isinstance(location_path, str)
-                   and any(part.strip().lower() == "united states" for part in location_path.split(",")))
+    explicit_us = any(part.lower() == "united states" for part in _first_location_parts(price_source.get("locations")))
     projected["country"] = "US" if explicit_us else None
     def native_amount(value):
         if type(value) not in {int, float, str}:
@@ -474,6 +474,21 @@ def _partition(staged, held, preimage):
         raise ValueError("NAI target partition invalid")
 
 
+def _insert_geo(row):
+    from cre_ingest import partial_insert_geo
+
+    if row["country"] != "US" or row["lat"] is None:
+        return {}
+    # The mapped state may be null even when the native path supplies an
+    # unrecognized region. Require the path to agree with the persisted state.
+    record = json.loads(base64.b64decode(row["observation_base64"]))
+    parts = _first_location_parts(record["publicPost"].get("locations"))
+    region = [row["state"]] if row["state"] else []
+    if not parts or parts[-1].lower() != "united states" or parts[1:-1] != region:
+        return {}
+    return partial_insert_geo(row)
+
+
 def build_partial_sql(staged, held, preimage, job_id, started_at, finished_at):
     """Add post observations under the shared lifecycle lock.
 
@@ -488,6 +503,9 @@ def build_partial_sql(staged, held, preimage, job_id, started_at, finished_at):
     _partition(staged, held, preimage)
     job = str(uuid.UUID(job_id))
     payload, hold, before = _payload(staged), _payload(held), _payload(preimage)
+    new_ids = {item["external_id"] for item in preimage if item["listing"] is None} - set(held)
+    insert_geo = _payload({row["external_id"]: _insert_geo(row) for row in staged
+                           if row["external_id"] in new_ids})
     source = _url_key("c.r->>'source_url'")
     alias = _url_key("c.r->>'alias_key'")
     other_source = _url_key("l.source_url")
@@ -521,7 +539,8 @@ DO $$ BEGIN
  THEN RAISE EXCEPTION 'NAI post identity partition changed'; END IF;
 END $$;
 CREATE TEMP TABLE _nai_partial_rows ON COMMIT DROP AS
- SELECT b.id brokerage_id,value r FROM jsonb_array_elements({payload}::jsonb)
+ SELECT b.id brokerage_id,value r,{insert_geo}::jsonb->(value->>'external_id') geo
+ FROM jsonb_array_elements({payload}::jsonb)
  JOIN credeals.cre_brokerages b ON b.slug='nai-global'
  WHERE NOT (value->>'external_id' IN (SELECT jsonb_array_elements_text({hold}::jsonb)));
 INSERT INTO credeals.cre_scrape_jobs
@@ -550,7 +569,7 @@ INSERT INTO credeals.cre_listings
  (brokerage_id,external_id,source_url,canonical_url,status,transaction_type,property_type,
   title,city,state,lat,lng,description,size_sf,available_sf,min_divisible_sf,max_divisible_sf,
   lot_size_sf,year_built,sale_price_usd,sale_price_per_sf,lease_rate_min,lease_rate_max,lease_rate_type,highlights,building_class,
-  country,scraped_at,raw_data)
+  country,scraped_at,county,cbsa_code,cbsa_name,geo_source,raw_data)
 SELECT brokerage_id,r->>'external_id',r->>'source_url',NULL,NULL,r->>'transaction_type',r->>'property_type',
  r->>'title',r->>'city',r->>'state',(r->>'lat')::double precision,(r->>'lng')::double precision,
  r->>'description',(r->>'size_sf')::numeric,(r->>'available_sf')::numeric,
@@ -559,7 +578,8 @@ SELECT brokerage_id,r->>'external_id',r->>'source_url',NULL,NULL,r->>'transactio
  (r->>'lease_rate_min')::numeric,(r->>'lease_rate_max')::numeric,r->>'lease_rate_type',
  CASE WHEN jsonb_typeof(r->'highlights')='array' THEN ARRAY(SELECT jsonb_array_elements_text(r->'highlights')) END,
  r->>'building_class',
- r->>'country',NULL,jsonb_build_object('sourceKey','nai-global','id',r->>'external_id',
+ r->>'country',NULL,geo->>'county',geo->>'cbsa_code',geo->>'cbsa_name',geo->>'geo_source',
+ jsonb_build_object('sourceKey','nai-global','id',r->>'external_id',
  'identityScope','infabode_public_post','naiPublicPostHistory',
  jsonb_build_object('schema','nai-public-post-history/v1','identityScope','infabode_public_post',
    'externalId',r->>'external_id','entries',
@@ -576,7 +596,7 @@ def partial_readback_sql(staged, held, preimage, job_id, started_at, finished_at
     import copy
     import uuid
 
-    from cre_ingest import sql_lit
+    from cre_ingest import GEO_COLS, sql_lit
 
     _partition(staged, held, preimage)
     job = str(uuid.UUID(job_id))
@@ -587,9 +607,11 @@ def partial_readback_sql(staged, held, preimage, job_id, started_at, finished_at
         entry = {"schema": "nai-public-post-entry/v1", "observedAt": row["observed_at"],
                  "recordBase64": row["observation_base64"], "aliasKey": row["alias_key"]}
         listing = previous["listing"]
+        geo = None
         if row["external_id"] in held:
             raw = None
         elif listing is None:
+            geo = _insert_geo(row)
             raw = {"sourceKey": "nai-global", "id": row["external_id"],
                    "identityScope": SCOPE, "naiPublicPostHistory": {
                        "schema": "nai-public-post-history/v1", "identityScope": SCOPE,
@@ -602,7 +624,7 @@ def partial_readback_sql(staged, held, preimage, job_id, started_at, finished_at
                            "externalId": row["external_id"], "entries": []}
                 raw["naiPublicPostHistory"] = history
             history["entries"].append(entry)
-        expected.append({"r": row, "p": previous, "held": row["external_id"] in held, "raw": raw})
+        expected.append({"r": row, "p": previous, "held": row["external_id"] in held, "raw": raw, "geo": geo})
     payload = _payload(expected)
     fields = ("transaction_type", "property_type", "title", "city", "state",
               "description", "size_sf", "available_sf", "min_divisible_sf", "max_divisible_sf",
@@ -611,9 +633,10 @@ def partial_readback_sql(staged, held, preimage, job_id, started_at, finished_at
     projected = " OR ".join(f"listing->'{key}' IS DISTINCT FROM r->'{key}'" for key in fields)
     projected += (" OR (listing->>'lat')::double precision IS DISTINCT FROM (r->>'lat')::double precision"
                   " OR (listing->>'lng')::double precision IS DISTINCT FROM (r->>'lng')::double precision")
+    geo_mismatches = " OR ".join(f"listing->>'{key}' IS DISTINCT FROM geo->>'{key}'" for key in GEO_COLS)
     return f"""
 WITH expected AS (
- SELECT value->'r' r,value->'p' p,(value->>'held')::boolean held,value->'raw' raw
+ SELECT value->'r' r,value->'p' p,(value->>'held')::boolean held,value->'raw' raw,value->'geo' geo
  FROM jsonb_array_elements({payload}::jsonb)
 ), observed AS (
  SELECT e.*,to_jsonb(l) listing,to_jsonb(si) source_index,
@@ -636,7 +659,7 @@ WITH expected AS (
    OR (p->'listing'='null'::jsonb AND (
        listing->>'status' IS NOT NULL OR listing->>'canonical_url' IS NOT NULL
        OR listing->>'country' IS DISTINCT FROM r->>'country'
-       OR listing->>'scraped_at' IS NOT NULL OR {projected}))
+       OR listing->>'scraped_at' IS NOT NULL OR {projected} OR {geo_mismatches}))
    OR (p->'listing'<>'null'::jsonb AND (
       (listing - ARRAY['updated_at','raw_data','title','lat','lng']) IS DISTINCT FROM
       ((p->'listing') - ARRAY['updated_at','raw_data','title','lat','lng'])

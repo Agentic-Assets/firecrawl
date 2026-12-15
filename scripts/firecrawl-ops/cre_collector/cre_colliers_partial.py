@@ -11,6 +11,8 @@ import math
 import re
 from datetime import UTC, datetime, timedelta
 
+_LEGACY_NOTE = "Colliers source failure: bounded partial detail evidence"
+_INSERT_NOTE = _LEGACY_NOTE + "; forward geo v1"
 _HASH = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -315,7 +317,12 @@ UPDATE credeals.cre_scrape_jobs j SET status='partial',
 def prepare_partial_rows(items, staged, held, preimage, generation, attempt, started_at,
                          finished_at, artifact_finished_at, *, activate_status=False):
     """Build the exact writable/held partition from authenticated inputs."""
-    from cre_ingest import _status_from_signal, stage_json_value, to_row
+    from cre_ingest import (
+        _status_from_signal,
+        partial_postal_geo,
+        stage_json_value,
+        to_row,
+    )
 
     _validate_staged(staged)
     if type(activate_status) is not bool:
@@ -377,6 +384,8 @@ def prepare_partial_rows(items, staged, held, preimage, generation, attempt, sta
         # so the payload and every hash stay byte-identical for clean rows.
         # to_row maps units through num_or_none(lo=0), so a value <= 0 never
         # reaches here; the database itself has no lower bound on units.
+        if parent is None and observation is not None:
+            projection.update(partial_postal_geo(projection, item["listing"]))
         projection["units"] = stage_json_value("units", projection["units"])
         projection["raw_data"] = {"sourceKey": "colliers", "id": external_id,
                                   "inventoryObservedAt": item["source"]["inventoryObservedAt"],
@@ -410,13 +419,14 @@ CREATE TEMP TABLE _jobmeta (slug text, job_id uuid) ON COMMIT DROP;
 INSERT INTO _jobmeta VALUES ('colliers', {sql_lit(job)}::uuid);
 INSERT INTO credeals.cre_scrape_jobs (id,brokerage_id,status,started_at,completed_at,listings_discovered,listings_scraped,listings_saved,errors_count,notes)
 SELECT {sql_lit(job)}::uuid,b.id,'partial',{sql_lit(started_at)}::timestamptz,{sql_lit(artifact_finished_at)}::timestamptz,
- {len(rows)},{len(rows)},{len(rows)},1,'Colliers source failure: bounded partial detail evidence'
+ {len(rows)},{len(rows)},{len(rows)},1,{sql_lit(_INSERT_NOTE)}
 FROM credeals.cre_brokerages b WHERE b.slug='colliers';
 CREATE TEMP TABLE _src ON COMMIT DROP AS
 SELECT b.id AS brokerage_id, r.* FROM jsonb_to_recordset({payload}::jsonb)
 AS r(slug text,external_id text,source_url text,canonical_url text,transaction_type text,title text,
  address text,city text,state text,zip text,description text,size_sf numeric,lot_size_sf numeric,units integer,
- raw_data jsonb,scraped_at timestamptz,partial_observation jsonb,status text)
+ raw_data jsonb,scraped_at timestamptz,partial_observation jsonb,status text,
+ county text,cbsa_code text,cbsa_name text,geo_source text)
 JOIN credeals.cre_brokerages b ON b.slug=r.slug AND b.slug='colliers';
 {guard}
 CREATE TEMP TABLE _colliers_location ON COMMIT DROP AS
@@ -451,9 +461,9 @@ FROM _src s JOIN _colliers_location loc ON loc.brokerage_id=s.brokerage_id AND l
 WHERE t.id=loc.id;
 INSERT INTO credeals.cre_listings
  (brokerage_id,external_id,source_url,canonical_url,status,transaction_type,title,address,city,state,zip,description,
-  size_sf,lot_size_sf,units,scraped_at,raw_data)
+  size_sf,lot_size_sf,units,scraped_at,county,cbsa_code,cbsa_name,geo_source,raw_data)
 SELECT s.brokerage_id,s.external_id,s.source_url,s.canonical_url,s.status,s.transaction_type,s.title,s.address,s.city,s.state,s.zip,
- s.description,s.size_sf,s.lot_size_sf,s.units,s.scraped_at,
+ s.description,s.size_sf,s.lot_size_sf,s.units,s.scraped_at,s.county,s.cbsa_code,s.cbsa_name,s.geo_source,
  jsonb_build_object('sourceKey','colliers','id',s.external_id,'colliersNativeObservations',
    jsonb_build_object('schema','colliers-native-history/v1','sourceKey','colliers',
      'externalId',s.external_id,'entries',jsonb_build_array(s.partial_observation)))
@@ -481,10 +491,17 @@ def partial_readback_sql(items, staged, held, preimage, generation, attempt, sta
     payload = sql_lit(json.dumps(expected, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False))
     held_payload = sql_lit(json.dumps(held_expected, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False))
     return f"""
-WITH expected AS (SELECT value->'row' AS r,value->'before' AS p FROM jsonb_array_elements({payload}::jsonb)),
+WITH job AS (SELECT j.notes FROM credeals.cre_scrape_jobs j JOIN credeals.cre_brokerages b ON b.id=j.brokerage_id
+ WHERE b.slug='colliers' AND j.id={sql_lit(job)}::uuid AND j.status='partial'
+ AND j.listings_discovered={len(rows)} AND j.listings_scraped={len(rows)} AND j.listings_saved={len(expected)}
+ AND j.errors_count=1 AND j.started_at={sql_lit(started_at)}::timestamptz
+ AND j.completed_at={sql_lit(artifact_finished_at)}::timestamptz
+ AND j.notes IN ({sql_lit(_LEGACY_NOTE)},{sql_lit(_INSERT_NOTE)})),
+expected AS (SELECT value->'row' AS r,value->'before' AS p FROM jsonb_array_elements({payload}::jsonb)),
 observed AS (
  SELECT e.*, t.id AS listing_id, t.source_url,t.canonical_url,t.status,t.deleted_at,t.scraped_at,t.raw_data,
    t.title,t.address,t.city,t.state,t.zip,t.description,t.size_sf,t.lot_size_sf,t.units,
+   t.county,t.cbsa_code,t.cbsa_name,t.geo_source,
    encode(sha256(convert_to((to_jsonb(t) - ARRAY['updated_at','raw_data','title','address','city','state','zip','description','size_sf','lot_size_sf','units'])::text,'UTF8')),'hex') AS parent_static_sha256,
    ((e.p#>>'{{listing,address}}' IS NULL OR e.r->>'address' IS NULL OR lower(btrim(e.p#>>'{{listing,address}}'))=lower(btrim(e.r->>'address')))
     AND (e.p#>>'{{listing,city}}' IS NULL OR e.r->>'city' IS NULL OR lower(btrim(e.p#>>'{{listing,city}}'))=lower(btrim(e.r->>'city')))
@@ -516,6 +533,9 @@ observed AS (
  OR to_jsonb(state) IS DISTINCT FROM COALESCE(NULLIF(p#>'{{listing,state}}','null'::jsonb),CASE WHEN location_compatible THEN NULLIF(r->'state','null'::jsonb) END)
  OR to_jsonb(zip) IS DISTINCT FROM COALESCE(NULLIF(p#>'{{listing,zip}}','null'::jsonb),CASE WHEN location_compatible THEN NULLIF(r->'zip','null'::jsonb) END)
  OR (p->'listing' = 'null'::jsonb AND (status IS NOT NULL OR deleted_at IS NOT NULL
+     OR ((SELECT notes FROM job)={sql_lit(_INSERT_NOTE)}
+         AND (county,cbsa_code,cbsa_name,geo_source) IS DISTINCT FROM
+             (r->>'county',r->>'cbsa_code',r->>'cbsa_name',r->>'geo_source'))
      OR canonical_url IS DISTINCT FROM r->>'canonical_url' OR scraped_at IS DISTINCT FROM (r->>'scraped_at')::timestamptz))
  OR (p->'listing' <> 'null'::jsonb AND (
      listing_id::text IS DISTINCT FROM p#>>'{{listing,id}}'
@@ -539,11 +559,7 @@ observed AS (
      'soft_deleted',si.soft_deleted,'observation_present',si.observation_present,'last_enumerated_at',si.last_enumerated_at) END)
     IS DISTINCT FROM NULLIF(h.p->'source_index','null'::jsonb)
 )
-SELECT (SELECT count(*) FROM credeals.cre_scrape_jobs j JOIN credeals.cre_brokerages b ON b.id=j.brokerage_id
- WHERE b.slug='colliers' AND j.id={sql_lit(job)}::uuid AND j.status='partial'
- AND j.listings_discovered={len(rows)} AND j.listings_scraped={len(rows)} AND j.listings_saved={len(expected)}
- AND j.errors_count=1 AND j.started_at={sql_lit(started_at)}::timestamptz
- AND j.completed_at={sql_lit(artifact_finished_at)}::timestamptz) AS jobs,
+SELECT (SELECT count(*) FROM job) AS jobs,
  (SELECT count(*) FROM observed) AS observed,
  ((SELECT count(*) FROM mismatches)+(SELECT count(*) FROM held_mismatches)) AS mismatches
 """, history_held

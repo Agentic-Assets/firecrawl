@@ -903,6 +903,54 @@ def guard_row_coordinates(row):
     }
 
 
+def partial_postal_geo(row, listing):
+    """Only use a ZIP retained intact on the parent. Native fields can veto it."""
+    postal = row.get("zip")
+    if (not postal or str(listing.get("postalCode")) != postal
+            or (listing.get("state") and not row.get("state"))):
+        return dict.fromkeys(GEO_COLS)
+    return partial_insert_geo({"zip": postal, "state": row.get("state"), "country": listing.get("country")})
+
+
+def partial_insert_geo(row):
+    """Derive only from the location a partial writer admits for a new parent.
+
+    Never trust derived fields carried in an observation. Do not mutate the
+    source projection, which also binds identity and history checks.
+    """
+    state = norm_state(row.get("state"))
+    if row.get("state") and not state:
+        return dict.fromkeys(GEO_COLS)
+    for country in (row.get("country"), row.get("_geo_country")):
+        if country is None or country == "":
+            continue
+        code = re.sub(r"[^A-Z]", "", country.upper()) if isinstance(country, str) else ""
+        if code not in _GEO_US_COUNTRIES:
+            return dict.fromkeys(GEO_COLS)
+        if code in {"PR", "PUERTORICO"}:
+            if state and state != "PR":
+                return dict.fromkeys(GEO_COLS)
+            state = "PR"
+    postal = row.get("zip")
+    if not postal and row.get("lat") is None:
+        return dict.fromkeys(GEO_COLS)
+    if postal and (not isinstance(postal, str) or not re.fullmatch(r"[0-9]{5}(?:-?[0-9]{4})?", postal.strip())):
+        return dict.fromkeys(GEO_COLS)
+    match = _geo_crosswalk().by_zip(postal) if postal else None
+    if match and state and match["state"] != state:
+        return dict.fromkeys(GEO_COLS)
+    location = {
+        "state": state or (match and match["state"]),
+        "zip": postal,
+        "lat": coordinate_or_none(row.get("lat"), 90),
+        "lng": coordinate_or_none(row.get("lng"), 180),
+    }
+    guard_row_coordinates(location)
+    if location.get("extra_facts", {}).get("coordinates_rejected", {}).get("reason") == "outside_listing_state":
+        return dict.fromkeys(GEO_COLS)
+    return derive_row_geo(location)
+
+
 def derive_row_geo(row):
     """Return the staged geo bundle for one row: county, CBSA and geo_source.
 

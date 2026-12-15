@@ -6,7 +6,7 @@ import json
 import re
 import uuid
 
-from cre_ingest import lifecycle_transaction_lock_sql, sql_lit
+from cre_ingest import lifecycle_transaction_lock_sql, partial_postal_geo, sql_lit
 from source_fields.cbre_dealflow_shortfall import DETAIL_REQUEST_FAILED, SCOPE, SOURCE
 
 HISTORY = "cbreDealflowShortfallObservations"
@@ -26,6 +26,8 @@ def _parameters(projection, attempt_id):
             or binding.get("canonical_count") != len(members)
             or len({row["external_id"] for row in members}) != len(members)):
         raise ValueError("Deal Flow positive-only transaction projection differs")
+    for member in members:
+        member.update(partial_postal_geo(member, member["raw_data"]))
     evidence = {"binding": binding, "attempt_id": attempt_id}
 
     def encode(value):
@@ -82,7 +84,7 @@ SELECT x.*, substring(x.external_id from 10) AS pv,
       AND x.raw_data#>>'{{cbreDealflowDetail,status}}'='Available') IS TRUE AS available
 FROM jsonb_to_recordset({members}::jsonb)
   AS x(external_id text, source_url text, title text, address text, city text, state text, zip text,
-       property_type text, raw_data jsonb, transaction_type text);
+       property_type text, raw_data jsonb, transaction_type text, county text, cbsa_code text, cbsa_name text, geo_source text);
 CREATE TEMP TABLE _flow_owner ON COMMIT DROP AS
 SELECT id FROM credeals.cre_brokerages WHERE slug='cbre';
 CREATE TEMP TABLE _flow_keys ON COMMIT DROP AS
@@ -156,9 +158,9 @@ UPDATE credeals.cre_listings l SET title=COALESCE(l.title,p.title),
     COALESCE(l.raw_data->'{HISTORY}','{{}}'::jsonb) || jsonb_build_object({generation},p.raw_data))
 FROM _flow_partition p WHERE p.listing_id=l.id AND NOT p.inserted;
 INSERT INTO credeals.cre_listings (id,brokerage_id,external_id,source_url,canonical_url,status,transaction_type,
-                                 property_type,title,address,city,state,zip,raw_data)
+                                 property_type,title,address,city,state,zip,county,cbsa_code,cbsa_name,geo_source,raw_data)
 SELECT p.listing_id,b.id,p.external_id,p.source_url,p.source_url,'active',p.transaction_type,
-       p.property_type,p.title,p.address,p.city,p.state,p.zip,
+       p.property_type,p.title,p.address,p.city,p.state,p.zip,p.county,p.cbsa_code,p.cbsa_name,p.geo_source,
        jsonb_build_object('sourceKey','{SOURCE}','listingPv',p.pv,'{HISTORY}',
                           jsonb_build_object({generation},p.raw_data))
 FROM _flow_partition p CROSS JOIN _flow_owner b WHERE p.inserted;
@@ -167,7 +169,7 @@ COMMIT;
 
 
 def exact_readback_sql(projection, attempt_id):
-    """Reconcile one partial job, all offers, and the retained raw positives."""
+    """Reconcile one partial job, the retained offers and newly inserted geography."""
     job, binding, members, generation = _parameters(projection, attempt_id)
     context = projection["binding"]
     return f"""
@@ -181,7 +183,8 @@ WITH job AS (
     AND j.listings_scraped={context['canonical_count']}
 ), offered AS (
   SELECT p.* FROM jsonb_to_recordset({members}::jsonb)
-    AS p(external_id text, source_url text, raw_data jsonb, transaction_type text)
+    AS p(external_id text, source_url text, raw_data jsonb, transaction_type text,
+         county text, cbsa_code text, cbsa_name text, geo_source text)
 ), offer_counts AS (
   SELECT count(*) expected, count(DISTINCT offered.external_id) accounted,
     count(*) FILTER (WHERE p.listing_id IS NOT NULL) emitted,
@@ -190,7 +193,9 @@ WITH job AS (
        OR l.source_url IS DISTINCT FROM offered.source_url OR l.canonical_url IS DISTINCT FROM offered.source_url
        OR offered.raw_data#>>'{{detailUnavailable,reason}}'='{DETAIL_REQUEST_FAILED}'
        OR l.deleted_at IS NOT NULL OR p.inserted IS NULL
-       OR (p.inserted AND (l.status IS DISTINCT FROM 'active' OR l.transaction_type IS DISTINCT FROM offered.transaction_type))
+       OR (p.inserted AND (l.status IS DISTINCT FROM 'active' OR l.transaction_type IS DISTINCT FROM offered.transaction_type
+          OR ROW(l.county,l.cbsa_code,l.cbsa_name,l.geo_source)
+             IS DISTINCT FROM ROW(offered.county,offered.cbsa_code,offered.cbsa_name,offered.geo_source)))
        OR (l.raw_data->'{HISTORY}'->{generation}) IS DISTINCT FROM offered.raw_data)) mismatches,
     count(*) FILTER (WHERE offered.external_id IS NULL) unknown,
     count(*) FILTER (WHERE p.listing_id IS NOT NULL AND offered.transaction_type IN ('sale','sale_or_lease')) sale,

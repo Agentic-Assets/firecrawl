@@ -208,6 +208,37 @@ def new_missing_canonical_count(staged, held, preimage):
     return sum(item["listing"] is None and item["external_id"] not in held_ids for item in preimage)
 
 
+def _insert_geo(row):
+    from cre_ingest import _GEO_US_COUNTRIES, norm_state, partial_insert_geo
+
+    if row["zip"] is None and row["lat"] is None:
+        return {}
+    # The sealed cards may disqualify a staged location. County and CBSA
+    # themselves only come from the sanitized ZIP or coordinate pair.
+    record = json.loads(base64.b64decode(row["observation_base64"]))
+    cards = [occurrence["row"] for occurrence in record["occurrences"]]
+
+    def source_values(key):
+        values = (card.get(key) for card in cards)
+        return [value for value in values if value is not None
+                and (not isinstance(value, str) or value.strip())]
+
+    countries = {re.sub(r"[^A-Z]", "", value.upper()) if isinstance(value, str) else ""
+                 for value in source_values("country")}
+    states = {norm_state(value) for value in source_values("state")}
+    if countries - _GEO_US_COUNTRIES or None in states or len(states) > 1:
+        return {}
+    if any(row[key] is None and source_values(key) for key in ("address", "zip")):
+        return {}
+    if row["lat"] is None and source_values("latitude") and source_values("longitude"):
+        return {}
+    if countries & {"PR", "PUERTORICO"}:
+        states.add("PR")
+        if len(states) > 1:
+            return {}
+    return partial_insert_geo({**row, "state": next(iter(states), None)})
+
+
 def build_partial_sql(staged, held, preimage, job_id, started_at, finished_at):
     """Generate guarded additive SQL. Caller owns custody, gates and target binding."""
     import uuid
@@ -217,6 +248,9 @@ def build_partial_sql(staged, held, preimage, job_id, started_at, finished_at):
     _validate_partition(staged, held, preimage)
     job = str(uuid.UUID(job_id))
     payload, held_payload, prior = _payload(staged), _payload(held), _payload(preimage)
+    new_ids = {item["external_id"] for item in preimage if item["listing"] is None} - set(held)
+    insert_geo = _payload({row["external_id"]: _insert_geo(row) for row in staged
+                           if row["external_id"] in new_ids})
     probe = identity_probe_sql(staged)
     return f"""
 BEGIN;
@@ -247,7 +281,8 @@ DO $$ BEGIN
  THEN RAISE EXCEPTION 'Lyon identity partition changed'; END IF;
 END $$;
 CREATE TEMP TABLE _lyon_rows ON COMMIT DROP AS
- SELECT b.id brokerage_id, value r FROM jsonb_array_elements({payload}::jsonb)
+ SELECT b.id brokerage_id,value r,{insert_geo}::jsonb->(value->>'external_id') geo
+ FROM jsonb_array_elements({payload}::jsonb)
  JOIN credeals.cre_brokerages b ON b.slug='lyon-stahl'
  WHERE NOT (value->>'external_id' IN (SELECT jsonb_array_elements_text({held_payload}::jsonb)));
 INSERT INTO credeals.cre_scrape_jobs (id,brokerage_id,status,started_at,completed_at,listings_discovered,listings_scraped,listings_saved,errors_count,notes)
@@ -280,9 +315,12 @@ UPDATE credeals.cre_listings t SET
    ELSE jsonb_build_object('schema','lyon-search-history/v1','sourceKey','lyon-stahl','externalId',r->>'external_id',
         'entries',jsonb_build_array(jsonb_build_object('schema','lyon-search-entry/v1','recordBase64',r->>'observation_base64'))) END)
 FROM _lyon_rows s WHERE t.brokerage_id=s.brokerage_id AND t.external_id=r->>'external_id';
-INSERT INTO credeals.cre_listings (brokerage_id,external_id,source_url,canonical_url,status,transaction_type,title,address,zip,lat,lng,raw_data)
+INSERT INTO credeals.cre_listings
+ (brokerage_id,external_id,source_url,canonical_url,status,transaction_type,title,address,zip,lat,lng,
+  county,cbsa_code,cbsa_name,geo_source,raw_data)
 SELECT brokerage_id,r->>'external_id',r->>'source_url',NULL,NULL,NULL,r->>'title',r->>'address',r->>'zip',
  (r->>'lat')::double precision,(r->>'lng')::double precision,
+ geo->>'county',geo->>'cbsa_code',geo->>'cbsa_name',geo->>'geo_source',
  jsonb_build_object('sourceKey','lyon-stahl','id',r->>'external_id','lyonSearchObservations',
  jsonb_build_object('schema','lyon-search-history/v1','sourceKey','lyon-stahl','externalId',r->>'external_id',
  'entries',jsonb_build_array(jsonb_build_object('schema','lyon-search-entry/v1','recordBase64',r->>'observation_base64'))))
@@ -297,7 +335,7 @@ def partial_readback_sql(staged, held, preimage, job_id, started_at, finished_at
     import copy
     import uuid
 
-    from cre_ingest import sql_lit
+    from cre_ingest import GEO_COLS, sql_lit
 
     _validate_partition(staged, held, preimage)
     job = str(uuid.UUID(job_id))
@@ -307,9 +345,11 @@ def partial_readback_sql(staged, held, preimage, job_id, started_at, finished_at
         before = prior[row["external_id"]]
         entry = {"schema": "lyon-search-entry/v1", "recordBase64": row["observation_base64"]}
         listing = before["listing"]
+        geo = None
         if row["external_id"] in held:
             raw = None
         elif listing is None:
+            geo = _insert_geo(row)
             raw = {"sourceKey": "lyon-stahl", "id": row["external_id"], "lyonSearchObservations": {
                 "schema": "lyon-search-history/v1", "sourceKey": "lyon-stahl",
                 "externalId": row["external_id"], "entries": [entry]}}
@@ -323,10 +363,14 @@ def partial_readback_sql(staged, held, preimage, job_id, started_at, finished_at
             if not any(isinstance(old, dict) and old.get("recordBase64") == row["observation_base64"]
                        for old in history["entries"]):
                 history["entries"].append(entry)
-        expected.append({"r": row, "p": before, "held": row["external_id"] in held, "raw": raw})
+        expected.append({"r": row, "p": before, "held": row["external_id"] in held, "raw": raw, "geo": geo})
     payload = _payload(expected)
+    geo_mismatches = " OR ".join(f"listing->>'{key}' IS DISTINCT FROM geo->>'{key}'" for key in GEO_COLS)
     return f"""
-WITH expected AS (SELECT value->'r' r,value->'p' p,(value->>'held')::boolean held,value->'raw' raw FROM jsonb_array_elements({payload}::jsonb)),
+WITH expected AS (
+ SELECT value->'r' r,value->'p' p,(value->>'held')::boolean held,value->'raw' raw,value->'geo' geo
+ FROM jsonb_array_elements({payload}::jsonb)
+),
 observed AS (
  SELECT e.*,to_jsonb(t) listing,to_jsonb(si) source_index,
  jsonb_build_object(
@@ -346,7 +390,8 @@ observed AS (
       listing->>'status' IS NOT NULL OR listing->>'transaction_type' IS NOT NULL OR listing->>'deleted_at' IS NOT NULL
       OR listing->>'canonical_url' IS NOT NULL OR listing->>'title' IS DISTINCT FROM r->>'title'
       OR listing->>'address' IS DISTINCT FROM r->>'address' OR listing->>'zip' IS DISTINCT FROM r->>'zip'
-      OR listing->'lat' IS DISTINCT FROM r->'lat' OR listing->'lng' IS DISTINCT FROM r->'lng'))
+      OR listing->'lat' IS DISTINCT FROM r->'lat' OR listing->'lng' IS DISTINCT FROM r->'lng'
+      OR {geo_mismatches}))
    OR (p->'listing'<>'null'::jsonb AND (
       (listing - ARRAY['updated_at','raw_data','title','address','zip','lat','lng']) IS DISTINCT FROM ((p->'listing') - ARRAY['updated_at','raw_data','title','address','zip','lat','lng'])
       OR listing->>'title' IS DISTINCT FROM COALESCE(p#>>'{{listing,title}}',r->>'title')

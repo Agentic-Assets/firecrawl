@@ -108,10 +108,12 @@ def main():
         jobs = [{"slug": "colliers", "discovered": 1, "saved": 1, "errors": 0, "notes": "synthetic"}]
         sql(ingest.build_sql([ingest.to_row(old, {}, "2026-11-04T14:00:00Z")],
                              jobs, "2026-11-04T14:00:00Z", set()))
+        sql("UPDATE credeals.cre_listings SET county='Prior County, TX', cbsa_code='99999', "
+            "cbsa_name='Prior metro', geo_source='source' WHERE external_id='42';")
         sql("ALTER TABLE credeals.cre_listings DISABLE TRIGGER trg_cre_listings_updated_at; UPDATE credeals.cre_listings SET updated_at='2026-11-04T14:00:00Z'; ALTER TABLE credeals.cre_listings ENABLE TRIGGER trg_cre_listings_updated_at;")
         before_index = sql("SELECT row_to_json(si)::text FROM credeals.cre_source_index si ORDER BY external_id;")
         before_image = sql("SELECT row_to_json(i)::text FROM credeals.cre_listing_images i ORDER BY id;")
-        first["listing"].update(name="New title", city="Source City", state="TX", units=10)
+        first["listing"].update(name="New title", city="Source City", state="TX", postalCode="78701", units=10)
         second = copy.deepcopy(first)
         second["decodedDetail"] = json.dumps({"ProjectSummary": {"ProjectId": "43"}})
         second["nativeBase64"] = base64.b64encode(second["decodedDetail"].encode()).decode()
@@ -157,6 +159,13 @@ def main():
         assert sql("SELECT count(*) FROM credeals.cre_listings WHERE external_id='43' AND status IS NULL;") == "1"
         assert sql("SELECT count(*) FROM credeals.v_cre_listings_full WHERE external_id='43';") == "1"
         assert sql("SELECT count(*) FROM credeals.v_cre_active_for_sale WHERE external_id='43';") == "0"
+        geo_query = """SELECT json_object_agg(external_id, json_build_array(county,cbsa_code,cbsa_name,geo_source))
+            FROM credeals.cre_listings WHERE external_id IN ('42','43');"""
+        expected_geo = {
+            "42": ["Prior County, TX", "99999", "Prior metro", "source"],
+            "43": ["Travis County, TX", "12420", "Austin-Round Rock-San Marcos, TX", "crosswalk_zip"],
+        }
+        assert json.loads(sql(geo_query)) == expected_geo
         # A later ordinary full ingest must retain the exact history member.
         retained = parent[4]["colliersNativeObservations"]
         full = {**old, "name": "Full source title", "city": "Full City"}
@@ -200,8 +209,13 @@ def main():
         duplicate_readback, _ = partial.partial_readback_sql([second], next_staged, json.loads(duplicate_probe[2]), json.loads(duplicate_probe[3]),
             "gen", 1, "2026-11-04T15:00:00Z", "2026-11-04T16:00:00Z", "2026-11-04T16:04:00Z", duplicate_job)
         assert sql(duplicate_readback) == "1|1|0"
+        assert json.loads(sql(geo_query)) == expected_geo
         # Preserve a prior history over 4 MiB and accept a new native body over 3 MiB.
-        sql("ALTER TABLE credeals.cre_listings DISABLE TRIGGER trg_cre_listings_updated_at; UPDATE credeals.cre_listings SET updated_at='2026-11-04T16:02:00Z' WHERE external_id='43'; ALTER TABLE credeals.cre_listings ENABLE TRIGGER trg_cre_listings_updated_at;")
+        # A legacy parent with a usable ZIP and missing geography also stays unchanged.
+        sql("ALTER TABLE credeals.cre_listings DISABLE TRIGGER trg_cre_listings_updated_at; "
+            "UPDATE credeals.cre_listings SET updated_at='2026-11-04T16:02:00Z', "
+            "county=NULL, cbsa_code=NULL, cbsa_name=NULL, geo_source=NULL WHERE external_id='43'; "
+            "ALTER TABLE credeals.cre_listings ENABLE TRIGGER trg_cre_listings_updated_at;")
         large = copy.deepcopy(second)
         large["decodedDetail"] = json.dumps({"ProjectSummary": {"ProjectId": "43"}, "padding": "x" * (3 * 1024 * 1024 + 64)})
         large["nativeBase64"] = base64.b64encode(large["decodedDetail"].encode()).decode()
@@ -231,6 +245,7 @@ def main():
             "gen", 1, "2026-11-04T15:00:00Z", "2026-11-04T16:00:00Z", "2026-11-04T16:04:00Z", large_job)
         sql(large_sql)
         assert sql(large_readback) == "1|1|0"
+        assert json.loads(sql(geo_query))["43"] == [None, None, None, None]
         assert sql("SELECT jsonb_array_length(raw_data#>'{colliersNativeObservations,entries}') FROM credeals.cre_listings WHERE external_id='43';") == "2"
         hashes = sql("SELECT encode(sha256(decode(e->>'nativeBase64','base64')),'hex') FROM credeals.cre_listings t CROSS JOIN LATERAL jsonb_array_elements(t.raw_data#>'{colliersNativeObservations,entries}') e WHERE t.external_id='43' ORDER BY 1;").splitlines()
         assert hashes == sorted([prior_digest, large["source"]["nativeSha256"]])
@@ -294,6 +309,47 @@ def main():
         assert sql("SELECT count(*) FROM credeals.cre_listings WHERE external_id='45' AND status IS NULL AND city IS NULL;") == "1"
         stored_native = sql("SELECT raw_data#>>'{colliersNativeObservations,entries,0,nativeBase64}' FROM credeals.cre_listings WHERE external_id='45';")
         assert stored_native == peers[1]["nativeBase64"]
+
+        # A nonmetro ZIP can identify a county. Conflicting, foreign or
+        # cleared ZIPs and unstaged coordinates cannot derive US geography.
+        geo_inputs = [
+            {"postalCode": "75103"},
+            {"postalCode": "33010"},
+            {"postalCode": "78701", "country": "CA"},
+            {"postalCode": "78701", "state": "Ontario"},
+            {"postalCode": "78701\x00"},
+            {"postalCode": None, "latitude": 30.2706, "longitude": -97.7426},
+        ]
+        geo_items = []
+        for identifier, location in enumerate(geo_inputs, start=60):
+            record = make_item(str(identifier), f"geography-{identifier}")
+            record["listing"].update(location)
+            geo_items.append(record)
+        times = ("gen", 1, "2026-11-04T15:00:00Z", "2026-11-04T16:00:00Z", "2026-11-04T16:02:00Z")
+        geo_staged = [stage_detail_record(record, *times) for record in geo_items]
+        geo_probe = sql(identity_probe_sql(geo_staged)).split("|", 3)
+        assert geo_probe[:3] == ["6", "6", "[]"]
+        geo_held, geo_preimage = (json.loads(value) for value in geo_probe[2:])
+        geo_job = str(uuid.uuid4())
+        geo_sql, geo_history_held = build_partial_sql(geo_items, geo_staged, geo_held, geo_preimage, *times, geo_job)
+        assert not geo_history_held
+        sql(geo_sql)
+        geo_readback, _ = partial.partial_readback_sql(geo_items, geo_staged, geo_held, geo_preimage, *times, geo_job)
+        assert sql(geo_readback) == "1|6|0"
+        assert json.loads(sql("""SELECT json_agg(json_build_array(zip,lat,lng,county,cbsa_code,cbsa_name,geo_source)
+            ORDER BY external_id) FROM credeals.cre_listings WHERE external_id BETWEEN '60' AND '65';""")) == [
+            ["75103", None, None, "Van Zandt County, TX", None, None, "crosswalk_zip"],
+            ["33010", None, None, None, None, None, None],
+            ["78701", None, None, None, None, None, None],
+            ["78701", None, None, None, None, None, None],
+            [None, None, None, None, None, None, None],
+            [None, None, None, None, None, None, None],
+        ]
+        sql("UPDATE credeals.cre_listings SET county=NULL WHERE external_id='60'")
+        assert sql(geo_readback) == "1|6|1"
+        # The historical cursor verifier also reads producers predating forward geo.
+        sql(f"UPDATE credeals.cre_scrape_jobs SET notes='{partial._LEGACY_NOTE}' WHERE id='{geo_job}'")
+        assert sql(geo_readback) == "1|6|0"
         # A conflicting prior location prevents mixing in any incoming component.
         location_old = {**old, "id": "46", "url": url.replace("fixture", "location"), "state": "FL"}
         sql(ingest.build_sql([ingest.to_row(location_old, {}, "2026-11-04T14:00:00Z")],
