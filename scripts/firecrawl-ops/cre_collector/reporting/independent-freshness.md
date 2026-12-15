@@ -2,6 +2,65 @@ Part of AGENTIC-6914 / AGENTIC-6912.
 
 # Independent freshness check
 
+## Hourly check from the authorized Mac
+
+The Codex app heartbeat **Check CRE cloud freshness and alert on incidents**
+runs hourly while the Mac is awake. It is independent of the VPS scheduler.
+The Mac can still check Supabase during an SSH outage. Sleep, loss of network
+on the Mac or a stopped Codex app can delay detection. The VPS continues to run.
+
+From this collector directory, check once with `python3 -B -m reporting.cloud_freshness`.
+Exit 0 means healthy, 1 means attention or pending delivery, and 2 means the
+check itself failed. Use the current operator account with its trusted SSH alias
+`cre-ovh`, system `psql`, and private files under `~/.config/cre/`. The files
+are `equire.env` (existing PostgreSQL connection), `supabase-ca.crt` (verified
+CA) and `monitor-target.sha256` (reviewed direct writer target fingerprint).
+Obtain the fingerprint independently from the approved deployment. Never
+accept a changed target automatically. The observer binds the Supabase session
+pooler to the same tenant, enforces TLS hostname verification and uses a
+read-only transaction over recent jobs and brokerage keys. No secret goes
+to Slack, SSH, command arguments or Git. The connection can have broader
+privileges than the read-only transaction. No grant changes are needed.
+
+- The Mac streams [the receipt reader](cloud_receipts.py) to the pinned
+  checkout as the collector account. Exact job IDs, artifact keys where
+  applicable, brokerage, saved counts and qualified audit records must agree.
+  A partial can advance verified writes. Only a whole-source observation can
+  renew coverage. Zero saves cannot reset the pipeline positive-save clock.
+- The daily full roster is due at 03:00 UTC with a one-hour start grace.
+  A subset continuation cannot substitute for a launch. Newly queued feeds
+  have up to 20 hours to start. Already stale coverage alerts at 24 hours.
+  Check the [Linux launcher](../linux/cre_series_launcher.py) for eligibility.
+  Review clock, scope, SSH directory and cache on intentional schedule or
+  roster changes. Never silently clear an incident on a removed feed.
+- Disk projection needs two samples at least 15 minutes and at most a day
+  apart. A 48-hour exhaustion forecast is a warning. An unknown signal
+  cannot prove recovery. The observation and job timestamps refer to the
+  source and job clocks, never the time of a database commit.
+
+### Delivery and rollback
+
+The CLI writes private incident and disk state under
+`~/.local/state/firecrawl/independent-freshness/`. Only one check or
+acknowledgment should run at once. The Slack connector handles delivery.
+Send only returned `events` to the designated CRE channel, with one concise
+summary and one feed per line in the thread. Search for the exact `batchId`
+first, include it in the message and verify the delivered text. Only then run
+`python3 -B -m reporting.cloud_freshness --ack BATCH_ID` with that ID.
+On a delivery failure leave the batch pending. On retry, deliver the oldest
+pending transitions first, then recheck for newer events. Do not republish
+the list of open incidents. This is at-least-once delivery with a channel
+lookup for duplicate suppression. Never acknowledge on a timeout alone.
+
+To stop this watch, pause the heartbeat in Codex and retain its private
+state. This has no effect on the VPS timers, credentials or data. For a
+fixed-clock test, use a separate no-hardlinks clone and run
+`python3 -m pytest -q tests/test_cloud_freshness.py tests/test_cloud_receipts.py tests/test_independent_freshness.py tests/test_cre_source_health.py`.
+The tests simulate losing SSH with an independent job query, held and stale
+feeds, delivery failures and recovery. Keep test incidents out of Slack.
+
+## Offline evaluator
+
 `python3 -m reporting.independent_freshness` is a stdlib-only check that can run
 on an approved existing monitoring surface outside the collector host. It reads
 explicit JSON files and writes a thin local incident cache. It never imports
@@ -95,8 +154,7 @@ safe opaque identifier for that readback. `lastCompleteObservationAt` and its
 Keep them unchanged after a partial/failed attempt. A partial write may advance
 `lastVerifiedWriteAt` only. Neither `scraped_at`, job completion, snapshot time,
 a count alone nor producer publication time proves complete per-feed coverage.
-The independent acquisition/join of these exact readbacks remains a rollout
-integration requirement; this checker cannot authenticate caller-supplied files.
+The cloud adapter performs this join. The offline evaluator cannot authenticate caller-supplied files.
 
 Build each feed policy from the exact registered source key in `types.ts`
 and the approved task's current trigger and source selection. Verify these against
@@ -180,5 +238,4 @@ operation, bounded clock recheck, and database-bound recovery.
 To stop the on-demand check, stop invoking it and retain the local cache and
 reports for diagnosis. A code rollback can revert the checker revision and reuse
 the version-2 cache. The on-demand check uses only local files and the approved
-read-only query. End-to-end off-host recovery and external delivery remain
-unverified.
+read-only query. See AGENTIC-6914 for the separate Mac and Slack delivery evidence.

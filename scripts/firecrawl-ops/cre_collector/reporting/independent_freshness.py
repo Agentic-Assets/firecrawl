@@ -114,12 +114,16 @@ def _feed_status(source, policy, raw, record, now, valid, condition):
         written = None
     complete = valid(record.get("lastCompleteObservationAt"))
     complete_id = record.get("completeEvidenceId")
+    # A qualified inventory-only job can have zero positive listing writes.
+    completed = (
+        valid(record.get("completeJobAt")) if "completeJobAt" in record else written
+    )
     if (
         not isinstance(complete_id, str)
         or not TOKEN.fullmatch(complete_id)
-        or written is None
+        or completed is None
         or complete is None
-        or complete > written
+        or complete > completed
     ):
         complete = None
     attempt, anchor = (
@@ -136,12 +140,21 @@ def _feed_status(source, policy, raw, record, now, valid, condition):
         if anchor
         else None
     )
+    # During initial commissioning, distinguish feeds still waiting for a
+    # worker from a missed launch. Existing stale observations always alert.
+    queued = (
+        policy.get("queueGrace") is True
+        and due is not None
+        and (attempt is None or (raw.get("inProgress") is True and attempt >= due))
+        and written is None
+        and now < due + timedelta(seconds=grace)
+    )
     started = due is not None and attempt is not None and attempt >= due
     condition(
         f"{source}:unknown_attempt",
         source,
         "unknown_attempt",
-        failing=due is None or attempt is None,
+        failing=(due is None or attempt is None) and not queued,
         recovered=started,
     )
     condition(
@@ -162,7 +175,7 @@ def _feed_status(source, policy, raw, record, now, valid, condition):
         f"{source}:coverage",
         source,
         f"{coverage}_complete_coverage",
-        failing=coverage != "fresh",
+        failing=coverage != "fresh" and not queued,
         recovered=coverage == "fresh",
     )
     return written, {
@@ -170,6 +183,9 @@ def _feed_status(source, policy, raw, record, now, valid, condition):
         "lastAttemptAt": stamp(attempt),
         "lastVerifiedWriteAt": stamp(written),
         "lastCompleteObservationAt": stamp(complete),
+        "completeJobAt": stamp(completed)
+        if complete and "completeJobAt" in record
+        else None,
         "coverage": coverage,
         "heldCount": count(raw.get("heldCount")),
         "savedCount": count(raw.get("savedCount")),
@@ -219,7 +235,7 @@ def _reconcile(previous, target, scope, conditions, proofs, now):
     for key, current in conditions.items():
         prior = old.get(key)
         owner = current["scope"]
-        proof = proofs.get(owner)
+        proof = proofs.get(key, proofs.get(owner))
         if current["failing"]:
             active[key] = prior or {
                 "openedAt": stamp(now),
@@ -325,7 +341,37 @@ def evaluate(config, evidence, previous=None, *, now):
             valid,
             condition,
         )
+        # A newer partial write cannot recover an old coverage incident.
+        proofs[f"{source}:coverage"] = clock(
+            rows[source]["completeJobAt"] or rows[source]["lastCompleteObservationAt"]
+        )
     if scope == "feeds":
+        if "dailyStartAt" in config:
+            # Aggregate saves can come from other collectors. Require a
+            # verified job from this cloud roster before declaring recovery.
+            cloud_save = max(
+                (proofs[key] for key in expected if proofs[key]), default=None
+            )
+            for key in ("host", "launch", "disk_unknown", "disk_exhaustion"):
+                proofs[f"pipeline:{key}"] = cloud_save
+            due = clock(config["dailyStartAt"])
+            start = clock(evidence.get("latestFullStartAt"))
+            alive = evidence.get("hostAvailable") is True
+            condition(
+                "pipeline:host",
+                "pipeline",
+                "host_telemetry_unavailable",
+                failing=not alive,
+                recovered=alive,
+            )
+            started = alive and due and start and due <= start <= now
+            condition(
+                "pipeline:launch",
+                "pipeline",
+                "missed_daily_launch",
+                failing=alive and not started,
+                recovered=bool(started),
+            )
         _disk_conditions(evidence.get("disk") or {}, now, condition)
     active, events = _reconcile(previous, target, scope, conditions, proofs, now)
     report = {
