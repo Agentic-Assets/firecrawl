@@ -103,6 +103,25 @@ JOIN credeals.cre_listing_images i USING (listing_id);"""
         before_idx, before_held = sql(index_snapshot), sql(untouched)
         attempt = uuid.uuid4().hex
         write = build_positive_sql(pr, attempt)
+        # One historical record can conflict with multiple offers through
+        # different keys. Also keep retired index URLs in the conflict set.
+        probe = """
+UPDATE credeals.cre_listings
+SET raw_data=jsonb_build_object('primary',jsonb_build_object('listingPv',repeat('B',64)),
+                               'secondary_pass',jsonb_build_object('listingPv',repeat('E',64)))
+WHERE external_id='dealflow:historic-alias';
+"""
+        index_probe = f"""
+INSERT INTO credeals.cre_source_index(brokerage_id,external_id,url,source_key,soft_deleted)
+SELECT id,'historic-index','https://example.test/?other=1&pv=' || repeat('E',64) || '#old','{SOURCE}',true
+FROM credeals.cre_brokerages WHERE slug='cbre';
+"""
+        for seed, expected in ((probe, "A"), (index_probe, "AB")):
+            trial = write.replace("COMMIT;", """
+SELECT string_agg(right(external_id,1),'' ORDER BY external_id)
+FROM _flow_partition WHERE listing_id IS NOT NULL;
+ROLLBACK;""")
+            assert sql(trial.replace("BEGIN;", "BEGIN;"+seed, 1)) == expected
         sql(write)
         result = sql(exact_readback_sql(pr, attempt))
         fields = ("jobs", "expected", "accounted", "emitted", "mismatches", "unknown", "sale", "lease", "both",
