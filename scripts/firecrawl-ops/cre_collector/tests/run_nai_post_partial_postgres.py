@@ -72,6 +72,7 @@ def main():
 INSERT INTO credeals.cre_listings (brokerage_id,external_id,source_url,canonical_url,status,title,lat,scraped_at,raw_data)
 SELECT id,'infabode:1','https://infabode.com/services/listings/1',NULL,'active','Existing title',45.123456789012345,
  '2026-11-05T09:00:00Z','{"sourceKey":"nai-global","id":"infabode:1","existing":true}'::jsonb
+   || jsonb_build_object('older',repeat('x',11300000),'precision',1.123456789012345678901::numeric)
 FROM credeals.cre_brokerages WHERE slug='nai-global';
 INSERT INTO credeals.cre_listings (brokerage_id,external_id,source_url,canonical_url,status,title,scraped_at,raw_data)
 SELECT id,'infabode:old','https://example.test/old',
@@ -117,6 +118,7 @@ SELECT id,'Preserve me' FROM credeals.cre_listings WHERE external_id='infabode:1
         staged = partition["staged"]
         result = sql(identity_probe_sql(staged)).split("|", 3)
         assert result[:2] == ["3", "3"]
+        assert len(result[3].encode()) < 32_768, "history leaked into the shared checkpoint"
         held, before = json.loads(result[2]), json.loads(result[3], parse_float=Decimal)
         assert held == ["infabode:2"], held
         manifest["sources"]["nai-global"]["nai_post_identity_probe"] = {
@@ -141,6 +143,12 @@ SELECT id,'Preserve me' FROM credeals.cre_listings WHERE external_id='infabode:1
         readback = partial_readback_sql(staged, held, before, job_id,
                                         "2026-11-05T09:59:00Z", "2026-11-05T10:01:00Z")
         assert sql(readback) == "1|3|0"
+        for field in ("{older}", "{naiPublicPostHistory,entries,0,recordBase64}"):
+            assert sql("BEGIN; UPDATE credeals.cre_listings SET raw_data=jsonb_set(raw_data,'"
+                       + field + "', 'null') WHERE external_id='infabode:1'; "
+                       + readback + "; ROLLBACK;") == "1|3|1"
+        assert sql("BEGIN; UPDATE credeals.cre_listing_contacts SET name='Changed'; "
+                   + readback + "; ROLLBACK;") == "1|3|1"
         # The previous partial deliberately leaves canonical_url NULL. Its
         # retained alias must still fence a different post on a later run.
         alias_peer = stage_post(post(4, post(3)["canonicalUrl"]), "gen-1")
@@ -166,6 +174,20 @@ SELECT json_build_object(
                           "new_rows": 1, "index_rows": 0}, result
         assert sql("BEGIN; UPDATE credeals.cre_listings SET status='active' WHERE external_id='infabode:3'; "
                    + readback + "; ROLLBACK;") == "1|3|1"
+        # A later pass must append exactly once and keep every earlier entry.
+        repeat = post(1)
+        repeat.update(inventoryObservedAt="2026-11-05T10:00:10Z", detailObservedAt="2026-11-05T10:00:11Z")
+        more = [stage_post(repeat, "gen-1")]
+        again = sql(identity_probe_sql(more)).split("|", 3)
+        assert json.loads(again[2]) == [] and len(again[3]) < 32_768
+        args = (more, [], json.loads(again[3], parse_float=Decimal), str(uuid.uuid4()),
+                "2026-11-05T09:59:00Z", "2026-11-05T10:01:00Z")
+        sql(build_partial_sql(*args))
+        check = partial_readback_sql(*args)
+        assert sql(check) == "1|1|0"
+        assert sql("BEGIN; UPDATE credeals.cre_listings SET raw_data=raw_data #- "
+                   "'{naiPublicPostHistory,entries,0}' WHERE external_id='infabode:1'; "
+                   + check + "; ROLLBACK;") == "1|1|1"
         # An exact owned identity may fill a NULL title and a NULL coordinate
         # pair, but never overwrite a populated field or incomplete pair.
         sql("""
@@ -318,8 +340,11 @@ FROM credeals.cre_brokerages WHERE slug='nai-global';
         terminal_job = str(uuid.uuid4())
         sql(build_partial_sql(terminal_rows, terminal_held, terminal_before, terminal_job,
                               "2026-11-05T09:59:00Z", "2026-11-05T10:01:00Z"))
-        assert sql(partial_readback_sql(terminal_rows, terminal_held, terminal_before, terminal_job,
-                                        "2026-11-05T09:59:00Z", "2026-11-05T10:01:00Z")) == "1|2|0"
+        terminal_check = partial_readback_sql(terminal_rows, terminal_held, terminal_before, terminal_job,
+                                              "2026-11-05T09:59:00Z", "2026-11-05T10:01:00Z")
+        assert sql(terminal_check) == "1|2|0"
+        assert sql("BEGIN; UPDATE credeals.cre_listings SET raw_data='{}' WHERE external_id='infabode:8'; "
+                   + terminal_check + "; ROLLBACK;") == "1|2|1"
         assert sql("SELECT count(*) FROM credeals.cre_listings WHERE external_id='infabode:8' "
                    "AND status='withdrawn' AND title='Terminal original';") == "1"
         assert sql("SELECT count(*) FROM credeals.cre_listings WHERE external_id='infabode:9' AND status IS NULL;") == "1"

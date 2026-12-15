@@ -22,9 +22,9 @@ from tests.test_nai_post_partial import post
 
 def run_mixed_contract(sql, container_name, shared_tmp, *, inventory_only=False):
     with tempfile.TemporaryDirectory(prefix="nai-mixed-contract-", delete=False) as temporary:
-        root = Path(temporary)
+        root = Path(temporary).resolve()
         print(f"NAI mixed private evidence: {root}", flush=True)
-        run_dir = root / "generation-mixed"
+        run_dir = root / refresh.allocate_run_id()
         run_dir.mkdir()
         db_url = "postgresql://postgres:synthetic-only@localhost/postgres"
         target = ingest.database_target_fingerprint_from_url(db_url)["value"]
@@ -37,6 +37,11 @@ def run_mixed_contract(sql, container_name, shared_tmp, *, inventory_only=False)
 INSERT INTO credeals.cre_source_baseline
     (source_key, brokerage_slug, median_active_rows, last_active_rows)
 VALUES ('savills', 'savills', 2, 2), ('nai-global', 'nai-global', 1080, 1080);
+-- The production incident embedded 11 MB of prior history in every worker request.
+INSERT INTO credeals.cre_listings (brokerage_id,external_id,source_url,status,scraped_at,raw_data)
+SELECT id,'infabode:1','https://infabode.com/services/listings/1',NULL,NULL,
+       jsonb_build_object('sourceKey','nai-global','id','infabode:1','older',repeat('x',11300000))
+FROM credeals.cre_brokerages WHERE slug='nai-global';
 INSERT INTO credeals.cre_listings
     (brokerage_id,external_id,source_url,canonical_url,status,title,scraped_at,raw_data)
 SELECT id,'infabode:old','https://example.test/old',
@@ -134,7 +139,12 @@ console.log(JSON.stringify({...mapped, sourceKey:'nai-global', transactionMode:'
              patch.object(refresh, "_start_cohort_collection", start), \
              refresh.SharedLock(lock_path, recovery_required=True) as owner:
             try:
-                manifest["preflight"]["shared_lock"] = str(lock_path)
+                before = run_dir / "pre-validation.json"
+                argv = refresh.build_validate_argv(before, str(env_file), expected_db_target_sha256=target,
+                                                   profile="checkpoint-preflight")
+                assert refresh.run_command(argv, run_dir / "logs" / "before.log", env=env) == 0
+                manifest["preflight"].update(shared_lock=str(lock_path), validation_path=before.name,
+                                              validation_sha256=refresh.sha256_file(before))
                 failures = pipeline.run_bounded_pipeline(run_dir, manifest, sources, page_cap=3, concurrency=1,
                     attempts_this_run=1, env_file=str(env_file), source_workers=2, owner_check=owner._require_authority)
                 results = manifest["pipeline"]["source_results"]
@@ -146,6 +156,9 @@ console.log(JSON.stringify({...mapped, sourceKey:'nai-global', transactionMode:'
                 assert gate["current_inventory_proof"]["emitted_count"] == 1
                 assert gate["current_inventory_proof"]["held_count"] == 1
                 assert results["savills"]["state"] == "verified"
+                assert (run_dir / "manifest.json").stat().st_size < 1024 * 1024
+                assert sql("SELECT length(raw_data->>'older') FROM credeals.cre_listings "
+                           "WHERE external_id='infabode:1'") == "11300000"
                 assert results["matthews"]["state"] == "failed"
                 assert manifest["sources"]["nai-global"]["readback"]["kind"] == "nai_public_post_partial"
                 assert sql("SELECT count(*) FROM credeals.cre_listings WHERE external_id='infabode:1' AND status IS NULL") == "1"

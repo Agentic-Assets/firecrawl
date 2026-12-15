@@ -367,6 +367,29 @@ def _url_key(expression):
             + "), ':443(?=[/?#]|$)', '', 'g'), '/+(?=\\?|$)', '', 'g')")
 
 
+def _digest_sql(value):
+    return f"encode(sha256(convert_to(({value})::text,'UTF8')),'hex')"
+
+
+def _parent_proof():
+    """Keep history in Postgres. Bind both the original and the exact expected append."""
+    entry = """jsonb_build_object('schema','nai-public-post-entry/v1',
+      'observedAt',s.r->>'observed_at','recordBase64',s.r->>'observation_base64',
+      'aliasKey',s.r->'alias_key')"""
+    after = f"""CASE
+      WHEN jsonb_typeof(own.raw_data#>'{{naiPublicPostHistory,entries}}')='array'
+        THEN jsonb_insert(own.raw_data,'{{naiPublicPostHistory,entries,-1}}',{entry},true)
+      WHEN jsonb_typeof(own.raw_data)='object' AND NOT own.raw_data ? 'naiPublicPostHistory'
+        THEN own.raw_data || jsonb_build_object('naiPublicPostHistory',
+          jsonb_build_object('schema','nai-public-post-history/v1','identityScope','infabode_public_post',
+            'externalId',s.r->>'external_id','entries',jsonb_build_array({entry})))
+      END"""
+    return f"""CASE WHEN own.id IS NOT NULL THEN
+      (to_jsonb(own) - 'raw_data') || jsonb_build_object(
+        '__nai_before_sha256', {_digest_sql("own.raw_data")}, '__nai_after_sha256', {_digest_sql(after)})
+      END"""
+
+
 def identity_probe_sql(staged):
     """Return source-bound parent/index preimages and collision holds.
 
@@ -448,7 +471,7 @@ conflicts AS (
 SELECT (SELECT count(*) FROM candidate) staged, (SELECT count(*) FROM scoped) joined,
  COALESCE((SELECT json_agg(external_id ORDER BY external_id) FROM conflicts),'[]'::json)::text held,
  COALESCE((SELECT jsonb_agg(jsonb_build_object('external_id',s.r->>'external_id',
-   'listing',to_jsonb(own),'source_index',to_jsonb(si),'children',jsonb_build_object(
+   'listing',{_parent_proof()},'source_index',to_jsonb(si),'children',jsonb_build_object(
      'contacts',COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM credeals.cre_listing_contacts c WHERE c.listing_id=own.id),'[]'::jsonb),
      'documents',COALESCE((SELECT jsonb_agg(to_jsonb(d) ORDER BY d.id) FROM credeals.cre_listing_documents d WHERE d.listing_id=own.id),'[]'::jsonb),
      'images',COALESCE((SELECT jsonb_agg(to_jsonb(i) ORDER BY i.id) FROM credeals.cre_listing_images i WHERE i.listing_id=own.id),'[]'::jsonb),
@@ -608,6 +631,7 @@ def partial_readback_sql(staged, held, preimage, job_id, started_at, finished_at
                  "recordBase64": row["observation_base64"], "aliasKey": row["alias_key"]}
         listing = previous["listing"]
         geo = None
+        compact = listing is not None and "__nai_before_sha256" in listing
         if row["external_id"] in held:
             raw = None
         elif listing is None:
@@ -616,7 +640,12 @@ def partial_readback_sql(staged, held, preimage, job_id, started_at, finished_at
                    "identityScope": SCOPE, "naiPublicPostHistory": {
                        "schema": "nai-public-post-history/v1", "identityScope": SCOPE,
                        "externalId": row["external_id"], "entries": [entry]}}
+        elif compact:
+            raw = listing["__nai_after_sha256"]
+            if not isinstance(raw, str) or not re.fullmatch(r"[0-9a-f]{64}", raw):
+                raise ValueError("NAI expected append proof missing")
         else:
+            # Older receipts carry the complete prior raw_data object.
             raw = copy.deepcopy(listing["raw_data"])
             history = raw.get("naiPublicPostHistory")
             if history is None:
@@ -624,7 +653,8 @@ def partial_readback_sql(staged, held, preimage, job_id, started_at, finished_at
                            "externalId": row["external_id"], "entries": []}
                 raw["naiPublicPostHistory"] = history
             history["entries"].append(entry)
-        expected.append({"r": row, "p": previous, "held": row["external_id"] in held, "raw": raw, "geo": geo})
+        expected.append({"r": row, "p": previous, "held": row["external_id"] in held,
+                         "compact": compact, "raw": raw, "geo": geo})
     payload = _payload(expected)
     fields = ("transaction_type", "property_type", "title", "city", "state",
               "description", "size_sf", "available_sf", "min_divisible_sf", "max_divisible_sf",
@@ -636,10 +666,12 @@ def partial_readback_sql(staged, held, preimage, job_id, started_at, finished_at
     geo_mismatches = " OR ".join(f"listing->>'{key}' IS DISTINCT FROM geo->>'{key}'" for key in GEO_COLS)
     return f"""
 WITH expected AS (
- SELECT value->'r' r,value->'p' p,(value->>'held')::boolean held,value->'raw' raw,value->'geo' geo
+ SELECT value->'r' r,value->'p' p,(value->>'held')::boolean held,value->'raw' raw,value->'geo' geo,
+        (value->>'compact')::boolean compact
  FROM jsonb_array_elements({payload}::jsonb)
 ), observed AS (
- SELECT e.*,to_jsonb(l) listing,to_jsonb(si) source_index,
+ SELECT e.*,CASE WHEN e.compact THEN to_jsonb(l)-'raw_data' ELSE to_jsonb(l) END listing,
+ CASE WHEN e.compact THEN {_digest_sql('l.raw_data')} END raw_sha256,to_jsonb(si) source_index,
  encode(float8send(l.lat),'hex') lat_bits,encode(float8send(l.lng),'hex') lng_bits,
  jsonb_build_object(
   'contacts',COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM credeals.cre_listing_contacts c WHERE c.listing_id=l.id),'[]'::jsonb),
@@ -653,8 +685,12 @@ WITH expected AS (
 ), mismatches AS (
  SELECT 1 FROM observed WHERE source_index IS DISTINCT FROM NULLIF(p->'source_index','null'::jsonb)
  OR children IS DISTINCT FROM p->'children'
- OR (held AND listing IS DISTINCT FROM NULLIF(p->'listing','null'::jsonb))
- OR (NOT held AND (listing IS NULL OR listing->'raw_data' IS DISTINCT FROM raw
+ OR (held AND CASE WHEN compact THEN
+       listing IS DISTINCT FROM ((p->'listing') - ARRAY['__nai_before_sha256','__nai_after_sha256'])
+       OR raw_sha256 IS DISTINCT FROM p->'listing'->>'__nai_before_sha256'
+     ELSE listing IS DISTINCT FROM NULLIF(p->'listing','null'::jsonb) END)
+ OR (NOT held AND (listing IS NULL OR CASE WHEN compact THEN raw_sha256 IS DISTINCT FROM (raw#>>'{{}}')
+                                            ELSE listing->'raw_data' IS DISTINCT FROM raw END
    OR listing->>'source_url' IS DISTINCT FROM r->>'source_url'
    OR (p->'listing'='null'::jsonb AND (
        listing->>'status' IS NOT NULL OR listing->>'canonical_url' IS NOT NULL
@@ -662,7 +698,7 @@ WITH expected AS (
        OR listing->>'scraped_at' IS NOT NULL OR {projected} OR {geo_mismatches}))
    OR (p->'listing'<>'null'::jsonb AND (
       (listing - ARRAY['updated_at','raw_data','title','lat','lng']) IS DISTINCT FROM
-      ((p->'listing') - ARRAY['updated_at','raw_data','title','lat','lng'])
+      ((p->'listing') - ARRAY['updated_at','raw_data','title','lat','lng','__nai_before_sha256','__nai_after_sha256'])
       OR listing->'title' IS DISTINCT FROM COALESCE(NULLIF(p->'listing'->'title','null'::jsonb),r->'title')
       OR CASE WHEN p->'listing'->>'lat' IS NULL AND p->'listing'->>'lng' IS NULL
                     AND r->>'lat' IS NOT NULL AND r->>'lng' IS NOT NULL
