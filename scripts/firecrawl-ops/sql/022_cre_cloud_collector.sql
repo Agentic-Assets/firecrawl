@@ -50,13 +50,9 @@ BEGIN
       EXECUTE format('CREATE POLICY cloud_insert ON credeals.%I FOR INSERT TO cre_cloud_collector WITH CHECK (%s)', t, guard);
     END IF;
     IF t=ANY(mutable) THEN
-      IF t='cre_source_index' THEN
-        GRANT UPDATE (source_key,url,fingerprint,soft_deleted,observed_status,presence_generation,
-          presence_changed_at,observation_present,last_seen,last_enumerated_at)
-          ON credeals.cre_source_index TO cre_cloud_collector;
-      ELSE
-        EXECUTE format('GRANT UPDATE ON credeals.%I TO cre_cloud_collector', t);
-      END IF;
+      -- Interra and Buildout acquire SHARE ROW EXCLUSIVE on the index and
+      -- parent before verifying aliases. Column-only UPDATE cannot take this lock.
+      EXECUTE format('GRANT UPDATE ON credeals.%I TO cre_cloud_collector', t);
       EXECUTE format('CREATE POLICY cloud_update ON credeals.%I FOR UPDATE TO cre_cloud_collector USING (true) WITH CHECK (%s)', t, guard);
     END IF;
     -- The collector builds a verified refresh set before replacing child rows.
@@ -77,7 +73,11 @@ END
 $access$;
 DO $check$
 BEGIN
-  IF NOT has_schema_privilege('cre_cloud_collector','credeals','USAGE') OR EXISTS (
+  IF NOT has_schema_privilege('cre_cloud_collector','credeals','USAGE')
+     OR NOT has_table_privilege('cre_cloud_collector','credeals.cre_source_index','UPDATE')
+     OR NOT has_table_privilege('cre_cloud_collector','credeals.cre_listings','UPDATE')
+     OR has_table_privilege('cre_cloud_collector','credeals.cre_listings','DELETE,TRUNCATE')
+     OR EXISTS (
     SELECT FROM pg_proc WHERE oid='credeals.search_cre_listings(text,text,text,text,text)'::regprocedure
       AND prosecdef
   ) THEN
