@@ -674,12 +674,12 @@ response caches for strict source reads, expires resumable generations after
 24 hours and validates artifact provenance. Serial mode stops on a refused
 source gate; all configured artifacts must pass their source gates
 and the aggregate gate before live ingest begins. In opt-in pipeline mode,
-each sealed unit must pass its own source and aggregate gates before its
-serial database transaction; another source may continue collecting.
+each source seals separately and passes its own source and aggregate gates.
+Verify its transaction before the next write. Collection can overlap.
 Before sealing, exactly bound standard `hold`/`first_seen` refusals become
 terminal source failures while other eligible sources continue. Invalid or
-uncertain evidence and sealed-unit refusals remain globally terminal; see
-the pre-seal and retained-artifact accounting contract in `START_HERE.md`.
+uncertain evidence stops new writes. Continue after an ingest refusal only
+with confirmed settlement and exact rollback evidence. See `START_HERE.md`.
 Ordinary `first_seen` requires an explicit
 reviewed baseline seed and readback before resuming the same immutable run.
 Explicit current-inventory admission preserves the absent baseline and raw

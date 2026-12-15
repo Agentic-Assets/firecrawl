@@ -1480,43 +1480,14 @@ def run_bounded_pipeline(
                         close_colliers_admission()
                         counts()
                         continue
-                    oversized_index = next(
-                        (
-                            index
-                            for index, source in enumerate(ready)
-                            if (manifest["sources"][source].get("candidate") or {}).get(
-                                "bytes", 0
-                            )
-                            >= budget.soft_bytes
-                        ),
-                        None,
-                    )
-                    if oversized_index is not None and active:
+                    # Seal one source at a time so its exact readback is final
+                    # before a later source can roll back. Acquisition still overlaps.
+                    checkpoint = manifest["sources"][ready[0]]
+                    if active and (checkpoint.get("candidate") or {}).get("bytes", 0) >= budget.soft_bytes:
                         time.sleep(0.05)
                         continue
-                    take = (
-                        budget.max_pending
-                        if oversized_index is None
-                        else (oversized_index or 1)
-                    )
-                    # A guardable write owns a singleton unit so an exact
-                    # rollback cannot strand peers without a verified audit.
-                    from source_fields.buildout_checkpoint_partition import selected as buildout_partition_selected
-                    from source_fields.cbre_dealflow_shortfall import eligible_configuration as dealflow_shortfall_enabled
-
-                    guarded = next((source for source in ready[:take] if source in {"pyramid-brokerage", "transwestern", "jll", "daum-commercial", "avison-young", "interra-realty"}
-                                    or (source == "cbre-dealflow" and dealflow_shortfall_enabled(manifest["config"]))
-                                    or buildout_partition_selected(manifest, source)
-                                    or (source == "matthews" and (manifest["sources"][source].get("attempts") or [{}])[-1].get("matthews_partial_candidate", {}).get("state") == "sealed_unadmitted")
-                                    or refresh.colliers_partial_candidate(manifest, source)
-                                    or (source == "colliers" and
-                                        (manifest["sources"][source].get("attempts") or [{}])[-1]
-                                        .get("colliers_partial", {}).get("outcome") == "source_error")), None)
-                    if guarded is not None:
-                        index = ready.index(guarded)
-                        take = index if index else 1
-                    preparing = tuple(ready[:take])
-                    del ready[: len(preparing)]
+                    source = ready.pop(0)
+                    preparing = (source,)
                     unit_id = f"unit-{len(state['units']) + 1:04d}"
                     unit = {
                         "unit_id": unit_id,
@@ -1527,50 +1498,33 @@ def run_bounded_pipeline(
                     }
                     state["units"].append(unit)
                     state["active_unit"] = unit_id
-                    for source in preparing:
-                        checkpoint = manifest["sources"][source]
-                        checkpoint["pipeline_stage"] = "validating"
-                        state["source_timings"][source]["validation_started_at"] = (
-                            refresh.utc_now()
-                        )
+                    checkpoint["pipeline_stage"] = "validating"
+                    state["source_timings"][source]["validation_started_at"] = refresh.utc_now()
                     counts()
                     refresh.save_manifest(run_dir, manifest)
-                    prepared = []
-                    for source in preparing:
-                        try:
-                            if not prepare_candidate(run_dir, manifest, source):
-                                raise refresh.ArtifactValidationError(
-                                    "candidate validation failed"
-                                )
-                        except refresh.ArtifactValidationError as exc:
-                            checkpoint = manifest["sources"][source]
-                            checkpoint["state"] = "artifact_rejected"
-                            checkpoint["attempts"][-1]["error"] = str(exc)
-                            archive_failed_candidate(run_dir, manifest, source)
-                            partial = checkpoint["attempts"][-1].get("colliers_partial") or {}
-                            if (source == "colliers" and partial.get("state") == "sealed_local"
-                                    and partial.get("outcome") == "source_error"):
-                                # Run partial windows on the regular foreground lane,
-                                # after already-ready peers have had their turn.
-                                partial_ready.append(source)
-                                continue
-
+                    try:
+                        if not prepare_candidate(run_dir, manifest, source):
+                            raise refresh.ArtifactValidationError("candidate validation failed")
+                    except refresh.ArtifactValidationError as exc:
+                        checkpoint["state"] = "artifact_rejected"
+                        checkpoint["attempts"][-1]["error"] = str(exc)
+                        archive_failed_candidate(run_dir, manifest, source)
+                        partial = checkpoint["attempts"][-1].get("colliers_partial") or {}
+                        if (source == "colliers" and partial.get("state") == "sealed_local"
+                                and partial.get("outcome") == "source_error"):
+                            # Let ready peers run before the partial window.
+                            partial_ready.append(source)
+                        else:
                             retry_or_fail(source, "artifact validation failed")
-                            continue
-                        prepared.append(source)
-                    # Check each prepared source once at the final pre-seal
-                    # boundary, before any member can enter a database unit.
-                    qualified = []
-                    for source in prepared:
+                    else:
                         if preseal_source_gate(run_dir, manifest, source, env_file):
-                            qualified.append(source)
+                            sealed = preparing
                         else:
                             terminal_source_holds.add(source)
                             reason = ("all emitted observations held by target checks"
-                                      if manifest["sources"][source].get("partial_probe_hold") == "all_emitted_target_held"
+                                      if checkpoint.get("partial_probe_hold") == "all_emitted_target_held"
                                       else "pre-seal source gate refused")
                             retry_or_fail(source, reason)
-                    sealed = tuple(qualified)
                     preparing = ()
                     unit.update(
                         sources=list(sealed), state="sealed" if sealed else "rejected"

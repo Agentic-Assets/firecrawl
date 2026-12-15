@@ -759,7 +759,7 @@ readiness and private credential gates. Installer preview still creates no task;
 registration/activation and cadence changes remain separate operator actions.
 
 The full [pipeline contract](../../../scripts/firecrawl-ops/cre_collector/START_HERE.md#opt-in-stage-overlap)
-owns provider lanes, byte/disk backpressure, immediate sealed units, cohort audit
+owns provider lanes, byte/disk backpressure, single-source units, per-source audit
 semantics, exact evidence paths and hard-stop reconciliation. Terminal Slack
 summaries list qualified brokerages and counts, with honest partial outcomes.
 
