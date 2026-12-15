@@ -1,6 +1,10 @@
-import { cancelResponseBody, readBoundedUtf8, ResponseBodyDeadlineError, ResponseBodyLimitError } from "../lib/response-body.js";
+import { cancelResponseBody, readBoundedBytes, ResponseBodyDeadlineError, ResponseBodyLimitError } from "../lib/response-body.js";
 import { Agent, fetch as undiciFetch } from "undici";
 import { requireFreshDetails } from "../lib/freshness.js";
+import {
+  recordDirectProviderAttemptStarted, recordDirectProviderAttemptCompleted,
+  recordDirectProviderPacingWaitStarted, recordDirectProviderPacingWaitCompleted,
+} from "../lib/performance.js";
 
 export const MATTHEWS_FETCH_TIMEOUT_MS = 30_000;
 export const MATTHEWS_MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
@@ -9,14 +13,20 @@ const NATIVE_FETCH = globalThis.fetch;
 let matthewsNextSlot = 0;
 let matthewsInterval = 1800;
 
-const matthewsSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+type MatthewsMetricRole = "sitemap" | "detail";
 
-async function matthewsGate(): Promise<void> {
+async function matthewsSleep(ms: number, role?: MatthewsMetricRole): Promise<void> {
+  const token = role && recordDirectProviderPacingWaitStarted(role, ms, "matthews");
+  try { await new Promise<void>((resolve) => setTimeout(resolve, ms)); }
+  finally { recordDirectProviderPacingWaitCompleted(token); }
+}
+
+async function matthewsGate(role?: MatthewsMetricRole): Promise<void> {
   const now = Date.now();
   const slot = Math.max(now, matthewsNextSlot);
   matthewsNextSlot = slot + matthewsInterval;
   const wait = slot - now;
-  if (wait > 0) await matthewsSleep(wait);
+  if (wait > 0) await matthewsSleep(wait, role);
 }
 
 export function matthewsFetchOptions(
@@ -81,23 +91,24 @@ export class MatthewsResponseLimitError extends Error {
  * two buffers, and the final decoded string has its own representation cost.
  * One deadline race avoids retaining a pending deadline reaction per chunk.
  */
-export async function matthewsResponseText(
+async function matthewsResponsePayload(
   response: Pick<Response, "body">,
   controller: AbortController,
   timeoutMs = MATTHEWS_FETCH_TIMEOUT_MS,
   maxBytes = MATTHEWS_MAX_RESPONSE_BYTES
-): Promise<string> {
+): Promise<{ html: string; payloadBytes: number }> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 || maxBytes > MATTHEWS_MAX_RESPONSE_BYTES) {
     throw new RangeError("Matthews response body limit must be a positive safe integer at most 32 MiB");
   }
-  if (response.body === null) return "";
+  if (response.body === null) return { html: "", payloadBytes: 0 };
   const reader = response.body.getReader();
   try {
-    return await readBoundedUtf8(reader, {
+    const bytes = await readBoundedBytes(reader, {
       maxBytes,
       signal: controller.signal,
       deadlineAt: performance.now() + timeoutMs,
     });
+    return { html: new TextDecoder().decode(bytes), payloadBytes: bytes.byteLength };
   } catch (error) {
     const cause = error instanceof ResponseBodyLimitError
       ? new MatthewsResponseLimitError(maxBytes)
@@ -111,6 +122,12 @@ export async function matthewsResponseText(
   } finally {
     try { reader.releaseLock(); } catch { /* preserve the request outcome */ }
   }
+}
+
+export async function matthewsResponseText(
+  ...args: Parameters<typeof matthewsResponsePayload>
+): Promise<string> {
+  return (await matthewsResponsePayload(...args)).html;
 }
 
 type MatthewsFetchResult = {
@@ -177,13 +194,16 @@ export async function matthewsFetch(
 ): Promise<MatthewsFetchResult> {
   let lastError: unknown = null;
   const role = matthewsRequestRole(url);
+  const metricRole = role === "sitemap" || role === "detail" ? role : undefined;
   for (let attempt = 0; attempt < 6; attempt++) {
-    await matthewsGate();
+    await matthewsGate(metricRole);
     const started = performance.now();
     let phase: "headers" | "body" | "http" = "headers";
     let status = 0;
     let confirmRedirectCleanup = false;
     let attemptError: unknown = null;
+    let acceptedResponse = false;
+    let payloadBytes: number | undefined;
     const controller = new AbortController();
     // Own each transport so a provider socket that ignores abort cannot remain
     // alive after a timed-out attempt and keep the collector process running.
@@ -195,6 +215,9 @@ export async function matthewsFetch(
           keepAliveTimeout: 1,
         })
       : null;
+    // Each token describes one local fetch attempt; automatic redirect hops
+    // and discarded response bytes are outside this measurement.
+    const token = metricRole && recordDirectProviderAttemptStarted(metricRole, "matthews", false, attempt ? "retry" : "initial");
     try {
       const res = await matthewsFetchResponse(
         url,
@@ -218,11 +241,10 @@ export async function matthewsFetch(
       phase = "http";
       if (res.ok) {
         phase = "body";
-        return {
-          html: await matthewsResponseText(res, controller),
-          status,
-          location: null,
-        };
+        const payload = await matthewsResponsePayload(res, controller);
+        payloadBytes = payload.payloadBytes;
+        acceptedResponse = true;
+        return { html: payload.html, status, location: null };
       }
       // Only settled, exact detail HTTP 404/410 responses are record-local. Provider-wide
       // access denial, throttling, and uncertain cleanup keep the stop fence.
@@ -236,7 +258,11 @@ export async function matthewsFetch(
           confirmRedirectCleanup = true;
           if (!await cancelResponseBody(res.body, 1000)) throw new MatthewsRedirectCleanupUnknown("Matthews redirect body cleanup unknown");
         }
-        return { html: null, status, location: res.headers.get("location") };
+        const location = res.headers.get("location");
+        // A settled redirect can succeed without a measured body. A missing
+        // location or a provider HTTP error still counts as a failed response.
+        acceptedResponse = Boolean(location);
+        return { html: null, status, location };
       }
     } catch (error) {
       // This includes the separately bounded response-body timeout. `status`
@@ -244,11 +270,23 @@ export async function matthewsFetch(
       // to avoid converting a transient body stall into a hard HTTP failure.
       attemptError = error;
     } finally {
-      if (confirmRedirectCleanup && agent) {
-        if (!await confirmMatthewsDestroy(() => agent.destroy())) {
+      try {
+        if (confirmRedirectCleanup && agent && !await confirmMatthewsDestroy(() => agent.destroy())) {
           throw new MatthewsRedirectCleanupUnknown("Matthews redirect dispatcher cleanup unknown");
         }
-      } else agent?.destroy();
+        if (!confirmRedirectCleanup) agent?.destroy();
+      } catch (error) {
+        attemptError = error;
+        throw error;
+      } finally {
+        recordDirectProviderAttemptCompleted(token, {
+          outcome: acceptedResponse && attemptError == null ? "succeeded" : "failed",
+          status: status || undefined, payloadBytes, error: attemptError,
+          errorCategory: attemptError instanceof MatthewsResponseLimitError ? "response_too_large" : undefined,
+          refusal: attemptError instanceof MatthewsRedirectCleanupUnknown ? "cleanup_unknown" :
+            status === 403 ? "denial" : status === 429 || status === 503 ? "delay" : undefined,
+        });
+      }
     }
     if (attemptError instanceof MatthewsRedirectCleanupUnknown) throw attemptError;
     if (matthewsRetryableFetchFailure(status, attemptError)) {
@@ -262,7 +300,7 @@ export async function matthewsFetch(
         cooldownMs,
         nextAction: attempt < 5 ? "retry_after_cooldown" : "final_cooldown_before_failure",
       });
-      await matthewsSleep(cooldownMs);
+      await matthewsSleep(cooldownMs, metricRole);
       continue;
     }
     logMatthewsAttempt({

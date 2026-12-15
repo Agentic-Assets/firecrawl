@@ -71,9 +71,11 @@ def _leaf_proof(leaf, row):
     except (KeyError, TypeError, AttributeError, ValueError) as exc:
         raise ValueError("Transwestern role detail observation missing") from exc
     provenance = leaf.get("freshnessProvenance")
-    if not isinstance(provenance, dict) or (
-        provenance.get("method"), provenance.get("cacheDisposition")
-    ) != ("transwestern_detail_page", "live"):
+    if (
+        not isinstance(provenance, dict)
+        or provenance.get("method") != "transwestern_detail_page"
+        or provenance.get("cacheDisposition") not in ("live", "generation_cache")
+    ):
         raise ValueError("Transwestern role detail provenance missing")
     photos = leaf.get("photos", [])
     if not isinstance(photos, list):
@@ -138,6 +140,34 @@ def _leaf_proof(leaf, row):
     return photos, entries, primary
 
 
+def _shared_detail_binding(leaf, transaction):
+    provenance = leaf["freshnessProvenance"]
+    generation = provenance.get("generationId")
+    facts = leaf.get("transwesternBuildingFacts")
+    body = facts.get("bodySha256") if isinstance(facts, dict) else None
+    feed = leaf.get("rawTranswesternFeed")
+    fields = ("PageUrl", "BuildingName", "FullAddress", "City", "State", "ZipCode")
+    identity = tuple(feed.get(field) for field in fields) if isinstance(feed, dict) else ()
+    if (
+        leaf.get("transactionMode") != transaction
+        or leaf.get("transactionType") != "Sale/Lease"
+        or leaf.get("transwesternBucket") != "Sale or Lease"
+        or provenance.get("detailScope") != "detail_page"
+        or not isinstance(generation, str)
+        or not generation.strip()
+        or not isinstance(body, str)
+        or not re.fullmatch(r"[a-f0-9]{64}", body)
+        or facts.get("sourceUrl") != leaf["url"]
+        or facts.get("observedAt") != leaf["detailObservedAt"]
+        or leaf["id"] == "-"
+        or not identity
+        or any(not isinstance(value, str) or not value.strip() for value in identity)
+        or identity[0] != leaf["id"]
+    ):
+        raise ValueError("invalid Transwestern shared detail binding")
+    return generation, leaf["detailObservedAt"], body, identity
+
+
 def role_proof(row):
     """Validate all owned raw passes and return only final staged role evidence."""
     if (
@@ -169,8 +199,14 @@ def role_proof(row):
     leaf_photos = set()
     excluded = {}
     selected = None
+    live_detail = []
+    shared_detail = []
     for leaf in _leaves(row.get("raw_data")):
         photos, entries, primary = _leaf_proof(leaf, row)
+        if leaf["freshnessProvenance"]["cacheDisposition"] == "generation_cache":
+            shared_detail.append(leaf)
+        else:
+            live_detail.append(leaf)
         leaf_photos.update(photos)
         if primary and primaries == [primary["url"]] and selected is None:
             selected = primary
@@ -181,6 +217,12 @@ def role_proof(row):
             if prior is not None and prior != entry:
                 raise ValueError("conflicting Transwestern exclusion roles")
             excluded[entry["url"]] = entry
+    if shared_detail and (
+        len(shared_detail) != 1
+        or len(live_detail) != 1
+        or _shared_detail_binding(shared_detail[0], "lease") != _shared_detail_binding(live_detail[0], "sale")
+    ):
+        raise ValueError("Transwestern shared detail lacks an exact live sale observation")
     if retained != leaf_photos:
         raise ValueError("Transwestern staged/leaf photo membership differs")
     return {"excluded": list(excluded.values()), "primary": selected}

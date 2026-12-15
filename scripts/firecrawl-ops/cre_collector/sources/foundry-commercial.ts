@@ -33,6 +33,7 @@ import {
 import {
   classifyFoundryStatus,
   explicitFoundryTenures,
+  foundryAvailableOffer,
   foundryTitleTenure,
   type FoundryStatusDecision,
 } from "./pure/foundry-status.js";
@@ -207,6 +208,29 @@ function foundryStatusFromNotes(notes: string[]): FoundryStatusDecision {
   return classifyFoundryStatus(notes[0] ?? null);
 }
 
+function foundryVisibleText($: cheerio.CheerioAPI, node: cheerio.Cheerio<any>): string | null {
+  const concealed = (element: cheerio.Cheerio<any>) => {
+    const style = element.attr("style")?.replace(/\/\*[\s\S]*?\*\//g, "") ?? "";
+    return element.is("[hidden], [inert], template, script, style, noscript")
+      || element.attr("aria-hidden")?.trim().toLowerCase() === "true"
+      || /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))\b/i.test(style);
+  };
+  if (node.parents().addBack().toArray().some(element => concealed($(element)))) return null;
+  const visible = node.clone();
+  visible.find("*").filter((_, element) => concealed($(element))).remove();
+  return clean(visible.text());
+}
+
+function foundryBannerOffer($: cheerio.CheerioAPI, heading: string) {
+  const hero = $(".hero--property");
+  const notes = hero.find("ul.property-notes");
+  if (hero.length !== 1 || notes.length !== 1 || $(".property-notes").length !== 1
+    || foundryVisibleText($, hero.find("h1")) !== heading) return null;
+  const items = notes.children("li").toArray().map(element => foundryVisibleText($, $(element)));
+  if (classifyFoundryStatus(items[0] ?? null).status !== "available") return null;
+  return foundryAvailableOffer(heading, items.filter((text): text is string => Boolean(text)));
+}
+
 export function parseFoundryCommercialDetail(
   html: string,
   requestedUrl: string,
@@ -285,12 +309,16 @@ function parseFoundryPage(
     && listingNodes.length === 1 && listingUrl && foundryUrl(listingUrl, "detail")
     && samePage(listingUrl, requestedUrl);
   const titleTenure = available ? foundryTitleTenure(heading, notes, address) : null;
+  const availableFallback = available && !titleTenure && !observationShell && $("body").hasClass("postid-" + identity);
+  const availableOffer = availableFallback ? foundryBannerOffer($, heading) : null;
+  const indexedFacet = availableFallback ? context.facets?.get(identity) : undefined;
+  const confirmedOffer = availableOffer && (indexedFacet === undefined
+    || (indexedFacet && facetTenures(indexedFacet).join() === availableOffer.tenures.join())) ? availableOffer : null;
   // A filter supplies tenure only. Fully leased properties also appear on the map.
-  const facet = available && !titleTenure && !observationShell
-    && $("body").hasClass("postid-" + identity)
+  const facet = indexedFacet && !availableOffer
     && !/\b(?:sale|lease|sublease|sold|leased|closed|withdrawn|pending|contract|unavailable|off.market|not.available)\b/i.test([heading, ...notes].join(" "))
-    ? context.facets?.get(identity) : null;
-  const tenures = facet ? facetTenures(facet) : titleTenure ? [titleTenure] : noteTenures;
+    ? indexedFacet : null;
+  const tenures = facet ? facetTenures(facet) : titleTenure ? [titleTenure] : confirmedOffer?.tenures ?? noteTenures;
   if (!tenures.length) {
     return heldOutcome(`${status.reason}; no explicit sale or lease tenure found`);
   }
@@ -383,8 +411,9 @@ function parseFoundryPage(
     statusBadge: status.status,
     extraFacts: {
       providerStatus: status.status,
-      providerTenureSource: facet ? "property_filter" : titleTenure ? "property_title" : undefined,
+      providerTenureSource: facet ? "property_filter" : titleTenure ? "property_title" : confirmedOffer?.source,
       ...(facet ? { providerTenureEvidence: facet, propertyNotes: notes } : {}),
+      ...(confirmedOffer ? { providerTenureText: confirmedOffer.text, propertyNotes: notes } : {}),
     },
     brochures,
     photos,

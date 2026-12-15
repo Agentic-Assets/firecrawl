@@ -83,6 +83,10 @@ def exercise_reader(cluster, db, psql):
         result = read()
         assert result["verified_jobs"] == 1
         assert result["held"] == (sorted(held) if group != "unchanged" else []), (group, result)
+        assert result["held_reasons"] == {
+            identity: "identity_conflict_or_unknown" if identity == "stale" else "no_existing_parent"
+            for identity in result["held"]
+        }
         assert result["updated"] == (sorted(updated + unchanged) if group == "mixed" else [])
         where = f"WHERE artifact_run_key='matthews-partial-v1:{binding['artifact_sha256']}'"
         notes = f"SELECT notes FROM credeals.cre_scrape_jobs {where}"
@@ -98,6 +102,8 @@ def exercise_reader(cluster, db, psql):
         sql(update + """((notes::jsonb - 'partition_sha256') || jsonb_build_object(
             'schema','matthews-partial-receipt-v1',
             'held',COALESCE((SELECT jsonb_agg(k ORDER BY k) FROM jsonb_array_elements_text(notes::jsonb->'held') k),'[]'),
+            'held_reasons',COALESCE((SELECT jsonb_object_agg(k,'identity_conflict_or_unknown'::text)
+                FROM jsonb_array_elements_text(notes::jsonb->'held') k),'{}'),
             'updated',COALESCE((SELECT jsonb_agg(k ORDER BY k) FROM jsonb_array_elements_text(notes::jsonb->'updated') k),'[]')))::text """ + where)
         legacy = sql(notes)
         old = json.loads(legacy)
@@ -105,7 +111,7 @@ def exercise_reader(cluster, db, psql):
             assert old["held"] != result["held"], "need a non-C ordering counterexample"
             if group == "mixed":
                 assert old["updated"] != result["updated"]
-        assert read() == result and sql(notes) == legacy
+        assert read() == {**result, "held_reasons": old["held_reasons"]} and sql(notes) == legacy
         if group == "mixed":
             for change in (
                 {"held": old["held"][::-1]}, {"updated": old["updated"][::-1]},
@@ -115,6 +121,7 @@ def exercise_reader(cluster, db, psql):
                 {"updated": ["same"]*len(old["updated"])},
                 {"held": ["Z-hold"]*len(old["held"])},
                 {"held_reasons": {}}, {"held_reasons": {**old["held_reasons"], "Z-hold": "invalid"}},
+                {"held_reasons": {**old["held_reasons"], "Z-hold": "no_existing_parent"}},
                 {"postimage_sha256": "1"*64}, {"binding_sha256": "1"*64},
             ):
                 sql(update + "$json$" + json.dumps({**old, **change}) + "$json$ " + where)
@@ -180,6 +187,8 @@ CREATE FUNCTION credeals.fixture_bad_row() RETURNS trigger LANGUAGE plpgsql AS $
 CREATE TRIGGER fixture_bad_row BEFORE UPDATE ON credeals.cre_listings FOR EACH ROW EXECUTE FUNCTION credeals.fixture_bad_row();
 INSERT INTO credeals.cre_source_index(brokerage_id,external_id,source_key,url,last_seen,last_enumerated_at)
 SELECT id,'known','matthews','https://www.matthews.com/properties/known',NULL,NULL FROM credeals.cre_brokerages WHERE slug='matthews';
+INSERT INTO credeals.cre_source_index(brokerage_id,external_id,source_key,url,last_seen,last_enumerated_at)
+SELECT id,'indexed','matthews','https://www.matthews.com/properties/indexed',NULL,NULL FROM credeals.cre_brokerages WHERE slug='matthews';
 INSERT INTO credeals.cre_listing_images(listing_id,url)
 SELECT id,'https://example.test/old.jpg' FROM credeals.cre_listings WHERE external_id='known';
 INSERT INTO credeals.cre_listing_media(listing_id,media_type,url,title)
@@ -188,7 +197,8 @@ INSERT INTO credeals.cre_listing_links(listing_id,link_type,url)
 SELECT id,'external_listing','https://example.test/old-link' FROM credeals.cre_listings WHERE external_id='known';""")
     staged=stage_observations([observation("known",name="Incoming title",description="New description",buildingSizeSqft=4000,capRatePct=6.5),
                                observation("bad",name="Fails"),observation("conflict",name="Conflicted"),observation("new",name="New"),observation("stale",name="Stale"),
-                               observation("legacy%2f",name="Must remain held")],"fixture","2026-11-06T23:59:00Z","2026-11-07T00:02:00Z")
+                               observation("legacy%2f",name="Must remain held"), observation("indexed",name="Index only")],
+                              "fixture","2026-11-06T23:59:00Z","2026-11-07T00:02:00Z")
     binding = {"artifact_sha256": "a" * 64, "database_target_sha256": "b" * 64,
                "producer_sha": "c" * 40, "generation_id": "fixture", "attempt_id": "d" * 32,
                "started_at": "2026-11-06T23:59:00Z", "finished_at": "2026-11-07T00:02:00Z"}
@@ -196,7 +206,12 @@ SELECT id,'external_listing','https://example.test/old-link' FROM credeals.cre_l
     assert before["occupied_jobs"] == 0 and before["matching_jobs"] == 0 and before["verified_jobs"] == 0, before
     sql(fill_sql(staged, binding))
     receipt = json.loads(sql(readback_sql(staged, binding)))
-    assert receipt == {"occupied_jobs": 1, "matching_jobs": 1, "verified_jobs": 1, "held": ["bad", "conflict", "legacy%2f", "new", "stale"], "held_reasons": {"legacy%2f": "identity_conflict_or_unknown", "bad": "record_write_rejected", "conflict": "identity_conflict_or_unknown", "new": "identity_conflict_or_unknown", "stale": "identity_conflict_or_unknown"}, "updated": ["known"]}, receipt
+    assert receipt == {"occupied_jobs": 1, "matching_jobs": 1, "verified_jobs": 1,
+                       "held": ["bad", "conflict", "indexed", "legacy%2f", "new", "stale"],
+                       "held_reasons": {"bad": "record_write_rejected", "conflict": "identity_conflict_or_unknown",
+                                        "indexed": "identity_conflict_or_unknown", "legacy%2f": "identity_conflict_or_unknown",
+                                        "new": "no_existing_parent", "stale": "identity_conflict_or_unknown"},
+                       "updated": ["known"]}, receipt
     reread=sql("""SELECT jsonb_build_object('title',title,'description',description,'status',status,'raw_data',raw_data,
 'size_sf',size_sf,'cap_rate',cap_rate,'images',(SELECT jsonb_agg(url) FROM credeals.cre_listing_images WHERE listing_id=l.id)) FROM credeals.cre_listings l WHERE external_id='known';""")
     assert json.loads(reread)=={"title":"Existing title","description":"New description","status":"active","raw_data":{"old":"retained"},"size_sf":4000,"cap_rate":0.065,"images":["https://example.test/old.jpg"]}, reread

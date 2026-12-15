@@ -181,7 +181,8 @@ def run_readback(artifact_path, envelope, *, target_sha256, attempt_id, env_file
             or held != sorted(set(held)) or updated != sorted(set(updated))
             or not set(held) <= identities or not set(updated) <= identities - set(held)
             or not isinstance(reasons, dict) or set(reasons) != set(held)
-            or any(reason not in {"identity_conflict_or_unknown", "record_write_rejected"} for reason in reasons.values())
+            or any(reason not in {"identity_conflict_or_unknown", "no_existing_parent", "record_write_rejected"}
+                   for reason in reasons.values())
             or (verified == 0 and (held or updated or reasons))):
         raise ValueError("Matthews readback partition invalid")
     current_url, _ = load_db_url(env_file)

@@ -48,6 +48,7 @@ DIRECT_PROVIDER_ROLES = {
     "essex-realty": {"current_archive", "closed_archive", "sitemap", "detail"},
     "pyramid-brokerage": {"current_archive", "detail"},
     "foundry-commercial": {"sitemap", "facet", "detail"},
+    "matthews": {"sitemap", "detail"},
 }
 # Three transaction labels per role, plus Foundry's shared sale + lease.
 DIRECT_GROUP_LIMIT = 3 * sum(map(len, DIRECT_PROVIDER_ROLES.values())) + len(
@@ -229,7 +230,7 @@ def _direct_provider_metrics(value: object) -> list[dict[str, Any]]:
         ):
             clean_histogram = {"bounds_ms": bounds, "counts": counts}
         transport = {}
-        if source == "foundry-commercial":
+        if source in {"foundry-commercial", "matthews"}:
             transport = _numeric_fields(
                 record,
                 ("initial_fetches", "retries", "redirects", "responses_received", "bodies_measured"),
@@ -326,6 +327,7 @@ def _snapshot(
         "essex_only_other_direct_sources_unknown",
         "essex_pyramid_only_other_direct_sources_unknown",
         "essex_pyramid_foundry_only_other_direct_sources_unknown",
+        "essex_pyramid_foundry_matthews_only_other_direct_sources_unknown",
     ):
         direct_coverage = (
             "essex_only_other_direct_sources_unknown"
