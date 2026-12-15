@@ -219,6 +219,30 @@ SELECT id,'external_listing','https://example.test/old-link' FROM credeals.cre_l
     assert sql("SELECT count(*) FROM credeals.cre_listings WHERE external_id='legacy%2f' AND title IS NULL;") == "1"
     assert sql("SELECT count(*) FROM credeals.cre_listing_media WHERE url='https://example.test/old-video';") == "1"
     assert sql("SELECT count(*) FROM credeals.cre_listing_links WHERE url='https://example.test/old-link';") == "1"
+    # A single index row owns its native ID and can compete for a different
+    # candidate via a historical URL. Its two keys must not be conflated.
+    sql("""INSERT INTO credeals.cre_source_index(brokerage_id,external_id,source_key,url)
+SELECT id,'alias-owner','matthews','http://Matthews.com/properties/KNOWN/?tracking=1'
+FROM credeals.cre_brokerages WHERE slug='matthews';""")
+    assert json.loads(sql(readback_sql(staged, binding)))["verified_jobs"] == 0
+    probe = stage_observations([observation("known"), observation("alias-owner")],
+                               "fixture", binding["started_at"], binding["finished_at"])
+    probe_binding = {**binding, "artifact_sha256": "b" * 64}
+    sql(fill_sql(probe, probe_binding))
+    conflicts = json.loads(sql(readback_sql(probe, probe_binding)))
+    assert conflicts["verified_jobs"] == 1 and conflicts["held_reasons"] == {
+        "known": "identity_conflict_or_unknown", "alias-owner": "identity_conflict_or_unknown",
+    }, conflicts
+    sql("DELETE FROM credeals.cre_source_index WHERE external_id='alias-owner';")
+    assert json.loads(sql(readback_sql(staged, binding))) == receipt
+    # A URL-only historical parent with two matching URLs still invalidates
+    # the original receipt, even if its native ID is missing.
+    sql("""INSERT INTO credeals.cre_listings(brokerage_id,source_url,canonical_url,raw_data)
+SELECT id,'https://matthews.com/properties/known','https://matthews.com/properties/KNOWN/','{}'
+FROM credeals.cre_brokerages WHERE slug='matthews';""")
+    assert json.loads(sql(readback_sql(staged, binding)))["verified_jobs"] == 0
+    sql("DELETE FROM credeals.cre_listings WHERE external_id IS NULL;")
+    assert json.loads(sql(readback_sql(staged, binding))) == receipt
     # Hold the actual writer in a deferred commit trigger after it has
     # acquired the lifecycle lock. A read before settlement sees no receipt.
     sql("""INSERT INTO credeals.cre_listings(brokerage_id,external_id,source_url,canonical_url,status,raw_data)
