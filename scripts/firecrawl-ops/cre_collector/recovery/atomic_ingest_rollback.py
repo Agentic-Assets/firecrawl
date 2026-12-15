@@ -53,6 +53,10 @@ def verified_rollback(run_dir, manifest, source):
     import cre_checkpoint_refresh as refresh
 
     try:
+        if refresh.matthews_partial_candidate(manifest, source):
+            checkpoint = manifest["sources"][source]
+            return (checkpoint.get("state") == "settled_ingest_failed"
+                    and refresh.verified_matthews_partial_rollback(Path(run_dir), manifest))
         if refresh.dealflow_shortfall_candidate(manifest, source):
             from source_fields.cbre_dealflow_checkpoint import verify_rollback
             return verify_rollback(run_dir, manifest)

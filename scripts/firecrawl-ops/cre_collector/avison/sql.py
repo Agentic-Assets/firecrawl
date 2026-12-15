@@ -4,7 +4,7 @@ import uuid
 from collections import defaultdict
 
 from cre_ingest import lifecycle_transaction_lock_sql, sql_lit
-from cre_partial_identity_sql import (
+from source_fields.partial_identity_sql import (
     CHILDREN,
     child_snapshot_sql,
     competing_owners_sql,

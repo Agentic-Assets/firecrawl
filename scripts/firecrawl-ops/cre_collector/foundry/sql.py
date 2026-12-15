@@ -3,7 +3,7 @@
 import uuid
 
 from cre_ingest import lifecycle_transaction_lock_sql, sql_lit
-from cre_partial_identity_sql import (
+from source_fields.partial_identity_sql import (
     child_snapshot_sql,
     competing_owners_sql,
     lock_ownership_sql,

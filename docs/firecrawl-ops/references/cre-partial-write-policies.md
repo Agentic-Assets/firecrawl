@@ -18,7 +18,7 @@ admission and transaction together before changing how a source handles an offer
 | [Lyon](../../../scripts/firecrawl-ops/cre_collector/cre_lyon_partial.py) | Insert a qualified search observation with no canonical URL, status or transaction type, or fill eligible title and location gaps and append search evidence. | Preserve children and verify the bound ID, URL, native identity and preimage partition after locking. |
 | [Colliers SalesTracker](../../../scripts/firecrawl-ops/cre_collector/cre_colliers_partial.py) | Insert a qualified detail observation, or fill permitted facts and append raw detail history. Inserted status depends on the caller's activation setting. | Preserve children and source index. Hold identity conflicts and malformed prior evidence, and verify the locked partition. |
 
-Foundry and Avison share [batch ownership and digest SQL](../../../scripts/firecrawl-ops/cre_collector/cre_partial_identity_sql.py).
+Foundry and Avison share [batch ownership and digest SQL](../../../scripts/firecrawl-ops/cre_collector/source_fields/partial_identity_sql.py).
 After the existing advisory lock and the ordered source-index and parent locks,
 it prepares comparable keys within the staged brokerage, joins keys of the
 same type and deduplicates owner and offer pairs. Inactive and unidentified

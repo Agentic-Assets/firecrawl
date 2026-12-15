@@ -63,8 +63,8 @@ import cre_geo
 import cre_parse
 from cre_artifact_scope import require_canonical_artifact
 from cre_document_boilerplate import document_boilerplate_sql
-from cre_image_refresh_sql import ordinary_image_refresh_sql
 from source_fields import rcm as rcm_fields
+from source_fields.image_refresh_sql import ordinary_image_refresh_sql
 from source_fields.postgres_input import (
     has_invalid_json_text,
     has_invalid_text,

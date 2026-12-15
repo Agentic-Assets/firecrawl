@@ -7556,9 +7556,7 @@ def ingest_admitted_sources(
                     and (source not in {"matthews", "avison-young"} or not isinstance(exc, SettledIngestFailure))):
                 raise GlobalStageError("multi-source serial rollback requires reconciliation") from exc
             owner_check()
-            if isinstance(exc, SettledIngestFailure) and source == "matthews":
-                rollback_verified = verified_matthews_partial_rollback(run_dir, manifest)
-            elif isinstance(exc, SettledIngestFailure):
+            if isinstance(exc, SettledIngestFailure):
                 from recovery.atomic_ingest_rollback import verified_rollback as verified_atomic_rollback
                 rollback_verified = verified_atomic_rollback(run_dir, manifest, source)
             else:

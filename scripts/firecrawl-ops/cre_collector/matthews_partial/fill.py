@@ -17,7 +17,7 @@ from cre_ingest import (
     stage_json_row,
     to_row,
 )
-from cre_partial_identity_sql import child_snapshot_sql
+from source_fields.partial_identity_sql import child_snapshot_sql
 
 FIELDS = {
     "title": "text", "address": "text", "city": "text", "state": "text", "zip": "text",

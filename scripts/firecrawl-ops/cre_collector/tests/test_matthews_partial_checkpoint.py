@@ -509,6 +509,24 @@ class MatthewsCandidateTest(unittest.TestCase):
                         with self.assertRaises(refresh.SettledIngestFailure):
                             refresh.ingest_source(root,manifest,"matthews",root/"sources/matthews.json",None)
                         self.assertTrue(refresh.verified_matthews_partial_rollback(root,manifest))
+                        from cre_checkpoint_series import settled_atomic_hold
+                        from scheduling.source_holds import verified_serial_refusal
+
+                        manifest.update(status="failed", serial_guard_holds=["matthews"])
+                        manifest["pipeline"] = {
+                            "units": [{"unit_id": "u", "state": "source_held", "sources": ["matthews"]}],
+                            "source_results": {"matthews": {
+                                "unit_id": "u", "state": "failed", "reason": "settled_ingest_failure",
+                            }},
+                        }
+                        for intact in (True, False):
+                            if not intact:
+                                manifest["sources"]["matthews"]["ingest_recovery"]["validation_sha256"] = "0" * 64
+                            self.assertIs(settled_atomic_hold(manifest, "matthews", root), intact)
+                            self.assertIs(verified_serial_refusal(
+                                refresh.PYRAMID_GUARD_SETTLED_EXIT, "matthews", root, manifest,
+                                manifest["preflight"]["database_target"], fresh=True,
+                            ), intact)
                     elif outcome=="commit":
                         refresh.ingest_source(root,manifest,"matthews",root/"sources/matthews.json",None)
                         self.assertEqual(manifest["sources"]["matthews"]["ingest_recovery"]["outcome"],"exact_commit")
