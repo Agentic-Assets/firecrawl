@@ -332,6 +332,10 @@ class NaiPartialProbeHold(SourceGuardRefusal):
     """Settled NAI source identity output cannot be qualified."""
 
 
+class NaiProbeTooLarge(NaiPartialProbeHold):
+    """Verified probe retained separately because it exceeds the worker budget."""
+
+
 class PyramidHistoricalGuardRefusal(SourceGuardRefusal):
     """Exact source-local guard refusal with a verified transaction rollback."""
 
@@ -6416,11 +6420,20 @@ def gate_source(
             if nai_post_partial_candidate(manifest, source):
                 from nai_partial.admission import NaiSourceProbeRefusal, run_identity_probe
                 try:
-                    checkpoint["nai_post_identity_probe"] = run_identity_probe(artifact, manifest, env_file)
+                    probe = run_identity_probe(artifact, manifest, env_file)
                 except NaiSourceProbeRefusal as exc:
                     raise NaiPartialProbeHold("NAI source identity could not be qualified") from exc
                 except (OSError, RuntimeError, ValueError, TypeError, KeyError, SystemExit) as exc:
                     raise GlobalStageError("NAI partial identity classification failed") from exc
+                from limits_and_budgets import CRE_NAI_PROBE_MAX_BYTES
+
+                # Keep oversized evidence out of every peer's admission request.
+                if len(json.dumps(probe, indent=2)) > CRE_NAI_PROBE_MAX_BYTES:
+                    evidence = run_dir / f"nai-probe-{secrets.token_hex(16)}.json"
+                    atomic_write_json(evidence, probe)
+                    checkpoint["oversized_probe"] = {"path": evidence.name, "sha256": sha256_file(evidence)}
+                    raise NaiProbeTooLarge("NAI identity evidence exceeds admission budget")
+                checkpoint["nai_post_identity_probe"] = probe
             if lyon_partial_candidate(manifest, source):
                 from cre_lyon_partial_checkpoint import LyonSourceProbeRefusal, run_identity_probe
                 try:

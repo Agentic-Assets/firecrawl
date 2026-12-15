@@ -72,15 +72,16 @@ def main():
 INSERT INTO credeals.cre_listings (brokerage_id,external_id,source_url,canonical_url,status,title,lat,scraped_at,raw_data)
 SELECT id,'infabode:1','https://infabode.com/services/listings/1',NULL,'active','Existing title',45.123456789012345,
  '2026-11-05T09:00:00Z','{"sourceKey":"nai-global","id":"infabode:1","existing":true}'::jsonb
+   || jsonb_build_object('older',repeat('x',11300000),'precision',1.123456789012345678901::numeric)
 FROM credeals.cre_brokerages WHERE slug='nai-global';
 INSERT INTO credeals.cre_listings (brokerage_id,external_id,source_url,canonical_url,status,title,scraped_at,raw_data)
 SELECT id,'infabode:old','https://example.test/old',
  'https://www.naiglobal.com/listings/?propertyId=post-2','active','Conflict','2026-11-05T09:00:00Z','{}'::jsonb
 FROM credeals.cre_brokerages WHERE slug='nai-global';
 INSERT INTO credeals.cre_listing_contacts(listing_id,name)
-SELECT id,'Preserve me' FROM credeals.cre_listings WHERE external_id='infabode:1';
+SELECT id,'Preserve $$ exactly' FROM credeals.cre_listings WHERE external_id='infabode:1';
 """)
-        incomplete = post(3)
+        incomplete = post(3, "https://www.naiglobal.com/listings/?propertyId=post-3&label=$$")
         incomplete.pop("publicPost")
         incomplete.pop("detailObservedAt")
         incomplete["freshnessProvenance"]["detailScope"] = "inventory_only"
@@ -117,6 +118,7 @@ SELECT id,'Preserve me' FROM credeals.cre_listings WHERE external_id='infabode:1
         staged = partition["staged"]
         result = sql(identity_probe_sql(staged)).split("|", 3)
         assert result[:2] == ["3", "3"]
+        assert len(result[3].encode()) < 32_768, "history leaked into the shared checkpoint"
         held, before = json.loads(result[2]), json.loads(result[3], parse_float=Decimal)
         assert held == ["infabode:2"], held
         manifest["sources"]["nai-global"]["nai_post_identity_probe"] = {
@@ -141,9 +143,15 @@ SELECT id,'Preserve me' FROM credeals.cre_listings WHERE external_id='infabode:1
         readback = partial_readback_sql(staged, held, before, job_id,
                                         "2026-11-05T09:59:00Z", "2026-11-05T10:01:00Z")
         assert sql(readback) == "1|3|0"
+        for field in ("{older}", "{naiPublicPostHistory,entries,0,recordBase64}"):
+            assert sql("BEGIN; UPDATE credeals.cre_listings SET raw_data=jsonb_set(raw_data,'"
+                       + field + "', 'null') WHERE external_id='infabode:1'; "
+                       + readback + "; ROLLBACK;") == "1|3|1"
+        assert sql("BEGIN; UPDATE credeals.cre_listing_contacts SET name='Changed'; "
+                   + readback + "; ROLLBACK;") == "1|3|1"
         # The previous partial deliberately leaves canonical_url NULL. Its
         # retained alias must still fence a different post on a later run.
-        alias_peer = stage_post(post(4, post(3)["canonicalUrl"]), "gen-1")
+        alias_peer = stage_post(post(4, incomplete["canonicalUrl"]), "gen-1")
         later = sql(identity_probe_sql([alias_peer])).split("|", 3)
         assert json.loads(later[2]) == ["infabode:4"]
         result = json.loads(sql("""
@@ -166,6 +174,20 @@ SELECT json_build_object(
                           "new_rows": 1, "index_rows": 0}, result
         assert sql("BEGIN; UPDATE credeals.cre_listings SET status='active' WHERE external_id='infabode:3'; "
                    + readback + "; ROLLBACK;") == "1|3|1"
+        # A later pass must append exactly once and keep every earlier entry.
+        repeat = post(1)
+        repeat.update(inventoryObservedAt="2026-11-05T10:00:10Z", detailObservedAt="2026-11-05T10:00:11Z")
+        more = [stage_post(repeat, "gen-1")]
+        again = sql(identity_probe_sql(more)).split("|", 3)
+        assert json.loads(again[2]) == [] and len(again[3]) < 32_768
+        args = (more, [], json.loads(again[3], parse_float=Decimal), str(uuid.uuid4()),
+                "2026-11-05T09:59:00Z", "2026-11-05T10:01:00Z")
+        sql(build_partial_sql(*args))
+        check = partial_readback_sql(*args)
+        assert sql(check) == "1|1|0"
+        assert sql("BEGIN; UPDATE credeals.cre_listings SET raw_data=raw_data #- "
+                   "'{naiPublicPostHistory,entries,0}' WHERE external_id='infabode:1'; "
+                   + check + "; ROLLBACK;") == "1|1|1"
         # An exact owned identity may fill a NULL title and a NULL coordinate
         # pair, but never overwrite a populated field or incomplete pair.
         sql("""
@@ -318,8 +340,11 @@ FROM credeals.cre_brokerages WHERE slug='nai-global';
         terminal_job = str(uuid.uuid4())
         sql(build_partial_sql(terminal_rows, terminal_held, terminal_before, terminal_job,
                               "2026-11-05T09:59:00Z", "2026-11-05T10:01:00Z"))
-        assert sql(partial_readback_sql(terminal_rows, terminal_held, terminal_before, terminal_job,
-                                        "2026-11-05T09:59:00Z", "2026-11-05T10:01:00Z")) == "1|2|0"
+        terminal_check = partial_readback_sql(terminal_rows, terminal_held, terminal_before, terminal_job,
+                                              "2026-11-05T09:59:00Z", "2026-11-05T10:01:00Z")
+        assert sql(terminal_check) == "1|2|0"
+        assert sql("BEGIN; UPDATE credeals.cre_listings SET raw_data='{}' WHERE external_id='infabode:8'; "
+                   + terminal_check + "; ROLLBACK;") == "1|2|1"
         assert sql("SELECT count(*) FROM credeals.cre_listings WHERE external_id='infabode:8' "
                    "AND status='withdrawn' AND title='Terminal original';") == "1"
         assert sql("SELECT count(*) FROM credeals.cre_listings WHERE external_id='infabode:9' AND status IS NULL;") == "1"
@@ -352,6 +377,20 @@ FROM credeals.cre_brokerages WHERE slug='nai-global';
 """)
         foreign = sql(identity_probe_sql([stage_post(post(11), "gen-1"), stage_post(post(12), "gen-1")])).split("|", 3)
         assert json.loads(foreign[2]) == ["infabode:11"]
+        # Aliases on retired index rows still count. Other brokerages do not.
+        sql("""
+INSERT INTO credeals.cre_source_index (brokerage_id,external_id,url,soft_deleted)
+SELECT id,'other','https://INFABODE.com:443/services/listings/71/',true
+FROM credeals.cre_brokerages WHERE slug='nai-global';
+INSERT INTO credeals.cre_source_index (brokerage_id,external_id,url)
+SELECT id,'infabode:72','https://infabode.com/services/listings/72'
+FROM credeals.cre_brokerages WHERE slug='savills';
+""")
+        cohort = [stage_post(post(i), "gen-1") for i in (71, 72, 73)]
+        cohort.append(stage_post(post(74, post(73)["canonicalUrl"]), "gen-1"))
+        probe = sql(identity_probe_sql(cohort)).split("|", 3)
+        assert json.loads(probe[2]) == ["infabode:71", "infabode:73", "infabode:74"]
+        assert all(item["source_index"] is None for item in json.loads(probe[3]))
         print("NAI post partial real-schema proof passed")
     finally:
         run("docker", "rm", "-f", name, check=False)

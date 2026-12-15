@@ -618,14 +618,15 @@ def preseal_source_gate(run_dir: Path, manifest: dict, source: str, env_file) ->
         )
     try:
         refresh.gate_source(run_dir, manifest, source, artifact, env_file)
-    except refresh.NaiPartialProbeHold:
+    except refresh.NaiPartialProbeHold as exc:
         require_pipeline_owner(manifest, _OWNER_LEASE.get())
         if (source != "nai-global" or refresh.git_identity() != (binding["collector_git_sha"], False)
                 or refresh.manifest_database_target_sha256(manifest) != binding["database_target_sha256"]
                 or refresh.sha256_file(artifact) != binding["artifact_sha256"]):
             raise refresh.GlobalStageError("NAI held probe owner or target changed")
         checkpoint["state"] = "gate_blocked"
-        checkpoint["partial_probe_hold"] = "source_identity_partition_invalid"
+        checkpoint["partial_probe_hold"] = ("identity_probe_too_large" if isinstance(exc, refresh.NaiProbeTooLarge)
+                                            else "source_identity_partition_invalid")
         refresh.save_manifest(run_dir, manifest)
         return False
     except refresh.DaumPartialProbeHold as exc:
@@ -1545,9 +1546,10 @@ def run_bounded_pipeline(
                             sealed = preparing
                         else:
                             terminal_source_holds.add(source)
-                            reason = ("all emitted observations held by target checks"
-                                      if checkpoint.get("partial_probe_hold") == "all_emitted_target_held"
-                                      else "pre-seal source gate refused")
+                            reason = {
+                                "all_emitted_target_held": "all emitted observations held by target checks",
+                                "identity_probe_too_large": "identity evidence exceeds admission budget",
+                            }.get(checkpoint.get("partial_probe_hold"), "pre-seal source gate refused")
                             retry_or_fail(source, reason)
                     preparing = ()
                     unit.update(

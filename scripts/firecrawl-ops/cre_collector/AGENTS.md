@@ -409,6 +409,12 @@ Key behavior:
   derive geography only for eligible new parents and verify it on readback.
   They leave prior geography intact. A missing CBSA can be valid outside a
   metro area. Historical corrections are a separate operation (AGENTIC-5133).
+- **NAI partial history (AGENTIC-4284):** Keep prior raw observations in
+  PostgreSQL. The identity probe hashes the full original and expected
+  appended JSONB, repeats the check under lock and verifies the result on
+  readback. Never copy growing history into the shared admission request.
+  An `identity_probe_too_large` hold retains private evidence before a write.
+  Check the bound receipt and repair that source while peers continue.
 - **Coordinate guard:** before geo derives, `guard_row_coordinates` drops lat/lng
   on a provider default pin (`cre_geo.PLACEHOLDER_POINTS`) or in another state
   (nearest centroid within 50 km is elsewhere, none of the listing's state is,
