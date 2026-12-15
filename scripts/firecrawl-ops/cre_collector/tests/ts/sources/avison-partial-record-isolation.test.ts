@@ -18,7 +18,7 @@ const html = readFileSync(new URL("avison-young-official-display-role-18194.html
 const badUrl = "https://www.avisonyoung.us/properties/unrelated-sale";
 const bad = { ...row, id: 17000, order_id: 17000, url: badUrl, external_url: badUrl };
 
-async function runCase(denied: boolean, ordinaryFailure?: "500" | "sdk403" | "missing-url" | "encoded-key" | "bad-row-json"
+async function runCase(denied: boolean, ordinaryFailure?: "long-label" | "max-label" | "500" | "sdk403" | "missing-url" | "encoded-key" | "bad-row-json"
   | "missing-id" | "unsafe-id" | "bad-object-id" | "duplicate-id" | "mapping-error"
   | "bad-transaction" | "unknown-transaction" | "country-unknown" | "country-malformed"
   | "country-inferred-il" | "country-inferred-ca" | "country-canada" | "country-ca" | "country-mexico" | "country-uk" | "country-missing" | "country-unknown-code" | "country-conflict") {
@@ -56,6 +56,9 @@ async function runCase(denied: boolean, ordinaryFailure?: "500" | "sdk403" | "mi
                 description: ordinaryFailure === "encoded-key"
                   ? "record " + String.fromCharCode(92) + "u0030" + "123456789abcdef0123456789abcdef"
                   : "record 0123456789abcdef0123456789abcdef extra" }
+            : ordinaryFailure === "long-label" || ordinaryFailure === "max-label"
+              ? { ...bad, url: "https://" + "a".repeat(ordinaryFailure === "long-label" ? 64 : 63)
+                  + ".sharplaunch.com/", external_url: null }
             : ordinaryFailure === "country-unknown" ? { ...bad, country: "unknown" }
             : ordinaryFailure === "country-malformed" ? { ...bad, country: { label: "unknown" } }
             : ordinaryFailure === "country-missing" ? { ...bad, country: null, state: null }
@@ -106,6 +109,27 @@ test("identity mismatch holds the row and retains a later validated peer", async
   assert.deepEqual((failure as InstanceType<typeof source.AvisonYoungPartialDetailError>).heldIds, ["17000"]);
   assert.deepEqual(observed.map(row => row.id), ["18194"]);
   assert.deepEqual(outcomes.map(row => [row.id, row.state]), [["17000", "failed"], ["18194", "validated"]]);
+});
+
+test("an oversized DNS label holds only its property before dispatch and retains the next peer", async (t) => {
+  const { source, failure, observed, outcomes, calls } = await runCase(false, "long-label");
+  assert.ok(failure instanceof source.AvisonYoungPartialDetailError);
+  assert.deepEqual(observed.map(row => row.id), ["18194"]);
+  assert.deepEqual(outcomes.map(row => row.state), ["failed", "validated"]);
+  assert.equal(outcomes[0].reason, "invalid_detail_hostname");
+  assert.ok(outcomes[0].feedObservation.sourceRowJson.includes("a".repeat(64)));
+  assert.deepEqual(calls, [row.external_url]);
+  const boundary = await runCase(false, "max-label");
+  assert.equal(boundary.calls[0], "https://" + "a".repeat(63) + ".sharplaunch.com/");
+  const previous = process.env;
+  t.after(() => { process.env = previous; });
+  process.env = { ...previous, CRE_REQUIRE_FRESH_PROPERTY_DETAILS: "1" };
+  process.env.AVISON_YOUNG_DETAIL_TRANSPORT = "direct";
+  const base = { sharpLaunchUrl: "https://" + "a".repeat(64) + ".sharplaunch.com/" };
+  const fetch = t.mock.fn(async (): Promise<never> => { throw new Error("unexpected dispatch"); });
+  await assert.rejects(source.enrichAvisonYoungListing(base, false, fetch), source.AvisonYoungRecordDetailError);
+  await assert.rejects(source.enrichAvisonYoungListing(base, true, fetch), /strict|detail fetch failed/);
+  assert.equal(fetch.mock.callCount(), 0);
 });
 
 test("a URL-less source row is held while a later identified peer is retained", async () => {

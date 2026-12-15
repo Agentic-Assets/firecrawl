@@ -2586,6 +2586,13 @@ export async function enrichAvisonYoungListing(
     assertAvisonYoungTransportSettled();
     let deniedResponseUrl: string | undefined;
     try {
+      // URL accepts overlong DNS labels. Reject impossible property names before
+      // either transport, without treating real resolver failures as row errors.
+      const host = URL.parse(url)?.hostname;
+      if (host?.endsWith(".sharplaunch.com") &&
+          (host.length > 253 || host.split(".").some(label => !label || label.length > 63))) {
+        throw new AvisonYoungRecordDetailError("Avison Young detail has an invalid DNS name");
+      }
       const doc =
         process.env.AVISON_YOUNG_DETAIL_TRANSPORT === "direct"
           ? requireLiveDetails
@@ -3147,6 +3154,8 @@ export async function srcAvisonYoung(tx: Tx, max: number, monitor: boolean,
           outcomes[index]!.redirectObservations = error.redirectObservations;
         } else if (error.message === "missing public detail URLs") {
           outcomes[index]!.reason = "missing_public_detail_urls";
+        } else if (error.message.includes("Avison Young detail has an invalid DNS name")) {
+          outcomes[index]!.reason = "invalid_detail_hostname";
         } else if (error.message.includes("Avison Young detail has empty or missing content")) {
           outcomes[index]!.reason = "empty_or_missing_content";
         } else if (error.message.includes("Avison Young detail response is unbound or lacks completion metadata")) {
