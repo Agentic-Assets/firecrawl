@@ -8,8 +8,9 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-import cre_series_status as status
 import pytest
+
+import cre_series_status as status
 
 
 def _manifest(series_dir: Path, *, updated: str = "2026-09-13T12:00:00+00:00") -> Path:
@@ -728,10 +729,15 @@ def test_fifo_child_log_cannot_hang_dashboard(tmp_path):
 
 
 def _running_pipeline_snapshot(tmp_path, *, peer="fetching", drift=None):
-    import cre_checkpoint_series as series
     from test_pipeline_configuration import (
-        PARENT_ATTEMPTS, PARENT_START, RUN_ID, config, qualified_child,
+        PARENT_ATTEMPTS,
+        PARENT_START,
+        RUN_ID,
+        config,
+        qualified_child,
     )
+
+    import cre_checkpoint_series as series
 
     directory = tmp_path / "series"
     run = directory / "runs" / RUN_ID
@@ -826,3 +832,76 @@ def test_partial_subset_counts_are_visible_and_malformed_counts_are_ignored(tmp_
     assert "100 refreshed, 2 held (inventory 102)" in status.render(snapshot, color=False)
     manifest["sources"]["jll"]["subset_counts"]["held"] = -1
     assert status.build_snapshot(manifest, path)["partial_subset_counts"] == []
+
+
+def test_board_follows_new_series_after_unreadable_snapshot(tmp_path, monkeypatch):
+    from reporting import series_board
+
+    first = _manifest(tmp_path / "first")
+
+    def check_frames(draw, read_page, interval):
+        assert interval == 5000
+        assert "first" in read_page(90, 16, 0)[0][0][0]
+        first.write_text("{", encoding="utf-8")
+        assert read_page(90, 16, 0)[0][0][1] == "Check"
+        _manifest(tmp_path / "second")
+        assert "second" in read_page(90, 16, 1)[0][0][0]
+
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setattr(status.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(status.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(series_board, "curses", type("Screen", (), {"wrapper": check_frames}))
+    assert status.main(["--board", "--board-root", str(tmp_path)]) == 0
+
+
+def test_board_colors_verified_and_failed_rows_and_pages(tmp_path):
+    from reporting.series_board import render
+
+    data = _running_pipeline_snapshot(tmp_path, peer="failed")
+    lines, page, pages = render(data, 80, 7, 0)
+    assert (page, pages) == (0, 2)
+    assert "JLL Main" in lines[5][0] and lines[5][1] == "Check"
+    lines, page, _ = render(data, 80, 7, 1)
+    assert page == 1
+    assert "CBRE" in lines[5][0] and lines[5][1] == "Sample"
+    assert "1/2 verified" in lines[1][0]
+
+
+def test_board_keeps_verified_subset_distinct_and_ignores_bad_recovery():
+    from reporting.series_board import render
+
+    summary = {"partial": True, "emitted_count": 17}
+    subset = status._board_row("verified", {}, summary)
+    assert subset == {"phase": "verified", "count": 17, "partial": True}
+    assert status._board_row("failed", {"ingest_recovery": "bad"}, summary) == {"phase": "failed"}
+    data = {
+        "series_id": "test", "status": "running", "elapsed_seconds": 1, "total": 1,
+        "pipeline_progress": {
+            "source_workers": 4, "verified": 1, "failed": 0, "fetching": 0, "rows": {"matthews": subset},
+        },
+    }
+    text, role = render(data, 80, 10, 0)[0][5]
+    assert "Partial" in text and "17" in text and role == "Review"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell launcher")
+def test_cloud_launcher_reconnects_only_on_ssh_failure(tmp_path):
+    import subprocess
+
+    launcher = Path(__file__).resolve().parents[2] / "cre-watch.command"
+    for command, body in {
+        "ssh": 'echo "$@" >> calls; if [ ! -f retried ]; then touch retried; exit 255; fi; exit 2',
+        "sleep": "exit 0",
+    }.items():
+        script = tmp_path / command
+        script.write_text(f"#!/bin/sh\n{body}\n")
+        script.chmod(0o700)
+    result = subprocess.run(
+        [str(launcher), "--cloud"], cwd=tmp_path, check=False,
+        env={**os.environ, "PATH": f"{tmp_path}:/usr/bin:/bin"}, timeout=5,
+        capture_output=True,
+    )
+    calls = (tmp_path / "calls").read_text()
+    assert result.returncode == 2
+    assert calls.count("cre-ovh") == calls.count("--board-root") == 2
+    assert "cre-series-daily.service" in calls

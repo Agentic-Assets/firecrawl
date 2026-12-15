@@ -297,8 +297,9 @@ def render(
     return [(text[:width].rstrip(), role) for text, role in lines], page, pages
 
 
-def _watch(screen, run_dir: Path) -> None:
-    screen.timeout(1000)
+def watch_pages(screen, read_page, interval_ms: int) -> None:
+    """Share the terminal palette, resize handling and paging across boards."""
+    screen.timeout(interval_ms)
     attributes = {"title": curses.A_BOLD}
     if curses.has_colors() and "NO_COLOR" not in os.environ:
         curses.start_color()
@@ -319,26 +320,10 @@ def _watch(screen, run_dir: Path) -> None:
         pass
 
     page = 0
-    previous = None
     while True:
         screen.erase()
         height, width = screen.getmaxyx()
-        feeds = read_summary(run_dir)
-        selected = frozenset(row.key for row in feeds or [] if not row.earlier)
-        if previous != selected:
-            page = 0
-        previous = selected
-        lines, page, pages = render(feeds, max(0, min(width - 1, 112)), height, page)
-        if feeds:
-            try:
-                modified = (run_dir / "summary.json").stat().st_mtime
-                stamp = time.strftime(
-                    "Updated %b %d %H:%M:%S", time.localtime(modified)
-                )
-                if width > len(lines[0][0]) + len(stamp) + 3:
-                    lines[0] = (lines[0][0] + "   " + stamp, "title")
-            except OSError:
-                pass
+        lines, page, pages = read_page(max(0, min(width - 1, 112)), height, page)
         for y, (line, role) in enumerate(lines[:height]):
             if line:
                 screen.addstr(y, 0, line, attributes.get(role, 0))
@@ -350,6 +335,32 @@ def _watch(screen, run_dir: Path) -> None:
             page = (page + 1) % pages
         if key in (ord("p"), ord("P"), curses.KEY_LEFT):
             page = (page - 1) % pages
+
+
+def _watch(screen, run_dir: Path) -> None:
+    previous = None
+
+    def read_page(width, height, page):
+        nonlocal previous
+        feeds = read_summary(run_dir)
+        selected = frozenset(row.key for row in feeds or [] if not row.earlier)
+        if previous != selected:
+            page = 0
+        previous = selected
+        lines, page, pages = render(feeds, width, height, page)
+        if feeds:
+            try:
+                modified = (run_dir / "summary.json").stat().st_mtime
+                stamp = time.strftime(
+                    "Updated %b %d %H:%M:%S", time.localtime(modified)
+                )
+                if width > len(lines[0][0]) + len(stamp) + 3:
+                    lines[0] = (lines[0][0] + "   " + stamp, "title")
+            except OSError:
+                pass
+        return lines, page, pages
+
+    watch_pages(screen, read_page, 1000)
 
 
 def main(argv: list[str] | None = None) -> int:

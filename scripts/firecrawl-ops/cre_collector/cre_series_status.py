@@ -29,6 +29,7 @@ from reporting.series_activity import (
 COLLECTOR_DIR = Path(__file__).resolve().parent
 DEFAULT_SERIES_ROOT = COLLECTOR_DIR / "out" / "checkpoint-series"
 SCHEMA_VERSION = 1
+CLEANUP_UNKNOWN = "owned process cleanup_unknown; manual settlement required"
 HANDLED_STATES = {"complete", "failed_source", "qualified_partial_subset"}
 SOURCE_STATES = {
     "pending",
@@ -225,6 +226,33 @@ def child_progress(
         return None
 
 
+def _board_row(phase, checkpoint, result):
+    """Project only bounded counts and flags after the normal qualification check."""
+    row = {"phase": phase}
+    recovery = checkpoint.get("ingest_recovery")
+    if phase == "failed" and isinstance(recovery, Mapping) and recovery.get("outcome") == "exact_rollback":
+        row["rolled_back"] = True
+    if phase != "verified":
+        return row
+    readback = checkpoint.get("readback")
+    if not isinstance(readback, Mapping):
+        readback = {}
+    if not isinstance(result, Mapping):
+        result = {}
+    partial = (
+        result.get("partial") is True or result.get("whole_source_coverage") is False
+        or readback.get("whole_source_coverage") is False
+        or result.get("baseline_hold_retained") is True
+    )
+    count = readback.get("expected_staged_unique")
+    if partial:
+        row["partial"] = True
+        count = result.get("emitted_count", count)
+    if type(count) is int and 0 <= count <= 999_999_999:
+        row["count"] = count
+    return row
+
+
 def pipeline_progress(
     manifest: Mapping[str, Any],
     path: Path,
@@ -281,6 +309,11 @@ def pipeline_progress(
         )
         unit_cache = {}
         fetching = set()
+        rows = {}
+        pipeline = child.get("pipeline")
+        results = pipeline.get("source_results") if isinstance(pipeline, Mapping) else None
+        if not isinstance(results, Mapping):
+            results = {}
         for key, checkpoint in child["sources"].items():
             if not isinstance(checkpoint, Mapping):
                 return None
@@ -309,6 +342,7 @@ def pipeline_progress(
             elif state in {
                 "failed",
                 "collect_failed",
+                "settled_ingest_failed",
                 "collect_infrastructure_failed",
                 "artifact_rejected",
                 "gate_failed",
@@ -321,7 +355,8 @@ def pipeline_progress(
             else:
                 phase = "pending"
             counts[phase] += 1
-        progress = {"source_workers": config["source_workers"], **counts}
+            rows[key] = _board_row(phase, checkpoint, results.get(key))
+        progress = {"source_workers": config["source_workers"], "rows": rows, **counts}
         if type(child.get("schema_version")) is int and child["schema_version"] == 2:
             activity = active_collection(root, run, manifest, child, fetching, now)
             if activity is not None:
@@ -472,6 +507,23 @@ def load_manifest(path: Path, *, series_fd: int | None = None) -> dict[str, Any]
     series_state = value.get("status")
     if series_state not in SERIES_STATES:
         raise TypeError(f"invalid series state in manifest: {path}")
+    unsettled_pipeline = False
+    # Controlled cleanup can fail before the shared child results reach the parent.
+    if (
+        series_state == "failed"
+        and config.get("pipeline") is True
+        and value.get("error") == CLEANUP_UNKNOWN
+        and _parse_timestamp(value.get("finished_at")) is not None
+        and isinstance(value.get("latest_invocation_control"), Mapping)
+        and states
+        and set(states) in ({"running"}, {"interrupted"})
+    ):
+        owner = next(iter(sources.values())).get("checkpoint_run")
+        unsettled_pipeline = _checkpoint_run(owner) is not None and all(
+            checkpoint.get("checkpoint_run") == owner
+            and checkpoint.get("checkpoint_status") is None
+            for checkpoint in sources.values()
+        )
     inconsistent = (
         (series_state == "qualified_partial_subset" and ("qualified_partial_subset" not in states or any(state not in HANDLED_STATES for state in states))) or
         (series_state == "complete" and any(state != "complete" for state in states))
@@ -484,6 +536,7 @@ def load_manifest(path: Path, *, series_fd: int | None = None) -> dict[str, Any]
         )
         or (
             series_state == "failed" and "failed_global" not in states
+            and not unsettled_pipeline
             and not (
                 config.get("pipeline") is True
                 and bool(states)
@@ -623,6 +676,7 @@ def build_snapshot(
         # Exception text can contain request URLs or other provider context.
         # The viewer reports its presence without echoing raw artifact text.
         "error_recorded": bool(manifest.get("error")),
+        "cleanup_unknown": manifest.get("error") == CLEANUP_UNKNOWN,
     }
 
 
@@ -820,7 +874,10 @@ def render(snapshot: Mapping[str, Any], *, color: bool) -> str:
         lines.extend(
             [
                 "",
-                f"Latest error           {paint('31', 'recorded in manifest')}",
+                "Latest error           " + paint(
+                    "31", "Cleanup unconfirmed at exit. Check settlement before retry."
+                    if snapshot.get("cleanup_unknown") else "recorded in manifest"
+                ),
             ]
         )
     lines.extend(["", f"Artifacts              {paint('0', snapshot['series_path'])}"])
@@ -844,6 +901,8 @@ def parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help="refresh every 0.5-3600 seconds (default: 5; incompatible with --json)",
     )
+    value.add_argument("--board", action="store_true", help="color brokerage board, following new series by default")
+    value.add_argument("--board-root", type=Path, help="follow series under this directory with --board")
     value.add_argument("--json", action="store_true", help="print one JSON snapshot")
     value.add_argument("--no-color", action="store_true", help="disable ANSI color")
     return value
@@ -859,6 +918,14 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.json and args.watch is not None:
         raise SystemExit("--json cannot be combined with --watch")
+    if args.board_root and (not args.board or args.series):
+        raise SystemExit("--board-root requires --board without a pinned series")
+    if args.board:
+        if args.json or args.no_color:
+            raise SystemExit("--board uses terminal output. Use NO_COLOR to disable color.")
+        from reporting.series_board import show
+
+        return show(args.series, args.watch or 5, args.board_root or DEFAULT_SERIES_ROOT)
     try:
         manifest_path = resolve_series_path(args.series)
     except FileNotFoundError as exc:

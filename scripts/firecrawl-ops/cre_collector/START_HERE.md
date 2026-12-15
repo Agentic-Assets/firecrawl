@@ -564,7 +564,9 @@ variables in its manifest. Database URLs and all other credentials remain
 excluded from that summary.
 
 The series manifest and per-source runs live under `out/checkpoint-series/`.
-Follow the newest series in a second terminal with the read-only dashboard:
+For production use the [color dashboard](README.md#watch-production-in-color)
+from the repository root with `./scripts/firecrawl-ops/cre-watch.command --cloud`.
+For pinned local diagnostics, open a second terminal and run
 
 ```bash
 cd scripts/firecrawl-ops/cre_collector

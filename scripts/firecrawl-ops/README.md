@@ -16,6 +16,9 @@ For authenticated agent or backend jobs, see the [private Firecrawl pilot](share
 
 ## CRE terminal dashboard
 
+For the [live cloud board](cre_collector/README.md#watch-production-in-color),
+run `./scripts/firecrawl-ops/cre-watch.command --cloud` from the repository root.
+
 From the repository root, run `./scripts/firecrawl-ops/cre-watch.command`
 in a terminal. Leave it open across local sample runs. Add `--candidates` for
 candidate brokerages or `--once` for a snapshot. The [dashboard guide](cre_collector/README.md#watch-local-feed-checks)
