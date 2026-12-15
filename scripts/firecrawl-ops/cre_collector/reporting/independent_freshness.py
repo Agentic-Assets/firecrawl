@@ -147,6 +147,7 @@ def _feed_status(source, policy, raw, record, now, valid, condition):
         and due is not None
         and (attempt is None or (raw.get("inProgress") is True and attempt >= due))
         and written is None
+        and complete is None
         and now < due + timedelta(seconds=grace)
     )
     started = due is not None and attempt is not None and attempt >= due

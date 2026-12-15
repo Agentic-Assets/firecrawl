@@ -227,3 +227,13 @@ def test_authoritative_zero_inventory_is_separate_from_positive_write(monkeypatc
     assert report["sources"]["svn"]["coverage"] == "fresh"
     assert report["sources"]["svn"]["lastVerifiedWriteAt"] is None
     assert "pipeline:no_positive_save" in report["activeIncidentIds"]
+
+    # A retry can't extend the previous inventory's 24-hour coverage.
+    later = NOW + timedelta(hours=23)
+    db["checkedAt"] = host["observedAt"] = host["latestFullStartAt"] = later.isoformat()
+    host["sources"]["svn"].update(lastAttemptAt=later.isoformat(), inProgress=True)
+    cfg, ev = cloud.observe(TARGET, host, db, {}, later)
+    report, state = cloud.monitor.evaluate(cfg, ev, now=later)
+    assert report["sources"]["svn"]["coverage"] == "stale"
+    assert "svn:coverage" in report["activeIncidentIds"]
+    assert not cloud.monitor.evaluate(cfg, ev, state, now=later)[0]["events"]
