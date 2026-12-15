@@ -17,6 +17,7 @@ function run(source: string, failure: "delay" | "unsettled" | "shards" | "wall")
       const log = ${JSON.stringify(join(dir, "attempts"))};
       const fail = ${JSON.stringify(failure)};
       const host = "https://www.foundrycommercial.com";
+      const secondShard = Promise.withResolvers();
       globalThis.fetch = async input => {
         const url = new URL(input);
         appendFileSync(log, url.hostname + url.pathname + "\\n");
@@ -29,7 +30,11 @@ function run(source: string, failure: "delay" | "unsettled" | "shards" | "wall")
         const page = url.pathname;
         if (fail === "shards") {
           if (page === "/sitemap.xml") return new Response("<sitemapindex>"+[1,2].map(i=>"<sitemap><loc>"+host+"/property-sitemap"+i+".xml</loc></sitemap>").join("")+"</sitemapindex>");
-          if (page === "/property-sitemap1.xml") return new Response(null, { status:403 });
+          if (page === "/property-sitemap1.xml") {
+            await secondShard.promise;
+            return new Response(null, { status:403 });
+          }
+          secondShard.resolve();
           await new Promise(resolve=>setTimeout(resolve, 30));
           return {ok:false, status:429,headers:new Headers(),body:{cancel:async()=>{throw new Error("failed")}}};
         }

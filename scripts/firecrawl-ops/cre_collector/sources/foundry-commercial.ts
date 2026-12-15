@@ -14,7 +14,7 @@ import { providerRetryDelayMs } from "../lib/provider-delay.js";
 import { observationNow } from "../lib/observation-clock.js";
 import { RetainedSourceError } from "../lib/source-observations.js";
 import * as cheerio from "cheerio";
-import { CONCURRENCY } from "../lib/config.js";
+import { CONCURRENCY, FOUNDRY_REQUEST_INTERVAL_MS } from "../lib/config.js";
 import { refreshGenerationId, requireFreshDetails } from "../lib/freshness.js";
 import { dedupeStrings, jsonLdObjects } from "../lib/html.js";
 import { clean, pmap, prune } from "../lib/util.js";
@@ -513,8 +513,13 @@ async function foundryBoundedResponse(
   }
 }
 
-// Only sibling requests in this Foundry pass share provider backpressure.
-type FoundryPacing = { resumeAt: number; shared?: boolean; stopped?: ProviderDeferred | ProviderCleanupUnknown };
+// One collector invocation shares start spacing and provider backpressure.
+type FoundryPacing = {
+  resumeAt: number;
+  nextStartAt?: number;
+  shared?: boolean;
+  stopped?: ProviderDeferred | ProviderCleanupUnknown;
+};
 
 export async function foundryFetchText(
   url: string,
@@ -547,12 +552,18 @@ export async function foundryFetchText(
       let allowed = safeUrl(url);
       if (!allowed) throw new Error(`Foundry refused unsafe ${kind} URL`);
       for (let redirect = 0; ; redirect++) {
-        while (pacing.resumeAt > performance.now() && !pacing.stopped) {
-          if (pacing.resumeAt >= rateDeadline) throw new ProviderDeferred("Foundry provider delay exceeds budget");
-          await wait(Math.max(1, Math.ceil(pacing.resumeAt - performance.now())));
+        // Recheck after every wake. A sibling may have started or received a longer delay.
+        while (!pacing.stopped) {
+          const readyAt = Math.max(pacing.resumeAt, pacing.nextStartAt ?? 0);
+          const remaining = readyAt - performance.now();
+          if (remaining <= 0) break;
+          if (readyAt >= deadlineAt || (pacing.resumeAt && readyAt >= rateDeadline)) {
+            throw new ProviderDeferred("Foundry provider delay exceeds budget");
+          }
+          await wait(Math.ceil(remaining));
         }
         if (pacing.stopped) throw pacing.stopped;
-        if (pacing.resumeAt && performance.now() >= rateDeadline) {
+        if (controller.signal.aborted || (pacing.resumeAt && performance.now() >= rateDeadline)) {
           throw new ProviderDeferred("Foundry provider delay exhausted budget");
         }
         const strict = requireFreshDetails();
@@ -560,6 +571,7 @@ export async function foundryFetchText(
           redirect > 0 ? "redirect" : attempt > 1 ? "retry" : "initial");
         let response: Response;
         try {
+          if (pacing.nextStartAt !== undefined) pacing.nextStartAt = performance.now() + FOUNDRY_REQUEST_INTERVAL_MS;
           response = await fetchImpl(allowed, {
             redirect: "manual",
             signal: controller.signal,
@@ -684,12 +696,13 @@ export function foundryRunFacets() {
 // share observations. Diagnostics and monitor calls keep one pass per tenure.
 export function foundryRun(max: number, monitor: boolean, bothUncapped: boolean) {
   const facets = foundryRunFacets();
+  const pacing: FoundryPacing = { resumeAt: 0, nextStartAt: 0, shared: bothUncapped && !monitor && max === Infinity };
   let shared: ReturnType<typeof collectFoundry> | undefined;
   const remaining = new Set<Tx>(["sale", "lease"]);
   return async (tx: Tx) => {
-    if (!bothUncapped || monitor || max !== Infinity) return srcFoundryCommercial(tx, max, monitor, facets);
+    if (!pacing.shared) return (await collectFoundry([tx], max, monitor, facets, pacing))(tx);
     if (!remaining.delete(tx)) throw new Error("Foundry transaction already requested in this attempt");
-    const result = shared ??= collectFoundry(["sale", "lease"], max, false, facets);
+    const result = shared ??= collectFoundry(["sale", "lease"], max, false, facets, pacing);
     if (!remaining.size) shared = undefined;
     return (await result)(tx);
   };
@@ -735,8 +748,8 @@ async function foundryInventory(pacing: FoundryPacing) {
 
 async function collectFoundry(
   transactions: readonly Tx[], max: number, monitor: boolean, getFacets?: ReturnType<typeof foundryRunFacets>,
+  pacing: FoundryPacing = { resumeAt: 0, nextStartAt: 0 },
 ): Promise<(tx: Tx) => SourceResult> {
-  const pacing: FoundryPacing = { resumeAt: 0, shared: transactions.length === 2 };
   const { lastModifiedByUrl, conflictingDates } = await foundryInventory(pacing);
   const urls = [...lastModifiedByUrl.keys()];
 

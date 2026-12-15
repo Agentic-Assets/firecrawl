@@ -1,6 +1,30 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { FOUNDRY_REQUEST_INTERVAL_MS } from "../../../lib/config.js";
 import { foundryFetchText } from "../../../sources/foundry-commercial.js";
+
+test("a longer provider wait delays queued starts, redirects and retries on the same clock", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 100_000 });
+  t.mock.method(performance, "now", () => Date.now());
+  const url = "https://www.foundrycommercial.com/property/test/";
+  const clock = { resumeAt: 0, nextStartAt: 0 };
+  const starts: number[] = [];
+  const fetchPage = () => foundryFetchText(url, "html", async () => {
+    starts.push(performance.now());
+    if (starts.length === 1) return new Response(null, { status: 429, headers: { "Retry-After": "5" } });
+    if (starts.length === 2) return new Response(null, { status: 301, headers: { Location: "/property/new/" } });
+    return new Response("<html>Available</html>", { headers: { "Content-Type": "text/html" } });
+  }, 30_000, 1024, 3, clock);
+  const pending = Promise.all([fetchPage(), fetchPage()]);
+  for (let i = 0; i < 20 && starts.length < 4; i++) {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    t.mock.timers.tick(500);
+  }
+  assert.equal(starts.length, 4);
+  assert.ok(starts[1]! - starts[0]! >= 5_000);
+  assert.ok(starts.every((start, i) => !i || start - starts[i - 1]! >= FOUNDRY_REQUEST_INTERVAL_MS));
+  await pending;
+});
 
 test("Foundry fetch validates redirect targets, streams byte bounds, and supplies an abort signal", async () => {
   let cancelled = false;

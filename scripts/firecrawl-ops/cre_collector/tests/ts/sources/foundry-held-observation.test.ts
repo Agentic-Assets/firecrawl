@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { RetainedSourceError } from "../../../lib/source-observations.js";
 
 process.argv = [process.argv[0]!, process.argv[1]!];
+const { FOUNDRY_REQUEST_INTERVAL_MS } = await import("../../../lib/config.js");
 const { foundryRun, parseFoundryCommercialDetail, srcFoundryCommercial } = await import("../../../sources/foundry-commercial.js");
 
 // Entirely synthetic parser/transport fixtures; no historical Foundry body is recreated.
@@ -357,6 +358,9 @@ function directCounters(t: TestContext) {
 const html = (value: string) => new Response(value, { headers: { "content-type": "text/html" } });
 
 test("one uncapped attempt projects both tenures from 845 GETs, retaining clocks, terms and holds", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  t.mock.method(performance, "now", () => Date.now());
+  const starts: number[] = [];
   const rows = Array.from({ length: 845 }, (_, i) => {
     const notes = [i < 42 ? "For Sale or Lease" : i < 226 ? "For Sale" : i < 580 ? "For Lease" : i < 710 ? "Sold" : "Paused"];
     const slug = `fixture-${i}`, id = String(1001 + i);
@@ -370,6 +374,7 @@ test("one uncapped attempt projects both tenures from 845 GETs, retaining clocks
   let calls = 0, bytes = 0, pending = 0, peak = 0;
   const eventsLogged = t.mock.method(console, "error", () => {});
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    starts.push(performance.now());
     assert.equal(init.method ?? "GET", "GET");
     if (url.includes("/properties/?")) return html("<html>unknown filter</html>");
     const text = responses.get(url);
@@ -378,12 +383,23 @@ test("one uncapped attempt projects both tenures from 845 GETs, retaining clocks
     calls++;
     bytes += Buffer.byteLength(text);
     peak = Math.max(++pending, peak);
-    await setImmediate();
+    // Leave the first detail in flight long enough to allow a second start.
+    if (calls === 1) await new Promise(resolve => setTimeout(resolve, 2 * FOUNDRY_REQUEST_INTERVAL_MS));
+    else await setImmediate();
     pending--;
     return html(text);
   });
   const run = foundryRun(Infinity, false, true);
-  const [sale, lease] = await Promise.all([run("sale"), run("lease")]);
+  const pendingRun = Promise.all([run("sale"), run("lease")]);
+  let settled = false;
+  void pendingRun.then(() => { settled = true; }, () => { settled = true; });
+  for (let i = 0; !settled && i < 6_000; i++) {
+    await setImmediate();
+    if (!settled) t.mock.timers.tick(500);
+  }
+  assert.ok(settled);
+  const [sale, lease] = await pendingRun;
+  assert.ok(starts.every((start, i) => i === 0 || start - starts[i - 1]! >= FOUNDRY_REQUEST_INTERVAL_MS));
   assert.equal(calls, 845);
   assert.equal(peak, 2);
   assert.deepEqual([sale.listings.length, lease.listings.length], [226, 396]);

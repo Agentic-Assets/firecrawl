@@ -24,6 +24,12 @@ in-flight requests settle and the checkpoint coordinator enters recovery.
 Never turn uncertain cleanup into a routine retry. Cover every shared
 transport caller in both CLI and checkpoint tests.
 
+Foundry shares one request clock across both tenures, sitemap checks, filters,
+details, redirects and retries. See `FOUNDRY_REQUEST_INTERVAL_MS` in
+`lib/config.ts`. A single worker can still burst when details respond quickly.
+Check the private performance receipt for status counts, latency and pacing
+waits before tuning. Waits include intentional spacing as well as backoff.
+
 Source adapters should isolate a settled record-local failure, retain its
 available observations and continue eligible peers through an implemented,
 tested partial path. Investigate redirects and changed URLs with source evidence;
