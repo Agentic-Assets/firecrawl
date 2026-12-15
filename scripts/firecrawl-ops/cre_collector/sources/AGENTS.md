@@ -838,6 +838,16 @@ posts by URL. Preserve exact `propertyId` routing parameters on NAI Global
 `/listings/?propertyId=...` links; a generic shell's canonical URL dropping the
 query does not establish property identity.
 
+The strict unlimited private-output office path retries an exact read-only
+`publicPosts` page timeout once, after acknowledged fetch/body settlement and a
+one-second delay. Each attempt keeps the existing GraphQL deadline and uses the
+native page byte limit. Oversize pages are refused without truncation. An observed
+non-success HTTP response never earns this retry. Exhausted settled timeouts
+retain earlier office observations as rejected incomplete evidence, including
+attempt count and the known HTTP status; they emit no canonical listings.
+Unknown cleanup takes exit 105 and blocks later NAI requests. Native capture,
+monitor, alias/identity checks and source admission are unchanged.
+
 Keep publication identity, a timestamped observation of that publication,
 physical-property identity and sale/lease offering identity distinct. Even an
 exact site-native property ID does not prove that two publications describe

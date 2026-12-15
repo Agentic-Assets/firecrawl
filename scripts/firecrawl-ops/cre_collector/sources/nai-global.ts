@@ -3,7 +3,13 @@ import { RetainedSourceError } from "../lib/source-observations.js";
 // sources/nai-global.ts - extracted verbatim from collect.ts (see tasks/tmp backup)
 import { createHash } from "node:crypto";
 import * as cheerio from "cheerio";
-import { PAGE_CAP } from "../lib/config.js";
+import {
+  NAI_OFFICE_CLEANUP_TIMEOUT_MS,
+  NAI_OFFICE_TIMEOUT_RETRIES,
+  NAI_OFFICE_TIMEOUT_RETRY_DELAY_MS,
+  PAGE_CAP,
+} from "../lib/config.js";
+import { ProviderCleanupUnknown } from "../lib/provider-outcome.js";
 import { stripHtmlText, titleFromFilename } from "../lib/html.js";
 import { harvestDetail } from "../lib/harvest.js";
 import {
@@ -434,6 +440,15 @@ class NaiOfficeFetchRejectedError extends Error {
   }
 }
 
+class NaiOfficeTimeoutError extends Error {
+  constructor(readonly httpStatus: number | null) {
+    super("NAI Infabode office page timed out after settled cleanup");
+  }
+}
+
+// An uncertain response must not permit another transaction or office request.
+let naiOfficeCleanupFailure: ProviderCleanupUnknown | null = null;
+
 export async function naiGraphqlPost(
   url: string,
   body: any,
@@ -441,16 +456,23 @@ export async function naiGraphqlPost(
   timeoutMs = NAI_GRAPHQL_TIMEOUT_MS,
   retainOfficeTransportFailure = false
 ): Promise<any> {
+  if (naiOfficeCleanupFailure) throw naiOfficeCleanupFailure;
   const controller = new AbortController();
   let timeout: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  let officeResponse: Response | undefined;
+  let readFailure: { error: unknown } | undefined;
+  let bodySettled = false;
   const requestBody = JSON.stringify(body);
   const captureDir = process.env.CRE_NAI_NATIVE_CAPTURE_DIR;
   const capture = !!captureDir && url === NAI_PUBLIC_POST_URL && body?.operationName === "GET_LISTINGS_PUBLIC_POSTS";
   if (capture && (body?.query !== NAI_FEED_QUERY || process.env.CRE_NAI_NATIVE_CAPTURE_SINGLE_WRITER !== "1"))
     throw new NativeEvidenceTerminalError("NAI native capture failed");
+  const office = retainOfficeTransportFailure && !capture && url === NAI_PUBLIC_POST_URL
+    && body?.operationName === "GET_LISTINGS_PUBLIC_POSTS" && body?.query === NAI_FEED_QUERY;
   const startedAt = capture ? observationNow() : "";
   let reader: ResponseBodyReader | undefined;
-  let captureStopped = false;
+  let stopped = false;
   const request = fetch(url, {
     method: "POST",
     headers: {
@@ -461,9 +483,12 @@ export async function naiGraphqlPost(
     },
     body: requestBody,
     signal: controller.signal,
+  }).then(response => {
+    if (office) officeResponse = response;
+    return response;
   }).catch((error: unknown) => {
     // Only a failure of fetch itself before headers earns this receipt.
-    // HTTP, response-body, deadline, and native custody failures keep their original paths.
+    // HTTP, response-body, and native custody failures keep their original paths.
     if (retainOfficeTransportFailure && !capture && error instanceof TypeError && error.message === "fetch failed") {
       throw new NaiOfficeFetchRejectedError(error);
     }
@@ -474,6 +499,7 @@ export async function naiGraphqlPost(
   // there would leave a stalled `res.text()` unbounded.
   const deadline = new Promise<never>((_, reject) => {
     timeout = setTimeout(() => {
+      timedOut = true;
       controller.abort();
       reject(new Error(`Infabode GraphQL request timed out after ${timeoutMs}ms`));
     }, timeoutMs);
@@ -481,19 +507,23 @@ export async function naiGraphqlPost(
   let res: Response;
   let text: string;
   try {
-    if (capture) {
+    if (capture || office) {
       const received = await Promise.race([
         request.then(async (response) => {
-          if (captureStopped) {
-            await cancelResponseBody(response.body, 1_000);
-            throw new Error("capture deadline expired");
+          if (stopped) {
+            if (capture) await cancelResponseBody(response.body, 1_000);
+            throw new Error("NAI deadline expired");
           }
           const chunks: Uint8Array[] = [];
           let bytes = 0;
           if (response.body) {
             reader = response.body.getReader();
             while (true) {
-              const next = await reader.read();
+              const next = await reader.read().catch((error: unknown) => {
+                readFailure = { error };
+                throw error;
+              });
+              if (stopped) throw new Error("NAI deadline expired");
               if (next.done) break;
               bytes += next.value.byteLength;
               if (bytes > NAI_CAPTURE_MAX_BODY_BYTES) throw new Error("response limit");
@@ -505,9 +535,12 @@ export async function naiGraphqlPost(
         deadline,
       ]);
       res = received.res;
-      await publishNaiNativePage(captureDir, { requestUrl: url, finalUrl: res.url, status: res.status,
-        startedAt, finishedAt: observationNow(), requestBody, responseBody: received.bytes });
-      text = new TextDecoder("utf-8", { fatal: true }).decode(received.bytes);
+      bodySettled = true;
+      if (capture) {
+        await publishNaiNativePage(captureDir, { requestUrl: url, finalUrl: res.url, status: res.status,
+          startedAt, finishedAt: observationNow(), requestBody, responseBody: received.bytes });
+      }
+      text = new TextDecoder("utf-8", { fatal: capture }).decode(received.bytes);
     } else {
       ({ res, text } = await Promise.race([
         request.then(async (response) => ({ res: response, text: await response.text() })),
@@ -515,17 +548,50 @@ export async function naiGraphqlPost(
       ]));
     }
   } catch (error) {
+    if (office) {
+      if (timeout) clearTimeout(timeout);
+      stopped = true;
+      controller.abort();
+      await Promise.resolve();
+      // Before headers, wait for fetch rejection or cancel its eventual body.
+      // An abort alone is not an acknowledgement of response settlement.
+      let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
+      const readError = readFailure?.error ?? error;
+      try {
+        bodySettled = reader
+          ? await settleResponseBodyRead(reader, readError, NAI_OFFICE_CLEANUP_TIMEOUT_MS)
+          : await Promise.race([
+            request.then(response => cancelResponseBody(response.body, NAI_OFFICE_CLEANUP_TIMEOUT_MS), () => true),
+            new Promise<boolean>(resolve => { cleanupTimer = setTimeout(() => resolve(false), NAI_OFFICE_CLEANUP_TIMEOUT_MS); }),
+          ]);
+      } finally {
+        if (cleanupTimer) clearTimeout(cleanupTimer);
+      }
+      if (!bodySettled && reader && readFailure && readFailure.error !== readError) {
+        // A second cancel on an already closed reader cannot prove cleanup.
+        bodySettled = await reader.closed.then(() => false, reason => reason === readFailure?.error);
+      }
+      if (!bodySettled) {
+        naiOfficeCleanupFailure = new ProviderCleanupUnknown("NAI office response cleanup unconfirmed");
+        throw naiOfficeCleanupFailure;
+      }
+      // An observed denial or slowdown response never becomes a timeout retry.
+      if (timedOut && (!officeResponse || officeResponse.ok)) {
+        throw new NaiOfficeTimeoutError(officeResponse?.status ?? null);
+      }
+      throw error;
+    }
     if (!capture) throw error;
-    captureStopped = true;
+    stopped = true;
     controller.abort();
     if (!reader || !(await settleResponseBodyRead(reader, error, 1_000))) {
       throw new NativeEvidenceTerminalError("NAI native capture failed: response settlement unconfirmed");
     }
     throw new NativeEvidenceTerminalError("NAI native capture failed");
   } finally {
-    captureStopped = true;
+    stopped = true;
     if (timeout) clearTimeout(timeout);
-    reader?.releaseLock();
+    if (!office || bodySettled) reader?.releaseLock();
   }
   let parsed: any = null;
   try {
@@ -875,7 +941,9 @@ type NaiOfficeInterruption = {
   offset: number;
   observedAt: string;
   causeCode: string | null;
-  httpStatus: null;
+  httpStatus: number | null;
+  failureKind?: "settled_timeout";
+  attempts?: number;
 };
 
 type NaiOfficePostOccurrence = {
@@ -967,6 +1035,7 @@ function naiPostOccurrences(
 export async function srcNaiGlobal(
   tx: Tx, max: number, monitor: boolean, ownsPrivateRejectedOutput = false
 ): Promise<SourceResult> {
+  if (naiOfficeCleanupFailure) throw naiOfficeCleanupFailure;
   const sourceIdDiscovery = await resolveNaiSourceIds(naiStrictSourceDiscovery(monitor));
   if (sourceIdDiscovery.warning) console.error(`  nai-global/${tx}: ${sourceIdDiscovery.warning}`);
   const sourceBatches = naiSourceIdBatches(sourceIdDiscovery.sourceIds);
@@ -987,17 +1056,27 @@ export async function srcNaiGlobal(
     for (let offset = 0;
       interruptions.length === 0 && (PAGE_CAP === 0 || offset < PAGE_CAP * NAI_PAGE_SIZE);
       offset += NAI_PAGE_SIZE) {
-      let page: any[];
-      try {
-        page = await fetchNaiFeedPage(offset, sourceIds, retainOfficeObservations);
-      } catch (error) {
-        if (!(error instanceof NaiOfficeFetchRejectedError)) throw error;
-        interruptions.push({
-          officeBatch: batchIndex + 1, offset, observedAt: observationNow(),
-          causeCode: error.causeCode, httpStatus: null,
-        });
-        break;
+      let page: any[] | undefined;
+      let retries = 0;
+      while (!page) {
+        try {
+          page = await fetchNaiFeedPage(offset, sourceIds, retainOfficeObservations);
+        } catch (error) {
+          if (error instanceof NaiOfficeTimeoutError && retries < NAI_OFFICE_TIMEOUT_RETRIES && interruptions.length === 0) {
+            await new Promise(resolve => setTimeout(resolve, NAI_OFFICE_TIMEOUT_RETRY_DELAY_MS));
+            if (interruptions.length === 0) { retries++; continue; }
+          }
+          if (!(error instanceof NaiOfficeFetchRejectedError || error instanceof NaiOfficeTimeoutError)) throw error;
+          interruptions.push({
+            officeBatch: batchIndex + 1, offset, observedAt: observationNow(),
+            causeCode: error instanceof NaiOfficeFetchRejectedError ? error.causeCode : "ETIMEDOUT",
+            httpStatus: error instanceof NaiOfficeTimeoutError ? error.httpStatus : null,
+            ...(error instanceof NaiOfficeTimeoutError ? { failureKind: "settled_timeout" as const, attempts: retries + 1 } : {}),
+          });
+          break;
+        }
       }
+      if (!page) break;
       const signature = naiPageSignature(page);
       const repeatedPage = signature !== null && seenPageSignatures.has(signature);
       if (evidence) {
@@ -1070,16 +1149,17 @@ export async function srcNaiGlobal(
     batchResults.push(
       ...(await pmap(sourceBatches, NAI_ENUMERATION_CONCURRENCY, (sourceIds, batchIndex) =>
         collectBatch(sourceIds, batchIndex)
-      ))
+      ).catch(error => { throw naiOfficeCleanupFailure ?? error; }))
     );
   }
 
   if (interruptions.length > 0) {
     // Bound the remaining work to in-flight pages. These posts are evidence only
     // and remain outside ordinary staging until separately qualified by post.
-    const { officeBatch, offset } = interruptions[0]!;
+    const { officeBatch, offset, failureKind } = interruptions[0]!;
+    const reason = failureKind === "settled_timeout" ? "office page timed out after settled cleanup" : "fetch failed before a response";
     throw new RetainedSourceError(
-      new Error(`NAI Infabode fetch failed before a response in office batch ${officeBatch} at offset ${offset}`),
+      new Error(`NAI Infabode ${reason} in office batch ${officeBatch} at offset ${offset}`),
       [{
         schema: "nai-global-office-interruption-v1",
         sourceKey: "nai-global",
