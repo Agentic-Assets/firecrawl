@@ -475,7 +475,7 @@ COMMIT;
 
 
 def partial_readback_sql(items, staged, held, preimage, generation, attempt, started_at,
-                         finished_at, artifact_finished_at, job_id):
+                         finished_at, artifact_finished_at, job_id, *, historical=False):
     """Check the committed job and exact raw/lifecycle postconditions, read only."""
     import uuid
 
@@ -490,13 +490,17 @@ def partial_readback_sql(items, staged, held, preimage, generation, attempt, sta
     held_expected = [prior[external_id] for external_id in sorted(held_ids)]
     payload = sql_lit(json.dumps(expected, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False))
     held_payload = sql_lit(json.dumps(held_expected, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False))
+    # A current job cannot opt out of geo verification via a legacy note.
+    allowed_notes = sql_lit(_INSERT_NOTE)
+    if historical:
+        allowed_notes += "," + sql_lit(_LEGACY_NOTE)
     return f"""
 WITH job AS (SELECT j.notes FROM credeals.cre_scrape_jobs j JOIN credeals.cre_brokerages b ON b.id=j.brokerage_id
  WHERE b.slug='colliers' AND j.id={sql_lit(job)}::uuid AND j.status='partial'
  AND j.listings_discovered={len(rows)} AND j.listings_scraped={len(rows)} AND j.listings_saved={len(expected)}
  AND j.errors_count=1 AND j.started_at={sql_lit(started_at)}::timestamptz
  AND j.completed_at={sql_lit(artifact_finished_at)}::timestamptz
- AND j.notes IN ({sql_lit(_LEGACY_NOTE)},{sql_lit(_INSERT_NOTE)})),
+ AND j.notes IN ({allowed_notes})),
 expected AS (SELECT value->'row' AS r,value->'before' AS p FROM jsonb_array_elements({payload}::jsonb)),
 observed AS (
  SELECT e.*, t.id AS listing_id, t.source_url,t.canonical_url,t.status,t.deleted_at,t.scraped_at,t.raw_data,

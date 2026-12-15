@@ -349,7 +349,10 @@ def main():
         assert sql(geo_readback) == "1|6|1"
         # The historical cursor verifier also reads producers predating forward geo.
         sql(f"UPDATE credeals.cre_scrape_jobs SET notes='{partial._LEGACY_NOTE}' WHERE id='{geo_job}'")
-        assert sql(geo_readback) == "1|6|0"
+        assert sql(geo_readback).split("|")[0] == "0"
+        old_reader, _ = partial.partial_readback_sql(
+            geo_items, geo_staged, geo_held, geo_preimage, *times, geo_job, historical=True)
+        assert sql(old_reader) == "1|6|0"
         # A conflicting prior location prevents mixing in any incoming component.
         location_old = {**old, "id": "46", "url": url.replace("fixture", "location"), "state": "FL"}
         sql(ingest.build_sql([ingest.to_row(location_old, {}, "2026-11-04T14:00:00Z")],
