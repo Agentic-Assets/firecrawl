@@ -128,7 +128,8 @@ const UNSUPPORTED: Record<string, string> = {};
 // ---------- main ----------
 
 const runFoundry = foundryRun(MAX_ITEMS, MONITOR, txArg === "both" && PAGE_CAP === 0);
-const runTranswestern = transwesternRun(MAX_ITEMS, MONITOR, txArg === "both" && PAGE_CAP === 0);
+// A recovered pass includes private evidence of the superseded observations.
+const runTranswestern = transwesternRun(MAX_ITEMS, MONITOR, txArg === "both" && PAGE_CAP === 0 && !!OUT_PATH);
 let providerExit: number | undefined;
 
 async function runSource(key: SourceKey, tx: Tx, max: number, monitor: boolean,
