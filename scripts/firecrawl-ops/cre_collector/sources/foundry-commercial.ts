@@ -517,6 +517,7 @@ async function foundryBoundedResponse(
 type FoundryPacing = {
   resumeAt: number;
   nextStartAt?: number;
+  startQueue?: Promise<void>;
   settling?: Set<Promise<void>>;
   shared?: boolean;
   stopped?: ProviderDeferred | ProviderCleanupUnknown;
@@ -545,6 +546,7 @@ export async function foundryFetchText(
   const rateDeadline = startedAt + timeoutMs;
   attemptLoop: for (let attempt = 1; attempt <= attempts; attempt++) {
     let request: ReturnType<typeof recordDirectProviderAttemptStarted>;
+    let releaseStart: (() => void) | undefined;
     let status: number | undefined;
     let payloadBytes: number | undefined;
     const deadlineAt = performance.now() + timeoutMs;
@@ -554,6 +556,11 @@ export async function foundryFetchText(
       let allowed = safeUrl(url);
       if (!allowed) throw new Error(`Foundry refused unsafe ${kind} URL`);
       for (let redirect = 0; ; redirect++) {
+        // Queue starts in order, without serializing downloads. Racing wakeups
+        // can let the faster worker repeatedly take a waiting sibling's slot.
+        const previous = pacing.startQueue;
+        pacing.startQueue = new Promise<void>(resolve => { releaseStart = resolve; });
+        if (previous) await previous;
         // Recheck after every wake. A sibling may have started or received a longer delay.
         while (!pacing.stopped) {
           if (pacing.settling?.size) {
@@ -582,6 +589,8 @@ export async function foundryFetchText(
         let response: Response;
         try {
           if (pacing.nextStartAt !== undefined) pacing.nextStartAt = performance.now() + FOUNDRY_REQUEST_INTERVAL_MS;
+          releaseStart!();
+          releaseStart = undefined;
           response = await fetchImpl(allowed, {
             redirect: "manual",
             signal: controller.signal,
@@ -682,6 +691,7 @@ export async function foundryFetchText(
       if (!(error instanceof FoundryRetryableFetchError) || attempt >= attempts) break;
       await wait(250 * attempt);
     } finally {
+      releaseStart?.();
       clearTimeout(timer);
     }
   }
