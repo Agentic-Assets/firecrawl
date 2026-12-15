@@ -5,6 +5,15 @@ service. See [AGENTIC-6915](https://linear.app/agenticassets/issue/AGENTIC-6915)
 for the current host, release, enabled timers, production receipts and holds.
 Verify live state before a handoff. The standard Firecrawl stack runs separately.
 
+For the [production dashboard](../README.md#watch-production-in-color), use
+`./scripts/firecrawl-ops/cre-watch.command --cloud` on the authorized Mac.
+It reads the working directory of `cre-series-daily.service` at SSH connection
+time and runs the viewer as `cre`. Reconnect after changing the service directory.
+If an older pinned runtime lacks the board, the launcher uses a read-only
+release in `/opt/cre-watch` with the same repository layout, including the
+collector package and its parent limits module. Keep the release root-owned
+and readable by `cre`. The service checkout takes precedence after upgrade.
+
 Use the [restricted role migration](../../sql/022_cre_cloud_collector.sql)
 only on the reviewed shared target with explicit approval. It creates a
 NOLOGIN role. Provision credentials separately and check the full validator.

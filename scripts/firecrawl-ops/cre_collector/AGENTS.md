@@ -12,7 +12,9 @@ clone, publish with `--board` to the corresponding stable board in the user's
 checkout. Quote paths with spaces. Give the user a command that points at
 that board and survives clone removal. Reuse an open viewer on reruns.
 Keep one publisher per board. Never commit board contents or raw artifacts.
-For a checkpoint series, give the user `python3 cre_series_status.py --watch 5`
+For production cloud runs share `./scripts/firecrawl-ops/cre-watch.command --cloud`
+from the repository root. It [follows the production series](README.md#watch-production-in-color).
+For local checkpoint diagnostics, give the user `python3 cre_series_status.py --watch 5`
 from this directory. See [Watch local feed checks](README.md#watch-local-feed-checks).
 
 ## Current-state operation

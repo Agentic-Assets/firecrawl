@@ -2,6 +2,26 @@
 
 This directory contains the active collector and ingestor for the shared CRE listing database. Use this map to find the right code; use fresh run receipts and scheduler readback for current operating status.
 
+## Watch production in color
+
+From the repository root in a Codex terminal on an authorized Mac, run
+
+```sh
+./scripts/firecrawl-ops/cre-watch.command --cloud
+```
+
+The read-only board uses the local `cre-ovh` SSH alias, follows the daily
+service's latest series every five seconds and retries a dropped SSH session.
+Use **N** and **P** to page, **Q** to quit, or **Ctrl+C** during reconnection.
+Closing it leaves the service running. A new series resets to page one.
+
+Each brokerage gets one row. Cyan shows collection, yellow marks checks,
+writes or verified subsets, green marks verified results and red flags issues.
+Rows come from qualified readbacks. A dash means no verified count. Detail
+counters show work attempted and may include cached items or failures.
+The denominator is the scheduled run's scope. Worker slots are a ceiling.
+See [Linux operations](linux/README.md) for installation and runtime selection.
+
 ## Watch local feed checks
 
 From the repository root, open a **Codex terminal** and leave one of these
