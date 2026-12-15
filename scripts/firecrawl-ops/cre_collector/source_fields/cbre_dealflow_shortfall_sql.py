@@ -34,6 +34,33 @@ def _parameters(projection, attempt_id):
     return sql_lit(job_id), encode(evidence), encode(members), sql_lit(binding["generation_id"])
 
 
+# Match only like identifiers. A row can match the same offer via several
+# keys, or several different offers. Count each (owner, offer) pair once.
+# Re-evaluate after locking so admission never relies on a pre-lock snapshot.
+_INDEX_MATCHES = """
+SELECT DISTINCT si.id, k.external_id
+FROM credeals.cre_source_index si JOIN _flow_owner b ON b.id=si.brokerage_id
+CROSS JOIN LATERAL (VALUES
+  ('id',si.external_id), ('url',si.url), ('pv',substring(si.url from '[?&]pv=([^&#]+)'))
+) v(kind,value)
+JOIN _flow_keys k USING (kind,value)
+WHERE si.external_id NOT LIKE 'dealflow:card:%'
+"""
+
+_LISTING_MATCHES = """
+SELECT DISTINCT l.id, k.external_id
+FROM credeals.cre_listings l JOIN _flow_owner b ON b.id=l.brokerage_id
+CROSS JOIN LATERAL (VALUES
+  ('id',l.external_id), ('url',l.source_url), ('url',l.canonical_url),
+  ('pv',substring(l.source_url from '[?&]pv=([^&#]+)')),
+  ('pv',substring(l.canonical_url from '[?&]pv=([^&#]+)')),
+  ('pv',l.raw_data->>'listingPv'), ('pv',l.raw_data#>>'{primary,listingPv}'),
+  ('pv',l.raw_data#>>'{secondary_pass,listingPv}')
+) v(kind,value)
+JOIN _flow_keys k USING (kind,value)
+"""
+
+
 def build_positive_sql(projection, attempt_id):
     """Save only uniquely matched or independently proved new canonical rows.
 
@@ -58,57 +85,56 @@ FROM jsonb_to_recordset({members}::jsonb)
        property_type text, raw_data jsonb, transaction_type text);
 CREATE TEMP TABLE _flow_owner ON COMMIT DROP AS
 SELECT id FROM credeals.cre_brokerages WHERE slug='cbre';
+CREATE TEMP TABLE _flow_keys ON COMMIT DROP AS
+SELECT p.external_id, v.kind, v.value
+FROM _flow_offer p CROSS JOIN LATERAL (VALUES
+    ('id',p.external_id), ('url',p.source_url), ('pv',p.pv)
+) v(kind,value)
+WHERE NOT p.detail_held;
+ANALYZE _flow_keys;
 DO $$ BEGIN
   IF (SELECT count(*) FROM _flow_owner) <> 1 THEN
     RAISE EXCEPTION 'Deal Flow canonical brokerage differs';
   END IF;
-  PERFORM si.id FROM credeals.cre_source_index si JOIN _flow_owner b ON b.id=si.brokerage_id
-  WHERE si.external_id NOT LIKE 'dealflow:card:%'
-    AND EXISTS (SELECT FROM _flow_offer p WHERE NOT p.detail_held
-    AND (si.external_id=p.external_id OR si.url=p.source_url OR substring(si.url from '[?&]pv=([^&#]+)')=p.pv))
+  PERFORM si.id FROM credeals.cre_source_index si
+  WHERE si.id IN (SELECT id FROM ({_INDEX_MATCHES}) m)
   ORDER BY si.id FOR UPDATE OF si;
-  PERFORM l.id FROM credeals.cre_listings l JOIN _flow_owner b ON b.id=l.brokerage_id
-  WHERE EXISTS (SELECT FROM _flow_offer p WHERE NOT p.detail_held
-    AND (l.external_id=p.external_id OR l.source_url=p.source_url
-    OR l.canonical_url=p.source_url OR substring(l.source_url from '[?&]pv=([^&#]+)')=p.pv
-    OR substring(l.canonical_url from '[?&]pv=([^&#]+)')=p.pv
-    OR p.pv IN (l.raw_data->>'listingPv',l.raw_data#>>'{{primary,listingPv}}',l.raw_data#>>'{{secondary_pass,listingPv}}')))
+  PERFORM l.id FROM credeals.cre_listings l
+  WHERE l.id IN (SELECT id FROM ({_LISTING_MATCHES}) m)
   ORDER BY l.id FOR UPDATE OF l;
 END $$;
 CREATE TEMP TABLE _flow_partition ON COMMIT DROP AS
-SELECT p.*,
-    CASE WHEN NOT p.detail_held AND t.candidates=1 AND t.active=1 AND ix.conflicts=0 THEN t.listing_id
-         WHEN t.candidates=0 AND ix.matches=0 AND p.available THEN gen_random_uuid() END AS listing_id,
-    (t.candidates=0 AND ix.matches=0 AND p.available) AS inserted
-FROM _flow_offer p
-CROSS JOIN _flow_owner b
-CROSS JOIN LATERAL (
-  SELECT count(*) candidates, count(*) FILTER (WHERE eligible) active,
-         min(id::text) FILTER (WHERE eligible)::uuid listing_id
-  FROM (
-    SELECT l.id, l.external_id=p.external_id AND l.source_url=p.source_url
+WITH listings AS (
+  SELECT p.external_id, l.id, l.external_id=p.external_id AND l.source_url=p.source_url
       AND l.deleted_at IS NULL AND l.canonical_url=p.source_url
       AND jsonb_typeof(l.raw_data)='object'
       AND (NOT (l.raw_data ? '{HISTORY}') OR (
          jsonb_typeof(l.raw_data->'{HISTORY}')='object'
          AND (NOT ((l.raw_data->'{HISTORY}') ? {generation})
             OR l.raw_data->'{HISTORY}'->{generation}=p.raw_data))) AS eligible
-    FROM credeals.cre_listings l
-    WHERE l.brokerage_id=b.id AND (l.external_id=p.external_id OR l.source_url=p.source_url
-      OR l.canonical_url=p.source_url OR substring(l.source_url from '[?&]pv=([^&#]+)')=p.pv
-      OR substring(l.canonical_url from '[?&]pv=([^&#]+)')=p.pv
-    OR p.pv IN (l.raw_data->>'listingPv',l.raw_data#>>'{{primary,listingPv}}',l.raw_data#>>'{{secondary_pass,listingPv}}'))
-  ) matches
-) t
-CROSS JOIN LATERAL (
-  SELECT count(*) AS matches, count(*) FILTER (WHERE (si.external_id=p.external_id AND si.url=p.source_url
+  FROM ({_LISTING_MATCHES}) m
+  JOIN credeals.cre_listings l ON l.id=m.id
+  JOIN _flow_offer p ON p.external_id=m.external_id
+), targets AS (
+  SELECT external_id, CASE WHEN count(*)=1 AND bool_and(eligible) THEN min(id::text)::uuid END AS listing_id
+  FROM listings GROUP BY external_id
+), indexed AS (
+  SELECT p.external_id, bool_or((si.external_id=p.external_id AND si.url=p.source_url
     AND si.source_key='{SOURCE}' AND si.soft_deleted IS FALSE
-    AND si.observation_present IS NOT FALSE) IS NOT TRUE) conflicts
-  FROM credeals.cre_source_index si
-  WHERE si.brokerage_id=b.id AND si.external_id NOT LIKE 'dealflow:card:%'
-    AND (si.external_id=p.external_id OR si.url=p.source_url
-    OR substring(si.url from '[?&]pv=([^&#]+)')=p.pv)
-) ix;
+    AND si.observation_present IS NOT FALSE) IS NOT TRUE) AS conflict
+  FROM ({_INDEX_MATCHES}) m
+  JOIN credeals.cre_source_index si ON si.id=m.id
+  JOIN _flow_offer p ON p.external_id=m.external_id
+  GROUP BY p.external_id
+)
+SELECT p.*,
+    CASE WHEN NOT p.detail_held AND ix.conflict IS NOT TRUE THEN
+      CASE WHEN t.external_id IS NULL AND ix.external_id IS NULL AND p.available
+           THEN gen_random_uuid() ELSE t.listing_id END END AS listing_id,
+    (NOT p.detail_held AND t.external_id IS NULL AND ix.external_id IS NULL AND p.available) AS inserted
+FROM _flow_offer p
+LEFT JOIN targets t USING (external_id)
+LEFT JOIN indexed ix USING (external_id);
 DO $$ BEGIN
   IF NOT EXISTS (SELECT FROM _flow_partition WHERE listing_id IS NOT NULL) THEN
     RAISE EXCEPTION 'Deal Flow shortfall found no safely qualified canonical row';
