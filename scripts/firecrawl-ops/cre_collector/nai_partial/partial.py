@@ -357,7 +357,8 @@ def _encode_json(value):
 
 def _payload(value):
     from cre_ingest import sql_lit
-    return sql_lit(_encode_json(value))
+    # SQL dollar-quoted blocks can contain arbitrary JSON strings.
+    return sql_lit(_encode_json(value).replace("$", r"\u0024"))
 
 
 def _url_key(expression):
@@ -398,31 +399,42 @@ def identity_probe_sql(staged):
     """
     _validated(staged)
     payload = _payload(staged)
-    alias = _url_key("s.r->>'alias_key'")
-    source = _url_key("s.r->>'source_url'")
-    other_source = _url_key("other.source_url")
-    other_canonical = _url_key("other.canonical_url")
     own_canonical = _url_key("own.canonical_url")
-    index_url = _url_key("other.url")
-    peer_alias = _url_key("peer.r->>'alias_key'")
-    peer_source = _url_key("peer.r->>'source_url'")
-    history_alias = _url_key("entry.value->>'aliasKey'")
     return f"""
 WITH candidate AS (SELECT value AS r FROM jsonb_array_elements({payload}::jsonb)),
-scoped AS (
- SELECT b.id brokerage_id, c.r FROM candidate c
- JOIN credeals.cre_brokerages b ON b.slug='nai-global'
+scoped AS MATERIALIZED (
+ SELECT b.id brokerage_id, c.r, {_url_key("c.r->>'source_url'")} src, {_url_key("c.r->>'alias_key'")} alias
+ FROM candidate c JOIN credeals.cre_brokerages b ON b.slug='nai-global'
+),
+nai_index AS MATERIALIZED (
+ SELECT * FROM credeals.cre_source_index
+ WHERE brokerage_id=(SELECT id FROM credeals.cre_brokerages WHERE slug='nai-global')
+),
+owned_urls AS MATERIALIZED (
+ SELECT l.id, {_url_key("u.url")} url
+ FROM credeals.cre_listings l
+ CROSS JOIN LATERAL (
+   VALUES (l.source_url), (l.canonical_url)
+   UNION ALL
+   SELECT e.value->>'aliasKey' FROM jsonb_array_elements(
+     CASE WHEN jsonb_typeof(l.raw_data#>'{{naiPublicPostHistory,entries}}')='array'
+          THEN l.raw_data#>'{{naiPublicPostHistory,entries}}' ELSE '[]'::jsonb END) e(value)
+ ) u(url)
+ WHERE l.brokerage_id=(SELECT id FROM credeals.cre_brokerages WHERE slug='nai-global')
+),
+index_urls AS MATERIALIZED (
+ SELECT external_id, {_url_key("url")} url FROM nai_index
 ),
 conflicts AS (
  SELECT s.r->>'external_id' external_id FROM scoped s
  LEFT JOIN credeals.cre_listings own
    ON own.brokerage_id=s.brokerage_id AND own.external_id=s.r->>'external_id'
- LEFT JOIN credeals.cre_source_index si
+ LEFT JOIN nai_index si
    ON si.brokerage_id=s.brokerage_id AND si.external_id=s.r->>'external_id'
  WHERE (own.id IS NOT NULL AND (
    own.deleted_at IS NOT NULL OR (own.status IS NOT NULL AND own.status <> 'active')
    OR own.source_url IS DISTINCT FROM s.r->>'source_url'
-   OR (own.canonical_url IS NOT NULL AND NOT COALESCE(({own_canonical}) IN ({source},{alias}), false))
+   OR (own.canonical_url IS NOT NULL AND NOT COALESCE(({own_canonical}) IN (s.src,s.alias), false))
    OR (own.scraped_at IS NOT NULL AND own.scraped_at > (s.r->>'observed_at')::timestamptz)
    OR jsonb_typeof(own.raw_data) IS DISTINCT FROM 'object'
    OR NOT COALESCE((own.raw_data->>'sourceKey'='nai-global'
@@ -454,19 +466,11 @@ conflicts AS (
    OR (si.last_enumerated_at IS NOT NULL AND si.last_enumerated_at > (s.r->>'observed_at')::timestamptz)))
  OR EXISTS (SELECT 1 FROM scoped peer
    WHERE peer.r->>'external_id'<>s.r->>'external_id'
-   AND (({peer_source}) IN ({source},{alias}) OR ({peer_alias}) IN ({source},{alias})))
- OR EXISTS (SELECT 1 FROM credeals.cre_listings other
-   WHERE other.brokerage_id=s.brokerage_id AND (own.id IS NULL OR other.id<>own.id)
-   AND (({other_source}) IN ({source},{alias}) OR ({other_canonical}) IN ({source},{alias})))
- OR EXISTS (SELECT 1 FROM credeals.cre_source_index other
-   WHERE other.brokerage_id=s.brokerage_id AND other.external_id IS DISTINCT FROM s.r->>'external_id'
-   AND ({index_url}) IN ({source},{alias}))
- OR EXISTS (SELECT 1 FROM credeals.cre_listings other
-   CROSS JOIN LATERAL jsonb_array_elements(
-     CASE WHEN jsonb_typeof(other.raw_data#>'{{naiPublicPostHistory,entries}}')='array'
-          THEN other.raw_data#>'{{naiPublicPostHistory,entries}}' ELSE '[]'::jsonb END) entry(value)
-   WHERE other.brokerage_id=s.brokerage_id AND (own.id IS NULL OR other.id<>own.id)
-     AND ({history_alias}) IN ({source},{alias}))
+   AND (peer.src IN (s.src,s.alias) OR peer.alias IN (s.src,s.alias)))
+ OR EXISTS (SELECT 1 FROM owned_urls other
+   WHERE (own.id IS NULL OR other.id<>own.id) AND other.url IN (s.src,s.alias))
+ OR EXISTS (SELECT 1 FROM index_urls other
+   WHERE other.external_id IS DISTINCT FROM s.r->>'external_id' AND other.url IN (s.src,s.alias))
 )
 SELECT (SELECT count(*) FROM candidate) staged, (SELECT count(*) FROM scoped) joined,
  COALESCE((SELECT json_agg(external_id ORDER BY external_id) FROM conflicts),'[]'::json)::text held,
@@ -480,7 +484,7 @@ SELECT (SELECT count(*) FROM candidate) staged, (SELECT count(*) FROM scoped) jo
    ORDER BY s.r->>'external_id')
  FROM scoped s LEFT JOIN credeals.cre_listings own
    ON own.brokerage_id=s.brokerage_id AND own.external_id=s.r->>'external_id'
- LEFT JOIN credeals.cre_source_index si
+ LEFT JOIN nai_index si
    ON si.brokerage_id=s.brokerage_id AND si.external_id=s.r->>'external_id'),'[]'::jsonb)::text preimage
 """
 
@@ -529,28 +533,27 @@ def build_partial_sql(staged, held, preimage, job_id, started_at, finished_at):
     new_ids = {item["external_id"] for item in preimage if item["listing"] is None} - set(held)
     insert_geo = _payload({row["external_id"]: _insert_geo(row) for row in staged
                            if row["external_id"] in new_ids})
-    source = _url_key("c.r->>'source_url'")
-    alias = _url_key("c.r->>'alias_key'")
-    other_source = _url_key("l.source_url")
-    other_canonical = _url_key("l.canonical_url")
-    index_url = _url_key("si.url")
+    # Lock by exact ID or either URL, without expanding every post for every row.
+    lock_keys = _payload([{key: row[key] for key in ("external_id", "source_url", "alias_key")}
+                          for row in staged])
+    ids = f"SELECT r->>'external_id' FROM jsonb_array_elements({lock_keys}::jsonb) c(r)"
+    urls = f"""SELECT {_url_key("u.url")} FROM jsonb_array_elements({lock_keys}::jsonb) c(r)
+      CROSS JOIN LATERAL (VALUES (c.r->>'source_url'), (c.r->>'alias_key')) u(url)"""
     return f"""
 BEGIN;
+SET LOCAL standard_conforming_strings = on;
 {lifecycle_transaction_lock_sql()}
 DO $$ BEGIN
  IF EXISTS (SELECT 1 FROM credeals.cre_scrape_jobs WHERE id={sql_lit(job)}::uuid)
  THEN RAISE EXCEPTION 'NAI partial job already exists'; END IF;
  PERFORM si.id FROM credeals.cre_source_index si
  WHERE si.brokerage_id=(SELECT id FROM credeals.cre_brokerages WHERE slug='nai-global')
- AND EXISTS (SELECT 1 FROM jsonb_array_elements({payload}::jsonb) c(r)
-    WHERE si.external_id=c.r->>'external_id' OR ({index_url}) IN ({source},{alias}))
+ AND (si.external_id IN ({ids}) OR {_url_key("si.url")} IN ({urls}))
  ORDER BY si.id FOR UPDATE;
  PERFORM l.id FROM credeals.cre_listings l
  WHERE l.brokerage_id=(SELECT id FROM credeals.cre_brokerages WHERE slug='nai-global')
- AND EXISTS (SELECT 1 FROM jsonb_array_elements({payload}::jsonb) c(r)
-    WHERE l.external_id=c.r->>'external_id'
-       OR ({other_source}) IN ({source},{alias})
-       OR ({other_canonical}) IN ({source},{alias}))
+ AND (l.external_id IN ({ids}) OR {_url_key("l.source_url")} IN ({urls})
+      OR {_url_key("l.canonical_url")} IN ({urls}))
  ORDER BY l.id FOR UPDATE;
 END $$;
 CREATE TEMP TABLE _nai_partial_probe ON COMMIT DROP AS {identity_probe_sql(staged)};

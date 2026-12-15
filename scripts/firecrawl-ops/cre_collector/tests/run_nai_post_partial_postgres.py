@@ -79,9 +79,9 @@ SELECT id,'infabode:old','https://example.test/old',
  'https://www.naiglobal.com/listings/?propertyId=post-2','active','Conflict','2026-11-05T09:00:00Z','{}'::jsonb
 FROM credeals.cre_brokerages WHERE slug='nai-global';
 INSERT INTO credeals.cre_listing_contacts(listing_id,name)
-SELECT id,'Preserve me' FROM credeals.cre_listings WHERE external_id='infabode:1';
+SELECT id,'Preserve $$ exactly' FROM credeals.cre_listings WHERE external_id='infabode:1';
 """)
-        incomplete = post(3)
+        incomplete = post(3, "https://www.naiglobal.com/listings/?propertyId=post-3&label=$$")
         incomplete.pop("publicPost")
         incomplete.pop("detailObservedAt")
         incomplete["freshnessProvenance"]["detailScope"] = "inventory_only"
@@ -151,7 +151,7 @@ SELECT id,'Preserve me' FROM credeals.cre_listings WHERE external_id='infabode:1
                    + readback + "; ROLLBACK;") == "1|3|1"
         # The previous partial deliberately leaves canonical_url NULL. Its
         # retained alias must still fence a different post on a later run.
-        alias_peer = stage_post(post(4, post(3)["canonicalUrl"]), "gen-1")
+        alias_peer = stage_post(post(4, incomplete["canonicalUrl"]), "gen-1")
         later = sql(identity_probe_sql([alias_peer])).split("|", 3)
         assert json.loads(later[2]) == ["infabode:4"]
         result = json.loads(sql("""
@@ -377,6 +377,20 @@ FROM credeals.cre_brokerages WHERE slug='nai-global';
 """)
         foreign = sql(identity_probe_sql([stage_post(post(11), "gen-1"), stage_post(post(12), "gen-1")])).split("|", 3)
         assert json.loads(foreign[2]) == ["infabode:11"]
+        # Aliases on retired index rows still count. Other brokerages do not.
+        sql("""
+INSERT INTO credeals.cre_source_index (brokerage_id,external_id,url,soft_deleted)
+SELECT id,'other','https://INFABODE.com:443/services/listings/71/',true
+FROM credeals.cre_brokerages WHERE slug='nai-global';
+INSERT INTO credeals.cre_source_index (brokerage_id,external_id,url)
+SELECT id,'infabode:72','https://infabode.com/services/listings/72'
+FROM credeals.cre_brokerages WHERE slug='savills';
+""")
+        cohort = [stage_post(post(i), "gen-1") for i in (71, 72, 73)]
+        cohort.append(stage_post(post(74, post(73)["canonicalUrl"]), "gen-1"))
+        probe = sql(identity_probe_sql(cohort)).split("|", 3)
+        assert json.loads(probe[2]) == ["infabode:71", "infabode:73", "infabode:74"]
+        assert all(item["source_index"] is None for item in json.loads(probe[3]))
         print("NAI post partial real-schema proof passed")
     finally:
         run("docker", "rm", "-f", name, check=False)
