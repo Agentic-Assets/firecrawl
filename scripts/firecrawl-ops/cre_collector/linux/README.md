@@ -1,7 +1,19 @@
 # Linux VPS checkpoint-series launcher
 
-Code and offline tests for running the CRE checkpoint series on an Ubuntu 24.04
-host under systemd. Nothing in this folder is deployed, enabled or scheduled.
+The Linux collector runs the checkpoint series as an unprivileged systemd
+service. See [AGENTIC-6915](https://linear.app/agenticassets/issue/AGENTIC-6915)
+for the current host, release, enabled timers, production receipts and holds.
+Verify live state before a handoff. The standard Firecrawl stack runs separately.
+
+Use the [restricted role migration](../../sql/022_cre_cloud_collector.sql)
+only on the reviewed shared target with explicit approval. It creates a
+NOLOGIN role. Provision credentials separately and check the full validator.
+The cloud login cannot read downstream market classifications, so its market
+summary count reads `not granted`. Listing and source checks still run.
+A verified full refresh can replace child rows. The worker owns the eligibility
+checks, and the credential has DELETE on those five child tables. Keep it private.
+The [rollback](../../sql/022_cre_cloud_collector_rollback.sql) disables login
+before revoking permissions. It does not reverse listing changes.
 
 **Activation needs Cayman's recorded approval of the host, the service owner,
 the credentials, the observation window and the rollback.** Until that approval
