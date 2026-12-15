@@ -3,38 +3,26 @@
 import uuid
 
 from cre_ingest import lifecycle_transaction_lock_sql, sql_lit
+from cre_partial_identity_sql import (
+    child_snapshot_sql,
+    competing_owners_sql,
+    lock_ownership_sql,
+    postimage_digest_sql,
+    url_key_sql,
+)
+
 from foundry.partition import SOURCE, encode, stage
 
 HISTORY = "foundryActivePeerObservations"
-CHILDREN = ("contacts", "documents", "images", "media", "links")
 FILL_FIELDS = ("canonical_url", "property_type", "description", "size_sf", "zip", "updated_date", "source_lastmod")
 IDENTITY_FIELDS = ("title", "address", "city", "state")
 
 
-def _url(value):
-    """Recognize historic HTTP spelling, separators and tracking only to hold aliases."""
-    return (
-        f"(regexp_replace(lower(substring({value} from '^https?://[^/?#]+')), '^http:', 'https:')"
-        f" || rtrim(split_part(split_part(substring({value} from '^https?://[^/?#]+(.*)$'), '?', 1), '#', 1), '/'))"
-    )
-
-
-def _children(listing):
-    fields = ", ".join(
-        f"'{name}',COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) "
-        f"FROM credeals.cre_listing_{name} c WHERE c.listing_id={listing}.id),'[]'::jsonb)"
-        for name in CHILDREN
-    )
-    return f"jsonb_build_object({fields})"
-
-
 def _postimage_digest(listing):
-    return (
-        "encode(sha256(convert_to(jsonb_build_object("
-        f"'listing',to_jsonb({listing}),'children',{_children(listing)},"
-        "'sourceIndex',COALESCE((SELECT jsonb_agg(to_jsonb(si) ORDER BY si.id) FROM credeals.cre_source_index si "
-        f"WHERE si.brokerage_id={listing}.brokerage_id AND si.external_id={listing}.external_id),"
-        "'[]'::jsonb))::text,'UTF8')),'hex')"
+    return postimage_digest_sql(
+        listing,
+        "(SELECT jsonb_agg(to_jsonb(si) ORDER BY si.id) FROM credeals.cre_source_index si "
+        f"WHERE si.brokerage_id={listing}.brokerage_id AND si.external_id={listing}.external_id)",
     )
 
 
@@ -88,12 +76,19 @@ def build_sql(data, binding, attempt_id):
     payload = _payload(data, binding, attempt_id)
     encoded = sql_lit(encode(payload).decode("ascii"))
     updates = ",\n    ".join(f"{key}=COALESCE(target.{key}, incoming.{key})" for key in FILL_FIELDS)
-    bound_url = _url("incoming.source_url")
     native = "incoming.payload#>>'{evidence,foundryPostId}'"
+    offer_keys = f"""
+      SELECT incoming.firm, incoming.external_id, k.kind, k.value
+      FROM _foundry_incoming incoming CROSS JOIN LATERAL (VALUES
+        ('url',{url_key_sql('incoming.source_url')}), ('native',{native})
+      ) k(kind,value)"""
+    listing_native_keys = f"SELECT 'native', detail->>'foundryPostId' FROM {_owned_history('l')} detail"
+    conflicts = competing_owners_sql("_foundry_incoming", offer_keys, listing_native_keys=listing_native_keys)
     generation = sql_lit(binding["generation_id"])
     digest = sql_lit(binding["artifact_sha256"])
     return f"""
 BEGIN;
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
 SET LOCAL TIME ZONE 'UTC';
 SET LOCAL extra_float_digits=3;
 {lifecycle_transaction_lock_sql()}
@@ -106,27 +101,17 @@ DO $$ BEGIN
  IF (SELECT count(*) FROM _foundry_incoming) <> {len(payload)} THEN
    RAISE EXCEPTION 'Foundry owner or stage count differs';
  END IF;
- PERFORM si.id FROM credeals.cre_source_index si
-   WHERE si.brokerage_id=(SELECT id FROM credeals.cre_brokerages WHERE slug='{SOURCE}')
-   ORDER BY si.id FOR UPDATE;
- PERFORM l.id FROM credeals.cre_listings l WHERE l.brokerage_id=
-   (SELECT id FROM credeals.cre_brokerages WHERE slug='{SOURCE}') ORDER BY l.id FOR UPDATE;
+{lock_ownership_sql(SOURCE)}
 END $$;
 CREATE TEMP TABLE _foundry_partition ON COMMIT DROP AS
-SELECT incoming.external_id, own.id AS listing_id, to_jsonb(own) AS prior, {_children("own")} AS children,
+WITH {conflicts}
+SELECT incoming.external_id, own.id AS listing_id, to_jsonb(own) AS prior, {child_snapshot_sql("own")} AS children,
  CASE
-   WHEN EXISTS (
-     SELECT 1 FROM credeals.cre_listings other WHERE other.brokerage_id=incoming.firm
-       AND other.external_id IS DISTINCT FROM incoming.external_id
-       AND ({_url("other.source_url")}={bound_url} OR {_url("other.canonical_url")}={bound_url}
-         OR EXISTS(SELECT 1 FROM {_owned_history("other")} detail
-                    WHERE detail->>'foundryPostId'={native}))
-   ) OR EXISTS (
+   WHEN conflict.firm IS NOT NULL OR EXISTS (
      SELECT 1 FROM credeals.cre_source_index si
      WHERE si.brokerage_id=incoming.firm
-       AND ((si.external_id IS DISTINCT FROM incoming.external_id AND {_url("si.url")}={bound_url})
-         OR (si.external_id=incoming.external_id AND (si.source_key IS DISTINCT FROM '{SOURCE}'
-             OR si.soft_deleted IS DISTINCT FROM false OR si.url IS DISTINCT FROM incoming.source_url)))
+       AND si.external_id=incoming.external_id AND (si.source_key IS DISTINCT FROM '{SOURCE}'
+           OR si.soft_deleted IS DISTINCT FROM false OR si.url IS DISTINCT FROM incoming.source_url)
    ) THEN 'competing_owner'
    WHEN own.id IS NULL THEN 'first_seen'
    WHEN own.status IS DISTINCT FROM 'active' OR own.deleted_at IS NOT NULL THEN 'not_currently_active'
@@ -144,7 +129,9 @@ SELECT incoming.external_id, own.id AS listing_id, to_jsonb(own) AS prior, {_chi
      OR incoming.payload->'incomingDisagreement' IS DISTINCT FROM 'false'::jsonb
      THEN 'insufficient_corroboration'
  END AS hold_reason
-FROM _foundry_incoming incoming LEFT JOIN credeals.cre_listings own
+FROM _foundry_incoming incoming
+LEFT JOIN conflicts conflict USING (firm,external_id)
+LEFT JOIN credeals.cre_listings own
   ON own.brokerage_id=incoming.firm AND own.external_id=incoming.external_id;
 CREATE TEMP TABLE _foundry_written ON COMMIT DROP AS
 WITH written AS (
@@ -180,11 +167,11 @@ DO $$ BEGIN
     OR EXISTS (
       SELECT 1 FROM _foundry_partition part JOIN credeals.cre_listings l ON l.id=part.listing_id
       WHERE (part.hold_reason IS NOT NULL AND (part.prior IS DISTINCT FROM to_jsonb(l)
-             OR part.children IS DISTINCT FROM {_children("l")}))
+             OR part.children IS DISTINCT FROM {child_snapshot_sql("l")}))
         OR (part.hold_reason IS NULL AND (l.status IS DISTINCT FROM 'active' OR l.deleted_at IS NOT NULL
             OR (l.raw_data - '{HISTORY}') IS DISTINCT FROM ((part.prior->'raw_data') - '{HISTORY}')
             OR NOT (l.raw_data->'{HISTORY}') @> COALESCE(part.prior#>'{{raw_data,{HISTORY}}}', '[]'::jsonb)
-            OR NOT {_children("l")} @> part.children
+            OR NOT {child_snapshot_sql("l")} @> part.children
             OR EXISTS (SELECT 1 FROM jsonb_each(part.prior) value(key,value)
                        WHERE value.key NOT IN ('raw_data','updated_at') AND value.value <> 'null'::jsonb
                          AND (to_jsonb(l)->value.key) IS DISTINCT FROM value.value)))
@@ -213,7 +200,7 @@ COMMIT;
 def readback_sql(binding, attempt_id):
     job_id = str(uuid.UUID(attempt_id))
     return f"""
-BEGIN;
+BEGIN ISOLATION LEVEL READ COMMITTED;
 SET LOCAL TIME ZONE 'UTC';
 SET LOCAL extra_float_digits=3;
 {lifecycle_transaction_lock_sql()}

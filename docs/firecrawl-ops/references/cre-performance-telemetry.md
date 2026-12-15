@@ -548,6 +548,51 @@ structured fields. Do not fill gaps with invented values. Separate internet or
 address enrichment requires verified property identity, cited observation dates
 and conflict handling before it can influence canonical brokerage facts.
 
+### Disposable database regression benchmark
+
+Run the [database benchmark](../../../scripts/firecrawl-ops/cre_collector/tests/run_database_benchmark.py)
+inside a standalone `git clone --no-hardlinks` with the PostgreSQL 17 server,
+`psql`, and `auto_explain` installed. It creates a socket-only disposable
+cluster and prints one JSON record per case and repeat.
+
+```bash
+cd scripts/firecrawl-ops/cre_collector
+python3 tests/run_database_benchmark.py --execute-disposable-fixture --repeats 3
+```
+
+| Source | Offers | Historical listings | Source-index rows |
+| --- | ---: | ---: | ---: |
+| Avison, small | 40 | 2,500 | 2,500 |
+| Avison, large | 607 | 2,324 | 2,340 |
+| CBRE Deal Flow, small | 100 | 5,000 | 5,000 |
+| CBRE Deal Flow, large | 1,342 | 26,274 | 25,866 |
+
+The fixtures include wide Avison evidence, competing aliases and native IDs,
+and deliberate holds. The benchmark runs the actual writers and verifies exact
+receipt membership. It alternates shared projection and direct fallback
+validation on the same committed data under the collector role. It checks
+complete report equality and records client timings for each validation query.
+Both runs include changes common to the current validator.
+
+The JSON records client elapsed time for the write and readback and separates
+instrumented server plans into lock, match, other write, and readback phases.
+Each phase includes output rows, shared buffers, WAL bytes, plan node and index
+names, and peak node memory where PostgreSQL reports it. Logged lock waits
+cover waits above PostgreSQL's logging threshold during this idle-cluster
+test. The plan regression check allows 128 work units per combined offer,
+historical listing, and source-index row in each of the lock, match, and
+readback phases. Work sums actual rows and filter removals multiplied by loops
+across plan nodes. The initial 12-case macOS arm64 PostgreSQL 17.11 calibration
+peaked at 79.34, leaving headroom for planner variation without gating on
+elapsed milliseconds. The budgets live in
+[`limits_and_budgets.py`](../../../scripts/firecrawl-ops/limits_and_budgets.py).
+
+Report revision, PostgreSQL version, workload, and repeated results in
+[AGENTIC-2895](https://linear.app/agenticassets/issue/AGENTIC-2895). Local client
+timings include `psql` startup and instrumentation overhead. Use matched
+production observations for Supabase latency, contention, end-to-end
+throughput, and any index proposal.
+
 ## Bounds and failure behavior
 
 Command records are capped at 4 KiB and journals at 1 MiB; snapshots at 128 KiB.

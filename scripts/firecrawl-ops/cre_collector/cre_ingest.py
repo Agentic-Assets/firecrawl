@@ -63,6 +63,7 @@ import cre_geo
 import cre_parse
 from cre_artifact_scope import require_canonical_artifact
 from cre_document_boilerplate import document_boilerplate_sql
+from cre_image_refresh_sql import ordinary_image_refresh_sql
 from source_fields import rcm as rcm_fields
 from source_fields.postgres_input import (
     has_invalid_json_text,
@@ -4648,6 +4649,14 @@ WHERE p.image_id IS NULL;
         "EXISTS (SELECT 1 FROM credeals.cre_brokerages sb WHERE sb.id=EXCLUDED.brokerage_id AND " +
         inventory_preserve_sql + ")"
     )
+    ordinary_image_refresh = not any((
+        targeted, inventory_preserve_enrichment_ids, mark_missing_slugs,
+        inventory_only_rows, inventory_only_scopes, colliers_first_party_transition,
+        image_transition_binding, transwestern_image_transition_binding,
+        daum_verified_subset_claims, pyramid_verified_subset_claims,
+        pyramid_guard_binding, jll_guard_binding, newmark_page_attempt,
+        buildout_observation_context, interra_identity_binding,
+    )) and any(row["slug"] != "jll" and row.get("images") for row in rows)
     lines = []
     w = lines.append if write_line is None else write_line
     staged_source_key_sql = source_key_sql("s", "b")
@@ -6406,11 +6415,17 @@ ON CONFLICT DO NOTHING;
     if buildout_observation_fragment:
         w(buildout_observation_fragment)
 
+    image_comparison = (
+        ordinary_image_refresh_sql(tw_image_primary, tw_image_order)
+        if ordinary_image_refresh else ""
+    )
+    image_refresh = "_image_replacements" if image_comparison else "_child_refresh"
+    image_comparison_inputs = ", s.slug, s.images" if image_comparison else ""
     w(f"""-- Children: refresh wholesale only when the latest source row completed a
 -- detail pass. This protects previously good documents/images/contacts from
 -- transient errors and from deliberate API-only/base refresh modes.
 CREATE TEMP TABLE _child_refresh ON COMMIT DROP AS
-SELECT DISTINCT u.id
+SELECT DISTINCT u.id{image_comparison_inputs}
 FROM _up u
 JOIN _src s USING (brokerage_id, external_id)
 WHERE NOT jsonb_path_exists(s.raw_data, '$.**.detailError')
@@ -6575,9 +6590,9 @@ SELECT id FROM _child_additive
 UNION
 SELECT id FROM _contact_preserve;
 
-DELETE FROM credeals.cre_listing_contacts  WHERE listing_id IN (SELECT id FROM _contact_refresh);
+{image_comparison}DELETE FROM credeals.cre_listing_contacts  WHERE listing_id IN (SELECT id FROM _contact_refresh);
 DELETE FROM credeals.cre_listing_documents WHERE listing_id IN (SELECT id FROM _child_refresh);
-DELETE FROM credeals.cre_listing_images    WHERE listing_id IN (SELECT id FROM _child_refresh);
+DELETE FROM credeals.cre_listing_images    WHERE listing_id IN (SELECT id FROM {image_refresh});
 
 DO $$ BEGIN
   IF EXISTS (
@@ -6660,7 +6675,7 @@ SELECT u.id, x->>'url', {tw_image_primary},
 FROM _up u
 JOIN _src s USING (brokerage_id, external_id)
 CROSS JOIN LATERAL jsonb_array_elements(s.images) x
-WHERE u.id IN (SELECT id FROM _child_refresh)
+WHERE u.id IN (SELECT id FROM {image_refresh})
   AND jsonb_typeof(s.images) = 'array' AND x->>'url' IS NOT NULL;
 
 -- Sparse existing rows: upsert the contacts and images that were observed on
