@@ -11,17 +11,22 @@ test("a longer provider wait delays queued starts, redirects and retries on the 
   const starts: number[] = [];
   const fetchPage = () => foundryFetchText(url, "html", async () => {
     starts.push(performance.now());
-    if (starts.length === 1) return new Response(null, { status: 429, headers: { "Retry-After": "5" } });
+    if (starts.length === 1) {
+      // The second request wakes during cancellation, before Retry-After can be applied.
+      await new Promise(resolve => setTimeout(resolve, FOUNDRY_REQUEST_INTERVAL_MS - 100));
+      const body = new ReadableStream({ cancel: () => new Promise<void>(resolve => setTimeout(resolve, 500)) });
+      return new Response(body, { status: 429, headers: { "Retry-After": "5" } });
+    }
     if (starts.length === 2) return new Response(null, { status: 301, headers: { Location: "/property/new/" } });
     return new Response("<html>Available</html>", { headers: { "Content-Type": "text/html" } });
   }, 30_000, 1024, 3, clock);
   const pending = Promise.all([fetchPage(), fetchPage()]);
-  for (let i = 0; i < 20 && starts.length < 4; i++) {
+  for (let i = 0; i < 150 && starts.length < 4; i++) {
     await new Promise<void>(resolve => setImmediate(resolve));
-    t.mock.timers.tick(500);
+    t.mock.timers.tick(100);
   }
   assert.equal(starts.length, 4);
-  assert.ok(starts[1]! - starts[0]! >= 5_000);
+  assert.ok(starts[1]! - starts[0]! >= FOUNDRY_REQUEST_INTERVAL_MS + 5_000);
   assert.ok(starts.every((start, i) => !i || start - starts[i - 1]! >= FOUNDRY_REQUEST_INTERVAL_MS));
   await pending;
 });
@@ -254,7 +259,7 @@ test("Foundry retries bounded transient failures but not arbitrary fetch errors"
   assert.equal(unexpectedCalls, 1);
 });
 
-test("Foundry retries a timed-out request within the attempt bound", async () => {
+test("Foundry retries a timed-out request after an earlier provider pause expired", async () => {
   let calls = 0;
   const body = await foundryFetchText(
     "https://www.foundrycommercial.com/property/transient-timeout/",
@@ -270,7 +275,8 @@ test("Foundry retries a timed-out request within the attempt bound", async () =>
     },
     5,
     1_000,
-    2
+    2,
+    { resumeAt: performance.now() - 1 }
   );
   assert.equal(body, "<html>ready</html>");
   assert.equal(calls, 2);
