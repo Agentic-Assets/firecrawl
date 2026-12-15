@@ -1499,13 +1499,12 @@ def run_bounded_pipeline(
                         if oversized_index is None
                         else (oversized_index or 1)
                     )
-                    # A Pyramid write owns a singleton unit. Previously
-                    # completed siblings therefore use the normal verified
-                    # unit/baseline chain before a source-local rollback.
+                    # A guardable write owns a singleton unit so an exact
+                    # rollback cannot strand peers without a verified audit.
                     from source_fields.buildout_checkpoint_partition import selected as buildout_partition_selected
                     from source_fields.cbre_dealflow_shortfall import eligible_configuration as dealflow_shortfall_enabled
 
-                    guarded = next((source for source in ready[:take] if source in {"pyramid-brokerage", "transwestern", "jll", "daum-commercial", "avison-young"}
+                    guarded = next((source for source in ready[:take] if source in {"pyramid-brokerage", "transwestern", "jll", "daum-commercial", "avison-young", "interra-realty"}
                                     or (source == "cbre-dealflow" and dealflow_shortfall_enabled(manifest["config"]))
                                     or buildout_partition_selected(manifest, source)
                                     or (source == "matthews" and (manifest["sources"][source].get("attempts") or [{}])[-1].get("matthews_partial_candidate", {}).get("state") == "sealed_unadmitted")

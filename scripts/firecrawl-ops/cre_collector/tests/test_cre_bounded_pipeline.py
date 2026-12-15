@@ -1489,6 +1489,32 @@ def test_settled_ingest_failure_is_singleton_and_peer_continues(tmp_path, monkey
     assert prior < failed < later
 
 
+@pytest.mark.parametrize("valid", [True, False])
+def test_interra_rollback_does_not_strand_ready_svn_peer(tmp_path, monkeypatch, valid):
+    source = "interra-realty"
+    kwargs = {
+        "sources": (source, "svn"),
+        "collection_seconds": {source: 0.2, "svn": 0.2},
+        "settled_ingest_failure": source,
+        "atomic_rollback_valid": valid,
+    }
+    if not valid:
+        with pytest.raises(refresh.GlobalStageError, match="rollback evidence changed"):
+            run_schedule(tmp_path, monkeypatch, 2, **kwargs)
+        return
+
+    manifest, events, failures = run_schedule(tmp_path, monkeypatch, 2, **kwargs)
+    first_write = next(i for i, event in enumerate(events) if event[0] == "db_start")
+    assert any(event[:2] == ("published", "svn") for event in events[:first_write])
+    assert [event[1] for event in events if event[0] == "db_start"] == [(source,), ("svn",)]
+    assert failures == [source]
+    state = manifest["pipeline"]
+    assert state["status"] == "partial"
+    assert state["units"][0]["state"] == "source_held"
+    assert state["source_results"][source]["reason"] == "settled_ingest_failure"
+    assert state["source_results"]["svn"]["state"] == "verified"
+
+
 @pytest.mark.parametrize("source", ["gibson-commercial", "metro-commercial", "nai-hallmark", "nai-isaac", "nai-martens"])
 def test_verified_buildout_partition_preserves_later_unit(tmp_path, monkeypatch, source):
     manifest, events, failures = run_schedule(

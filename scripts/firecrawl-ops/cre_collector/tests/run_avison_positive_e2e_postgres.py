@@ -229,6 +229,19 @@ SELECT id,'https://example.test/prior.pdf','Historic PDF' FROM credeals.cre_list
         psql(root, build_sql(data, binding, first))
         result = check_result(data, binding, json.loads(psql(root, readback_sql(data, binding, first))[-1]))
         assert result["active_count"] == 2, result
+        # The normalized historical owner can have no external ID. Duplicate
+        # matches across listing columns must still hold exactly one candidate.
+        foreign_owner = f"""
+INSERT INTO credeals.cre_listings (brokerage_id,external_id,source_url,canonical_url,status)
+SELECT id,NULL,replace({lease},'https:', 'http:') || '?ref=old',{lease} || '#other','inactive'
+FROM credeals.cre_brokerages WHERE slug='avison-young';
+"""
+        held_attempt = "9" * 32
+        probe = build_sql(data, binding, held_attempt).removesuffix("COMMIT;\n")
+        assert psql(root, probe.replace("BEGIN;", "BEGIN;" + foreign_owner, 1) + """
+SELECT external_id FROM _avison_before WHERE held ORDER BY external_id;
+ROLLBACK;
+""") == ["9006"]
         # Either occupied key alone means ambiguous ownership, never rollback.
         from avison.admission import _settlement
 
@@ -248,8 +261,12 @@ SELECT id,'https://example.test/prior.pdf','Historic PDF' FROM credeals.cre_list
         assert kept == ["Existing sale title|survives"], kept
         psql(root, f"""
 INSERT INTO credeals.cre_source_index (brokerage_id,external_id,source_key,url,soft_deleted)
-SELECT id,'historic-other','avison-young',{lease},true FROM credeals.cre_brokerages WHERE slug='avison-young';
+SELECT id,'historic-other','avison-young',replace({lease},'https:', 'http:') || '?ref=old',true FROM credeals.cre_brokerages WHERE slug='avison-young';
 """)
+        # A foreign index alias added after the write must change the saved
+        # digest even when the original listing itself was untouched.
+        drift = json.loads(psql(root, readback_sql(data, binding, first))[-1])
+        assert drift["mismatches"] == 1
         next_data, next_binding = produce(root / "source-2")
         second = "2" * 32
         psql(root, build_sql(next_data, next_binding, second))
