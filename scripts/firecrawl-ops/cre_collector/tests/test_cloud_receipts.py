@@ -323,3 +323,26 @@ def test_serial_partial_receipt_uses_source_specific_qualified_audit(
     (receipt,) = row["receipts"]
     assert receipt["savedCount"] == saved and receipt["heldCount"] == held
     assert receipt["partial"] is True and receipt["completeAt"] is None
+
+
+@pytest.mark.parametrize("source", ["lyon-stahl", "colliers"])
+def test_sealed_partial_is_pending_only_until_foreground_decision(source):
+    checkpoint = {
+        "state": "collect_failed",
+        "attempts": [
+            {
+                "rc": 80,
+                f"{source}_partial": {
+                    "state": "sealed_local",
+                    "outcome": "source_error",
+                },
+            }
+        ],
+    }
+    child = {"pipeline": {"source_results": {}}}
+    assert cloud_receipts._awaiting_partial_review(child, source, checkpoint)
+    assert not cloud_receipts._awaiting_partial_review(
+        child, source, checkpoint | {"terminal_collection_failure": True}
+    )
+    child["pipeline"]["source_results"][source] = {"state": "failed", "partial": True}
+    assert not cloud_receipts._awaiting_partial_review(child, source, checkpoint)
