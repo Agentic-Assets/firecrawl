@@ -98,7 +98,7 @@ def host_receipts(target):
     return json.loads(result.stdout)
 
 
-def bind_jobs(sources, jobs):
+def bind_jobs(sources, jobs, *, full_series=None):
     """One qualified receipt plus one matching job, never sibling totals."""
     bound, attempts = {}, {}
     for source, info in sources.items():
@@ -132,6 +132,19 @@ def bind_jobs(sources, jobs):
                 )
             proof = bound.setdefault(source, {})
             identity = hashlib.sha256(job["id"].encode()).hexdigest()
+            if (
+                job["saved"]
+                and full_series
+                and receipt.get("seriesId") == full_series
+                and (
+                    "fullSeriesWriteAt" not in proof
+                    or written > monitor.clock(proof["fullSeriesWriteAt"])
+                )
+            ):
+                proof.update(
+                    fullSeriesWriteAt=monitor.stamp(written),
+                    fullSeriesEvidenceId=identity,
+                )
             if job["saved"] and (
                 "evidenceId" not in proof
                 or written > monitor.clock(proof["lastVerifiedWriteAt"])
@@ -189,7 +202,9 @@ def observe(target, host, db, prior_disk, now):
         },
     }
     jobs = db.get("jobs", [])
-    proof, attempts = bind_jobs(host.get("sources", {}), jobs)
+    proof, attempts = bind_jobs(
+        host.get("sources", {}), jobs, full_series=host.get("latestFullSeriesId")
+    )
     last = max(
         (monitor.clock(j["completed"]) for j in jobs if j["saved"] > 0), default=None
     )

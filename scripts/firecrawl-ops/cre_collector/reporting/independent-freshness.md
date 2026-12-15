@@ -28,11 +28,17 @@ privileges than the read-only transaction. No grant changes are needed.
   A partial can advance verified writes. Only a whole-source observation can
   renew coverage. Zero saves cannot reset the pipeline positive-save clock.
 - The daily full roster is due at 03:00 UTC with a one-hour start grace.
-  A subset continuation cannot substitute for a launch. Newly queued feeds
+  A missed launch clears only after the latest full series has its own
+  matching positive database write after the incident opened. A manual
+  subset can renew its feed without clearing that launch alert. Check the
+  systemd timer history separately to verify automatic dispatch. Newly queued feeds
   have up to 20 hours to start. Already stale coverage alerts at 24 hours.
   Check the [Linux launcher](../linux/cre_series_launcher.py) for eligibility.
   Review clock, scope, SSH directory and cache on intentional schedule or
   roster changes. Never silently clear an incident on a removed feed.
+- During SSH loss, report the host outage and retain open feed incidents.
+  Feed status stays unknown until receipts return. Keep checking Supabase
+  independently, without sending a missed-start alert for each feed.
 - Disk projection needs two samples at least 15 minutes and at most a day
   apart. A 48-hour exhaustion forecast is a warning. An unknown signal
   cannot prove recovery. The observation and job timestamps refer to the

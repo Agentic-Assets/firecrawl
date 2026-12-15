@@ -299,8 +299,15 @@ def evaluate(config, evidence, previous=None, *, now):
     )
     db_sources, attempts = db.get("sources") or {}, evidence.get("sources") or {}
     conditions, rows, proofs = {}, {}, {}
+    host_missing = (
+        "dailyStartAt" in config and evidence.get("hostAvailable") is not True
+    )
 
     def condition(key, owner, reason, *, failing, recovered):
+        # One SSH outage leaves every feed unknown. Keep prior incidents open
+        # without inventing a missed start for each unobservable worker.
+        if host_missing and owner in expected:
+            failing = recovered = False
         conditions[key] = {
             "scope": owner,
             "reason": reason,
@@ -332,12 +339,14 @@ def evaluate(config, evidence, previous=None, *, now):
         recovered=positive_fresh,
     )
 
+    full_save = None
     for source, policy in expected.items():
+        record = db_sources.get(source) or {}
         proofs[source], rows[source] = _feed_status(
             source,
             policy,
             attempts.get(source) or {},
-            db_sources.get(source) or {},
+            record,
             now,
             valid,
             condition,
@@ -346,6 +355,18 @@ def evaluate(config, evidence, previous=None, *, now):
         proofs[f"{source}:coverage"] = clock(
             rows[source]["completeJobAt"] or rows[source]["lastCompleteObservationAt"]
         )
+        # A later standalone retry can advance feed freshness independently.
+        saved = valid(record.get("fullSeriesWriteAt"))
+        identity = record.get("fullSeriesEvidenceId")
+        if (
+            saved
+            and proofs[source]
+            and saved <= proofs[source]
+            and isinstance(identity, str)
+            and TOKEN.fullmatch(identity)
+            and (full_save is None or saved > full_save)
+        ):
+            full_save = saved
     if scope == "feeds":
         if "dailyStartAt" in config:
             # Aggregate saves can come from other collectors. Require a
@@ -353,11 +374,14 @@ def evaluate(config, evidence, previous=None, *, now):
             cloud_save = max(
                 (proofs[key] for key in expected if proofs[key]), default=None
             )
-            for key in ("host", "launch", "disk_unknown", "disk_exhaustion"):
+            for key in ("host", "disk_unknown", "disk_exhaustion"):
                 proofs[f"pipeline:{key}"] = cloud_save
             due = clock(config["dailyStartAt"])
             start = clock(evidence.get("latestFullStartAt"))
-            alive = evidence.get("hostAvailable") is True
+            alive = not host_missing
+            proofs["pipeline:launch"] = (
+                full_save if start and full_save and full_save >= start else None
+            )
             condition(
                 "pipeline:host",
                 "pipeline",
