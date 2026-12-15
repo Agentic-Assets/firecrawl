@@ -22,6 +22,9 @@ counters show work attempted and may include cached items or failures.
 The denominator is the scheduled run's scope. Worker slots are a ceiling.
 See [Linux operations](linux/README.md) for installation and runtime selection.
 
+For hourly off-host monitoring, incident delivery and recovery, see the
+[Mac freshness check](reporting/independent-freshness.md#hourly-check-from-the-authorized-mac).
+
 ## Watch local feed checks
 
 From the repository root, open a **Codex terminal** and leave one of these
