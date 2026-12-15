@@ -66,7 +66,7 @@ and [AGENTIC-5255](https://linear.app/agenticassets/issue/AGENTIC-5255).
 > current supervised refresh procedure, use the
 > [Strict listing refresh](START_HERE.md#strict-listing-refresh) section and
 > obtain current runtime/task/settlement evidence from
-> [AGENTIC-3752](https://linear.app/agenticassets/issue/AGENTIC-3752). Current
+> [AGENTIC-6915](https://linear.app/agenticassets/issue/AGENTIC-6915). Current
 > source blockers and remaining-source acceptance live on
 > [AGENTIC-2902](https://linear.app/agenticassets/issue/AGENTIC-2902). The July 11
 > operator runbook is historical scheduler-recovery and OM-canary context; use
@@ -192,7 +192,7 @@ procedure and gates, `sources/AGENTS.md` for adapter contracts,
    the gap between source observations and actual database readback.
 4. Read the current owning Linear records for nontrivial work:
    [AGENTIC-2902](https://linear.app/agenticassets/issue/AGENTIC-2902) owns source
-   blockers and remaining-source acceptance; [AGENTIC-3752](https://linear.app/agenticassets/issue/AGENTIC-3752)
+   blockers and remaining-source acceptance; [AGENTIC-6915](https://linear.app/agenticassets/issue/AGENTIC-6915)
    owns current runtime/task pins and operation settlement. Use
    [AGENTIC-2895](https://linear.app/agenticassets/issue/AGENTIC-2895) for the
    parent plan, measurements and learning log; reuse its existing experiment
@@ -207,7 +207,8 @@ procedure and gates, `sources/AGENTS.md` for adapter contracts,
    | Private acquisition evidence and extracted listing-document text | [`source_evidence/AGENTS.md`](source_evidence/AGENTS.md), [`source_evidence/README.md`](source_evidence/README.md); local conversion: [`document_text/AGENTS.md`](document_text/AGENTS.md) |
    | Throughput or matched measurements | [CRE performance telemetry](../../../docs/firecrawl-ops/references/cre-performance-telemetry.md); distinguish staged from verified counts and use AGENTIC-2895, not an issue per run |
    | Enrichment worker or legacy Mac tiers | [Historical enrichment worker design](ENRICHMENT_WORKER_DESIGN_2026-06-15.md); [`launchd/AGENTS.md`](launchd/AGENTS.md) for that host path |
-   | Windows scheduled operation | [Guarded tier guide](../../../docs/firecrawl-ops/references/guarded-incremental-tiers.md#windows-task-scheduler-installation-and-acceptance) and current AGENTIC-3752 evidence |
+   | Cloud scheduling and handoff | [Linux controls](linux/AGENTS.md) and [production verification](https://linear.app/agenticassets/issue/AGENTIC-6915) |
+   | Historical Windows scheduling | [Guarded tier guide](../../../docs/firecrawl-ops/references/guarded-incremental-tiers.md#windows-task-scheduler-installation-and-acceptance) and AGENTIC-3752 history |
    | CRE notifications | [`slack-setup.md`](slack-setup.md) for the private webhook and delivery checks; root Docker `.env` does not configure native Windows task notifications |
    | Host/platform history | [June hosting options](../../../docs/firecrawl-ops/references/cre-cloud-hosting-options-2026-06-14.md), a historical decision aid |
    | Phase-2 status-activation history | [Phase-2 board impact](../../../docs/firecrawl-ops/references/cre-phase2-board-impact-2026-06-13.md) |
@@ -639,7 +640,7 @@ Small mechanical edits need a focused review, not a repeated major-phase ceremon
 - Per-source monitor behavior (excluded sources, supersets, detail skips):
   `sources/AGENTS.md` + `cre-monitor-subsystem.md`.
 - The legacy macOS monitor tier uses default `--page-cap=60` unless overridden;
-  see `launchd/AGENTS.md`. This is not the current Windows scheduled path.
+  see `launchd/AGENTS.md`. Keep legacy Mac scheduling disabled while Linux owns writes.
   Scheduler state is host-local and can change without a repository commit.
   Run `bash cre_status.sh` as the read-only preflight, then follow the current
   operator procedure before a recovery attempt. `cre_gate.py` is wired into
