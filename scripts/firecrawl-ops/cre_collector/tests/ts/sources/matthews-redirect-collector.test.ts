@@ -110,6 +110,7 @@ function interruptedFixture(dir: string, hang: boolean, redirect = true): string
     globalThis.fetch=async input=>{const url=String(input);
       if(url===host+"/sitemap.xml") return new Response("<urlset>"+urls.map(u=>"<url><loc>"+u+"</loc></url>").join("")+"</urlset>");
       if(url===urls[0] && process.env.FAIL_ORDINARY_FIRST==="1") return new Response(null,{status:418});
+      if(url===urls[1] && process.env.PROVIDER_HOLD==="1") return new Response("busy",{status:429,headers:{"Retry-After":"900"}});
       if(url===urls[1] && ${JSON.stringify(redirect)}) {
         if(process.env.FAIL_REDIRECT_CLEANUP==="1") return {ok:false,status:307,headers:new Headers({location:"/listings"}),body:{cancel:()=>Promise.reject(new Error("unsettled"))}};
         return new Response(null,{status:307,headers:{location:"/listings"}});
@@ -121,6 +122,25 @@ function interruptedFixture(dir: string, hang: boolean, redirect = true): string
   `);
   return preload;
 }
+
+test("a long Matthews delay preserves completed peers privately and signals a settled provider stop", () => {
+  const dir = mkdtempSync(join(tmpdir(), "matthews-defer-"));
+  try {
+    const preload = interruptedFixture(dir, false), out = join(dir, "artifact.json");
+    const child = spawnSync(process.execPath, ["--import", "tsx", "--import", pathToFileURL(preload).href,
+      "collect.ts", "--source=matthews", "--transaction=both", "--concurrency=1", `--out=${out}`],
+      { cwd: root, env: { ...process.env, CRE_REQUIRE_FRESH_DETAILS: "1", TMPDIR: dir,
+        CRE_REFRESH_GENERATION: "guarded-fixture", PROVIDER_HOLD: "1" }, encoding: "utf8", timeout: 30_000 });
+    assert.ifError(child.error);
+    assert.equal(child.status, 104, child.stderr);
+    const artifact = JSON.parse(readFileSync(out, "utf8"));
+    assert.equal(artifact.runMeta.evidenceOnly, true);
+    assert.equal(artifact.sources.length, 1);
+    assert.equal(artifact.sources[0].retainedObservations.length, 1);
+    assert.deepEqual(artifact.listings, []);
+    assert.equal(statSync(out).mode & 0o777, 0o600);
+  } finally { rmSync(dir, {recursive: true, force: true}); }
+});
 
 test("no output path still retains a private unqualified redirect sidecar", () => {
   const dir=mkdtempSync(join(tmpdir(),"matthews-direct-"));
