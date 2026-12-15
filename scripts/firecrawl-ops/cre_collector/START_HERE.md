@@ -2,7 +2,12 @@
 
 For a short map of active code, tests, operations, and historical material, see [README.md](README.md).
 
-**Watching a run?** Open a terminal at the repository root and run
+**Watching production?** Run `./scripts/firecrawl-ops/cre-watch.command --cloud`
+from the repository root. Check [AGENTIC-6915](https://linear.app/agenticassets/issue/AGENTIC-6915)
+for the sole writer, current scope and verification. Keep desktop tasks disabled
+while the Linux writer is active.
+
+**Watching local samples?** Use
 `./scripts/firecrawl-ops/cre-watch.command` for local feed checks. Add
 `--candidates` for the candidate board. See [the dashboard guide](README.md#watch-local-feed-checks)
 for reruns, isolated clones and controls. For a checkpoint series, run
