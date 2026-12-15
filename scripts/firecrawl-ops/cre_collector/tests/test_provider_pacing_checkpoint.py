@@ -54,6 +54,7 @@ def assert_rejected(root, attempt, source):
     "source",
     [
         "foundry-commercial",
+        "matthews",
         "colliers-main",
         "essex-realty",
         "daum-commercial",
@@ -156,6 +157,7 @@ def test_outside_registry_exit_is_ordinary_failure(tmp_path, monkeypatch, source
     [
         ("foundry-commercial", True),
         ("colliers-main", True),
+        ("matthews", True),
         ("essex-realty", True),
         ("daum-commercial", True),
         ("mcgraw-commercial", True),
