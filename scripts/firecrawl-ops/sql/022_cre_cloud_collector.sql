@@ -1,3 +1,4 @@
+\set ON_ERROR_STOP on
 -- AGENTIC-6915. Operator migration for the shared database only, never bootstrap.
 -- Run once as the object owner. Provision LOGIN separately after validation.
 -- Rollback: disable new starts, drain sessions, then run the companion rollback.
@@ -59,6 +60,18 @@ BEGIN
   END LOOP;
 END
 $access$;
+DO $check$
+BEGIN
+  IF NOT has_schema_privilege('cre_cloud_collector','credeals','USAGE') OR EXISTS (
+    SELECT FROM pg_proc WHERE oid IN (
+      'credeals.search_cre_listings(text,text,text,text,text)'::regprocedure,
+      'credeals.cre_listing_market_evidence_exclusion_v1(text,text,text,text,text,text,text[],text,text)'::regprocedure
+    ) AND prosecdef
+  ) THEN
+    RAISE EXCEPTION 'Unexpected schema or function privileges';
+  END IF;
+END
+$check$;
 GRANT EXECUTE ON FUNCTION credeals.search_cre_listings(text,text,text,text,text),
   credeals.cre_listing_market_evidence_exclusion_v1(text,text,text,text,text,text,text[],text,text)
   TO cre_cloud_collector;

@@ -1,8 +1,10 @@
+\set ON_ERROR_STOP on
 -- AGENTIC-6915. Drain the service first. This does not undo committed listings.
+-- Keep the login disabled even if the drain check or revocation fails.
+ALTER ROLE cre_cloud_collector NOLOGIN;
 BEGIN;
 SET LOCAL lock_timeout = '3s';
 SET LOCAL statement_timeout = '20s';
-ALTER ROLE cre_cloud_collector NOLOGIN;
 DO $rollback$
 DECLARE
   p record;
