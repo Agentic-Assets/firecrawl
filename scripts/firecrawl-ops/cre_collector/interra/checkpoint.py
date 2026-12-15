@@ -39,32 +39,6 @@ def eligible(manifest, source):
     )
 
 
-def _pipeline_unit(manifest, checkpoint, *, active):
-    pipeline = manifest["pipeline"]
-    ingest = checkpoint.get("ingest") or {}
-    saved_id = ingest.get("interra_pipeline_unit_id")
-    unit_id = pipeline.get("active_unit") if active else saved_id
-    if not isinstance(unit_id, str) or not re.fullmatch(r"unit-[0-9]{4,6}", unit_id):
-        raise ValueError("Interra pipeline unit ID differs")
-    units = [unit for unit in pipeline["units"]
-             if unit.get("unit_id") == unit_id or SOURCE in unit.get("sources", ())]
-    if (len(units) != 1 or units[0].get("unit_id") != unit_id
-            or units[0].get("sources") != [SOURCE]
-            or units[0].get("candidate_sources") != [SOURCE]):
-        raise ValueError("Interra pipeline unit is not an exact singleton")
-    unit = units[0]
-    if active:
-        if (pipeline.get("status") != "running" or unit.get("state") != "committing"
-                or checkpoint.get("pipeline_stage") != "committing"
-                or checkpoint.get("state") not in {"dry_run_passed", "ingesting"}
-                or (checkpoint["state"] == "ingesting" and saved_id != unit_id)
-                or unit.get("aggregate_gate") != manifest.get("aggregate_gate")):
-            raise ValueError("Interra pipeline unit is not the active sealed write")
-    elif unit.get("state") not in {"committing", "validating", "verified", "failed"}:
-        raise ValueError("Interra pipeline unit did not reach its write stage")
-    return unit
-
-
 def _verify_pipeline_gate(artifact, manifest, official, record, relative):
     from cre_code_handoff_git import read_file
 
@@ -78,6 +52,7 @@ def _verify_pipeline_gate(artifact, manifest, official, record, relative):
 
 def ingest_binding(artifact, manifest, attempt_id, *, active=True):
     from cre_checkpoint_refresh import git_identity
+    from reporting.partial_qualification import interra_pipeline_unit
 
     if not eligible(manifest, SOURCE) or not re.fullmatch(r"[a-f0-9]{32}", attempt_id or ""):
         raise ValueError("Interra hold scope or attempt differs")
@@ -88,7 +63,7 @@ def ingest_binding(artifact, manifest, attempt_id, *, active=True):
     checkpoint = manifest["sources"][SOURCE]
     gate = checkpoint["gate"]
     pipeline = manifest["config"].get("pipeline") is True
-    unit = _pipeline_unit(manifest, checkpoint, active=active) if pipeline else None
+    unit = interra_pipeline_unit(manifest, checkpoint, active=active) if pipeline else None
     aggregate = unit["aggregate_gate"] if pipeline else manifest["aggregate_gate"]
     if (gate.get("verdict") != VERDICT
             or gate.get("current_inventory_proof") != official

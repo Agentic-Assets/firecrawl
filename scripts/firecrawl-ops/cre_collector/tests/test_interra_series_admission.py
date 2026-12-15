@@ -267,9 +267,10 @@ def interra_qualified_inputs(tmp_path, *, held):
     ("held", "fault"),
     [(False, None), (True, None), (True, "mixed_unit"), (True, "foreign_unit"),
      (True, "gate_changed"), (True, "aggregate_changed"), (True, "no_admission"),
+     (True, "changed_policy"), (True, "wrong_source"),
      (True, "result_downgrade"), (True, "held_count"), (False, "missing_proof")],
 )
-def test_pipeline_interra_qualifies_only_exact_singleton_evidence(tmp_path, held, fault):
+def test_pipeline_interra_qualifies_only_exact_singleton_evidence(tmp_path, held, fault, monkeypatch):
     from test_pipeline_configuration import qualification_context
 
     source = "interra-realty"
@@ -285,6 +286,10 @@ def test_pipeline_interra_qualifies_only_exact_singleton_evidence(tmp_path, held
         (run / entry["path"]).write_text("{}", encoding="utf-8")
     elif fault == "no_admission":
         value["config"].pop("current_inventory_admissions")
+    elif fault == "changed_policy":
+        value["config"]["current_inventory_admissions"][source]["source_policy_sha256"] = "e" * 64
+    elif fault == "wrong_source":
+        value["config"]["current_inventory_admissions"][source]["source_key"] = "cbre"
     elif fault == "result_downgrade":
         for key in ("qualification", "partial", "whole_source_coverage", "emitted_count", "held_count"):
             result.pop(key)
@@ -296,7 +301,11 @@ def test_pipeline_interra_qualifies_only_exact_singleton_evidence(tmp_path, held
     (run / unit["validation_path"]).write_bytes(raw)
     result["validation_sha256"] = unit["validation_sha256"] = hashlib.sha256(raw).hexdigest()
 
-    assert series.pipeline_source_qualified(value, source, **qualification_context(run)) is (fault is None)
+    # A later source policy revision cannot rewrite a historical receipt.
+    with monkeypatch.context() as patch:
+        patch.setattr("cre_current_inventory_admission.configuration",
+                      lambda key: {"source_key": key, "source_policy_sha256": "f" * 64})
+        assert series.pipeline_source_qualified(value, source, **qualification_context(run)) is (fault is None)
     if fault is None:
         assert series._verified_pipeline_source_state(value, source, config(sources=[source, "cbre"], pipeline=True)) == (
             "qualified_partial_subset" if held else "complete"
