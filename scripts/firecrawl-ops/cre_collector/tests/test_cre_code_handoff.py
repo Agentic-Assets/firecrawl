@@ -561,7 +561,7 @@ def apply_case(complete_case,tmp_path,monkeypatch):
         if state["fault"] == name:
             raise state["interrupt"] if state["interrupt"] is not None else HandoffError("injected "+name)
     class Lease:
-        def __init__(self,path,*,recovery_required):
+        def __init__(self,path,*,recovery_required,allow_pending_batch_audit):
             assert path == tmp_path/"canonical-lock" and recovery_required is True
         def __enter__(self):state["acquisitions"]+=1;state["recovery"]=True;return self
         def clear_recovery_requirement(self):

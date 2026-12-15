@@ -19,6 +19,8 @@ from cre_partial_cursor import read_cursor
 from cre_series_control import TERMINAL_STATUSES, SeriesControlError, read_receipt
 from cre_stop_guarded_tier import StopRefused, _read_at, _safe_stat
 
+from recovery.batch_audit import batch_load_report, is_batch
+
 _PARENT_MANIFEST_LIMIT = 4 * 1024 * 1024
 _CHILD_MANIFEST_LIMIT = 32 * 1024 * 1024  # Includes the retained partial-window journal.
 
@@ -238,7 +240,7 @@ def _qualify(series_dir: Path, owner: refresh.SharedLock, *, interrupted_write=F
         "source_results": {**child["pipeline"]["source_results"], "colliers": last_window["result"]}}
     if not series.pipeline_source_qualified(projected, "colliers", run_dir=run_dir,
             parent_started_at=parent["started_at"], parent_finished_at=parent["finished_at"],
-            parent_attempts=attempts):
+            parent_attempts=attempts, require_batch_audit=False):
         raise ValueError("Colliers previous window does not requalify")
     target = parent["database_target"]["value"]
     old = windows[-1]
@@ -255,8 +257,11 @@ def _qualify(series_dir: Path, owner: refresh.SharedLock, *, interrupted_write=F
         raise ValueError("Colliers incomplete validation unit is ambiguous")
     unit = units[0]
     previous_result = windows[-1]["result"]
-    if (unit.get("before_path") != previous_result.get("validation_path")
-            or unit.get("before_sha256") != previous_result.get("validation_sha256")):
+    prior_window = (unit.get("before_path") == previous_result.get("validation_path")
+                    and unit.get("before_sha256") == previous_result.get("validation_sha256"))
+    # A load in a multi-source batch takes its own Colliers report instead.
+    own_before = unit.get("before_path") == f"pipeline/{unit['unit_id']}/before.json" and is_batch(child)
+    if not prior_window and not own_before:
         raise ValueError("Colliers before report is not the prior verified window")
     before = Path(unit["before_path"])
     if before.is_absolute() or ".." in before.parts:
@@ -264,6 +269,8 @@ def _qualify(series_dir: Path, owner: refresh.SharedLock, *, interrupted_write=F
     before_raw, before_hash = _digest(run_dir / before, 32 * 1024 * 1024)
     if before_hash != unit["before_sha256"]:
         raise ValueError("Colliers before report changed")
+    if own_before and not batch_load_report(json.loads(before_raw), ["colliers"]):
+        raise ValueError("Colliers before report is not its own brokerage report")
     _check_owner(owner)
     if (_digest(series_dir / "manifest.json", _PARENT_MANIFEST_LIMIT)[0] != parent_raw
             or _digest(run_dir / "manifest.json", _CHILD_MANIFEST_LIMIT)[0] != child_raw
@@ -417,9 +424,19 @@ def _published_cursor_control(series_dir, parent, child, cursor):
         and receipt.get("status") == "deadline_interrupted"
         and not series._pipeline_has_unresolved(child, parent["config"])
     )
+    # So may a batch that closed Colliers and then failed before or at its full
+    # audit. The next run pays that audit; every write here is already settled.
+    after_audit_stop = (
+        child["sources"]["colliers"].get("deadline_admission_closed") is True
+        and pipeline.get("commit_outcome_unknown") is False
+        and (pipeline.get("batch_audit") or {}).get("status") in {"pending", "failed"}
+        and parent.get("status") == child.get("status") == "failed"
+        and not series._pipeline_has_unresolved(child, parent["config"])
+    )
     if (
         pipeline["active_unit"] is not None
-        or (pipeline.get("status") == "reconciliation_required" and not after_deadline_closure)
+        or (pipeline.get("status") == "reconciliation_required"
+            and not after_deadline_closure and not after_audit_stop)
         or pipeline.get("cursor_recovery_outcome_unknown", False) is not False
         or any(peer.get("state") in {"ingesting", "ingest_recovery_required"}
                for peer in child["sources"].values())
@@ -470,6 +487,7 @@ def _legacy_cursor_is_already_published(series_dir, run_dir, parent, child, curs
         return series.pipeline_source_qualified(
             child, "colliers", run_dir=run_dir, parent_started_at=parent["started_at"],
             parent_finished_at=parent["finished_at"], parent_attempts=attempts,
+            require_batch_audit=False,
         )
     except (AttributeError, IndexError, KeyError, OSError, ValueError, TypeError, SeriesControlError, StopRefused):
         return False

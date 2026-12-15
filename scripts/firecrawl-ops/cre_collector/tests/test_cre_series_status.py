@@ -821,6 +821,40 @@ def test_pipeline_render_retains_failed_peer_without_whole_run_success(tmp_path)
     assert "Parent recorded status running" in rendered
 
 
+@pytest.mark.parametrize(
+    ("audit", "interrupted", "missing", "expected", "row_phase"),
+    [
+        ("pending", False, False, "pending", "validating"),
+        ("pending", True, False, "owed_after_stop", "failed"),
+        ("failed", False, False, "failed", "failed"),
+        ("passed", False, True, "unverifiable", "failed"),
+        ("passed", False, False, "passed", "verified"),
+    ],
+)
+def test_batch_audit_visibility(tmp_path, audit, interrupted, missing, expected, row_phase):
+    from test_pipeline_configuration import PARENT_END, as_batch_load
+
+    _running_pipeline_snapshot(tmp_path)
+    path = tmp_path / "series" / "manifest.json"
+    parent = status.load_manifest(path)
+    run = path.parent / parent["sources"]["cbre"]["checkpoint_run"]
+    child_path = run / "manifest.json"
+    child = as_batch_load(run, json.loads(child_path.read_text()), audit)
+    child["sources"]["cbre"].update(state="ingested", pipeline_stage="verified")
+    if interrupted:
+        for manifest in (parent, child):
+            manifest.update(status="interrupted", finished_at=PARENT_END)
+    if missing:
+        (run / "batch-audit.json").unlink()
+    child_path.write_text(json.dumps(child), encoding="utf-8")
+
+    snapshot = status.build_snapshot(parent, path)
+    progress = snapshot["pipeline_progress"]
+    assert progress["batch_audit"] == expected
+    assert progress["rows"]["cbre"]["phase"] == row_phase
+    assert f"Batch full audit       {expected.replace('_', ' ')}" in status.render(snapshot, color=False)
+
+
 @pytest.mark.parametrize("drift", ["generation", "readback", "path"])
 def test_pipeline_render_never_credits_invalid_child_evidence(tmp_path, drift):
     snapshot = _running_pipeline_snapshot(tmp_path, drift=drift)

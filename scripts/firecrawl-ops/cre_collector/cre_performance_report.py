@@ -763,6 +763,13 @@ def _validation_timings(run_dir: Path, manifest: Mapping[str, Any]) -> list[dict
                         relative = unit.get("before_source_path")
                     if isinstance(relative, str):
                         files.append((stage, relative, unit.get(hash_key), True))
+    for stage, owner in (
+        ("batch_audit", "pipeline"),
+        ("stopped_batch_audit", "preflight"),
+    ):
+        audit = _object(_object(manifest.get(owner)).get(stage))
+        if isinstance(audit.get("path"), str):
+            files.append((stage, audit["path"], audit.get("sha256"), True))
     result = []
     if unit_budget_exhausted:
         result.append(
@@ -838,7 +845,8 @@ def _validation_timings(run_dir: Path, manifest: Mapping[str, Any]) -> list[dict
                 "run_id": run_dir.name,
                 "stage": stage,
                 "validation_profile": data.get("validation_profile")
-                if data.get("validation_profile") in {"full", "checkpoint-preflight"}
+                if data.get("validation_profile")
+                in {"full", "checkpoint-preflight", "brokerage"}
                 else "unknown",
                 "queries": {
                     name: {
@@ -975,7 +983,10 @@ def _source_report(
             if type(_object(checkpoint.get("readback")).get("ok")) is bool
             else None
         ),
-        "quality_no_regression": True
+        # A batch load counts only once the batch's one full audit has passed.
+        "quality_no_regression": {"passed": True if verified_current_inventory else None, "failed": False}.get(
+            _object(pipeline.get("batch_audit")).get("status", "passed")
+        )
         if result.get("state") == "verified"
         else _object(manifest.get("validation")).get("quality_no_regression")
         if type(_object(manifest.get("validation")).get("quality_no_regression"))

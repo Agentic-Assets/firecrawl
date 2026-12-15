@@ -330,7 +330,7 @@ def read_cloud_receipts(
     now = now or datetime.now(UTC)
     roster = set(cloud_eligible_source_keys())
     sources = {
-        key: {"lastAttemptAt": None, "inProgress": False, "receipts": []}
+        key: {"lastAttemptAt": None, "inProgress": False, "awaitingAudit": False, "receipts": []}
         for key in sorted(roster)
     }
     target = {"algorithm": "sha256", "value": target_id}
@@ -400,8 +400,34 @@ def _awaiting_partial_review(child, source, checkpoint):
     )
 
 
+def _awaiting_batch_audit(child, checkpoint):
+    """A saved batch load has no receipt until the batch's one full audit passes."""
+    audit = _mapping(_mapping(child.get("pipeline")).get("batch_audit"))
+    return audit.get("status") == "pending" and checkpoint.get("state") == "ingested"
+
+
+def _live_batch_owner(directory, parent):
+    """A running manifest can survive a kill or reboot; check the held series lock."""
+    from cre_series_control import SeriesControlError, read_receipt, validate_live_owner
+    from cre_stop_guarded_tier import StopRefused
+
+    invocation = _mapping(parent.get("latest_invocation_control")).get("invocation_id")
+    try:
+        receipt = read_receipt(directory, invocation)
+        if (
+            receipt.get("status") != "running"
+            or receipt.get("finished_unix_ms") is not None
+        ):
+            return False
+        validate_live_owner(directory, receipt)
+    except (OSError, KeyError, TypeError, ValueError, SeriesControlError, StopRefused):
+        return False
+    return True
+
+
 def _read_series(directory, parent, sources, target, started, now):
     children, unit_cache = {}, {}
+    batch_owner_live = None
     for source in sorted(sources.keys() & parent["sources"].keys()):
         slot = parent["sources"][source]
         relative = _checkpoint_run(slot.get("checkpoint_run"))
@@ -426,14 +452,33 @@ def _read_series(directory, parent, sources, target, started, now):
             checkpoint = child["sources"][source]
             row = sources[source]
             state = checkpoint.get("state")
-            active = parent["status"] == child.get("status") == slot.get(
-                "state"
-            ) == "running" and (
-                (
-                    state in ACTIVE_STAGES | {"ingested"}
-                    and checkpoint.get("pipeline_stage", state) in ACTIVE_STAGES
+            running = (
+                parent["status"]
+                == child.get("status")
+                == slot.get("state")
+                == "running"
+                and parent.get("finished_at") is None
+                and child.get("finished_at") is None
+            )
+            audit_owed = _awaiting_batch_audit(child, checkpoint)
+            audit_can_run = (
+                running
+                and audit_owed
+                and _mapping(child.get("pipeline")).get("status") != "reconciliation_required"
+            )
+            if audit_can_run and batch_owner_live is None:
+                batch_owner_live = _live_batch_owner(directory, parent)
+            awaiting_audit = audit_can_run and batch_owner_live is True
+            active = (
+                awaiting_audit
+                if audit_owed
+                else running and (
+                    (
+                        state in ACTIVE_STAGES | {"ingested"}
+                        and checkpoint.get("pipeline_stage", state) in ACTIVE_STAGES
+                    )
+                    or _awaiting_partial_review(child, source, checkpoint)
                 )
-                or _awaiting_partial_review(child, source, checkpoint)
             )
             for attempt in checkpoint.get("attempts", []):
                 at = _parse_timestamp(attempt.get("started_at"))
@@ -441,6 +486,7 @@ def _read_series(directory, parent, sources, target, started, now):
                 if at and started <= at <= now and (previous is None or at > previous):
                     row["lastAttemptAt"] = at.isoformat()
                     row["inProgress"] = active
+                    row["awaitingAudit"] = awaiting_audit
             _append_receipt(
                 directory,
                 parent,

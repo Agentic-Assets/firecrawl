@@ -33,6 +33,10 @@ privileges than the read-only transaction. No grant changes are needed.
   subset can renew its feed without clearing that launch alert. Check the
   systemd timer history separately to verify automatic dispatch. Newly queued feeds
   have up to 20 hours to start. Already stale coverage alerts at 24 hours.
+  A saved feed in a multi-source batch can defer a coverage alert until its
+  full audit, within the same 20 hours. The host must confirm the series
+  process identity and its held lock. A failed or stopped batch ends that
+  hold on the next check, even if its manifest still says `running`.
   Check the [Linux launcher](../linux/cre_series_launcher.py) for eligibility.
   Review clock, scope, SSH directory and cache on intentional schedule or
   roster changes. Never silently clear an incident on a removed feed.

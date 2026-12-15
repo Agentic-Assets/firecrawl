@@ -83,7 +83,9 @@ FROM credeals.cre_listings CROSS JOIN (VALUES
 """
 
 
-def run_report(db_url, queries, snapshot=None, *, shared=True, session_affinity=True):
+def run_report(
+    db_url, queries, snapshot=None, *, shared=True, session_affinity=True, brokerage=None
+):
     build = validate._build_query_batch_script
     projection = validate._shared_validation_queries
 
@@ -107,7 +109,7 @@ def run_report(db_url, queries, snapshot=None, *, shared=True, session_affinity=
         ),
     ):
         reports, timings, warning = validate.run_queries_with_timings(
-            tool("psql"), db_url, queries
+            tool("psql"), db_url, queries, brokerage=brokerage
         )
     assert warning == "", warning
     assert list(reports) == list(timings) == list(queries)
@@ -116,15 +118,26 @@ def run_report(db_url, queries, snapshot=None, *, shared=True, session_affinity=
 
 
 def assert_same_report(
-    db_url, queries, snapshot=None, *, shared_expected=True, session_affinity=True
+    db_url,
+    queries,
+    snapshot=None,
+    *,
+    shared_expected=True,
+    session_affinity=True,
+    brokerage=None,
 ):
     probe = f"""
 SELECT (to_regclass('{validate.VALIDATION_PROJECTION}') IS NOT NULL)::text AS staged,
        current_setting('transaction_read_only') AS read_only;
 """
-    queries = {**queries, "projection_probe": probe}
-    baseline = run_report(db_url, queries, snapshot, shared=False)
-    result = run_report(db_url, queries, snapshot, session_affinity=session_affinity)
+    # A brokerage audit refuses a family it has no scope for; carry the probe in one it has.
+    queries = {**queries, "artifact_run_jobs" if brokerage else "projection_probe": probe}
+    baseline = run_report(db_url, queries, snapshot, shared=False, brokerage=brokerage)
+    result = run_report(
+        db_url, queries, snapshot, session_affinity=session_affinity, brokerage=brokerage
+    )
+    for report in (baseline, result):
+        report.setdefault("projection_probe", report.pop("artifact_run_jobs", None))
     assert baseline.pop("projection_probe") == [{"staged": "false", "read_only": "on"}]
     assert result.pop("projection_probe") == [
         {"staged": str(shared_expected).lower(), "read_only": "on"}
@@ -196,6 +209,10 @@ def main():
                 )
                 seeded = assert_same_report(db_url, full, snapshot)
                 reduced = assert_same_report(db_url, preflight, snapshot)
+                brokerage = validate.queries_for_profile(validate.BROKERAGE_PROFILE)
+                for slug in ("jll", "cbre", "svn"):
+                    scoped = assert_same_report(db_url, brokerage, snapshot, brokerage=slug)
+                    assert {row["brokerage_slug"] for row in scoped["source_counts"]} == {slug}
                 assert all(seeded[name] == reduced[name] for name in preflight)
                 assert seeded["freshness_generations"]
                 investor = next(row for row in seeded["inventory_generation_fingerprints"]

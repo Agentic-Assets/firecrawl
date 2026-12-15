@@ -1114,6 +1114,54 @@ def test_run_queries_preserves_every_query_sql_byte_for_byte(monkeypatch):
     assert captured["script"].count("ROLLBACK;") == 1
 
 
+def test_brokerage_report_requires_its_own_query_families_and_queue_counts():
+    queries = {name: [] for name in cre_validate.BROKERAGE_QUERY_NAMES}
+    report = {
+        "ok": True,
+        "validation_profile": cre_validate.BROKERAGE_PROFILE,
+        "audit_scope": cre_validate.VALIDATION_AUDIT_SCOPES[cre_validate.BROKERAGE_PROFILE],
+        "audit_brokerage": "jll",
+        "queries": queries,
+        "historical_primary_child_conflicts": [],
+    }
+    assert cre_validate.require_checkpoint_preflight_report(report, brokerage="jll") == "brokerage"
+    with pytest.raises(ValueError, match="loaded brokerage"):
+        cre_validate.require_brokerage_validation_report(report, "svn")
+    with pytest.raises(ValueError, match="full validation report"):
+        cre_validate.require_full_validation_report(report)
+    for name in ("orphans", "search_smoke", "atomic_settlement"):
+        with pytest.raises(ValueError, match="query families"):
+            cre_validate.require_brokerage_validation_report({
+                **report, "queries": {**queries, name: []},
+            }, "jll")
+
+    queue = {field: "0" for field in cre_validate.ENRICHMENT_QUEUE_COUNT_FIELDS}
+    queue.update(source_key="jll-investor", ownership_conflict_count="1")
+    queries["enrichment_queue_health"] = [queue]
+    cre_validate.require_brokerage_validation_report(report, "jll")
+    for field, malformed in (("backlog_count", "-1"), ("ownership_conflict_count", None)):
+        queries["enrichment_queue_health"] = [{**queue, field: malformed}]
+        with pytest.raises(ValueError, match="queue counts"):
+            cre_validate.require_brokerage_validation_report(report, "jll")
+
+
+@pytest.mark.parametrize("share_projection", [False, True])
+def test_brokerage_sql_leaves_global_inventory_checks_to_other_profiles(share_projection):
+    queries = cre_validate.queries_for_profile(cre_validate.BROKERAGE_PROFILE)
+    assert not cre_validate.GLOBAL_ONLY_QUERY_NAMES.intersection(queries)
+    assert "orphans" in cre_validate.queries_for_profile(cre_validate.CHECKPOINT_PREFLIGHT_PROFILE)
+    assert cre_validate.GLOBAL_ONLY_QUERY_NAMES.issubset(cre_validate.queries_for_profile())
+    script = cre_validate._build_query_batch_script(queries, share_projection=share_projection, brokerage="jll")
+    assert "credeals.search_cre_listings(" not in script
+    assert "AS orphan_rows" not in script
+
+
+def test_brokerage_sql_refuses_one_unscoped_union_branch():
+    sql = QUERIES["bad_child_urls"].replace("WHERE l.deleted_at IS NULL", "WHERE (l.deleted_at IS NULL)", 1)
+    with pytest.raises(ValueError, match="cannot be limited to one brokerage: bad_child_urls"):
+        cre_validate._scope_to_brokerage("bad_child_urls", sql, "jll")
+
+
 @pytest.mark.parametrize(
     "profile",
     [cre_validate.FULL_VALIDATION_PROFILE, cre_validate.CHECKPOINT_PREFLIGHT_PROFILE],
@@ -1211,7 +1259,7 @@ def _patch_main(monkeypatch):
     monkeypatch.setattr(
         cre_validate,
         "run_queries_with_timings",
-        lambda psql, url, queries: (
+        lambda psql, url, queries, **_kwargs: (
             {name: _DUMMY_ROWS for name in queries},
             {
                 name: {
@@ -1343,7 +1391,7 @@ def test_main_collects_warnings(monkeypatch, capsys):
     monkeypatch.setattr(
         cre_validate,
         "run_queries_with_timings",
-        lambda psql, url, queries: (
+        lambda psql, url, queries, **_kwargs: (
             {name: _DUMMY_ROWS for name in queries},
             {
                 name: {
@@ -1370,7 +1418,7 @@ def test_main_warnings_deduped(monkeypatch, capsys):
     monkeypatch.setattr(
         cre_validate,
         "run_queries_with_timings",
-        lambda psql, url, queries: (
+        lambda psql, url, queries, **_kwargs: (
             {name: _DUMMY_ROWS for name in queries},
             {
                 name: {
@@ -1422,7 +1470,7 @@ def test_main_terminates_transwestern_fragment_in_timed_batch(monkeypatch, capsy
     )
     monkeypatch.setattr(cre_validate, "find_psql", lambda: "psql")
 
-    def fake_run(_psql, _url, queries):
+    def fake_run(_psql, _url, queries, **_kwargs):
         captured["queries"] = dict(queries)
         return (
             {name: [{"value": "1"}] for name in queries},

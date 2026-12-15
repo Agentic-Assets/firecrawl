@@ -336,6 +336,17 @@ def test_validated_child_queue_health_is_published(tmp_path):
     assert source["deadLetterCount"] == 1
     assert source["unclassifiedFailureCount"] == 2
 
+    path = tmp_path / run / "manifest.json"
+    child = json.loads(path.read_text())
+    child["sources"]["cbre"]["readback"]["queue_health"]["ownership_conflict_count"] = "1"
+    path.write_text(json.dumps(child))
+    updated = health.build_receipt(
+        tmp_path,
+        _manifest(state="complete", updated_at="2026-09-08T12:31:00+00:00", checkpoint_run=run),
+        previous=receipt,
+    )
+    assert updated["sources"]["cbre"]["deadLetterCount"] is None
+
 
 def test_success_without_observation_does_not_erase_prior_success(tmp_path):
     run = _write_child(tmp_path, "not-a-timestamp")

@@ -2064,7 +2064,8 @@ def _record_qualified_pipeline_result(row, child, source):
         }
 
 
-def reconcile_pipeline_series(series_dir: Path, manifest: dict, *, publish: bool = True) -> None:
+def reconcile_pipeline_series(series_dir: Path, manifest: dict, *, publish: bool = True,
+                              require_batch_audit: bool = True) -> None:
     """Recover observations from the same exact terminal owner, never replay."""
     sources = manifest["config"]["sources"]
     refs = {manifest["sources"][key].get("checkpoint_run") for key in sources}
@@ -2129,6 +2130,7 @@ def reconcile_pipeline_series(series_dir: Path, manifest: dict, *, publish: bool
                 parent_finished_at=utc_now(),
                 unit_cache=unit_cache,
                 parent_attempts=row["attempts"],
+                require_batch_audit=require_batch_audit,
             )
             else ("failed_source" if ((child.get("sources", {}).get(key, {}).get("state") in {
                 "collect_failed", "artifact_rejected", "gate_failed", "gate_blocked",
@@ -2289,7 +2291,8 @@ def scheduled_deadline_priority(out_root: Path, current_dir: Path, manifest: dic
                     break
                 continue
             reconciled = copy.deepcopy(prior)
-            reconcile_pipeline_series(prior_dir, reconciled, publish=False)
+            # A deadline stop owes its full audit; this only orders the next dispatch.
+            reconcile_pipeline_series(prior_dir, reconciled, publish=False, require_batch_audit=False)
             if any(
                 (row.get("state") == "ingested" or row.get("ingest") is not None)
                 and reconciled["sources"][source].get("state") not in {"complete", "qualified_partial_subset"}
@@ -2617,7 +2620,7 @@ def _interra_unit_gates_match(run_dir, unit, checkpoint):
 
 
 def _colliers_windows_qualified(child, *, run_dir, parent_started_at, parent_finished_at,
-                                unit_cache, allow_running, parent_attempts):
+                                unit_cache, allow_running, parent_attempts, require_batch_audit=True):
     """Requalify each original partial unit without trusting the latest pointer."""
     import copy
 
@@ -2699,7 +2702,8 @@ def _colliers_windows_qualified(child, *, run_dir, parent_started_at, parent_fin
                     "source_results": {**pipeline["source_results"], "colliers": entry["result"]}}
                 if not pipeline_source_qualified(projected, "colliers", run_dir=run_dir,
                         parent_started_at=parent_started_at, parent_finished_at=parent_finished_at,
-                        unit_cache={}, allow_running=allow_running, parent_attempts=parent_attempts):
+                        unit_cache={}, allow_running=allow_running, parent_attempts=parent_attempts,
+                        require_batch_audit=require_batch_audit):
                     return False
                 verified_units.add(unit_id)
                 verified_count += 1
@@ -2733,11 +2737,16 @@ def pipeline_source_qualified(
     unit_cache: dict | None = None,
     allow_running: bool = False,
     parent_attempts: Sequence[Mapping[str, Any]] | None = None,
+    require_batch_audit: bool = True,
 ) -> bool:
     """Qualify original bound audit bytes; matching manifest strings are insufficient.
 
     A caller owns one cache for a single qualification pass. It never persists
     cache entries across reads or generations, and each sealed report is read once.
+
+    A batch load's own report covers one brokerage, so it qualifies only with the
+    batch's passed full audit. Cursor recovery and dispatch order need only the
+    loaded brokerage's evidence and may waive that; reports never do.
     """
     from cre_series_status import _contained_path, _read_regular_file
     from cre_validate import (
@@ -2745,6 +2754,7 @@ def pipeline_source_qualified(
         VALIDATION_AUDIT_SCOPES,
         require_full_validation_report,
     )
+    from recovery.batch_audit import batch_load_report, passed_audit
 
     if run_dir is None or parent_started_at is None or not parent_attempts:
         return False
@@ -2752,7 +2762,7 @@ def pipeline_source_qualified(
     if source == "colliers" and (child.get("sources", {}).get(source, {}).get("partial_windows")):
         return _colliers_windows_qualified(child, run_dir=run_dir, parent_started_at=parent_started_at,
             parent_finished_at=parent_finished_at, unit_cache=cache, allow_running=allow_running,
-            parent_attempts=parent_attempts)
+            parent_attempts=parent_attempts, require_batch_audit=require_batch_audit)
     try:
         run_id = child["run_id"]
         if not isinstance(run_id, str) or validate_run_id(run_id) != run_dir.name:
@@ -2861,14 +2871,19 @@ def pipeline_source_qualified(
             if hashlib.sha256(raw).hexdigest() != digest:
                 return False
             report = json.loads(raw)
-            if (
+            if batch_load_report(report, members):
+                if require_batch_audit:
+                    passed_audit(run_dir, child)
+            elif (
                 report.get("validation_profile") != FULL_VALIDATION_PROFILE
                 or report.get("audit_scope")
                 != VALIDATION_AUDIT_SCOPES[FULL_VALIDATION_PROFILE]
-                or report.get("ok") is not True
             ):
                 return False
-            require_full_validation_report(report)
+            else:
+                require_full_validation_report(report)
+            if report.get("ok") is not True:
+                return False
             report_time = _parse_utc_timestamp(
                 report["generated_at"], field="validation generated_at"
             )

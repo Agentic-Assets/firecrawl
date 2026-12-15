@@ -83,9 +83,10 @@ class Progress(NamedTuple):
     failed: int
     latest: tuple[str, bool] | None = None
     active: tuple[tuple[str, str], ...] = ()
+    awaiting_audit: int = 0
 
 
-def _progress(manifest, verified, failed, members=()):
+def _progress(manifest, verified, failed, members=(), *, awaiting_audit=0):
     """Use only this manifest. Never infer completion order from JSON key order."""
     pipeline = manifest.get("pipeline") or {}
     started = proof.timestamp(manifest["started_at"])
@@ -135,6 +136,7 @@ def _progress(manifest, verified, failed, members=()):
         failed,
         latest,
         tuple(active),
+        awaiting_audit,
     )
 
 
@@ -216,6 +218,13 @@ def _pipeline_progress(path: Path, parent, audit):
             and row["readback"]["ok"] is result["readback_ok"] is True
         )
         verified[key] = bool(report._partial(result))
+    if "batch_audit" in pipeline:
+        if pipeline["batch_audit"]["status"] == "pending":
+            return _progress(child, {}, failed, members, awaiting_audit=len(verified))
+
+        from recovery.batch_audit import passed_audit
+
+        passed_audit(path / run, child)
     return _progress(child, verified, failed, members)
 
 

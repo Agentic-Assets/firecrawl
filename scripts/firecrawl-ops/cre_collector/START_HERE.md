@@ -105,7 +105,7 @@ collects, validates, gates, and dry-runs each source into a resumable manifest.
 Default serial mode stops on a refused source gate and requires the complete
 prepared artifact set to pass its aggregate gate before additive live ingest.
 Opt-in pipeline mode applies those gates to each sealed unit before its serial
-writes and full audit, while other sources may collect. The pipeline first
+writes and audit, while other sources may collect. The pipeline first
 checks each validated artifact's source gate before sealing.
 Exactly bound standard `hold` and `first_seen` refusals become terminal
 `gate_blocked` and `baseline_seed_required` source failures; other eligible
@@ -160,10 +160,19 @@ One refresh owner keeps collecting while owned artifact inspection and database
 commands wait. Buildout shares one acquisition lane; existing JLL/CBRE family
 exclusions remain. Colliers Main runs alone through the complete database unit.
 The writer seals one ready source at a time. It gates and dry-runs that source,
-then verifies the commit with a full audit and exact generation readback before
+then verifies the commit with an audit and exact generation readback before
 writing the next source. A confirmed rollback leaves that source failed and
 preserves the last verified audit as the next comparison baseline. Never retry
 an uncertain write or count an unaudited commit as verified.
+
+A run with one source uses a full audit for that check. A run with several
+audits only the loaded brokerage before and after each write, then runs one full
+audit after the last write and before the batch result. `pipeline.batch_audit`
+records it as `pending`, `passed` or `failed`. No load counts as verified in a
+report until it passes. Before the first write the run saves
+`.batch-audit-pending.json` beside the owner lock. If the batch stops early, the
+next collection run settles that full audit first. Until then, any other listing
+writer that takes the owner lock is refused. Never delete the record by hand.
 
 Outside a sealed unit, ready plus in-flight reservations are capped at five.
 Dispatch pauses at a 512 MiB soft pending-byte watermark, charging at least
@@ -622,7 +631,7 @@ the database or alters the running series. Recorded state and manifest age
 remain visible so a stopped viewer cannot imply that a process is alive.
 
 The before-collection database audit uses the eight consumed query families.
-Standalone, post-ingest and recovery validation retain the full audit. See
+Standalone, single-source and recovery validation retain the full audit. See
 [validation profiles](../../../docs/firecrawl-ops/references/cre-validation-profiles.md)
 for report scope, completeness checks and timing interpretation.
 
@@ -867,9 +876,9 @@ after a delivered control interruption. A resumed invocation has a fresh explici
 budget; this never extends a child generation's freshness or resume-age limits.
 
 In a controlled pipeline, a new SalesTracker partial window needs at least
-150 seconds before the Linux work deadline for ingest and exact readback.
-Verified units in the November 30 and December 1 runs took up to 111.343
-seconds. The reserve is checked before window preparation and again before
+450 seconds before the Linux work deadline (`CRE_COLLIERS_WRITE_RESERVE_SECONDS`)
+for two brokerage audits, the write and the batch's full audit. Full audits
+averaged 133 seconds on December 15. The reserve is checked before window preparation and again before
 ingest starts. Earlier verified windows remain available when admission closes.
 The hard deadline and owner settlement checks still apply to admitted work.
 

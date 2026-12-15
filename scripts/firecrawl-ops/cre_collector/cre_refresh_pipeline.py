@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 import time
@@ -16,6 +17,9 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from limits_and_budgets import CRE_COLLIERS_WRITE_RESERVE_SECONDS
 
 _CALLBACK: ContextVar[Callable[[], None] | None] = ContextVar(
     "cre_pipeline_poll_callback", default=None
@@ -85,8 +89,6 @@ _OWNER_LEASE: ContextVar[str | None] = ContextVar(
 _WORK_DEADLINE_NS: ContextVar[int | None] = ContextVar(
     "cre_pipeline_work_deadline_ns", default=None
 )
-# Settled units on the affected schedule took up to 111.343 seconds.
-_COLLIERS_PARTIAL_WRITE_RESERVE_NS = 150_000_000_000
 
 
 class ColliersWorkAdmissionClosed(RuntimeError):
@@ -95,7 +97,7 @@ class ColliersWorkAdmissionClosed(RuntimeError):
 
 def _colliers_work_budget_available() -> bool:
     deadline = _WORK_DEADLINE_NS.get()
-    return deadline is None or deadline - time.monotonic_ns() >= _COLLIERS_PARTIAL_WRITE_RESERVE_NS
+    return deadline is None or deadline - time.monotonic_ns() >= CRE_COLLIERS_WRITE_RESERVE_SECONDS * 1_000_000_000
 
 
 def require_colliers_work_budget() -> None:
@@ -856,9 +858,14 @@ def unit_before_report(
     previous: dict | None,
     *,
     initial_before: InitialBeforeReport | None = None,
+    brokerage: str | None = None,
 ) -> Path:
     import cre_checkpoint_refresh as refresh
 
+    if brokerage is not None:
+        # A whole-database report cannot be compared with one brokerage's counts.
+        previous = initial_before = None
+    profile = refresh.BROKERAGE_PROFILE if brokerage else refresh.CHECKPOINT_PREFLIGHT_PROFILE
     target = refresh.manifest_database_target_sha256(manifest)
     sequence = manifest["pipeline"]["commit_sequence"]
     handed_before = (
@@ -891,7 +898,8 @@ def unit_before_report(
                 before,
                 env_file,
                 expected_db_target_sha256=target,
-                profile=refresh.CHECKPOINT_PREFLIGHT_PROFILE,
+                profile=profile,
+                brokerage=brokerage,
             ),
             run_dir / "logs" / f"{unit['unit_id']}-pre-validation.log",
             env=refresh.safe_process_env(),
@@ -900,7 +908,7 @@ def unit_before_report(
             raise refresh.GlobalStageError("pipeline before comparison failed")
         report = refresh._load_json(before)
         refresh.require_checkpoint_preflight_report(
-            report, expected_profile=refresh.CHECKPOINT_PREFLIGHT_PROFILE
+            report, expected_profile=profile, brokerage=brokerage
         )
         refresh.require_lifecycle_schema_contract(report)
         unit["before_reused"] = False
@@ -919,16 +927,22 @@ def run_database_unit(
     *,
     initial_before: InitialBeforeReport | None = None,
 ) -> dict:
-    """Retain existing gates, serial transactions, full audit and exact readback."""
+    """Retain existing gates, serial transactions, audits and exact readback.
+
+    A multi-source batch audits only the loaded brokerage here and owes one full
+    audit after its last load. A single-source run keeps the full audit.
+    """
     import cre_checkpoint_refresh as refresh
+    from recovery import batch_audit
 
     sources = tuple(unit["sources"])
+    brokerage = batch_audit.brokerage_for(sources) if batch_audit.is_batch(manifest) else None
     if sources == ("colliers",) and refresh.colliers_partial_candidate(manifest, "colliers"):
         require_colliers_work_budget()
     evidence = run_dir / "pipeline" / unit["unit_id"]
     evidence.mkdir(parents=True, exist_ok=True)
     before = unit_before_report(
-        run_dir, manifest, unit, env_file, previous, initial_before=initial_before
+        run_dir, manifest, unit, env_file, previous, initial_before=initial_before, brokerage=brokerage
     )
     for source in sources:
         checkpoint = manifest["sources"][source]
@@ -940,6 +954,8 @@ def run_database_unit(
             run_dir, manifest, env_file, sources=sources, evidence_dir=evidence
         )
     )
+    if brokerage is not None:
+        batch_audit.owe(run_dir, manifest, lambda: require_pipeline_owner(manifest, _OWNER_LEASE.get()))
     unit["state"] = "committing"
     refresh.save_manifest(run_dir, manifest)
     for source in sources:
@@ -986,6 +1002,7 @@ def run_database_unit(
         sources=sources,
         evidence_dir=evidence,
         before_path=before,
+        brokerage=brokerage,
     )
     if "colliers" in sources and refresh.colliers_partial_candidate(manifest, "colliers"):
         settle_colliers_partial_cursor(run_dir, manifest)
@@ -1721,6 +1738,9 @@ def run_bounded_pipeline(
                     raise refresh.GlobalStageError(
                         "pipeline disk/output admission cannot make progress"
                     )
+        from recovery import batch_audit
+
+        batch_audit.settle(run_dir, manifest, env_file, lambda: require_pipeline_owner(manifest, lease))
         failures = [
             source
             for source in selected

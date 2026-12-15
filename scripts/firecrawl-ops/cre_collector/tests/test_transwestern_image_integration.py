@@ -274,7 +274,7 @@ def test_validator_main_keeps_all_raw_queries_and_supplements_same_snapshot(tmp_
     monkeypatch.setattr(validate, "find_psql", lambda: "fixture-psql")
     calls = []
 
-    def execute(_psql, _url, queries):
+    def execute(_psql, _url, queries, **_kwargs):
         calls.append(queries)
         assert all(queries[key] == sql for key, sql in validate.QUERIES.items())
         result = {key: [] for key in queries}

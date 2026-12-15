@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 import test_linux_run_result as result
 import test_notification_summary as support
+from test_pipeline_configuration import as_batch_load
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "linux"))
 import cre_progress_evidence as progress
@@ -165,6 +166,28 @@ def test_activity_distinguishes_verified_partial_from_inflight_work(live, eviden
     pipeline["active_unit"] = None
     evidence["save"]()
     assert not progress.snapshot(SYSTEMD).active
+
+
+def test_scoped_checks_await_the_batch_audit_before_showing_as_verified(live, evidence):
+    child = live["child"]
+    pipeline = child["pipeline"]
+    stamp = child["started_at"]
+    pipeline["units"][0]["finished_at"] = stamp
+    pipeline["source_timings"] = {support.SOURCE: {"verified_at": stamp}}
+    run = evidence["files"]["child"].parent
+    as_batch_load(run, child, "passed")
+    passed = pipeline["batch_audit"]
+    pipeline["batch_audit"] = {"status": "pending"}
+    evidence["save"]()
+
+    assert progress.snapshot(SYSTEMD) == progress.Progress(2, 0, 0, 1, awaiting_audit=1)
+
+    pipeline["batch_audit"] = passed
+    evidence["save"]()
+    assert progress.snapshot(SYSTEMD) == progress.Progress(2, 1, 0, 1, (support.SOURCE, False))
+
+    (run / "batch-audit.json").unlink()
+    assert progress.snapshot(SYSTEMD) is None
 
 
 def test_serial_last_verified_requires_a_unique_latest_time(live, evidence, record):

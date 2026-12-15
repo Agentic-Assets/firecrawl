@@ -151,6 +151,13 @@ def _feed_status(source, policy, raw, record, now, valid, condition):
         and now < due + timedelta(seconds=grace)
     )
     started = due is not None and attempt is not None and attempt >= due
+    # The host only extends grace for saved feeds with a live batch owner.
+    awaiting_audit = (
+        raw.get("awaitingAudit") is True
+        and raw.get("inProgress") is True
+        and started
+        and now < due + timedelta(seconds=grace)
+    )
     condition(
         f"{source}:unknown_attempt",
         source,
@@ -176,7 +183,7 @@ def _feed_status(source, policy, raw, record, now, valid, condition):
         f"{source}:coverage",
         source,
         f"{coverage}_complete_coverage",
-        failing=coverage != "fresh" and not queued,
+        failing=coverage != "fresh" and not queued and not awaiting_audit,
         recovered=coverage == "fresh",
     )
     return written, {

@@ -34,7 +34,7 @@ def test_finite_restoration_observes_authorizes_and_restores(restoration_case, t
     released = object()
 
     class Lease:
-        def __init__(self, path, *, recovery_required):
+        def __init__(self, path, *, recovery_required, allow_pending_batch_audit):
             assert path == lock and recovery_required is True
         def __enter__(self):
             state['calls'].append('lease'); state['owned'] = True

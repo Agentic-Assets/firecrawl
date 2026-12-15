@@ -330,6 +330,18 @@ def _validate_run(
         for field in ("query_execution_ok", "quality_no_regression", "readback_ok"):
             if validation.get(field) is not True:
                 _failure(failures, "integrity_failure", f"validation {field} is not true", run_path=run_path)
+        pipeline = manifest.get("pipeline") or {}
+        if "audit_brokerage" in validation or not isinstance(pipeline, dict):
+            _failure(failures, "full_audit", "certificate requires a passed full database audit", run_path=run_path)
+        elif "batch_audit" in pipeline or validation.get("path") == "batch-audit.json":
+            from recovery.batch_audit import passed_audit
+
+            try:
+                passed_audit(run_path, manifest)
+                if any(validation.get(key) != pipeline["batch_audit"][key] for key in ("sha256", "path")):
+                    raise ValueError("validation references a different audit")
+            except (AttributeError, KeyError, OSError, TypeError, ValueError):
+                _failure(failures, "full_audit", "batch audit evidence is missing or inconsistent", run_path=run_path)
         if validation.get("absolute_quality_ok") is not True or validation.get("absolute_quality_failures") not in ([], None):
             _failure(failures, "absolute_quality", "final validation lacks clean absolute-quality proof", run_path=run_path)
         if validation.get("failed_readback_sources") not in ([], None) or validation.get("quality_failures") not in ([], None):

@@ -105,6 +105,7 @@ def bind_jobs(sources, jobs, *, full_series=None):
         attempts[source] = {
             "lastAttemptAt": info.get("lastAttemptAt"),
             "inProgress": info.get("inProgress") is True,
+            "awaitingAudit": info.get("awaitingAudit") is True,
         }
         slug = ingest.SOURCE_TO_BROKERAGE[source][0]
         latest = None

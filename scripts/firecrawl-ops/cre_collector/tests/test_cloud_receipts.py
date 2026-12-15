@@ -5,6 +5,8 @@ import json
 from datetime import UTC, datetime
 
 import pytest
+
+import cre_series_control
 from reporting import cloud_receipts
 from tests.test_notification_summary import bind_interra_commit_recovery, bind_interra_pipeline_proof
 from tests.test_pipeline_configuration import (
@@ -12,6 +14,7 @@ from tests.test_pipeline_configuration import (
     PARENT_END,
     PARENT_START,
     RUN_ID,
+    as_batch_load,
     qualified_child,
 )
 
@@ -104,6 +107,7 @@ def test_verified_receipts_survive_active_and_failed_parents(series_root, runnin
     assert summary["sources"]["foundry-commercial"] == {
         "lastAttemptAt": "2026-10-15T12:00:50+00:00",
         "inProgress": running,
+        "awaitingAudit": False,
         "receipts": [],
     }
     (saved,) = summary["sources"]["cbre"]["receipts"]
@@ -116,6 +120,41 @@ def test_verified_receipts_survive_active_and_failed_parents(series_root, runnin
         saved["savedCount"] == 1 and saved["heldCount"] is None and not saved["partial"]
     )
     assert saved["completeAt"] == "2026-10-15T12:00:15+00:00"
+
+
+@pytest.mark.parametrize(
+    ("status", "owner_live"),
+    [("pending", True), ("pending", False), ("failed", False), ("passed", False)],
+)
+def test_batch_load_supplies_a_receipt_only_after_the_full_audit(series_root, monkeypatch, status, owner_live):
+    run = _pipeline(series_root, running=status == "pending")
+    directory = run.parent.parent
+    parent_path = directory / "manifest.json"
+    parent = json.loads(parent_path.read_text())
+    invocation = "a" * 32
+    parent["latest_invocation_control"] = {"invocation_id": invocation}
+    _save(parent_path, parent)
+    receipt = {"status": "running", "finished_unix_ms": None}
+
+    def read_receipt(series_dir, invocation_id):
+        assert (series_dir, invocation_id) == (directory, invocation)
+        return receipt
+
+    def validate_live_owner(series_dir, control):
+        assert series_dir == directory and control is receipt
+        if not owner_live:
+            raise ProcessLookupError
+
+    monkeypatch.setattr(cre_series_control, "read_receipt", read_receipt)
+    monkeypatch.setattr(cre_series_control, "validate_live_owner", validate_live_owner)
+    path = run / "manifest.json"
+    child = as_batch_load(run, json.loads(path.read_text()), status)
+    child["sources"]["cbre"].update(state="ingested", pipeline_stage="verified")
+    _save(path, child)
+    row = cloud_receipts.read_cloud_receipts(series_root, TARGET, now=NOW)["sources"]["cbre"]
+    assert len(row["receipts"]) == (status == "passed")
+    # A killed owner can leave the same running manifests as a live owner.
+    assert row["inProgress"] is row["awaitingAudit"] is owner_live
 
 
 def test_unverified_audit_and_other_target_do_not_supply_receipts(series_root):

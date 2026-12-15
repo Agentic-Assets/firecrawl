@@ -313,7 +313,11 @@ that never starts cannot alert on its own outage.
 3. Confirm both services have stopped, their worker groups are empty, and no
    collector or writer owns the host locks. Reconcile the last generation
    against database jobs and listing readback, including interrupted sources.
-   Keep other writers disabled while settlement is uncertain.
+   Keep other writers disabled while settlement is uncertain. Check for
+   `.batch-audit-pending.json` beside the canonical collector lock, including
+   a broken symlink or unreadable record. If present, keep the audit-aware
+   version and resolve the outstanding full audit before rolling back. An older
+   version cannot enforce this check. Never remove the record by hand.
 4. Remove only the reviewed units for this instance. Keep a shared notifier
    used elsewhere. Run `sudo systemctl daemon-reload` and recheck the timers.
    Record the evidence and sole writer on the recovery issue before the next

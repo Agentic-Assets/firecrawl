@@ -27,7 +27,7 @@ def test_failed_dependency_install_keeps_recovery_and_original_error(tmp_path, m
               "expected_images": {}}
     state = {"recovery": False, "install_called": False}
     class Lease:
-        def __init__(self, _path, *, recovery_required):
+        def __init__(self, _path, *, recovery_required, allow_pending_batch_audit):
             assert recovery_required is True
         def __enter__(self):
             state["recovery"] = True

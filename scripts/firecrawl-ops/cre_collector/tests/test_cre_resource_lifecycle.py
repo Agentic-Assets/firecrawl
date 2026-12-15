@@ -35,7 +35,7 @@ def test_resource_observer_and_report_follow_checkpoint_lifecycle(
     events: list[str] = []
 
     class OwnedLock:
-        def __init__(self, _path, *, recovery_required):
+        def __init__(self, _path, *, recovery_required, allow_pending_batch_audit):
             assert recovery_required is True
             self.held = False
 

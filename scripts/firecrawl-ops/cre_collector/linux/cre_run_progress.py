@@ -82,8 +82,8 @@ def card(counts, elapsed, *, ended=False):
             ["Feed progress unavailable at this check."],
             context,
         )
-    total, full, partial, failed, latest, active = counts
-    done = full + partial + failed
+    total, full, partial, failed, latest, active, awaiting_audit = counts
+    done = full + partial + failed + awaiting_audit
     filled = done * BAR_WIDTH // total
     bar = "█" * filled + "░" * (BAR_WIDTH - filled)
     activity = []
@@ -96,14 +96,20 @@ def card(counts, elapsed, *, ended=False):
         activity.append(f"{stage}  ·  {_label(key)}")
     if len(active) > CRE_PROGRESS_VISIBLE_FEEDS:
         activity.append(f"+{len(active) - CRE_PROGRESS_VISIBLE_FEEDS} more active")
+    if awaiting_audit:
+        progress_text = f"{done} of {total} selected feeds processed"
+        status_text = f"{awaiting_audit} checked, awaiting full audit  ·  {failed} failed"
+    else:
+        progress_text = f"{done} of {total} selected feeds finished"
+        status_text = f"{full} complete  ·  {partial} partial  ·  {failed} failed"
     result = payload(
         "☁️ CRE listings | Final checks"
         if done == total
         else "☁️ CRE listings | Running 🔄",
         [
             f"{done * 100 // total}%",
-            f"{done} of {total} selected feeds finished",
-            f"{full} complete  ·  {partial} partial  ·  {failed} failed",
+            progress_text,
+            status_text,
             *activity,
         ],
         context,

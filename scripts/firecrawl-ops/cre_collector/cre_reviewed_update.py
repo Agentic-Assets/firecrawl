@@ -605,7 +605,7 @@ def run_source_update(
     reconciled_after = None
     hold_reconciled = False
     phase = "inspection"
-    with checkpoint.SharedLock(lock, recovery_required=True) as lease:
+    with checkpoint.SharedLock(lock, recovery_required=True, allow_pending_batch_audit=True) as lease:
         native_attempt = 0
         active_plan = output / "active-plan.json"
         active_plan_sha = None

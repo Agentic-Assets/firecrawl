@@ -305,7 +305,7 @@ def test_validator_cli_defaults_full_and_labels_reduced_without_full_diagnostics
     )
     monkeypatch.setattr(validate, "find_psql", lambda: "synthetic-psql")
 
-    def run(_psql, _url, queries):
+    def run(_psql, _url, queries, **_kwargs):
         calls.append(queries)
         return {name: [] for name in queries}, {}, ""
 
@@ -338,7 +338,7 @@ def test_validator_never_writes_incomplete_declared_profile(monkeypatch, tmp_pat
     )
     monkeypatch.setattr(validate, "find_psql", lambda: "synthetic-psql")
     monkeypatch.setattr(
-        validate, "run_queries_with_timings", lambda *_: ({"source_counts": []}, {}, "")
+        validate, "run_queries_with_timings", lambda *_, **__: ({"source_counts": []}, {}, "")
     )
     output = tmp_path / "report.json"
     monkeypatch.setattr(

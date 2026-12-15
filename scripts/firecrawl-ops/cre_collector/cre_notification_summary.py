@@ -1203,6 +1203,16 @@ def verified_pipeline_summary(
             for descriptor, name, limit, original in snapshots:
                 require(safe._read_at(descriptor, name, limit)[0] == original)
 
+        # Each load of a batch checked one brokerage; the batch's full audit covers them all.
+        from recovery.batch_audit import batch_load_report, passed_audit
+
+        batch_unaudited = False
+        if "batch_audit" in pipeline:
+            try:
+                passed_audit(selected / run_relative, child)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                batch_unaudited = True
+
         for source in selected_sources:
             result = source_results.get(source)
             checkpoint = checkpoints[source]
@@ -1285,6 +1295,10 @@ def verified_pipeline_summary(
                 pending.append(source)
                 continue
             require(state == "verified")
+            if batch_unaudited:
+                failed.append(source)
+                unverifiable.append(source)
+                continue
             from reporting.partial_qualification import (
                 colliers_main_held_candidate,
                 colliers_main_held_summary,
@@ -1518,12 +1532,15 @@ def verified_pipeline_summary(
                 del validation_raw
                 from cre_validate import require_full_validation_report
 
-                require(
-                    validation.get("validation_profile") == "full"
-                    and validation.get("audit_scope")
-                    == "full_standalone_post_ingest_or_recovery"
-                )
-                require_full_validation_report(validation)
+                if batch_load_report(validation, unit["sources"]):
+                    require("batch_audit" in pipeline)
+                else:
+                    require(
+                        validation.get("validation_profile") == "full"
+                        and validation.get("audit_scope")
+                        == "full_standalone_post_ingest_or_recovery"
+                    )
+                    require_full_validation_report(validation)
                 require(validation.get("ok") is True)
                 validated_unit_id = unit_id
             if source == "jll-investor" and "jll_partial_readback" in validation:
