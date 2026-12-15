@@ -94,7 +94,10 @@ def _pipeline(series_root, *, running=False):
 
 @pytest.mark.parametrize("running", [False, True])
 def test_verified_receipts_survive_active_and_failed_parents(series_root, running):
-    _pipeline(series_root, running=running)
+    run = _pipeline(series_root, running=running)
+    if running:
+        path = run / "manifest.json"
+        path.write_bytes(path.read_bytes().ljust(6_572_037))
     summary = cloud_receipts.read_cloud_receipts(series_root, TARGET, now=NOW)
     assert summary["latestFullStartAt"] == "2026-10-15T12:00:00+00:00"
     assert summary["observedAt"] == NOW.isoformat() and summary["freeBytes"] > 0

@@ -31,10 +31,9 @@ DOCUMENT_BENCH_MAX_METADATA_BYTES = 1024 * 1024
 # Filesystem-safe abstract identifiers, independent of source property names.
 DOCUMENT_BENCH_MAX_ID_CHARS = 80
 
-# One settled broad-pipeline child can exceed 1 MiB with source and unit evidence.
-# Use the same 4 MiB ceiling as the series status reader; smaller receipts keep
-# their own existing read bounds.
-CRE_NOTIFICATION_PIPELINE_CHILD_MANIFEST_MAX_BYTES = 4 * 1024 * 1024
+# A single NAI identity preimage exceeded 6 MiB. Allow a broad child to retain
+# multiple proofs without widening parent, validation, artifact or log limits.
+CRE_NOTIFICATION_PIPELINE_CHILD_MANIFEST_MAX_BYTES = 32 * 1024 * 1024
 
 # Scope watch-mode reads and limit the age of host samples shown as current.
 CRE_SERIES_ACTIVITY_FILE_MAX_BYTES = 16 * 1024 * 1024

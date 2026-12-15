@@ -163,12 +163,13 @@ def test_pipeline_report_reads_shared_child_journals_once(tmp_path, monkeypatch)
             }
         }
     }
-    (run / "manifest.json").write_text(json.dumps(data))
+    (run / "manifest.json").write_text(json.dumps(data).ljust(6_572_037))
     journal(run)
     series = tmp_path / SERIES
     (series / "runs").mkdir(parents=True)
     moved = series / "runs" / RUN
     shutil.move(run, moved)
+    assert report.build_report(moved, now=NOW)["sources"][1]["staged_unique"] == 20
     (series / "manifest.json").write_text(
         json.dumps(
             {

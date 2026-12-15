@@ -53,6 +53,8 @@ def test_unstarted_and_interrupted_precede_prior_verified_without_skipping():
 
 def test_next_generation_derives_order_from_settled_bound_evidence(tmp_path, monkeypatch):
     prior_dir, current_dir, current, prior, _child, _receipt = case(tmp_path, monkeypatch)
+    path = prior_dir / "runs" / RUN_ID / "manifest.json"
+    path.write_bytes(path.read_bytes().ljust(6_572_037))
     result = series.scheduled_deadline_priority(tmp_path, current_dir, current)
     assert result["order"] == ["savills", "colliers", "cbre"]
     assert result["previous_series"] == prior_dir.name

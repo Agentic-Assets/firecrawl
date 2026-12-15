@@ -2167,7 +2167,10 @@ def scheduled_deadline_priority(out_root: Path, current_dir: Path, manifest: dic
     from cre_series_status import _read_regular_file
     from scheduling.priority import after_deadline, collection_times, mixed_order
     from cre_checkpoint_refresh import COHORT_EXCLUSIVE_SOURCE_KEYS
-    from limits_and_budgets import CRE_DISPATCH_HISTORY_DAYS, CRE_DISPATCH_HISTORY_RUNS
+    from limits_and_budgets import (
+        CRE_DISPATCH_HISTORY_DAYS, CRE_DISPATCH_HISTORY_RUNS,
+        CRE_NOTIFICATION_PIPELINE_CHILD_MANIFEST_MAX_BYTES as child_limit,
+    )
 
     history = []
     provenance = []
@@ -2239,12 +2242,12 @@ def scheduled_deadline_priority(out_root: Path, current_dir: Path, manifest: dic
                     or (source_dir / "manifest.json").is_symlink()):
                 return None
             sources = prior["config"]["sources"]
+            child_raw = _read_regular_file(source_dir / "manifest.json", limit=child_limit)
             child_path, child = _load_child_manifest(
                 prior_dir / "runs", before=set(), source=",".join(sources),
                 git_sha=prior["collector_git_sha"], expected_path=prior_dir / ref / "manifest.json",
                 expected_config=_expected_child_config(",".join(sources), prior["config"]),
             )
-            child_raw = _read_regular_file(child_path, limit=4 * 1024 * 1024)
             if not _exact_json_equal(json.loads(child_raw), child):
                 return None
             pipeline = child.get("pipeline") or {}
@@ -2280,7 +2283,7 @@ def scheduled_deadline_priority(out_root: Path, current_dir: Path, manifest: dic
                 return None
             order = after_deadline(current_sources, reconciled, child)
             if (_read_regular_file(prior_dir / "manifest.json", limit=4 * 1024 * 1024) != raw
-                    or _read_regular_file(child_path, limit=4 * 1024 * 1024) != child_raw
+                    or _read_regular_file(child_path, limit=child_limit) != child_raw
                     or read_receipt(prior_dir, invocation) != receipt):
                 return None
             return {"order": order, "previous_series": prior_dir.name,

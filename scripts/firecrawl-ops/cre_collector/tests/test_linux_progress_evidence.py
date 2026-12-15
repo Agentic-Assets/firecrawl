@@ -54,7 +54,9 @@ def test_outcomes_are_per_feed_without_reading_listing_artifacts(live, evidence)
     evidence["save"]()
     assert progress.snapshot(SYSTEMD) is None
     child["pipeline"] = published
+    manifest = evidence["files"]["child"]
     evidence["save"]()
+    manifest.write_bytes(manifest.read_bytes().ljust(6_572_037))
     evidence["files"]["artifact"].unlink()
     assert progress.snapshot(SYSTEMD) == progress.Progress(2, 1, 0, 1)
     results = child["pipeline"]["source_results"]
