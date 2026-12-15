@@ -29,3 +29,7 @@ export const OUT_PATH = flags.out ?? null;
 // Retain the overlapping Transwestern detail responses between tenure passes.
 // A full cache forces live refetches and never limits listing coverage.
 export const TRANSWESTERN_DETAIL_REUSE_MAX_BYTES = 64 * 1024 * 1024;
+
+// Foundry sustained about 40 details/minute only with repeated 429s.
+// Leave headroom at 36 starts/minute across its workers and request types.
+export const FOUNDRY_REQUEST_INTERVAL_MS = 1_667;

@@ -14,7 +14,7 @@ import { providerRetryDelayMs } from "../lib/provider-delay.js";
 import { observationNow } from "../lib/observation-clock.js";
 import { RetainedSourceError } from "../lib/source-observations.js";
 import * as cheerio from "cheerio";
-import { CONCURRENCY } from "../lib/config.js";
+import { CONCURRENCY, FOUNDRY_REQUEST_INTERVAL_MS } from "../lib/config.js";
 import { refreshGenerationId, requireFreshDetails } from "../lib/freshness.js";
 import { dedupeStrings, jsonLdObjects } from "../lib/html.js";
 import { clean, pmap, prune } from "../lib/util.js";
@@ -513,8 +513,15 @@ async function foundryBoundedResponse(
   }
 }
 
-// Only sibling requests in this Foundry pass share provider backpressure.
-type FoundryPacing = { resumeAt: number; shared?: boolean; stopped?: ProviderDeferred | ProviderCleanupUnknown };
+// One collector invocation shares start spacing and provider backpressure.
+type FoundryPacing = {
+  resumeAt: number;
+  nextStartAt?: number;
+  startQueue?: Promise<void>;
+  settling?: Set<Promise<void>>;
+  shared?: boolean;
+  stopped?: ProviderDeferred | ProviderCleanupUnknown;
+};
 
 export async function foundryFetchText(
   url: string,
@@ -535,9 +542,11 @@ export async function foundryFetchText(
     finally { recordDirectProviderPacingWaitCompleted(token); }
   };
   let lastError: unknown = null;
-  const rateDeadline = performance.now() + timeoutMs;
+  const startedAt = performance.now();
+  const rateDeadline = startedAt + timeoutMs;
   attemptLoop: for (let attempt = 1; attempt <= attempts; attempt++) {
     let request: ReturnType<typeof recordDirectProviderAttemptStarted>;
+    let releaseStart: (() => void) | undefined;
     let status: number | undefined;
     let payloadBytes: number | undefined;
     const deadlineAt = performance.now() + timeoutMs;
@@ -547,19 +556,41 @@ export async function foundryFetchText(
       let allowed = safeUrl(url);
       if (!allowed) throw new Error(`Foundry refused unsafe ${kind} URL`);
       for (let redirect = 0; ; redirect++) {
-        while (pacing.resumeAt > performance.now() && !pacing.stopped) {
-          if (pacing.resumeAt >= rateDeadline) throw new ProviderDeferred("Foundry provider delay exceeds budget");
-          await wait(Math.max(1, Math.ceil(pacing.resumeAt - performance.now())));
+        // Queue starts in order, without serializing downloads. Racing wakeups
+        // can let the faster worker repeatedly take a waiting sibling's slot.
+        const previous = pacing.startQueue;
+        pacing.startQueue = new Promise<void>(resolve => { releaseStart = resolve; });
+        if (previous) await previous;
+        // Recheck after every wake. A sibling may have started or received a longer delay.
+        while (!pacing.stopped) {
+          if (pacing.settling?.size) {
+            await Promise.all(pacing.settling);
+            continue;
+          }
+          const readyAt = Math.max(pacing.resumeAt, pacing.nextStartAt ?? 0);
+          const remaining = readyAt - performance.now();
+          if (remaining <= 0) break;
+          if (pacing.resumeAt > startedAt && readyAt >= rateDeadline) {
+            throw new ProviderDeferred("Foundry provider delay exceeds budget");
+          }
+          if (readyAt >= deadlineAt) throw new FoundryRetryableFetchError("Foundry request timed out before start");
+          await wait(Math.ceil(remaining));
         }
         if (pacing.stopped) throw pacing.stopped;
-        if (pacing.resumeAt && performance.now() >= rateDeadline) {
+        if (pacing.resumeAt > startedAt && performance.now() >= rateDeadline) {
           throw new ProviderDeferred("Foundry provider delay exhausted budget");
+        }
+        if (controller.signal.aborted || performance.now() >= deadlineAt) {
+          throw new FoundryRetryableFetchError("Foundry request timed out before start");
         }
         const strict = requireFreshDetails();
         request = recordDirectProviderAttemptStarted(role, "foundry-commercial", pacing.shared,
           redirect > 0 ? "redirect" : attempt > 1 ? "retry" : "initial");
         let response: Response;
         try {
+          if (pacing.nextStartAt !== undefined) pacing.nextStartAt = performance.now() + FOUNDRY_REQUEST_INTERVAL_MS;
+          releaseStart!();
+          releaseStart = undefined;
           response = await fetchImpl(allowed, {
             redirect: "manual",
             signal: controller.signal,
@@ -601,15 +632,20 @@ export async function foundryFetchText(
           continue;
         }
         if (!response.ok) {
-          const hasRetryAfter = response.headers.has("retry-after");
-          await foundryCancelBody(response.body, timeoutMs);
-          if (hasRetryAfter || [401, 403, 429, 451].includes(status)) {
+          if (response.headers.has("retry-after") || [401, 403, 429, 451].includes(status)) {
+            // Fence queued starts from receipt of the headers through body cleanup.
+            // Still let a failed cleanup override any settled provider stop.
+            const cleanup = foundryCancelBody(response.body, timeoutMs);
+            (pacing.settling ??= new Set()).add(cleanup);
+            try { await cleanup; }
+            finally { pacing.settling.delete(cleanup); }
             const delay = providerRetryDelayMs(response.headers, status, rateDeadline - performance.now(), attempt);
             if (delay === null || attempt === attempts) throw new ProviderDeferred(`Foundry HTTP ${status}`);
             recordDirectProviderAttemptCompleted(request, { outcome: "failed", status, refusal: "delay" });
             pacing.resumeAt = Math.max(pacing.resumeAt, performance.now() + delay);
             continue attemptLoop;
           }
+          await foundryCancelBody(response.body, timeoutMs);
           if (FOUNDRY_RETRYABLE_HTTP_STATUSES.has(status)) {
             throw new FoundryRetryableFetchError(`Foundry HTTP ${status}`);
           }
@@ -655,6 +691,7 @@ export async function foundryFetchText(
       if (!(error instanceof FoundryRetryableFetchError) || attempt >= attempts) break;
       await wait(250 * attempt);
     } finally {
+      releaseStart?.();
       clearTimeout(timer);
     }
   }
@@ -684,12 +721,13 @@ export function foundryRunFacets() {
 // share observations. Diagnostics and monitor calls keep one pass per tenure.
 export function foundryRun(max: number, monitor: boolean, bothUncapped: boolean) {
   const facets = foundryRunFacets();
+  const pacing: FoundryPacing = { resumeAt: 0, nextStartAt: 0, shared: bothUncapped && !monitor && max === Infinity };
   let shared: ReturnType<typeof collectFoundry> | undefined;
   const remaining = new Set<Tx>(["sale", "lease"]);
   return async (tx: Tx) => {
-    if (!bothUncapped || monitor || max !== Infinity) return srcFoundryCommercial(tx, max, monitor, facets);
+    if (!pacing.shared) return (await collectFoundry([tx], max, monitor, facets, pacing))(tx);
     if (!remaining.delete(tx)) throw new Error("Foundry transaction already requested in this attempt");
-    const result = shared ??= collectFoundry(["sale", "lease"], max, false, facets);
+    const result = shared ??= collectFoundry(["sale", "lease"], max, false, facets, pacing);
     if (!remaining.size) shared = undefined;
     return (await result)(tx);
   };
@@ -735,8 +773,8 @@ async function foundryInventory(pacing: FoundryPacing) {
 
 async function collectFoundry(
   transactions: readonly Tx[], max: number, monitor: boolean, getFacets?: ReturnType<typeof foundryRunFacets>,
+  pacing: FoundryPacing = { resumeAt: 0, nextStartAt: 0 },
 ): Promise<(tx: Tx) => SourceResult> {
-  const pacing: FoundryPacing = { resumeAt: 0, shared: transactions.length === 2 };
   const { lastModifiedByUrl, conflictingDates } = await foundryInventory(pacing);
   const urls = [...lastModifiedByUrl.keys()];
 
