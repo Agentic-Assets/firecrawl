@@ -1,6 +1,13 @@
 import { cancelResponseBody, readBoundedBytes, ResponseBodyDeadlineError, ResponseBodyLimitError } from "../lib/response-body.js";
 import { Agent, fetch as undiciFetch } from "undici";
-import { requireFreshDetails } from "../lib/freshness.js";
+import { refreshGenerationId, requireFreshDetails } from "../lib/freshness.js";
+import { providerRetryDelayMs } from "../lib/provider-delay.js";
+import { ProviderDeferred } from "../lib/provider-outcome.js";
+import {
+  MATTHEWS_MIN_REQUEST_INTERVAL_MS, MATTHEWS_MAX_REQUEST_INTERVAL_MS,
+  MATTHEWS_INTERVAL_STEP_MS, MATTHEWS_CLEAN_DETAIL_RECOVERY_COUNT,
+  MATTHEWS_MAX_PROVIDER_WAIT_MS,
+} from "../lib/config.js";
 import {
   recordDirectProviderAttemptStarted, recordDirectProviderAttemptCompleted,
   recordDirectProviderPacingWaitStarted, recordDirectProviderPacingWaitCompleted,
@@ -11,7 +18,18 @@ export const MATTHEWS_MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
 const NATIVE_FETCH = globalThis.fetch;
 
 let matthewsNextSlot = 0;
-let matthewsInterval = 1800;
+let matthewsInterval = MATTHEWS_MIN_REQUEST_INTERVAL_MS;
+let matthewsProviderFloor = MATTHEWS_MIN_REQUEST_INTERVAL_MS;
+let matthewsCleanDetails = 0;
+let matthewsRecoveryEpoch = 0;
+let providerStop: ProviderDeferred | MatthewsRedirectCleanupUnknown | undefined;
+let providerResumeAt = 0;
+const providerCleanup = new Set<Promise<void>>();
+
+function resetCleanDetails() {
+  matthewsCleanDetails = 0;
+  matthewsRecoveryEpoch++;
+}
 
 type MatthewsMetricRole = "sitemap" | "detail";
 
@@ -21,7 +39,23 @@ async function matthewsSleep(ms: number, role?: MatthewsMetricRole): Promise<voi
   finally { recordDirectProviderPacingWaitCompleted(token); }
 }
 
-async function matthewsGate(role?: MatthewsMetricRole): Promise<void> {
+async function matthewsGate(role: MatthewsMetricRole | undefined, guarded: boolean): Promise<void> {
+  if (guarded) {
+    // Recheck every wake. A sibling can receive a delay while we are waiting.
+    for (;;) {
+      if (providerCleanup.size) {
+        await Promise.all(providerCleanup);
+        continue;
+      }
+      if (providerStop) throw providerStop;
+      const remaining = providerResumeAt - performance.now();
+      if (remaining <= 0) {
+        providerResumeAt = performance.now() + matthewsInterval;
+        return;
+      }
+      await matthewsSleep(Math.ceil(remaining), role);
+    }
+  }
   const now = Date.now();
   const slot = Math.max(now, matthewsNextSlot);
   matthewsNextSlot = slot + matthewsInterval;
@@ -195,14 +229,20 @@ export async function matthewsFetch(
   let lastError: unknown = null;
   const role = matthewsRequestRole(url);
   const metricRole = role === "sitemap" || role === "detail" ? role : undefined;
+  const guarded = strict && requireFreshDetails() && !!refreshGenerationId();
   for (let attempt = 0; attempt < 6; attempt++) {
-    await matthewsGate(metricRole);
+    await matthewsGate(metricRole, guarded);
+    if (guarded && providerStop) throw providerStop;
+    const recoveryEpoch = matthewsRecoveryEpoch;
     const started = performance.now();
     let phase: "headers" | "body" | "http" = "headers";
     let status = 0;
     let confirmRedirectCleanup = false;
     let attemptError: unknown = null;
     let acceptedResponse = false;
+    let providerDirected = false;
+    let releaseCleanup: (() => void) | undefined;
+    let settling: Promise<void> | undefined;
     let payloadBytes: number | undefined;
     const controller = new AbortController();
     // Own each transport so a provider socket that ignores abort cannot remain
@@ -238,7 +278,22 @@ export async function matthewsFetch(
         }
       );
       status = res.status;
+      providerDirected = status === 403 || status === 429 || status === 503 || res.headers?.has("retry-after");
       phase = "http";
+      // Invalidate older successes before any asynchronous cancellation.
+      if (status !== 200 || providerDirected) resetCleanDetails();
+      if (guarded && !res.ok && (providerDirected || status === 401 || status === 451)) {
+        confirmRedirectCleanup = true;
+        settling = new Promise<void>(resolve => { releaseCleanup = resolve; });
+        providerCleanup.add(settling);
+        const delay = providerRetryDelayMs(res.headers, status, MATTHEWS_MAX_PROVIDER_WAIT_MS, attempt + 1);
+        if (delay === null) providerStop ??= new ProviderDeferred(`Matthews HTTP ${status} provider hold`);
+        else providerResumeAt = Math.max(providerResumeAt, performance.now() + delay);
+        if (!await cancelResponseBody(res.body, 1000)) {
+          throw new MatthewsRedirectCleanupUnknown("Matthews provider response cleanup unknown");
+        }
+        if (providerStop) throw providerStop;
+      }
       if (res.ok) {
         phase = "body";
         const payload = await matthewsResponsePayload(res, controller);
@@ -279,6 +334,23 @@ export async function matthewsFetch(
         attemptError = error;
         throw error;
       } finally {
+        if (settling) {
+          providerCleanup.delete(settling);
+          releaseCleanup!();
+        }
+        // Count only fully read, first-attempt details. Redirects, retries and
+        // provider hints cannot certify recovery; stale in-flight successes
+        // from before a refusal cannot advance the new clean streak.
+        if (guarded && attemptError instanceof MatthewsRedirectCleanupUnknown) providerStop = attemptError;
+        if (acceptedResponse && attemptError == null && status === 200 && payloadBytes
+            && role === "detail" && attempt === 0 && !providerDirected) {
+          if (recoveryEpoch === matthewsRecoveryEpoch && ++matthewsCleanDetails >= MATTHEWS_CLEAN_DETAIL_RECOVERY_COUNT) {
+            matthewsInterval = Math.max(matthewsProviderFloor, matthewsInterval - MATTHEWS_INTERVAL_STEP_MS);
+            resetCleanDetails();
+          }
+        } else {
+          resetCleanDetails();
+        }
         recordDirectProviderAttemptCompleted(token, {
           outcome: acceptedResponse && attemptError == null ? "succeeded" : "failed",
           status: status || undefined, payloadBytes, error: attemptError,
@@ -289,9 +361,13 @@ export async function matthewsFetch(
       }
     }
     if (attemptError instanceof MatthewsRedirectCleanupUnknown) throw attemptError;
+    if (guarded && providerStop) throw providerStop;
     if (matthewsRetryableFetchFailure(status, attemptError)) {
       lastError = attemptError;
-      matthewsInterval = Math.min(matthewsInterval + 700, 7000);
+      matthewsInterval = Math.min(matthewsInterval + MATTHEWS_INTERVAL_STEP_MS, MATTHEWS_MAX_REQUEST_INTERVAL_MS);
+      if (providerDirected) {
+        matthewsProviderFloor = Math.min(matthewsProviderFloor + MATTHEWS_INTERVAL_STEP_MS, MATTHEWS_MAX_REQUEST_INTERVAL_MS);
+      }
       const cooldownMs = 20000 + attempt * 15000 + Math.random() * 5000;
       logMatthewsAttempt({
         role, attempt: attempt + 1, maxAttempts: 6, phase,

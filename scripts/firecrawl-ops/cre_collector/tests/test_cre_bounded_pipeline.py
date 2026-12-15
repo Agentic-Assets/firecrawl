@@ -1054,7 +1054,7 @@ def test_pipeline_terminal_source_refusal_does_not_retry_or_block_peer(
     assert all(source not in unit["sources"] for unit in manifest["pipeline"]["units"])
 
 
-@pytest.mark.parametrize("source", ["foundry-commercial", "colliers-main"])
+@pytest.mark.parametrize("source", ["foundry-commercial", "colliers-main", "matthews"])
 def test_pipeline_settled_provider_stop_is_archived_and_unrelated_peer_verifies(tmp_path, monkeypatch, source):
     manifest, events, failures = run_schedule(
         tmp_path, monkeypatch, 2, sources=(source, "hanley"), failure=source,
@@ -1074,6 +1074,7 @@ def test_pipeline_settled_provider_stop_is_archived_and_unrelated_peer_verifies(
 
 @pytest.mark.parametrize("source,exit_code", [
     ("essex-realty", refresh.PROVIDER_CLEANUP_UNKNOWN_EXIT),
+    ("nai-global", refresh.PROVIDER_CLEANUP_UNKNOWN_EXIT),
     ("colliers-main", refresh.PROVIDER_CLEANUP_UNKNOWN_EXIT),
     ("kidder-mathews", refresh.COHORT_KIDDER_CLEANUP_UNKNOWN_EXIT),
 ])

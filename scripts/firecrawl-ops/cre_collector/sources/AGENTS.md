@@ -684,10 +684,26 @@ URLs, headers, response bodies and exception text are never included in these
 lines. The source-owned transport bounds actual decoded HTTP body bytes at
 32 MiB, independently of Content-Length. Oversized bodies fail without returning
 a truncated prefix and emit one terminal body diagnostic with zero cooldown.
-The existing 30-second per-phase deadlines, six ordinary transient attempts,
-provider pacing and their cooldowns remain unchanged. A final cooldown is labeled
+The existing 30-second per-phase deadlines, six ordinary transient attempts
+and retry cooldowns remain unchanged. A final cooldown is labeled
 before failure, not as a seventh retry: it may protect the next transaction or
 outer acquisition. The byte ceiling does not prove complete source inventory.
+
+After 60 nonempty, fully read first-attempt HTTP 200 details without a provider hint,
+Matthews reduces one transient pacing step (700 ms), down to its original
+1,800 ms minimum. Any unclean response resets that streak. In-flight successes
+started before a failure do not advance it. HTTP 403/429/503 and retryable
+responses carrying any `Retry-After` header raise a separate process-local
+floor that clean details never reduce. Redirects, sitemap responses, retried
+successes and responses with `Retry-After` earn no recovery credit.
+Existing cooldowns and already reserved start slots are not shortened.
+In a strict refresh generation, all workers recheck the shared request clock
+and await provider response cleanup. The shared delay parser permits a bounded
+retry on 429 or 503 on the first two attempts. Respect the longer of the
+provider delay and the retrying worker's own cooldown. An invalid delay, a
+wait of 120 seconds or longer, an explicit denial or exhausted provider
+retries defer Matthews for this generation (104). Preserve private evidence.
+Unconfirmed cleanup keeps the existing Matthews cleanup fence (71).
 
 Pyramid's WordPress inventory requests only `_embed=wp:term`: the mapper needs
 those taxonomy labels for state, city, county and property type. Numeric term IDs
@@ -837,6 +853,16 @@ The same `urlOriginal` can carry different content or images, so do not collapse
 posts by URL. Preserve exact `propertyId` routing parameters on NAI Global
 `/listings/?propertyId=...` links; a generic shell's canonical URL dropping the
 query does not establish property identity.
+
+The strict unlimited private-output office path retries an exact read-only
+`publicPosts` page timeout once, after acknowledged fetch/body settlement and a
+one-second delay. Each attempt keeps the existing GraphQL deadline and uses the
+native page byte limit. Oversize pages are refused without truncation. An observed
+non-success HTTP response never earns this retry. Exhausted settled timeouts
+retain earlier office observations as rejected incomplete evidence, including
+attempt count and the known HTTP status; they emit no canonical listings.
+Unknown cleanup takes exit 105 and blocks later NAI requests. Native capture,
+monitor, alias/identity checks and source admission are unchanged.
 
 Keep publication identity, a timestamped observation of that publication,
 physical-property identity and sale/lease offering identity distinct. Even an

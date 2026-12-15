@@ -212,8 +212,15 @@ def _supports_provider_pacing_exit(source: str) -> bool:
     # Every caller of the shared transport can emit these signals, including
     # the three custom Buildout dispatch paths outside current-inventory admission.
     return source in BUILDOUT_SOURCE_KEYS or source in {
-        "foundry-commercial", "essex-realty", "daum-commercial", "colliers-main",
+        "foundry-commercial", "essex-realty", "daum-commercial", "colliers-main", "matthews",
     }
+
+
+def _provider_cleanup_unknown(source: str, rc: int | None) -> bool:
+    # NAI may lose cleanup confirmation but has no settled pacing stop.
+    return rc == PROVIDER_CLEANUP_UNKNOWN_EXIT and (
+        source == "nai-global" or _supports_provider_pacing_exit(source)
+    )
 
 
 def cohort_exit_proves_settlement(source: str, rc: int | None) -> bool:
@@ -4669,7 +4676,7 @@ def _finalize_cohort_collection(
     if not getattr(item.owned_group, "gone", False):
         _require_completed_group_settlement(item.owned_group)
     provider_cleanup_unknown = (
-        (rc == PROVIDER_CLEANUP_UNKNOWN_EXIT and _supports_provider_pacing_exit(item.source))
+        _provider_cleanup_unknown(item.source, rc)
         or (item.source == "kidder-mathews" and rc == COHORT_KIDDER_CLEANUP_UNKNOWN_EXIT)
     )
     if not provider_cleanup_unknown and not cohort_exit_proves_settlement(item.source, rc):
@@ -6002,7 +6009,7 @@ def collect_source(
         attempt["rc"] = rc
         attempt["finished_at"] = utc_now()
         if (
-            (rc == PROVIDER_CLEANUP_UNKNOWN_EXIT and _supports_provider_pacing_exit(source))
+            _provider_cleanup_unknown(source, rc)
             or (source == "kidder-mathews" and rc == KIDDER_CLEANUP_UNKNOWN_EXIT)
         ):
             _refuse_unsettled_provider_collection(run_dir, manifest, source, attempt, tmp_artifact)
@@ -10101,8 +10108,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 daum_verified_subset=args.admit_daum_verified_subset,
                 daum_subset_policy=args.daum_subset_policy,
             )
-            if (worker_rc in (SETTLED_PROVIDER_STOP_EXIT, PROVIDER_CLEANUP_UNKNOWN_EXIT)
-                    and _supports_provider_pacing_exit(args._cohort_collect_source)):
+            if (_provider_cleanup_unknown(args._cohort_collect_source, worker_rc)
+                    or (worker_rc == SETTLED_PROVIDER_STOP_EXIT
+                        and _supports_provider_pacing_exit(args._cohort_collect_source))):
                 return worker_rc
             if (args._cohort_collect_source == "matthews"
                     and worker_rc == COHORT_MATTHEWS_REDIRECT_CLEANUP_UNKNOWN_EXIT):

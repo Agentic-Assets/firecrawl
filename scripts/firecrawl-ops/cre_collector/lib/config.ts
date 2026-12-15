@@ -33,3 +33,15 @@ export const TRANSWESTERN_DETAIL_REUSE_MAX_BYTES = 64 * 1024 * 1024;
 // Foundry sustained about 40 details/minute only with repeated 429s.
 // Leave headroom at 36 starts/minute across its workers and request types.
 export const FOUNDRY_REQUEST_INTERVAL_MS = 1_667;
+
+// Only the strict private NAI office path can retry a settled read-only timeout.
+export const NAI_OFFICE_TIMEOUT_RETRIES = 1;
+export const NAI_OFFICE_TIMEOUT_RETRY_DELAY_MS = 1_000;
+export const NAI_OFFICE_CLEANUP_TIMEOUT_MS = 1_000;
+
+// Matthews recovers only transient interval penalties after sustained clean details.
+export const MATTHEWS_MIN_REQUEST_INTERVAL_MS = 1_800;
+export const MATTHEWS_MAX_REQUEST_INTERVAL_MS = 7_000;
+export const MATTHEWS_INTERVAL_STEP_MS = 700;
+export const MATTHEWS_CLEAN_DETAIL_RECOVERY_COUNT = 60;
+export const MATTHEWS_MAX_PROVIDER_WAIT_MS = 120_000;

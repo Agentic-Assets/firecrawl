@@ -54,6 +54,7 @@ def assert_rejected(root, attempt, source):
     "source",
     [
         "foundry-commercial",
+        "matthews",
         "colliers-main",
         "essex-realty",
         "daum-commercial",
@@ -94,7 +95,7 @@ def test_settled_stop_archives_evidence_and_blocks_resume_in_generation(
 
 @pytest.mark.parametrize(
     "source",
-    ["essex-realty", "daum-commercial", "lee-associates", "franklin-street", "svn", "kidder-mathews", "colliers-main"],
+    ["essex-realty", "daum-commercial", "lee-associates", "franklin-street", "svn", "kidder-mathews", "colliers-main", "nai-global"],
 )
 def test_unknown_cleanup_preserves_rejected_bytes_but_refuses_settlement(
     tmp_path, monkeypatch, source
@@ -156,6 +157,7 @@ def test_outside_registry_exit_is_ordinary_failure(tmp_path, monkeypatch, source
     [
         ("foundry-commercial", True),
         ("colliers-main", True),
+        ("matthews", True),
         ("essex-realty", True),
         ("daum-commercial", True),
         ("mcgraw-commercial", True),
@@ -163,6 +165,7 @@ def test_outside_registry_exit_is_ordinary_failure(tmp_path, monkeypatch, source
         ("lee-associates", True),
         ("svn", True),
         ("nai-global", False),
+        ("cbre", False),
     ],
 )
 @pytest.mark.parametrize(
@@ -186,7 +189,8 @@ def test_cohort_worker_preserves_only_scoped_signals(
         transactions=("sale", "lease"),
     )
     assert refresh.main(argv[2:]) == (
-        code if in_scope else refresh.COHORT_SETTLED_FAILURE_EXIT
+        code if in_scope or (source == "nai-global" and code == refresh.PROVIDER_CLEANUP_UNKNOWN_EXIT)
+        else refresh.COHORT_SETTLED_FAILURE_EXIT
     )
     assert refresh.cohort_exit_proves_settlement(source, code) == (
         in_scope and code == refresh.SETTLED_PROVIDER_STOP_EXIT
