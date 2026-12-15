@@ -126,6 +126,7 @@ SELECT id, x, 'https://www.matthews.com/properties/'||x,'https://www.matthews.co
                 if old_psql is None: os.environ.pop("PSQL_BIN",None)
                 else: os.environ["PSQL_BIN"]=old_psql
             assert proof_read["verified_jobs"]==1 and proof_read["held"]==[] and proof_read["updated"]==["good-sale","leasing-good"], proof_read
+            assert proof_read["updated_transactions"] == {"sale": 1, "lease": 1}
             assert sql("SELECT count(*) FROM credeals.cre_listings WHERE title='Good peer' AND raw_data='{\"prior\":true}'::jsonb AND status='active';")=="2"
             assert len(candidate["held"])==1 and candidate["mark_missing_safe"] is False
         print("offline collector artifact to isolated PostgreSQL passed")

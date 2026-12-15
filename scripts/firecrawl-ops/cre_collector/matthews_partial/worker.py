@@ -44,7 +44,14 @@ def context(artifact_path, envelope, *, code_sha, dirty, target_sha256, attempt_
     sql_binding = {"artifact_sha256": binding["artifact_sha256"], "database_target_sha256": target_sha256,
                    "producer_sha": code_sha, "generation_id": manifest["run_id"], "attempt_id": attempt_id,
                    "started_at": candidate["started_at"], "finished_at": candidate["finished_at"]}
-    return {"binding": binding, "sql_binding": sql_binding, "rows": candidate["rows"]}
+    # derive() appends one verified observation per accepted row in this order.
+    # Keep transaction modes out of the SQL inputs and existing receipt digest.
+    rows = candidate["rows"]
+    transactions = {
+        row["external_id"]: ref["transaction"]
+        for row, ref in zip(rows, candidate["accepted_observations"], strict=True)
+    }
+    return {"binding": binding, "sql_binding": sql_binding, "rows": rows, "transactions": transactions}
 
 
 def run_ingest(args):
@@ -191,4 +198,10 @@ def run_readback(artifact_path, envelope, *, target_sha256, attempt_id, env_file
                     target_sha256=target_sha256, attempt_id=attempt_id)
     if database_target_fingerprint_from_url(current_url).get("value") != target_sha256 or again != bound:
         raise ValueError("Matthews readback inputs or target changed")
+    if verified == 1:
+        # Only the updated partition was saved. Held and unchanged peers do not count.
+        counts = {"sale": 0, "lease": 0}
+        for identity in updated:
+            counts[bound["transactions"][identity]] += 1
+        value["updated_transactions"] = counts
     return value
