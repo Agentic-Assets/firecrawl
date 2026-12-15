@@ -45,6 +45,14 @@ Transwestern's contact, document and photo extractors share the enrichment
 call's listing-local Cheerio instance and must remain read-only. Preserve the
 original document's links and harvest inputs; do not share a DOM across listings.
 
+On an uncapped, strict, two-pass Transwestern collection with private output,
+an official property 404 can trigger one fresh enumeration of that transaction.
+Every healthy slug must remain and every failed slug must be absent. Keep the
+failed rows in `retainedObservations`, retain original detail times on identical
+rows, and fetch new or changed rows. The sitemap can lag the listing feed.
+This recheck does not prove withdrawal or authorize changing missing listings.
+Keep experimental cross-transaction response reuse off for this path.
+
 Transwestern building-field observations are scoped to the unique Details tab
 at the witnessed property description hierarchy and its positional panel within
 the accepted property's detail section. Explicitly concealed ancestors outside
