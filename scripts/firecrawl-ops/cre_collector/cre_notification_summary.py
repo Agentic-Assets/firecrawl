@@ -247,6 +247,28 @@ def _subset_summary_fields(child, source, count):
                 "missing_field_counts": binding["missing_field_counts"]} if pyramid and "incomplete_count" in binding else {})}
 
 
+def _matthews_updated_breakdown(checkpoint):
+    """Use only the verified readback partition, never whole-candidate totals."""
+    observed = checkpoint["readback"]["observation"]
+    updated, held = observed["updated"], observed["held"]
+    if not all(isinstance(key, str) and key for key in updated + held):
+        return None
+    if len(set(updated + held)) != len(updated) + len(held):
+        return None
+    counts = observed.get("updated_transactions")
+    if not isinstance(counts, dict) or set(counts) != {"sale", "lease"}:
+        return None
+    if not all(type(n) is int and n >= 0 for n in counts.values()):
+        return None
+    if sum(counts.values()) != len(updated):
+        return None
+    try:
+        require(0 <= time.time() - timestamp(checkpoint["artifact"].get("finished_at")) <= 86400)
+    except (ValueError, OverflowError, OSError):
+        return None
+    return {**counts, "both": 0, "measurement": "current_staged_inventory_transaction_types"}
+
+
 def _pyramid_emitted_breakdown(child, source, count):
     from cre_checkpoint_series import pyramid_partial_child
 
@@ -673,7 +695,9 @@ def verified_summary(
             require(len(held) + len(updated) <= observed["candidate_count"])
             for descriptor, name, limit, raw in snapshots:
                 require(safe._read_at(descriptor, name, limit)[0] == raw)
-            return {"schema_version": 1, "verified": True, "source": source,
+            transaction_started = time.monotonic()
+            breakdown = _matthews_updated_breakdown(checkpoint)
+            result = {"schema_version": 1, "verified": True, "source": source,
                 "collector_git_sha": expected_sha, "windows_admission_unix_ms": windows_admission_ms,
                 "series_id": selected.name, "invocation_id": invocation, "run_id": run_id,
                 "verified_listings": len(updated), "transaction_scope": ["sale", "lease"],
@@ -684,6 +708,14 @@ def verified_summary(
                 "candidate_count": observed["candidate_count"],
                 "receipt_warnings": checkpoint["gate"]["current_inventory_proof"].get("receipt_warnings", []),
                 "visibility_limitation": "active existing parents only; fills 12 fields; pricing, new children and unsupported fields are not saved; new listing IDs and ambiguous or stale identities are held; private source evidence is not a durable history"}
+
+            if breakdown is not None:
+                result["transaction_breakdown"] = breakdown
+            result["transaction_breakdown_status"] = _breakdown_status(
+                breakdown, "bound_emitted_partition" if breakdown else "none",
+                None if breakdown else "updated_transactions_unavailable", transaction_started,
+            )
+            return result
 
         from reporting.partial_qualification import interra_partial_child
 
@@ -1893,6 +1925,10 @@ def verified_pipeline_summary(
             staged_stats = artifact.get("transaction_breakdown")
             if source in {"lyon-stahl", "franklin-street", "nai-global"} and row.get("partial") is True:
                 breakdown_reason = "source_membership_not_transaction_authority"
+            elif source == "matthews" and row.get("partial") is True:
+                breakdown = _matthews_updated_breakdown(checkpoint)
+                breakdown_basis = "bound_emitted_partition" if breakdown else "none"
+                breakdown_reason = None if breakdown else "updated_transactions_unavailable"
             elif jll_breakdown is not None:
                 breakdown = jll_breakdown
                 breakdown_basis = "bound_emitted_partition"

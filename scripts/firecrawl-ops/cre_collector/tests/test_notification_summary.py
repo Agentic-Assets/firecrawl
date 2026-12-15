@@ -2377,7 +2377,7 @@ def test_pipeline_essex_hold_keeps_exact_peer_count(evidence, tamper):
         assert source not in peers and source in notification["unverifiable_source_keys"]
 
 
-@pytest.mark.parametrize("tamper", [None, "attempt", "target", "count", "readback"])
+@pytest.mark.parametrize("tamper", [None, "attempt", "target", "count", "readback", "legacy", "types", "bool", "overlap", "stale"])
 def test_pipeline_matthews_partial_summary_preserves_verified_peer(evidence, tamper):
     setup = pipeline_evidence(evidence, primary_source="matthews")
     parent, child = setup["parent"], setup["child"]
@@ -2399,6 +2399,17 @@ def test_pipeline_matthews_partial_summary_preserves_verified_peer(evidence, tam
         "held_reasons":{"held":"identity_conflict_or_unknown"},"artifact_sha256":artifact["sha256"],
         "generation_id":RUN,"attempt_id":"f"*32,"database_target_sha256":"d"*64,
         "candidate_count":3,"source_held_count":1,"whole_source_coverage":False}
+    artifact["finished_at"] = child["finished_at"]
+    if tamper != "legacy":
+        observed["updated_transactions"] = {"sale": 0, "lease": 1}
+    if tamper == "types":
+        observed["updated_transactions"]["sale"] = 2
+    elif tamper == "bool":
+        observed["updated_transactions"]["lease"] = True
+    elif tamper == "overlap":
+        observed["updated"] = ["held"]
+    elif tamper == "stale":
+        artifact["finished_at"] = "2020-01-01T00:00:00Z"
     checkpoint.update(gate={"verdict":"ok_additive_verified_subset","mark_missing_safe":False,
         "admission_scope":"matthews_existing_parent_partial_v1","current_inventory_proof":binding},
         attempts=[{"rejected_artifact_sha256":"1"*64,"matthews_partial_candidate":{"gate_sha256":artifact["sha256"],
@@ -2424,7 +2435,15 @@ def test_pipeline_matthews_partial_summary_preserves_verified_peer(evidence, tam
     summary=read_pipeline(evidence,source_keys=[source,setup["source2"]])
     rows={row["source_key"]:row for row in summary["per_source_summaries"]}
     assert setup["source2"] in rows and summary["complete"] is False
-    if tamper is None:
+    if tamper in ("legacy", "types", "bool", "overlap", "stale"):
+        assert rows[source]["verified_listings"] == 1
+        assert rows[source]["transaction_breakdown_status"]["status"] == "unavailable"
+        assert "transaction_breakdown" not in rows[source]
+    elif tamper is None:
+        assert rows[source]["transaction_breakdown_status"]["status"] == "verified"
+        assert rows[source]["transaction_breakdown"] == {
+            "sale": 0, "lease": 1, "both": 0, "measurement": "current_staged_inventory_transaction_types",
+        }
         assert rows[source]["partial"] is True and rows[source]["whole_source_coverage"] is False
         assert rows[source]["verified_listings"]==1
         assert rows[source]["receipt_warnings"] == warning
@@ -2462,6 +2481,8 @@ def test_serial_matthews_notification_requires_bound_receipt_and_discloses_scope
         "artifact_sha256": artifact["sha256"], "generation_id": RUN, "attempt_id": "f" * 32,
         "database_target_sha256": "d" * 64, "candidate_count": 3, "source_held_count": 1,
         "whole_source_coverage": False}
+    artifact["finished_at"] = child["finished_at"]
+    observed["updated_transactions"] = {"sale": 1, "lease": 0}
     checkpoint.update(gate={"verdict": "ok_additive_verified_subset", "mark_missing_safe": False,
         "admission_scope": "matthews_existing_parent_partial_v1", "current_inventory_proof": binding},
         attempts=[{"rejected_artifact_sha256": "1" * 64, "matthews_partial_candidate": {
@@ -2491,6 +2512,9 @@ def test_serial_matthews_notification_requires_bound_receipt_and_discloses_scope
         assert result["partial"] is True and result["whole_source_coverage"] is False
         assert result["verified_listings"] == 1 and result["held_count"] == 1
         assert result["receipt_warnings"] == warning
+        assert result["transaction_breakdown_status"]["status"] == "verified"
+        assert result["transaction_breakdown"]["sale"] == 1
+        assert result["transaction_breakdown"]["lease"] == 0
         limitation = result["visibility_limitation"]
         assert all(term in limitation for term in ("12 fields", "pricing", "new children", "unsupported fields", "new listing IDs", "not a durable history"))
 

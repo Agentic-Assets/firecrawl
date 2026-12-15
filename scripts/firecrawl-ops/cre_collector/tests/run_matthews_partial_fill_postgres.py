@@ -88,6 +88,7 @@ def exercise_reader(cluster, db, psql):
             for identity in result["held"]
         }
         assert result["updated"] == (sorted(updated + unchanged) if group == "mixed" else [])
+        assert result["updated_transactions"] == {"sale": len(result["updated"]), "lease": 0}
         where = f"WHERE artifact_run_key='matthews-partial-v1:{binding['artifact_sha256']}'"
         notes = f"SELECT notes FROM credeals.cre_scrape_jobs {where}"
         current = sql(notes)
