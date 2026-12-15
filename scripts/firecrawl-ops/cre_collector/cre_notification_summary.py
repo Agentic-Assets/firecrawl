@@ -576,7 +576,7 @@ def verified_summary(
         require(control["last_checkpoint"].get("child_invocation_id") == child_id)
         runs = directory(series_fd, "runs")
         child_fd = directory(runs, run_id)
-        child = read(child_fd, "manifest.json")
+        child = read(child_fd, "manifest.json", CRE_NOTIFICATION_PIPELINE_CHILD_MANIFEST_MAX_BYTES)
         require(
             type(child.get("schema_version")) is int
             and child["schema_version"] == 2

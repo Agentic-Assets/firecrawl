@@ -526,6 +526,8 @@ def test_real_private_receipts_prove_only_exact_current_inventory(
         raise AssertionError("summary must not execute a provider/database command")
 
     monkeypatch.setattr(subprocess, "run", forbidden)
+    manifest = evidence["files"]["child"]
+    manifest.write_bytes(manifest.read_bytes().ljust(6_572_037))
     result = read(evidence)
     assert result["verified"] is True
     assert result["verified_listings"] == 3
@@ -653,7 +655,7 @@ def test_pipeline_reports_only_qualified_source_from_one_shared_child(evidence):
 
 @pytest.mark.parametrize(
     ("manifest_bytes", "accepted"),
-    [(1_322_627, True), (summary.CRE_NOTIFICATION_PIPELINE_CHILD_MANIFEST_MAX_BYTES + 1, False)],
+    [(6_572_037, True), (summary.CRE_NOTIFICATION_PIPELINE_CHILD_MANIFEST_MAX_BYTES + 1, False)],
     ids=["observed-broad-run-size", "over-child-manifest-budget"],
 )
 def test_pipeline_child_manifest_has_its_own_bounded_budget(evidence, manifest_bytes, accepted):

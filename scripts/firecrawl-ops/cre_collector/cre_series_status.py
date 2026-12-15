@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from reporting.series_activity import (
+    CHILD_MANIFEST_LIMIT,
     DETAIL_PROGRESS,
     FETCHING_STATES,
     LOG_TAIL_BYTES,
@@ -147,7 +148,7 @@ def child_progress(
     root = path.parent if series_fd is None else series_fd
     try:
         child = json.loads(
-            read_local_file(root, run / "manifest.json", limit=4 * 1024 * 1024)
+            read_local_file(root, run / "manifest.json", limit=CHILD_MANIFEST_LIMIT)
         )
         if (
             not isinstance(child, Mapping)
@@ -272,7 +273,7 @@ def pipeline_progress(
         if run is None:
             return None
         child = json.loads(
-            read_local_file(root, run / "manifest.json", limit=4 * 1024 * 1024)
+            read_local_file(root, run / "manifest.json", limit=CHILD_MANIFEST_LIMIT)
         )
         if not isinstance(child, Mapping):
             return None
@@ -669,7 +670,7 @@ def build_snapshot(
         "child_progress": child_progress(
             manifest, manifest_path, current_source, now=now, series_fd=series_fd
         )
-        if current_source
+        if current_source and not (total > 1 and (manifest.get("config") or {}).get("pipeline"))
         else None,
         "current_attempt": current_attempt,
         "attempt_log": attempt_log,

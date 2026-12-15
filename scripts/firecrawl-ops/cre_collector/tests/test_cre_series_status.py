@@ -456,12 +456,11 @@ def test_child_progress_rejects_symlinked_manifest(tmp_path):
     assert status.child_progress(manifest, path, "jll") is None
 
 
-@pytest.mark.parametrize("payload", [b"{", b"x" * (4 * 1024 * 1024 + 1)])
-def test_child_progress_ignores_partial_or_oversized_manifest(tmp_path, payload):
+def test_child_progress_ignores_partial_manifest(tmp_path):
     path = _manifest(tmp_path / "series")
     manifest = status.load_manifest(path)
     run_dir, _ = _child_fixture(path, manifest)
-    (run_dir / "manifest.json").write_bytes(payload)
+    (run_dir / "manifest.json").write_bytes(b"{")
     assert status.child_progress(manifest, path, "jll") is None
 
 
@@ -789,6 +788,19 @@ def test_pipeline_render_foregrounds_qualified_child_preserves_parent_json(tmp_p
     assert "Recorded source" not in rendered
     assert "Outer attempt" not in rendered
     assert json.dumps(snapshot, sort_keys=True) == before
+
+
+def test_large_pipeline_manifest_stays_visible_and_bounded(tmp_path):
+    _running_pipeline_snapshot(tmp_path)
+    path = tmp_path / "series" / "manifest.json"
+    parent = status.load_manifest(path)
+    child = path.parent / parent["sources"]["cbre"]["checkpoint_run"] / "manifest.json"
+    # A single retained identity probe exceeded 6 MiB during a broad run.
+    raw = child.read_bytes()
+    child.write_bytes(raw.ljust(6_572_037))
+    assert status.pipeline_progress(parent, path)["verified"] == 1
+    child.write_bytes(raw.ljust(status.CHILD_MANIFEST_LIMIT + 1))
+    assert status.pipeline_progress(parent, path) is None
 
 
 def test_pipeline_all_children_verified_does_not_render_parent_complete(tmp_path):

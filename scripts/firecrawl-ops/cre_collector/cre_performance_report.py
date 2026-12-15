@@ -23,6 +23,7 @@ from cre_ingest import SOURCE_TO_BROKERAGE
 from cre_performance_compare import compare_reports, source_stage_timing
 from cre_run_insights import build_trial_report, overlap, resource_report
 from cre_series_status import (
+    CHILD_MANIFEST_LIMIT,
     CHILD_STATES,
     _contained_path,
     _read_regular_file,
@@ -40,7 +41,7 @@ MAX_VALIDATION_UNITS = 1024
 MAX_TOTAL_VALIDATION_BYTES = 16 * 1024 * 1024
 MAX_LOG_DIRECTORY_ENTRIES = 4096
 MAX_COMMANDS_PER_SOURCE = 2048
-RUN_ID = re.compile(r"\d{4}-\d{2}-\d{2}T\d{6}Z(?:-[0-9a-f]{12})?\Z")
+RUN_ID = re.compile(r"\d{4}-\d{2}-\d{2}T\d{6}Z(?P<child>-[0-9a-f]{12})?\Z")
 COMMAND_ID = re.compile(r"[0-9a-f]{32}\Z")
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 SAFE_FILE = re.compile(r"[a-zA-Z0-9_.-]{1,200}\Z")
@@ -1002,7 +1003,10 @@ def build_report(path: Path, *, now: datetime | None = None) -> dict[str, Any]:
     if path.is_dir():
         path = path / "manifest.json"
     root = path.parent.resolve()
-    manifest = _read_json(path, limit=MAX_MANIFEST_BYTES)
+    # Checkpoint directories have a generation suffix. A series uses the UTC stamp alone.
+    match = RUN_ID.fullmatch(root.name)
+    child_path = match is not None and match["child"] is not None
+    manifest = _read_json(path, limit=CHILD_MANIFEST_LIMIT if child_path else MAX_MANIFEST_BYTES)
     sha = manifest.get("collector_git_sha")
     if not isinstance(sha, str) or not SHA.fullmatch(sha):
         raise ValueError("manifest collector identity is unavailable")
@@ -1023,7 +1027,7 @@ def build_report(path: Path, *, now: datetime | None = None) -> dict[str, Any]:
         )
 
     if "series_id" in manifest:
-        if not _schema(manifest.get("schema_version"), 1):
+        if child_path or not _schema(manifest.get("schema_version"), 1):
             raise ValueError("unsupported series schema")
         generation = manifest.get("series_id")
         if generation != root.name:
@@ -1058,7 +1062,7 @@ def build_report(path: Path, *, now: datetime | None = None) -> dict[str, Any]:
                     bound_runs[child_root][0]
                     if child_root in bound_runs
                     else _read_json(
-                        child_root / "manifest.json", limit=MAX_MANIFEST_BYTES
+                        child_root / "manifest.json", limit=CHILD_MANIFEST_LIMIT
                     )
                 )
                 expected_sources = (
