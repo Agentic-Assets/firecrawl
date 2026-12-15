@@ -13,7 +13,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from cre_checkpoint_refresh import FRESHNESS_EVIDENCE_CONTRACT
+from cre_checkpoint_refresh import (
+    COHORT_SETTLED_FAILURE_EXIT,
+    FRESHNESS_EVIDENCE_CONTRACT,
+)
 from cre_checkpoint_series import (
     _exact_json_equal,
     _pipeline_member_report_matches,
@@ -342,6 +345,30 @@ def read_cloud_receipts(
     }
 
 
+def _awaiting_partial_review(child, source, checkpoint):
+    """A settled search can still be queued for foreground partial admission."""
+    attempts = checkpoint.get("attempts") or []
+    if (
+        source not in {"lyon-stahl", "colliers"}
+        or not attempts
+        or checkpoint.get("state") != "collect_failed"
+        or checkpoint.get("pipeline_stage") == "failed"
+        or checkpoint.get("terminal_collection_failure")
+    ):
+        return False
+    pipeline = _mapping(child.get("pipeline"))
+    attempt = attempts[-1]
+    seal = _mapping(attempt.get(f"{source}_partial"))
+    return bool(
+        pipeline
+        and source not in _mapping(pipeline.get("source_results"))
+        and attempt.get("rc") == COHORT_SETTLED_FAILURE_EXIT
+        and not attempt.get("clock_order_refused")
+        and seal.get("state") == "sealed_local"
+        and seal.get("outcome") == "source_error"
+    )
+
+
 def _read_series(directory, parent, sources, target, started, now):
     children, unit_cache = {}, {}
     for source in sorted(sources.keys() & parent["sources"].keys()):
@@ -368,13 +395,14 @@ def _read_series(directory, parent, sources, target, started, now):
             checkpoint = child["sources"][source]
             row = sources[source]
             state = checkpoint.get("state")
-            active = (
-                parent["status"]
-                == child.get("status")
-                == slot.get("state")
-                == "running"
-                and state in ACTIVE_STAGES | {"ingested"}
-                and checkpoint.get("pipeline_stage", state) in ACTIVE_STAGES
+            active = parent["status"] == child.get("status") == slot.get(
+                "state"
+            ) == "running" and (
+                (
+                    state in ACTIVE_STAGES | {"ingested"}
+                    and checkpoint.get("pipeline_stage", state) in ACTIVE_STAGES
+                )
+                or _awaiting_partial_review(child, source, checkpoint)
             )
             for attempt in checkpoint.get("attempts", []):
                 at = _parse_timestamp(attempt.get("started_at"))
