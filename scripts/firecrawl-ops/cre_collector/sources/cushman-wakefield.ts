@@ -15,6 +15,7 @@ import {
   detailObservation,
   refreshGenerationId,
   requireFreshDetails,
+  requireFreshPropertyDetails,
   summarizeListingFreshness,
 } from "../lib/freshness.js";
 
@@ -722,7 +723,7 @@ export async function enrichCushmanListing(
     const doc = await scrapeDoc(base.url, {
       waitFor: 1000,
       timeout: 60000,
-      ...(requireFreshDetails() ? { maxAge: 0 } : {}),
+      ...(requireFreshDetails() || requireFreshPropertyDetails() ? { maxAge: 0 } : {}),
     });
     const listingLd = assertCushmanDetailDoc(doc, base);
     const assetUrls = extractCushmanAssetUrls(doc);
@@ -850,7 +851,7 @@ export async function srcCushman(tx: Tx, max: number, monitor: boolean): Promise
   const apiOpts: ScrapeOpts = { timeout: 90000, jsonAttempts: 8, jsonBackoffMs: 12000 };
   const strictApiOpts = {
     ...apiOpts,
-    ...(strict ? { maxAge: 0 } : {}),
+    ...(strict || requireFreshPropertyDetails() ? { maxAge: 0 } : {}),
   };
   const first = await scrapeJson(cushmanSearchApiUrl(tx, 0), strictApiOpts);
   const firstPage = assertCushmanInventoryPage(first, 0, null, strict, allowRowHolds);
