@@ -18,7 +18,10 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
+import cre_geo
+from cre_document_boilerplate import document_boilerplate_sql
 from cre_ingest import (
     FOLDED_SOURCE_PREFIXES,
     INVENTORY_ONLY_SOURCE_DEFINITIONS,
@@ -27,15 +30,13 @@ from cre_ingest import (
     SOURCE_TO_BROKERAGE,
     assert_expected_database_target,
     find_psql,
-    load_db_url,
     lifecycle_transaction_lock_sql,
+    load_db_url,
     psql_connection_args,
     psql_connection_env,
     source_key_sql,
 )
-from cre_document_boilerplate import document_boilerplate_sql
 from cre_source_policy import load_source_policy
-import cre_geo
 
 FULL_VALIDATION_PROFILE = "full"
 CHECKPOINT_PREFLIGHT_PROFILE = "checkpoint-preflight"
@@ -55,6 +56,12 @@ CHECKPOINT_PREFLIGHT_QUERY_NAMES = (
 )
 
 SOURCE_KEY_SQL = source_key_sql()
+
+LISTINGS_WITH_BROKERAGE_SQL = """FROM credeals.cre_listings l
+  JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id"""
+INDENTED_LISTINGS_WITH_BROKERAGE_SQL = LISTINGS_WITH_BROKERAGE_SQL.replace("\n", "\n  ")
+QUALITY_MISSING_RAW_SQL = "raw_data IS NULL OR raw_data = '{}'::jsonb"
+CLOSED_PRICE_TEXT_SQL = "lower(btrim(raw_data->>'salePriceText')) = 'closed'"
 
 # Report-only listing-basis diagnostics over active rows: the single source for
 # the validator query and the data-quality audit. The legacy rows these flag are
@@ -133,7 +140,7 @@ LISTING_BASIS_CHECKS: tuple[tuple[str, str], ...] = (
     ),
     (
         "closed_price_text_active",
-        "lower(btrim(raw_data->>'salePriceText')) = 'closed'",
+        CLOSED_PRICE_TEXT_SQL,
     ),
 )
 
@@ -168,8 +175,7 @@ WITH active AS (
   SELECT
     {source_key_sql_text} AS source_key,
     l.*
-  FROM credeals.cre_listings l
-  JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
+  {LISTINGS_WITH_BROKERAGE_SQL}
   WHERE l.deleted_at IS NULL AND l.status = 'active'
 )
 SELECT
@@ -216,8 +222,7 @@ listing AS (
     CASE WHEN length(regexp_replace(coalesce(l.zip, ''), '[^0-9]', '', 'g')) >= 5
          THEN left(regexp_replace(l.zip, '[^0-9]', '', 'g'), 5) END AS zip5,
     ({placeholders}) AS placeholder
-  FROM credeals.cre_listings l
-  JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
+  {LISTINGS_WITH_BROKERAGE_SQL}
   WHERE l.deleted_at IS NULL AND l.status = 'active'
     AND l.lat IS NOT NULL AND l.lng IS NOT NULL
 ),
@@ -447,16 +452,72 @@ def _freshness_payload_sql(alias, *, source_key_expr=None):
     for path in FRESHNESS_PAYLOAD_PATHS:
         payload = _raw_json_object(alias, path)
         branches.append(
-            "WHEN jsonb_typeof({payload}) = 'object' AND (\n"
-            "          {payload} ? 'inventoryObservedAt' OR\n"
-            "          {payload} ? 'detailObservedAt' OR\n"
-            "          jsonb_typeof({payload}->'freshnessProvenance') = 'object'\n"
-            "        ) THEN {payload}".format(payload=payload)
+            f"WHEN jsonb_typeof({payload}) = 'object' AND (\n"
+            f"          {payload} ? 'inventoryObservedAt' OR\n"
+            f"          {payload} ? 'detailObservedAt' OR\n"
+            f"          jsonb_typeof({payload}->'freshnessProvenance') = 'object'\n"
+            f"        ) THEN {payload}"
         )
     return "CASE\n      " + "\n      ".join(branches) + "\n      ELSE NULL::jsonb\n    END"
 
 
 FRESHNESS_PAYLOAD_SQL = _freshness_payload_sql("decoded", source_key_expr="b.slug")
+
+
+DECODED_SOURCE_KEY_SQL = source_key_sql("decoded", raw_data_decoded=True)
+DECODED_LISTING_SQL = """CROSS JOIN LATERAL (
+    SELECT l.external_id, l.raw_data #> '{}'::text[] AS raw_data
+    OFFSET 0
+  ) AS decoded"""
+SOURCE_COUNTS_FIELDS_SQL = f"""    {DECODED_SOURCE_KEY_SQL} AS source_key,
+    b.slug AS brokerage_slug,
+    l.transaction_type,
+    l.scraped_at,
+    NULLIF(decoded.raw_data->>'inventoryObservedAt', '')::timestamptz
+      AS inventory_observed_at,
+    jsonb_path_exists(decoded.raw_data, '$.**.detailUnavailable') AS detail_unavailable,
+    l.deleted_at"""
+SOURCE_COUNTS_BASE_SQL = f"""  SELECT
+{SOURCE_COUNTS_FIELDS_SQL}
+  {LISTINGS_WITH_BROKERAGE_SQL}
+  {DECODED_LISTING_SQL}"""
+OBSERVED_FRESHNESS_SQL = """CROSS JOIN LATERAL jsonb_to_record(
+    coalesce(persisted.payload, '{}'::jsonb)
+  ) AS observed(
+    "inventoryObservedAt" text,
+    "detailObservedAt" text,
+    "freshnessProvenance" jsonb
+  )"""
+FRESHNESS_GENERATION_FIELDS_SQL = """    NULLIF(provenance."generationId", '') AS generation_id,
+    NULLIF(provenance."detailScope", '') AS detail_scope,
+    NULLIF(provenance."cacheDisposition", '') AS cache_disposition,
+    NULLIF(observed."inventoryObservedAt", '')::timestamptz
+      AS inventory_observed_at,
+    NULLIF(observed."detailObservedAt", '')::timestamptz
+      AS detail_observed_at"""
+PROVENANCE_FRESHNESS_SQL = """CROSS JOIN LATERAL jsonb_to_record(
+    coalesce(observed."freshnessProvenance", '{}'::jsonb)
+  ) AS provenance(
+    "generationId" text,
+    "detailScope" text,
+    "cacheDisposition" text
+  )"""
+FRESHNESS_GENERATIONS_RAW_SQL = f"""  SELECT
+    {DECODED_SOURCE_KEY_SQL} AS source_key,
+{FRESHNESS_GENERATION_FIELDS_SQL}
+  {LISTINGS_WITH_BROKERAGE_SQL}
+  -- Empty-path extraction preserves every JSON type while detoasting the root
+  -- once. Keep this per-row fence: repeated CASE path/presence checks otherwise
+  -- decompress a wide raw_data value independently. Do not materialize the full
+  -- raw JSON relation; only the small final provenance projection is retained.
+  {DECODED_LISTING_SQL}
+  CROSS JOIN LATERAL (
+    SELECT {FRESHNESS_PAYLOAD_SQL} AS payload
+    OFFSET 0
+  ) AS persisted
+  {OBSERVED_FRESHNESS_SQL}
+  {PROVENANCE_FRESHNESS_SQL}
+  WHERE l.deleted_at IS NULL"""
 
 
 SOURCE_POLICY = load_source_policy()
@@ -702,21 +763,7 @@ ORDER BY metric;
     # retaining the full raw payload in the materialized aggregate relation.
     "source_counts": f"""
 WITH base AS (
-  SELECT
-    {source_key_sql("decoded", raw_data_decoded=True)} AS source_key,
-    b.slug AS brokerage_slug,
-    l.transaction_type,
-    l.scraped_at,
-    NULLIF(decoded.raw_data->>'inventoryObservedAt', '')::timestamptz
-      AS inventory_observed_at,
-    jsonb_path_exists(decoded.raw_data, '$.**.detailUnavailable') AS detail_unavailable,
-    l.deleted_at
-  FROM credeals.cre_listings l
-  JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
-  CROSS JOIN LATERAL (
-    SELECT l.external_id, l.raw_data #> '{{}}'::text[] AS raw_data
-    OFFSET 0
-  ) AS decoded
+{SOURCE_COUNTS_BASE_SQL}
 ),
 active AS (
   SELECT * FROM base WHERE deleted_at IS NULL
@@ -779,8 +826,7 @@ live_inventory AS (
       l.updated_at AS row_updated_at,
       l.last_seen_at,
       {SOURCE_KEY_SQL} AS source_id
-    FROM credeals.cre_listings l
-    JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
+    {INDENTED_LISTINGS_WITH_BROKERAGE_SQL}
     WHERE l.deleted_at IS NULL
     -- Keep the source-key expression out of the per-row index lookup.
     OFFSET 0
@@ -833,44 +879,7 @@ WITH source_policy (source_key, evidence_class, detail_claim) AS (
 -- presentation sort, multiplying JSON extraction work enough to hit the
 -- production statement timeout.
 raw AS MATERIALIZED (
-  SELECT
-    {source_key_sql("decoded", raw_data_decoded=True)} AS source_key,
-    NULLIF(provenance."generationId", '') AS generation_id,
-    NULLIF(provenance."detailScope", '') AS detail_scope,
-    NULLIF(provenance."cacheDisposition", '') AS cache_disposition,
-    NULLIF(observed."inventoryObservedAt", '')::timestamptz
-      AS inventory_observed_at,
-    NULLIF(observed."detailObservedAt", '')::timestamptz
-      AS detail_observed_at
-  FROM credeals.cre_listings l
-  JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
-  -- Empty-path extraction preserves every JSON type while detoasting the root
-  -- once. Keep this per-row fence: repeated CASE path/presence checks otherwise
-  -- decompress a wide raw_data value independently. Do not materialize the full
-  -- raw JSON relation; only the small final provenance projection is retained.
-  CROSS JOIN LATERAL (
-    SELECT l.external_id, l.raw_data #> '{{}}'::text[] AS raw_data
-    OFFSET 0
-  ) AS decoded
-  CROSS JOIN LATERAL (
-    SELECT {FRESHNESS_PAYLOAD_SQL} AS payload
-    OFFSET 0
-  ) AS persisted
-  CROSS JOIN LATERAL jsonb_to_record(
-    coalesce(persisted.payload, '{{}}'::jsonb)
-  ) AS observed(
-    "inventoryObservedAt" text,
-    "detailObservedAt" text,
-    "freshnessProvenance" jsonb
-  )
-  CROSS JOIN LATERAL jsonb_to_record(
-    coalesce(observed."freshnessProvenance", '{{}}'::jsonb)
-  ) AS provenance(
-    "generationId" text,
-    "detailScope" text,
-    "cacheDisposition" text
-  )
-  WHERE l.deleted_at IS NULL
+{FRESHNESS_GENERATIONS_RAW_SQL}
 ),
 active AS (
   SELECT * FROM raw
@@ -1024,8 +1033,7 @@ WITH active AS (
   SELECT
     {SOURCE_KEY_SQL} AS source_key,
     l.*
-  FROM credeals.cre_listings l
-  JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
+  {LISTINGS_WITH_BROKERAGE_SQL}
   WHERE l.deleted_at IS NULL
 )
 SELECT
@@ -1040,7 +1048,7 @@ SELECT
       AND canonical_url !~* '^https?://'
   )::text AS bad_canonical_url,
   count(*) FILTER (WHERE title IS NULL OR btrim(title) = '')::text AS missing_title,
-  count(*) FILTER (WHERE raw_data IS NULL OR raw_data = '{{}}'::jsonb)::text AS missing_raw_data,
+  count(*) FILTER (WHERE {QUALITY_MISSING_RAW_SQL})::text AS missing_raw_data,
   count(*) FILTER (WHERE state IS NULL OR btrim(state::text) = '')::text AS missing_state,
   count(*) FILTER (WHERE state IS NOT NULL AND state::text !~ '^[A-Z]{{2}}$')::text AS invalid_state,
   count(*) FILTER (WHERE lat IS NULL OR lng IS NULL)::text AS missing_coords,
@@ -1079,8 +1087,7 @@ WITH active AS (
   SELECT
     {SOURCE_KEY_SQL} AS source_key,
     l.brokerage_id, l.external_id, l.source_url
-  FROM credeals.cre_listings l
-  JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
+  {LISTINGS_WITH_BROKERAGE_SQL}
   WHERE l.deleted_at IS NULL
 ),
 dup_external AS (
@@ -1115,8 +1122,7 @@ WITH active AS (
   SELECT
     l.id,
     {SOURCE_KEY_SQL} AS source_key
-  FROM credeals.cre_listings l
-  JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
+  {LISTINGS_WITH_BROKERAGE_SQL}
   WHERE l.deleted_at IS NULL
 ),
 child_rows AS (
@@ -1150,6 +1156,14 @@ WHERE NOT EXISTS (SELECT 1 FROM active WHERE source_key = 'transwestern')
 ORDER BY source_key, child_type;
 """,
     "bad_child_urls": """
+WITH contact_urls AS (
+  SELECT count(*) FILTER (WHERE c.profile_url !~* '^https?://') AS profile,
+         count(*) FILTER (WHERE c.avatar_url !~* '^https?://') AS avatar,
+         count(*) FILTER (WHERE c.vcard_url !~* '^https?://') AS vcard
+  FROM credeals.cre_listing_contacts c
+  JOIN credeals.cre_listings l ON l.id = c.listing_id
+  WHERE l.deleted_at IS NULL
+)
 SELECT 'document_bad_url' AS check_name, count(*)::text AS count
 FROM credeals.cre_listing_documents d
 JOIN credeals.cre_listings l ON l.id = d.listing_id
@@ -1171,20 +1185,11 @@ FROM credeals.cre_listing_links k
 JOIN credeals.cre_listings l ON l.id = k.listing_id
 WHERE l.deleted_at IS NULL AND k.url !~* '^https?://'
 UNION ALL
-SELECT 'contact_bad_profile_url', count(*)::text
-FROM credeals.cre_listing_contacts c
-JOIN credeals.cre_listings l ON l.id = c.listing_id
-WHERE l.deleted_at IS NULL AND c.profile_url IS NOT NULL AND c.profile_url !~* '^https?://'
+SELECT 'contact_bad_profile_url', profile::text FROM contact_urls
 UNION ALL
-SELECT 'contact_bad_avatar_url', count(*)::text
-FROM credeals.cre_listing_contacts c
-JOIN credeals.cre_listings l ON l.id = c.listing_id
-WHERE l.deleted_at IS NULL AND c.avatar_url IS NOT NULL AND c.avatar_url !~* '^https?://'
+SELECT 'contact_bad_avatar_url', avatar::text FROM contact_urls
 UNION ALL
-SELECT 'contact_bad_vcard_url', count(*)::text
-FROM credeals.cre_listing_contacts c
-JOIN credeals.cre_listings l ON l.id = c.listing_id
-WHERE l.deleted_at IS NULL AND c.vcard_url IS NOT NULL AND c.vcard_url !~* '^https?://'
+SELECT 'contact_bad_vcard_url', vcard::text FROM contact_urls
 ORDER BY check_name;
 """,
     "primary_child_conflicts": """
@@ -1432,6 +1437,110 @@ def _run_psql_script(psql, db_url, script, *, variables=None, timeout=None):
 # only with standard_conforming_strings on, so every read-only validation transaction pins it.
 PIN_STRING_LITERALS = "SET LOCAL standard_conforming_strings = on;"
 
+# Both report profiles start with source_counts before these consumers. Keep
+# standalone and caller-supplied SQL runnable without a session relation.
+VALIDATION_PROJECTION = "pg_temp.cre_validate_listings"
+_SHARED_ATTRIBUTION_QUERIES = (
+    "inventory_generation_fingerprints",
+    "quality_by_source",
+    "listing_basis_quality",
+    "coordinate_conflicts",
+    "duplicates",
+    "child_counts",
+)
+
+
+def _shared_validation_queries(queries):
+    """Return the narrow once-per-snapshot projection and its query variants."""
+    canonical_batch = {"source_counts", "duplicates", "quality_by_source", "child_counts"}
+    if any(queries.get(name) != QUERIES[name] for name in canonical_batch):
+        return "", {}
+    ordered_names = tuple(queries)
+    shareable = set(ordered_names[ordered_names.index("source_counts") + 1 :])
+    if "atomic_settlement" in queries:
+        # The settlement lock requires a new snapshot so it cannot share.
+        shareable.difference_update(ordered_names[ordered_names.index("atomic_settlement") :])
+        if "source_counts" not in ordered_names[: ordered_names.index("atomic_settlement")]:
+            return "", {}
+    if canonical_batch - {"source_counts"} - shareable:
+        return "", {}
+
+    def uses_projection(name):
+        return name in shareable and queries[name] == QUERIES[name]
+
+    fields = [
+        "l.id",
+        SOURCE_COUNTS_FIELDS_SQL,
+        f"({QUALITY_MISSING_RAW_SQL.replace('raw_data', 'decoded.raw_data')}) AS missing_raw_data",
+    ]
+    if uses_projection("listing_basis_quality"):
+        fields.append(
+            f"({CLOSED_PRICE_TEXT_SQL.replace('raw_data', 'decoded.raw_data')}) AS closed_price_text"
+        )
+    joins = f"  {LISTINGS_WITH_BROKERAGE_SQL}\n  {DECODED_LISTING_SQL}"
+    if uses_projection("freshness_generations"):
+        # Keep freshness casts and nested provenance validation in their own
+        # query frame. Retain only the selected fields of the admitted payload.
+        fields.extend(
+            (
+                'observed."inventoryObservedAt"',
+                'observed."detailObservedAt"',
+                'observed."freshnessProvenance"',
+            )
+        )
+        joins += f"""
+  CROSS JOIN LATERAL (
+    SELECT CASE WHEN l.deleted_at IS NULL THEN {FRESHNESS_PAYLOAD_SQL} END AS payload
+    OFFSET 0
+  ) AS persisted
+  {OBSERVED_FRESHNESS_SQL}"""
+    columns = ",\n    ".join(fields)
+    projection = f"SELECT\n    {columns}\n{joins}"
+
+    variants = {
+        "source_counts": QUERIES["source_counts"].replace(
+            SOURCE_COUNTS_BASE_SQL,
+            f"  INSERT INTO {VALIDATION_PROJECTION}\n  {projection}\n  RETURNING *",
+        )
+    }
+    projection_join = f"""FROM credeals.cre_listings l
+  JOIN {VALIDATION_PROJECTION} p ON p.id = l.id"""
+    for name in _SHARED_ATTRIBUTION_QUERIES:
+        if not uses_projection(name):
+            continue
+        if name == "child_counts":
+            variants[name] = QUERIES[name].replace(SOURCE_KEY_SQL, "l.source_key").replace(
+                LISTINGS_WITH_BROKERAGE_SQL, f"FROM {VALIDATION_PROJECTION} l"
+            )
+            continue
+        sql = QUERIES[name].replace(SOURCE_KEY_SQL, "p.source_key")
+        sql = sql.replace(LISTINGS_WITH_BROKERAGE_SQL, projection_join).replace(
+            INDENTED_LISTINGS_WITH_BROKERAGE_SQL,
+            projection_join.replace("\n", "\n  "),
+        )
+        if name == "quality_by_source":
+            sql = sql.replace("l.*", "l.*, p.missing_raw_data").replace(
+                QUALITY_MISSING_RAW_SQL, "missing_raw_data"
+            )
+        if name == "listing_basis_quality":
+            sql = sql.replace("l.*", "l.*, p.closed_price_text").replace(
+                CLOSED_PRICE_TEXT_SQL, "closed_price_text"
+            )
+        variants[name] = sql
+
+    if uses_projection("freshness_generations"):
+        # The same provenance expansion, casts and grouping as the direct query.
+        raw = f"""  SELECT
+    observed.source_key,
+{FRESHNESS_GENERATION_FIELDS_SQL}
+  FROM {VALIDATION_PROJECTION} observed
+  {PROVENANCE_FRESHNESS_SQL}
+  WHERE observed.deleted_at IS NULL"""
+        variants["freshness_generations"] = QUERIES["freshness_generations"].replace(
+            FRESHNESS_GENERATIONS_RAW_SQL, raw
+        )
+    return projection, variants
+
 
 def run_query(psql, db_url, sql):
     wrapped = (
@@ -1671,17 +1780,48 @@ def parse_query_timings(output, query_names):
     return timings
 
 
-def _build_query_batch_script(queries):
-    statements = [
-        r"\o :CRE_VALIDATION_RESULTS",
+def _supports_shared_validation_projection(db_url):
+    """Use session state only on supported direct or session-pooler URLs."""
+    if not db_url:
+        return False
+    try:
+        target = urlsplit(db_url)
+        host = target.hostname or ""
+        return target.port in (None, 5432) and (
+            re.fullmatch(r"db\.[a-z0-9]{20}\.supabase\.co", host) is not None
+            or host.endswith(".pooler.supabase.com")
+        )
+    except ValueError:
+        return False
+
+
+def _build_query_batch_script(queries, *, share_projection=False):
+    projection, variants = _shared_validation_queries(queries) if share_projection else ("", {})
+    statements = [r"\o :CRE_VALIDATION_RESULTS"]
+    if variants:
+        # CREATE is outside the read-only snapshot; the empty relation contains
+        # no data until source_counts fills it inside the snapshot. PostgreSQL
+        # allows INSERT on an existing temporary relation in READ ONLY mode.
+        statements.extend((
+            (
+                "SELECT NOT pg_is_in_recovery() "
+                "AND NOT current_setting('default_transaction_read_only')::boolean "
+                "AND has_database_privilege(current_database(), 'TEMP') "
+                r"AS share_validation_projection \gset"
+            ),
+            r"\if :share_validation_projection",
+            f"CREATE TEMP TABLE {VALIDATION_PROJECTION} AS\n{projection}\nWITH NO DATA;",
+            r"\endif",
+        ))
+    statements.extend((
         "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;",
         PIN_STRING_LITERALS,
-    ]
+    ))
     for ordinal, (name, sql) in enumerate(queries.items()):
         if name == "totals" and sql == QUERIES["totals"]:
             statements.append(r"SELECT current_user='cre_cloud_collector' AS cloud_role \gset")
             restricted = sql.replace(_MARKET_COUNT, _RESTRICTED_MARKET)
-            sql = "\n".join((r"\if :cloud_role", restricted, r"\else", sql, r"\endif"))
+            sql = f"\\if :cloud_role\n{restricted}\n\\else\n{sql}\n\\endif"
         if name == "atomic_settlement":
             # Finish the ordinary consistent snapshot. A new READ COMMITTED
             # transaction takes a fresh statement snapshot *after* the lock.
@@ -1689,6 +1829,10 @@ def _build_query_batch_script(queries):
                                PIN_STRING_LITERALS, "SET LOCAL lock_timeout = '30s';",
                                lifecycle_transaction_lock_sql().removesuffix(";")
                                + rf" \g {os.devnull}"))
+        if name in variants:
+            sql = "\n".join((
+                r"\if :share_validation_projection", variants[name], r"\else", sql, r"\endif"
+            ))
         frame_id = _query_frame_id(ordinal, name)
         statements.extend(
             (
@@ -1701,19 +1845,31 @@ def _build_query_batch_script(queries):
                 f"\\echo {QUERY_TIMING_END_PREFIX}{frame_id}",
             )
         )
-    statements.extend(("ROLLBACK;", r"\o"))
+    statements.append("ROLLBACK;")
+    if variants:
+        statements.extend((
+            r"\if :share_validation_projection",
+            f"DROP TABLE {VALIDATION_PROJECTION};",
+            r"\endif",
+        ))
+    statements.append(r"\o")
     return "\n".join(statements) + "\n"
 
 
 def run_queries_with_timings(psql, db_url, queries):
     """Run one read-only snapshot with isolated result and timing channels."""
+    script = (
+        _build_query_batch_script(queries, share_projection=True)
+        if _supports_shared_validation_projection(db_url)
+        else _build_query_batch_script(queries)
+    )
     with tempfile.TemporaryDirectory(prefix="cre-validate-results-") as temp_dir:
         result_path = Path(temp_dir) / "query-results.tsv"
         result_path.touch(mode=0o600)
         proc = _run_psql_script(
             psql,
             db_url,
-            _build_query_batch_script(queries),
+            script,
             variables={"CRE_VALIDATION_RESULTS": str(result_path)},
         )
         if proc.returncode != 0:
