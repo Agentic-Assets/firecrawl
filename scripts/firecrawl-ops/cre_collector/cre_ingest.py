@@ -5046,7 +5046,10 @@ ON CONFLICT (brokerage_id, external_id) DO UPDATE SET
   last_seen = EXCLUDED.last_seen,
   last_enumerated_at = EXCLUDED.last_enumerated_at
 WHERE EXCLUDED.last_enumerated_at > si.last_enumerated_at;
+""")
 
+    if any(row["slug"] == "cbre" for row in rows):
+        w("""
 -- CBRE Deal Flow may expose the same provider `pv` token under agreement,
 -- brochure, legacy landing, and modern landing paths. Reconcile by the
 -- provider token rather than the full URL. Prefer one active identity; when no
@@ -5100,7 +5103,9 @@ WHERE s.slug = e.slug
   )
   AND jsonb_path_exists(s.raw_data, '$.**.sourceKey ? (@ == "cbre-dealflow")')
   AND s.external_id IS DISTINCT FROM e.external_id;
+""")
 
+    w("""
 CREATE TEMP TABLE _src ON COMMIT DROP AS
 SELECT b.id AS brokerage_id, s.*
 FROM _stage s JOIN credeals.cre_brokerages b ON b.slug = s.slug;""")
@@ -5142,23 +5147,26 @@ DELETE FROM _src s USING _daum_identity_held h
 -- brokerage slug, so a child regression in one source cannot be hidden by a
 -- sibling source sharing the brokerage.
 CREATE TEMP TABLE _ingest_child_sources ON COMMIT DROP AS
-SELECT DISTINCT source_key
+SELECT DISTINCT brokerage_id, source_key
 FROM (
-  SELECT {staged_source_key_sql} AS source_key
+  SELECT s.brokerage_id, {staged_source_key_sql} AS source_key
   FROM _src s
   JOIN credeals.cre_brokerages b ON b.id = s.brokerage_id
 ) staged_sources
 WHERE source_key IS NOT NULL;
+-- Temporary tables start without statistics. Give the planner the actual
+-- feed size before it chooses between scoped probes and a full child scan.
+ANALYZE _ingest_child_sources;
 
+-- Each canonical source key belongs to one brokerage. Restrict by that ID
+-- before resolving source keys, then keep the exact folded-feed comparison.
 CREATE TEMP TABLE _active_child_scope_before ON COMMIT DROP AS
-SELECT listing_id, source_key
-FROM (
-  SELECT l.id AS listing_id, {live_source_key_sql} AS source_key
-  FROM credeals.cre_listings l
-  JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
-  WHERE l.deleted_at IS NULL
-) active
-JOIN _ingest_child_sources ingest_scope USING (source_key);
+SELECT l.id AS listing_id, ingest_scope.source_key
+FROM _ingest_child_sources ingest_scope
+JOIN credeals.cre_listings l ON l.brokerage_id = ingest_scope.brokerage_id
+JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
+WHERE l.deleted_at IS NULL AND {live_source_key_sql} = ingest_scope.source_key;
+ANALYZE _active_child_scope_before;
 
 -- Snapshot per-listing counts before mutation. The final guard compares only
 -- parents that remain active after reconciliation: a legitimately retired
@@ -5166,22 +5174,25 @@ JOIN _ingest_child_sources ingest_scope USING (source_key);
 -- a retained parent must still fail the whole transaction.
 CREATE TEMP TABLE _child_counts_by_listing_before ON COMMIT DROP AS
 SELECT a.listing_id, a.source_key, 'contacts'::text AS child_type,
-       count(c.id)::bigint AS child_count
+       count(c.listing_id)::bigint AS child_count
 FROM _active_child_scope_before a
 LEFT JOIN credeals.cre_listing_contacts c ON c.listing_id = a.listing_id
 GROUP BY a.listing_id, a.source_key
 UNION ALL
-SELECT a.listing_id, a.source_key, 'documents'::text, count(d.id)::bigint
+SELECT a.listing_id, a.source_key, 'documents'::text, count(d.listing_id)::bigint
 FROM _active_child_scope_before a
 LEFT JOIN credeals.cre_listing_documents d ON d.listing_id = a.listing_id
   AND NOT {boilerplate_document_sql}
 GROUP BY a.listing_id, a.source_key
 UNION ALL
-SELECT a.listing_id, a.source_key, 'images'::text, count(i.id)::bigint
+SELECT a.listing_id, a.source_key, 'images'::text, count(i.listing_id)::bigint
 FROM _active_child_scope_before a
 LEFT JOIN credeals.cre_listing_images i ON i.listing_id = a.listing_id
 GROUP BY a.listing_id, a.source_key;
+""")
 
+    if colliers_first_party_transition:
+        w(f"""
 -- Colliers' legacy renderer captured image size variants, malformed entity
 -- suffixes, and recommendation-carousel images on unrelated parents. Preserve
 -- the distinct underlying asset baseline before any child replacement so the
@@ -5196,14 +5207,16 @@ SELECT count(DISTINCT regexp_replace(
 FROM _active_child_scope_before a
 JOIN credeals.cre_listing_images i ON i.listing_id = a.listing_id
 WHERE a.source_key = 'colliers-main';
+""")
 
+    w("""
 DO $$ BEGIN
   IF EXISTS (
     SELECT 1
     WHERE to_regclass('credeals.cre_listing_media') IS NOT NULL
   ) THEN
     INSERT INTO _child_counts_by_listing_before
-    SELECT a.listing_id, a.source_key, 'media', count(m.id)
+    SELECT a.listing_id, a.source_key, 'media', count(m.listing_id)
     FROM _active_child_scope_before a
     LEFT JOIN credeals.cre_listing_media m ON m.listing_id = a.listing_id
     GROUP BY a.listing_id, a.source_key;
@@ -5213,7 +5226,7 @@ DO $$ BEGIN
     WHERE to_regclass('credeals.cre_listing_links') IS NOT NULL
   ) THEN
     INSERT INTO _child_counts_by_listing_before
-    SELECT a.listing_id, a.source_key, 'links', count(k.id)
+    SELECT a.listing_id, a.source_key, 'links', count(k.listing_id)
     FROM _active_child_scope_before a
     LEFT JOIN credeals.cre_listing_links k ON k.listing_id = a.listing_id
     GROUP BY a.listing_id, a.source_key;
@@ -7331,6 +7344,7 @@ SELECT before.listing_id, before.source_key
 FROM _active_child_scope_before before
 JOIN credeals.cre_listings l ON l.id = before.listing_id
 WHERE l.deleted_at IS NULL;
+ANALYZE _retained_child_scope_after;
 
 CREATE TEMP TABLE _child_counts_before (
   source_key text NOT NULL,
@@ -7354,18 +7368,18 @@ CREATE TEMP TABLE _child_counts_after (
 ) ON COMMIT DROP;
 
 INSERT INTO _child_counts_after
-SELECT a.source_key, 'contacts', count(c.id)
+SELECT a.source_key, 'contacts', count(c.listing_id)
 FROM _retained_child_scope_after a
 LEFT JOIN credeals.cre_listing_contacts c ON c.listing_id = a.listing_id
 GROUP BY a.source_key
 UNION ALL
-SELECT a.source_key, 'documents', count(d.id)
+SELECT a.source_key, 'documents', count(d.listing_id)
 FROM _retained_child_scope_after a
 LEFT JOIN credeals.cre_listing_documents d ON d.listing_id = a.listing_id
   AND NOT {boilerplate_document_sql}
 GROUP BY a.source_key
 UNION ALL
-SELECT a.source_key, 'images', count(i.id)
+SELECT a.source_key, 'images', count(i.listing_id)
 FROM _retained_child_scope_after a
 LEFT JOIN credeals.cre_listing_images i ON i.listing_id = a.listing_id
 GROUP BY a.source_key;
@@ -7376,7 +7390,7 @@ DO $$ BEGIN
     WHERE to_regclass('credeals.cre_listing_media') IS NOT NULL
   ) THEN
     INSERT INTO _child_counts_after
-    SELECT a.source_key, 'media', count(m.id)
+    SELECT a.source_key, 'media', count(m.listing_id)
     FROM _retained_child_scope_after a
     LEFT JOIN credeals.cre_listing_media m ON m.listing_id = a.listing_id
     GROUP BY a.source_key;
@@ -7386,7 +7400,7 @@ DO $$ BEGIN
     WHERE to_regclass('credeals.cre_listing_links') IS NOT NULL
   ) THEN
     INSERT INTO _child_counts_after
-    SELECT a.source_key, 'links', count(k.id)
+    SELECT a.source_key, 'links', count(k.listing_id)
     FROM _retained_child_scope_after a
     LEFT JOIN credeals.cre_listing_links k ON k.listing_id = a.listing_id
     GROUP BY a.source_key;
@@ -7431,7 +7445,10 @@ BEGIN
       'checkpoint child quality regression before commit: %',
       regressions;
   END IF;
+""")
 
+    if colliers_first_party_transition:
+        w(f"""
   -- The retired rendered-page parser attached recommendation-carousel images,
   -- size variants, and malformed &quot; suffixes to unrelated Colliers parents.
   -- A fully reconciled first-party record transition therefore compares unique
@@ -7482,6 +7499,8 @@ BEGIN
     END IF;
 {image_outcome_sql}
   END IF;
+""")
+    w("""
 END $$;
 """)
     if interra_identity_binding is not None:

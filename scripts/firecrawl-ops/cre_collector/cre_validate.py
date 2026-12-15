@@ -568,6 +568,28 @@ LIFECYCLE_SCHEMA_CONTRACT_ITEMS = (
 _MARKET_COUNT = "SELECT 'v_cre_market_summary', count(*)::text FROM credeals.v_cre_market_summary"
 _RESTRICTED_MARKET = "SELECT 'v_cre_market_summary', 'not granted'::text"
 
+# Group before fetching parents. Only conflicting listing IDs need a lookup.
+PRIMARY_CONFLICTS_SQL = """
+SELECT c.child_type, l.deleted_at IS NULL AS active, count(*)::text AS listings
+FROM (
+  SELECT 'contacts' AS child_type, listing_id
+  FROM credeals.cre_listing_contacts
+  WHERE is_primary GROUP BY listing_id HAVING count(*) > 1
+  UNION ALL
+  SELECT 'images', listing_id
+  FROM credeals.cre_listing_images
+  WHERE is_primary GROUP BY listing_id HAVING count(*) > 1
+) c
+JOIN credeals.cre_listings l ON l.id = c.listing_id
+GROUP BY c.child_type, l.deleted_at IS NULL
+"""
+
+
+def _primary_conflicts(*, active, rows=PRIMARY_CONFLICTS_SQL):
+    predicate = "active" if active else "NOT active"
+    return f"WITH conflicts AS ({rows}) SELECT child_type, listings FROM conflicts WHERE {predicate} ORDER BY child_type;"
+
+
 QUERIES = {
     "lifecycle_schema_contract": """
 WITH contract (contract_item, ok) AS (
@@ -817,7 +839,7 @@ live_inventory AS (
   SELECT
     canonical.source_id,
     canonical.row_updated_at,
-    coalesce(source_identity.last_enumerated_at, canonical.last_seen_at)
+    coalesce(si.last_enumerated_at, canonical.last_seen_at)
       AS observation_at
   FROM (
     SELECT
@@ -828,18 +850,19 @@ live_inventory AS (
       {SOURCE_KEY_SQL} AS source_id
     {INDENTED_LISTINGS_WITH_BROKERAGE_SQL}
     WHERE l.deleted_at IS NULL
-    -- Keep the source-key expression out of the per-row index lookup.
+    -- Resolve each source once before matching the enumeration clocks.
     OFFSET 0
   ) canonical
-  LEFT JOIN LATERAL (
-    SELECT si.last_enumerated_at
-    FROM credeals.cre_source_index si
-    WHERE si.brokerage_id = canonical.brokerage_id
+  -- Only the latest non-null clock matters. Preserve one match even on
+  -- older databases with duplicate identities or stale source assignments.
+  LEFT JOIN (
+    SELECT brokerage_id, external_id, source_key,
+           max(last_enumerated_at) AS last_enumerated_at
+    FROM credeals.cre_source_index
+    GROUP BY brokerage_id, external_id, source_key
+  ) si ON si.brokerage_id = canonical.brokerage_id
       AND si.external_id = canonical.external_id
       AND si.source_key = canonical.source_id
-    ORDER BY si.last_enumerated_at DESC NULLS LAST, si.id DESC
-    LIMIT 1
-  ) source_identity ON true
 ),
 -- Roll up once before checking registry membership. Include unclassified
 -- listings in coverage even though they have no per-source output row.
@@ -1126,24 +1149,26 @@ WITH active AS (
   WHERE l.deleted_at IS NULL
 ),
 child_rows AS (
-  SELECT a.source_key, 'contacts' AS child_type, count(c.id) AS count
+  -- Count the matched join key so the existing listing_id indexes cover
+  -- these totals. Documents also need the boilerplate URL predicate.
+  SELECT a.source_key, 'contacts' AS child_type, count(c.listing_id) AS count
   FROM active a LEFT JOIN credeals.cre_listing_contacts c ON c.listing_id = a.id
   GROUP BY a.source_key
   UNION ALL
-  SELECT a.source_key, 'documents', count(d.id)
+  SELECT a.source_key, 'documents', count(d.listing_id)
   FROM active a LEFT JOIN credeals.cre_listing_documents d ON d.listing_id = a.id
     AND NOT {document_boilerplate_sql("d.url")}
   GROUP BY a.source_key
   UNION ALL
-  SELECT a.source_key, 'images', count(i.id)
+  SELECT a.source_key, 'images', count(i.listing_id)
   FROM active a LEFT JOIN credeals.cre_listing_images i ON i.listing_id = a.id
   GROUP BY a.source_key
   UNION ALL
-  SELECT a.source_key, 'media', count(m.id)
+  SELECT a.source_key, 'media', count(m.listing_id)
   FROM active a LEFT JOIN credeals.cre_listing_media m ON m.listing_id = a.id
   GROUP BY a.source_key
   UNION ALL
-  SELECT a.source_key, 'links', count(k.id)
+  SELECT a.source_key, 'links', count(k.listing_id)
   FROM active a LEFT JOIN credeals.cre_listing_links k ON k.listing_id = a.id
   GROUP BY a.source_key
 )
@@ -1192,26 +1217,7 @@ UNION ALL
 SELECT 'contact_bad_vcard_url', vcard::text FROM contact_urls
 ORDER BY check_name;
 """,
-    "primary_child_conflicts": """
-SELECT child_type, count(*)::text AS listings
-FROM (
-  SELECT 'contacts' AS child_type, c.listing_id
-  FROM credeals.cre_listing_contacts c
-  JOIN credeals.cre_listings l ON l.id = c.listing_id
-  WHERE c.is_primary AND l.deleted_at IS NULL
-  GROUP BY c.listing_id
-  HAVING count(*) > 1
-  UNION ALL
-  SELECT 'images' AS child_type, c.listing_id
-  FROM credeals.cre_listing_images c
-  JOIN credeals.cre_listings l ON l.id = c.listing_id
-  WHERE c.is_primary AND l.deleted_at IS NULL
-  GROUP BY c.listing_id
-  HAVING count(*) > 1
-) conflicts
-GROUP BY child_type
-ORDER BY child_type;
-""",
+    "primary_child_conflicts": _primary_conflicts(active=True),
     "orphans": """
 SELECT 'contacts' AS child_type, count(*)::text AS orphan_rows
 FROM credeals.cre_listing_contacts c
@@ -1258,9 +1264,7 @@ ORDER BY smoke;
 
 # Historical child conflicts remain visible but do not describe active inventory.
 # Keep this diagnostic outside QUERIES, whose rows feed operational quality gates.
-HISTORICAL_PRIMARY_CHILD_CONFLICTS_QUERY = QUERIES["primary_child_conflicts"].replace(
-    "l.deleted_at IS NULL", "l.deleted_at IS NOT NULL"
-)
+HISTORICAL_PRIMARY_CHILD_CONFLICTS_QUERY = _primary_conflicts(active=False)
 
 
 def parse_tsv(output):
@@ -1440,6 +1444,7 @@ PIN_STRING_LITERALS = "SET LOCAL standard_conforming_strings = on;"
 # Both report profiles start with source_counts before these consumers. Keep
 # standalone and caller-supplied SQL runnable without a session relation.
 VALIDATION_PROJECTION = "pg_temp.cre_validate_listings"
+PRIMARY_SUMMARY = "pg_temp.cre_validate_primary"
 _SHARED_ATTRIBUTION_QUERIES = (
     "inventory_generation_fingerprints",
     "quality_by_source",
@@ -1539,6 +1544,16 @@ def _shared_validation_queries(queries):
         variants["freshness_generations"] = QUERIES["freshness_generations"].replace(
             FRESHNESS_GENERATIONS_RAW_SQL, raw
         )
+    # Keep historical conflicts out of the active gate. Reuse only when both
+    # canonical frames see the same snapshot and the producer precedes its reader.
+    active, historical = "primary_child_conflicts", "historical_primary_child_conflicts"
+    if (uses_projection(active) and historical in shareable
+            and queries[historical] == HISTORICAL_PRIMARY_CHILD_CONFLICTS_QUERY
+            and ordered_names.index(active) < ordered_names.index(historical)):
+        variants[active] = _primary_conflicts(
+            active=True, rows=f"INSERT INTO {PRIMARY_SUMMARY} {PRIMARY_CONFLICTS_SQL} RETURNING *"
+        )
+        variants[historical] = _primary_conflicts(active=False, rows=f"TABLE {PRIMARY_SUMMARY}")
     return projection, variants
 
 
@@ -1797,6 +1812,7 @@ def _supports_shared_validation_projection(db_url):
 
 def _build_query_batch_script(queries, *, share_projection=False):
     projection, variants = _shared_validation_queries(queries) if share_projection else ("", {})
+    shared_primary = "historical_primary_child_conflicts" in variants
     statements = [r"\o :CRE_VALIDATION_RESULTS"]
     if variants:
         # CREATE is outside the read-only snapshot; the empty relation contains
@@ -1811,8 +1827,10 @@ def _build_query_batch_script(queries, *, share_projection=False):
             ),
             r"\if :share_validation_projection",
             f"CREATE TEMP TABLE {VALIDATION_PROJECTION} AS\n{projection}\nWITH NO DATA;",
-            r"\endif",
         ))
+        if shared_primary:
+            statements.append(f"CREATE TEMP TABLE {PRIMARY_SUMMARY} (child_type text, active boolean, listings text);")
+        statements.append(r"\endif")
     statements.extend((
         "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;",
         PIN_STRING_LITERALS,
@@ -1845,13 +1863,21 @@ def _build_query_batch_script(queries, *, share_projection=False):
                 f"\\echo {QUERY_TIMING_END_PREFIX}{frame_id}",
             )
         )
+        if name == "source_counts" and variants:
+            # Autovacuum cannot see session-local tables. Without statistics
+            # the planner estimates very few active rows and probes each
+            # child index once per listing. Keep setup outside result frames.
+            statements.extend((
+                r"\if :share_validation_projection",
+                f"ANALYZE {VALIDATION_PROJECTION} (id, deleted_at, source_key);",
+                r"\endif",
+            ))
     statements.append("ROLLBACK;")
     if variants:
-        statements.extend((
-            r"\if :share_validation_projection",
-            f"DROP TABLE {VALIDATION_PROJECTION};",
-            r"\endif",
-        ))
+        statements.append(r"\if :share_validation_projection")
+        if shared_primary:
+            statements.append(f"DROP TABLE {PRIMARY_SUMMARY};")
+        statements.extend((f"DROP TABLE {VALIDATION_PROJECTION};", r"\endif"))
     statements.append(r"\o")
     return "\n".join(statements) + "\n"
 

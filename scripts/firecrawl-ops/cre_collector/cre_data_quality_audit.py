@@ -13,18 +13,21 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import re
 import subprocess
-import sys
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from cre_ingest import find_psql, load_db_url
+from cre_ingest import (
+    find_psql,
+    load_db_url,
+    psql_connection_args,
+    psql_connection_env,
+    sql_lit,
+)
 from cre_validate import LISTING_BASIS_WARN_KEYS, render_listing_basis_sql
-
 
 SOURCE_KEY_SQL = """
 CASE
@@ -582,34 +585,71 @@ def json_dumps(v: Any) -> str:
     return json.dumps(v, sort_keys=True, separators=(",", ":"))
 
 
-def run_json_query(psql: str, db_url: str, sql: str, timeout_ms: int) -> tuple[list[dict[str, Any]], str]:
-    wrapped = f"""
+def run_json_queries(
+    psql: str, db_url: str, queries: dict[str, AuditQuery], timeout_ms: int
+) -> tuple[dict[str, list[dict[str, Any]]], str]:
+    """Read one named JSON result per check with the same transaction boundaries."""
+    argv = [psql, *psql_connection_args(db_url), "-wXqtA", "-v", "ON_ERROR_STOP=1"]
+    env = psql_connection_env(db_url)
+    env["PGOPTIONS"] = (
+        env.get("PGOPTIONS", "") + " -c default_transaction_read_only=on"
+    ).strip()
+    per_check_seconds = max(5, timeout_ms // 1000 + 10)
+    connect_timeout = int(env.get("PGCONNECT_TIMEOUT", "0"))
+    if not 0 < connect_timeout <= per_check_seconds:
+        env["PGCONNECT_TIMEOUT"] = str(per_check_seconds)
+    # A zero server timeout previously still had a ten-second process deadline.
+    statement_timeout = per_check_seconds * 1000 if timeout_ms == 0 else timeout_ms
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as script:
+        for name, query in queries.items():
+            script.write(
+                f"""
 BEGIN READ ONLY;
-SET LOCAL statement_timeout = {int(timeout_ms)};
-SELECT coalesce(jsonb_agg(to_jsonb(q)), '[]'::jsonb)
+SET LOCAL statement_timeout = {statement_timeout};
+SELECT jsonb_build_object(
+    'check', {sql_lit(name)}, 'rows', coalesce(jsonb_agg(to_jsonb(q)), '[]'::jsonb)
+)
 FROM (
-{sql.rstrip().rstrip(';')}
+{query.sql.rstrip().rstrip(';')}
 ) q;
 ROLLBACK;
 """
-    env = os.environ.copy()
-    env["PGOPTIONS"] = (
-        "-c default_transaction_read_only=on "
-        f"-c statement_timeout={int(timeout_ms)}"
-    )
-    proc = subprocess.run(
-        [psql, db_url, "-X", "-q", "-t", "-A", "-v", "ON_ERROR_STOP=1"],
-        input=wrapped,
-        text=True,
-        capture_output=True,
-        env=env,
-        timeout=max(5, timeout_ms // 1000 + 10),
-    )
+            )
+        script.seek(0)
+        try:
+            proc = subprocess.run(
+                argv,
+                stdin=script,
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+                timeout=per_check_seconds * len(queries),
+            )
+        except subprocess.TimeoutExpired:
+            raise SystemExit("data-quality audit exceeded its process deadline") from None
     if proc.returncode != 0:
-        sys.stderr.write(proc.stderr)
-        raise SystemExit(f"psql exited {proc.returncode}")
-    payload = proc.stdout.strip()
-    return json.loads(payload or "[]"), normalize_warning(proc.stderr)
+        raise SystemExit(f"data-quality audit psql exited {proc.returncode}")
+    # JSON escapes data newlines. Split on the physical delimiter so Unicode
+    # line-separator characters inside JSON strings do not split a result.
+    frames = proc.stdout.removesuffix("\n").split("\n")
+    if len(frames) != len(queries):
+        raise SystemExit("data-quality audit returned the wrong number of results")
+    results = {}
+    for name, frame in zip(queries, frames):
+        try:
+            result = json.loads(frame)
+        except json.JSONDecodeError:
+            raise SystemExit(f"data-quality audit returned invalid JSON for {name}") from None
+        if (
+            not isinstance(result, dict)
+            or result.get("check") != name
+            or not isinstance(result.get("rows"), list)
+            or any(not isinstance(row, dict) for row in result["rows"])
+        ):
+            raise SystemExit(f"data-quality audit returned an invalid result for {name}")
+        results[name] = result["rows"]
+    return results, normalize_warning(proc.stderr)
 
 
 def normalize_warning(stderr: str) -> str:
@@ -821,19 +861,15 @@ def render_markdown(report: dict[str, Any]) -> str:
 def run_audit(args: argparse.Namespace) -> dict[str, Any]:
     db_url, env_path = load_db_url(args.env_file)
     psql = find_psql()
-    report: dict[str, Any] = {
-        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    generated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    results, warning = run_json_queries(psql, db_url, QUERIES, args.statement_timeout_ms)
+    return {
+        "generated_at": generated_at,
         "env_file": env_path,
-        "results": {},
-        "psql_warnings": [],
+        "results": results,
+        "psql_warnings": [warning] if warning else [],
+        "findings": build_findings(results),
     }
-    for key, query in QUERIES.items():
-        rows, warning = run_json_query(psql, db_url, query.sql, args.statement_timeout_ms)
-        report["results"][key] = rows
-        if warning and warning not in report["psql_warnings"]:
-            report["psql_warnings"].append(warning)
-    report["findings"] = build_findings(report["results"])
-    return report
 
 
 def write_report(report: dict[str, Any], out_path: Path, write_json: bool) -> Path:

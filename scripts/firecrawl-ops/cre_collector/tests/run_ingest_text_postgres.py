@@ -1,4 +1,4 @@
-"""Prove optional-text projection in both writers using owned, socket-only PG17."""
+"""Prove optional-text projection and scoped child counts on owned, socket-only PG17."""
 
 import argparse
 import hashlib
@@ -165,6 +165,65 @@ def prove_ordinary_writer(sql, root):
     assert cre_ingest.artifact_run_identity([artifact])[0] == key
 
 
+def prove_folded_child_scope(sql):
+    # JLL Investor has a prefixed row and an older row resolved from stored JSON.
+    # Including the JLL Main sibling or the retired parent would hide the drop.
+    sql("""
+      WITH parents AS (
+        INSERT INTO credeals.cre_listings
+          (brokerage_id, external_id, source_url, raw_data, deleted_at)
+        SELECT b.id, fixture.external_id, 'https://example.test/' || fixture.external_id,
+               fixture.raw_data::jsonb, CASE WHEN fixture.retired THEN now() END
+        FROM credeals.cre_brokerages b
+        CROSS JOIN (VALUES
+          ('investor:scope-guard', '{"sourceKey":"jll-investor"}', false),
+          ('legacy-scope-guard', '{"primary":{"sourceKey":"jll-investor"}}', false),
+          ('main-scope-guard', '{"sourceKey":"jll"}', false),
+          ('investor:retired-scope-guard', '{"sourceKey":"jll-investor"}', true)
+        ) fixture(external_id, raw_data, retired)
+        WHERE b.slug='jll'
+        RETURNING id, external_id
+      )
+      INSERT INTO credeals.cre_listing_images (listing_id, url)
+      SELECT p.id, 'https://example.test/images/' || n
+      FROM parents p CROSS JOIN LATERAL generate_series(
+          1, CASE WHEN p.external_id='investor:scope-guard' THEN 6 ELSE 10 END
+      ) n;
+    """)
+    row = cre_ingest.to_row(
+        {"sourceKey": "jll-investor", "id": "scope-guard",
+         "url": "https://example.test/investor:scope-guard", "transactionMode": "sale"},
+        {}, FINISHED_AT,
+    )
+
+    def generate(current):
+        return cre_ingest.build_sql(
+            [current], [{"slug": "jll", "discovered": 1, "saved": 1, "errors": 0,
+                         "notes": "folded child guard fixture"}],
+            STARTED, set(), artifact_run_key="fixture-child-scope", finished_at=FINISHED_AT,
+            skip_post_commit_summary=True,
+        )
+
+    def counts():
+        return json.loads(sql("""
+          SELECT jsonb_object_agg(external_id, image_count)
+          FROM (SELECT l.external_id, count(i.id) AS image_count
+                FROM credeals.cre_listings l
+                LEFT JOIN credeals.cre_listing_images i ON i.listing_id=l.id
+                WHERE l.external_id LIKE '%scope-guard' GROUP BY l.external_id) counts;
+        """))
+
+    before = counts()
+    sql(generate(row), error="jll-investor/images fell more than 30%: 16->10")
+    assert counts() == before
+    assert sql("SELECT count(*) FROM credeals.cre_scrape_jobs WHERE artifact_run_key='fixture-child-scope'") == "0"
+
+    row["images"] = [{"url": "https://example.test/retained.jpg", "isPrimary": True}]
+    sql(generate(row))
+    assert counts() == {**before, "investor:scope-guard": 1}
+    assert sql("SELECT listings_saved FROM credeals.cre_scrape_jobs WHERE artifact_run_key='fixture-child-scope'") == "1"
+
+
 def prove_avison_writer(sql, root):
     listings = []
     for index, description in ((0, "bad\x00\ud800"), (1, KEEP), (2, KEEP)):
@@ -317,9 +376,10 @@ def main():
         bootstrap(sql)
         prove_unprojected_failure(sql)
         prove_ordinary_writer(sql, cluster.root)
+        prove_folded_child_scope(sql)
         prove_avison_writer(sql, cluster.root)
         print(
-            f"PostgreSQL {version} UTF8 socket-only proof passed for ordinary and Avison ingest."
+            f"PostgreSQL {version} UTF8 socket-only proof passed for ordinary and Avison ingest, including folded child counts."
         )
 
 

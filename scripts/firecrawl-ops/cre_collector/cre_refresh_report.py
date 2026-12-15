@@ -3,7 +3,6 @@
 
 import argparse
 import json
-import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -12,11 +11,9 @@ from cre_ingest import (
     SOURCE_TO_BROKERAGE,
     find_psql,
     load_db_url,
-    psql_connection_args,
-    psql_connection_env,
     sql_lit,
 )
-
+from cre_validate import run_queries
 
 SOURCE_KEY_SQL = """
 CASE
@@ -27,6 +24,7 @@ CASE
   ELSE b.slug
 END
 """
+REGISTRY_COLUMNS = ("supported_active", "unsupported_active", "supported_pct", "unsupported_pct")
 
 
 def validate_since(value):
@@ -58,32 +56,24 @@ WITH active AS (
   JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
   WHERE l.deleted_at IS NULL
 )
-SELECT source_key,
+SELECT GROUPING(active.source_key) AS registry_summary,
+       encode(convert_to(active.source_key, 'UTF8'), 'hex') AS source_key,
        count(*) AS active,
        count(*) FILTER (WHERE created_at >= :since) AS created_since,
        count(*) FILTER (WHERE scraped_at >= :since) AS refreshed_since,
        round(100.0 * count(*) FILTER (WHERE scraped_at >= :since) /
              nullif(count(*), 0), 2) AS refreshed_pct,
        count(*) FILTER (WHERE detail_error) AS detail_error_rows,
-       max(scraped_at) AS latest_scraped_at
-FROM active
-GROUP BY source_key
-ORDER BY source_key;
-""",
-        "registry_coverage": f"""
-WITH active AS (
-  SELECT {SOURCE_KEY_SQL} AS source_key
-  FROM credeals.cre_listings l
-  JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
-  WHERE l.deleted_at IS NULL
-)
-SELECT count(*) FILTER (WHERE source_key IN ({registry_keys})) AS supported_active,
+       max(scraped_at) AS latest_scraped_at,
+       count(*) FILTER (WHERE source_key IN ({registry_keys})) AS supported_active,
        count(*) FILTER (WHERE source_key NOT IN ({registry_keys})) AS unsupported_active,
        round(100.0 * count(*) FILTER (WHERE source_key IN ({registry_keys})) /
              nullif(count(*), 0), 2) AS supported_pct,
        round(100.0 * count(*) FILTER (WHERE source_key NOT IN ({registry_keys})) /
              nullif(count(*), 0), 2) AS unsupported_pct
-FROM active;
+FROM active
+GROUP BY GROUPING SETS ((active.source_key), ())
+ORDER BY GROUPING(active.source_key), active.source_key;
 """,
         "events_by_type": """
 SELECT event_type, count(*) AS count
@@ -99,13 +89,13 @@ SELECT count(*) AS total,
 FROM credeals.cre_source_index;
 """,
         "queue_by_source": """
-SELECT source_key,
+SELECT encode(convert_to(q.source_key, 'UTF8'), 'hex') AS source_key,
        count(*) FILTER (WHERE claimed_at IS NULL AND attempts < 5) AS pending,
        count(*) FILTER (WHERE claimed_at IS NOT NULL AND attempts < 5) AS claimed,
        count(*) FILTER (WHERE attempts >= 5) AS dead
-FROM credeals.cre_enrichment_queue
-GROUP BY source_key
-ORDER BY pending DESC, source_key;
+FROM credeals.cre_enrichment_queue q
+GROUP BY q.source_key
+ORDER BY pending DESC, q.source_key;
 """,
         "details": """
 WITH active AS (
@@ -126,40 +116,32 @@ SELECT
     }
 
 
-def parse_tsv(output):
-    lines = [line for line in output.splitlines() if line.strip()]
-    if len(lines) < 2:
-        return []
-    headers = lines[0].split("\t")
-    return [dict(zip(headers, line.split("\t"))) for line in lines[1:]]
+def run_report_queries(psql, db_url, since):
+    boundary = f"{sql_lit(since)}::timestamptz"
+    queries = {name: sql.replace(":since", boundary) for name, sql in build_queries().items()}
+    results, _warnings = run_queries(psql, db_url, queries)
+    source_rows = results["inventory_by_source"]
+    if (
+        not source_rows
+        or source_rows[-1]["registry_summary"] != "1"
+        or any(row["registry_summary"] != "0" for row in source_rows[:-1])
+    ):
+        raise SystemExit("refresh report returned invalid registry coverage")
 
-
-def run_query(psql, db_url, sql, since):
-    rendered = sql.replace(":since", f"{sql_lit(since)}::timestamptz")
-    proc = subprocess.run(
-        [
-            psql,
-            *psql_connection_args(db_url),
-            "-q",
-            "-v",
-            "ON_ERROR_STOP=1",
-            "-P",
-            "pager=off",
-            "-P",
-            "footer=off",
-            "-F",
-            "\t",
-            "-A",
-        ],
-        env=psql_connection_env(db_url),
-        input=f"BEGIN READ ONLY;\n{rendered}\nROLLBACK;\n",
-        text=True,
-        capture_output=True,
-    )
-    if proc.returncode != 0:
-        sys.stderr.write(proc.stderr)
-        raise SystemExit(f"psql exited {proc.returncode}")
-    return parse_tsv(proc.stdout)
+    # The grand-total grouping is emitted even for an empty inventory. NULL
+    # sources count toward its denominator without entering either numerator.
+    results["registry_coverage"] = [{key: source_rows[-1][key] for key in REGISTRY_COLUMNS}]
+    inventory = []
+    for row in source_rows[:-1]:
+        row = {key: value for key, value in row.items() if key not in REGISTRY_COLUMNS}
+        row.pop("registry_summary")
+        inventory.append(row)
+    results["inventory_by_source"] = inventory
+    # Unknown source keys can contain tabs or newlines. Decode them after the
+    # psql result stream has been split into rows and fields.
+    for row in inventory + results["queue_by_source"]:
+        row["source_key"] = bytes.fromhex(row["source_key"]).decode("utf-8")
+    return results
 
 
 def markdown_table(rows):
@@ -170,10 +152,9 @@ def markdown_table(rows):
         "| " + " | ".join(headers) + " |",
         "|" + "|".join("---" for _ in headers) + "|",
     ]
-    lines.extend(
-        "| " + " | ".join(str(row.get(header, "") or "") for header in headers) + " |"
-        for row in rows
-    )
+    for row in rows:
+        cells = [" ".join(str(row.get(header, "") or "").splitlines()) for header in headers]
+        lines.append("| " + " | ".join(cell.replace("\\", "\\\\").replace("|", "\\|") for cell in cells) + " |")
     return "\n".join(lines)
 
 
@@ -195,8 +176,8 @@ def render_markdown(data):
         f"Generated: `{data['generated_at']}`.",
         "",
     ]
-    for name in build_queries():
-        parts.extend([f"## {labels[name]}", "", markdown_table(data[name]), ""])
+    for name, label in labels.items():
+        parts.extend([f"## {label}", "", markdown_table(data[name]), ""])
     return "\n".join(parts).rstrip() + "\n"
 
 
@@ -218,8 +199,7 @@ def main():
         "since": since,
         "generated_at": datetime.now().astimezone().isoformat(),
     }
-    for name, sql in build_queries().items():
-        report[name] = run_query(psql, db_url, sql, since)
+    report.update(run_report_queries(psql, db_url, since))
 
     rendered = (
         json.dumps(report, indent=2, sort_keys=True) + "\n"
