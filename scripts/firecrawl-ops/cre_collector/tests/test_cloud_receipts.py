@@ -5,8 +5,8 @@ import json
 from datetime import UTC, datetime
 
 import pytest
-
 from reporting import cloud_receipts
+from tests.test_notification_summary import bind_interra_commit_recovery, bind_interra_pipeline_proof
 from tests.test_pipeline_configuration import (
     PARENT_ATTEMPTS,
     PARENT_END,
@@ -164,6 +164,61 @@ def test_foundry_partial_receipt_keeps_exact_job_identity_without_coverage():
         "heldCount": 2,
         "partial": True,
     }
+
+
+@pytest.mark.parametrize(
+    "case", ["partial", "clean", "all_held", "audit", "count", "legacy_serial", "recovered", "unproved_recovery"]
+)
+def test_interra_receipt_uses_exact_job_without_crediting_held_rows(series_root, case, monkeypatch):
+    from interra.identity_sql import _job_identity
+
+    source = "interra-realty"
+    run = _pipeline(series_root)
+    child = json.loads((run / "manifest.json").read_bytes())
+    child["config"]["sources"][0] = source
+    checkpoint = child["sources"][source] = child["sources"].pop("cbre")
+    result = child["pipeline"]["source_results"]
+    result[source] = result.pop("cbre")
+    child["pipeline"]["units"][0]["sources"] = [source]
+    checkpoint["artifact"]["staged_unique"] = 3
+    checkpoint["ingest"] = {"rc": 0}
+    held = {"clean": (), "all_held": ("101", "102", "103")}.get(case, ("101",))
+    proof = bind_interra_pipeline_proof(child, held=held)
+    checkpoint["readback"]["inventory_fingerprint"]["publicationStatus"] = "complete"
+    audit = {"interra_identity_readback": dict(proof)}
+    if case == "audit":
+        audit["interra_identity_readback"]["held_external_ids"] = ["102"]
+    if case == "count":
+        result[source]["emitted_count"] = 3
+    if case in {"recovered", "unproved_recovery"}:
+        bind_interra_commit_recovery(checkpoint, proved=case == "recovered")
+
+    serial = case == "legacy_serial"
+    if serial:
+        config = child["config"]
+        config.update(
+            pipeline=False,
+            sources=[source],
+            current_inventory_admission=config.pop("current_inventory_admissions")[source],
+        )
+        qualify = cloud_receipts.interra_partial_child
+
+        def qualify_legacy(child):
+            return qualify(child)
+
+        monkeypatch.setattr(cloud_receipts, "interra_partial_child", qualify_legacy)
+    receipt = cloud_receipts._receipt(
+        child, source, {} if serial else result[source], TARGET, NOW, serial_partial=serial, audit=audit
+    )
+    if case in {"all_held", "audit", "count", "unproved_recovery"}:
+        assert receipt is None
+        return
+    assert (receipt["artifactKey"], receipt["jobId"]) == _job_identity(
+        checkpoint["ingest"]["interra_identity_binding"]
+    )
+    assert (receipt["savedCount"], receipt["heldCount"]) == (3 - len(held), len(held))
+    assert receipt["partial"] is bool(held)
+    assert receipt["completeAt"] == (None if held else "2026-10-15T12:00:15+00:00")
 
 
 def test_detail_required_clock_does_not_treat_missing_detail_as_complete():

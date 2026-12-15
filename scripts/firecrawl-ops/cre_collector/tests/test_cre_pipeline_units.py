@@ -115,6 +115,29 @@ def test_buildout_member_report_qualifies_only_the_bound_partial(fault):
     assert _pipeline_member_report_matches(report, checkpoint, source, generation) is (fault is None)
 
 
+@pytest.mark.parametrize(
+    ("held", "fault"),
+    [(False, None), (True, None), (True, "emitted"), (True, "generation"),
+     (True, "fingerprint"), (False, "missing_report")],
+)
+def test_interra_member_report_binds_partition_and_emitted_freshness(tmp_path, held, fault):
+    from cre_checkpoint_series import _pipeline_member_report_matches
+    from test_interra_series_admission import interra_qualified_inputs
+
+    source = "interra-realty"
+    _, value, _, report = interra_qualified_inputs(tmp_path, held=held)
+    checkpoint = value["sources"][source]
+    if fault == "emitted":
+        report["interra_identity_readback"]["emitted_count"] = 3
+    elif fault == "generation":
+        report["queries"]["freshness_generations"][0]["active"] = "3"
+    elif fault == "fingerprint":
+        checkpoint["readback"]["inventory_fingerprint"]["publicationStatus"] = "complete"
+    elif fault == "missing_report":
+        report.pop("interra_identity_readback")
+    assert _pipeline_member_report_matches(report, checkpoint, source, value["run_id"]) is (fault is None)
+
+
 def test_pipeline_chains_only_hash_target_generation_sequence_bound_full_post(tmp_path):
     root, manifest = owner(tmp_path)
     before = root / "prior.json"

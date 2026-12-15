@@ -6821,6 +6821,8 @@ def ingest_source(
            ({"buildout_observation_unavailable": True} if source in observation_sources() else {})),
         **({"attempt_id": attempt_id} if source in {"colliers-main", "transwestern", "pyramid-brokerage", "jll"} or subset or atomic_recovery else {}),
         **({"interra_identity_binding": interra_binding} if interra_binding is not None else {}),
+        **({"interra_pipeline_unit_id": manifest["pipeline"]["active_unit"]}
+           if interra_binding is not None and manifest["config"].get("pipeline") else {}),
         **({"buildout_partial_attempt": buildout_partial_attempt,
             "buildout_partial_job_id": buildout_partial_job_id} if buildout_partial_attempt else {}),
         "started_at": started,
@@ -7476,6 +7478,8 @@ def run_aggregate_gate(
             else {}
         ),
     }
+    if selected == ("interra-realty",) and manifest["config"].get("pipeline"):
+        manifest["aggregate_gate"]["sha256"] = sha256_file(output)
     save_manifest(run_dir, manifest)
     if non_ok_sources:
         raise RefreshError(
@@ -7864,11 +7868,14 @@ def recover_interrupted_ingest(
                 validation["buildout_partition_readbacks"] = {source: proof}
                 atomic_write_json(run_dir / recovery["validation_path"], validation)
             probe_manifest = {**manifest, "sources": {source: dict(checkpoint)}}
+        # Preserve the full admission map for proof, but reconcile only this
+        # attempted transaction. Peers may still be collecting.
         readback = verify_validation_readback(
             run_dir,
             probe_manifest,
             validation,
             persist_manifest=False,
+            sources=(source,),
         )
         if fresh_commit_lease is not None:
             require_pipeline_owner(manifest, fresh_commit_lease)
@@ -8984,7 +8991,7 @@ def verify_validation_readback(
                     "rowCount": fingerprint_count,
                     "maxRowUpdatedAt": fingerprint_updated.isoformat(),
                     "maxObservationAt": fingerprint_observed.isoformat(),
-                    "publicationStatus": ("partial" if buildout_proof or colliers_main_held
+                    "publicationStatus": ("partial" if interra_partial or buildout_proof or colliers_main_held
                                           or cushman_partial_candidate(manifest, source) else "complete"),
                 }
         checkpoint["readback"] = {
