@@ -842,6 +842,28 @@ def test_pipeline_requires_explicit_complete_full_audit_report(evidence, field):
         read_pipeline(evidence)
 
 
+@pytest.mark.parametrize("status", ["passed", "failed", "pending", "absent"])
+def test_batch_load_is_reported_only_with_the_batch_full_audit(evidence, status):
+    from test_pipeline_configuration import as_batch_load
+
+    setup = pipeline_evidence(evidence)
+    rewrite_pipeline_validation(
+        evidence, setup, lambda report: report.update(generated_at=setup["child"]["finished_at"])
+    )
+    as_batch_load(evidence["series"] / "runs" / RUN, setup["child"], status)
+    setup["parent"]["sources"][SOURCE]["pipeline_result"] = setup["child"]["pipeline"]["source_results"][SOURCE]
+    evidence["save"]()
+    if status == "absent":
+        # One brokerage's report alone can never stand in for a full audit.
+        with pytest.raises(REFUSED):
+            read_pipeline(evidence)
+        return
+    result = read_pipeline(evidence)
+    reported = [row["source_key"] for row in result["per_source_summaries"]]
+    assert reported == ([SOURCE] if status == "passed" else [])
+    assert (SOURCE in result["failed_source_keys"]) is (status != "passed")
+
+
 @pytest.mark.parametrize("missing_side", ["artifact", "source_result", "both"])
 def test_pipeline_requires_independently_present_artifact_hashes(
     evidence, missing_side
@@ -1284,7 +1306,7 @@ def test_real_main_terminal_metadata_keeps_verified_partial_summary(
     class OwnedLock:
         held = False
 
-        def __init__(self, path, *, recovery_required):
+        def __init__(self, path, *, recovery_required, allow_pending_batch_audit):
             assert recovery_required
 
         def __enter__(self):

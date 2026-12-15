@@ -553,7 +553,7 @@ def apply_maintenance(args, raw, packet, evidence, git, modules, *, finite=None)
     classification = "precommit-failure"
     failure_recorded = False
     try:
-        with checkpoint.SharedLock(lock, recovery_required=True) as lease:
+        with checkpoint.SharedLock(lock, recovery_required=True, allow_pending_batch_audit=True) as lease:
             try:
                 admitted()
                 def boundary_check(mode):

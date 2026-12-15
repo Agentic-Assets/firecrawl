@@ -359,6 +359,22 @@ def test_pipeline_performance_report_counts_only_a_source_with_exact_readback(tm
     assert "not a new-row or strict-detail count" in rendered
 
 
+@pytest.mark.parametrize("status,quality", [("passed", True), ("failed", False), ("pending", None)])
+def test_batch_load_counts_only_after_the_batch_full_audit(tmp_path, status, quality):
+    from test_pipeline_configuration import RUN_ID, as_batch_load
+
+    series_dir = _verified_pipeline_series(tmp_path)
+    run = series_dir / "runs" / RUN_ID
+    child = as_batch_load(run, json.loads((run / "manifest.json").read_text()), status)
+    (run / "manifest.json").write_text(json.dumps(child))
+
+    result = report.build_report(series_dir, now=PIPELINE_NOW)
+
+    row = result["sources"][0]
+    assert row["quality_no_regression"] is quality
+    assert row["verified_current_inventory_unique"] == (1 if status == "passed" else None)
+
+
 @pytest.mark.parametrize(
     "fault", ["target", "artifact_hash", "readback_count", "artifact_count"]
 )

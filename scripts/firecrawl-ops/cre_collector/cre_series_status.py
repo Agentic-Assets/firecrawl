@@ -340,6 +340,9 @@ def pipeline_progress(
         results = pipeline.get("source_results") if isinstance(pipeline, Mapping) else None
         if not isinstance(results, Mapping):
             results = {}
+        audit = pipeline.get("batch_audit") if isinstance(pipeline, Mapping) else None
+        # Saved rows stay in validation until the batch's one full audit passes.
+        awaiting_audit = isinstance(audit, Mapping) and audit.get("status") == "pending"
         for key, checkpoint in child["sources"].items():
             if not isinstance(checkpoint, Mapping):
                 return None
@@ -363,7 +366,7 @@ def pipeline_progress(
                 fetching.add(key)
             elif state in {"ingesting", "committing", "ingest_recovery_required"}:
                 phase = "committing"
-            elif state in {"validating", "validating_artifact"}:
+            elif state in {"validating", "validating_artifact"} or (awaiting_audit and state == "verified"):
                 phase = "validating"
             elif state in {
                 "failed",

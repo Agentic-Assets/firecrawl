@@ -112,7 +112,7 @@ def reconcile(receipt_path, lock_path=None, *, source=None, expected_sha=None):
     import os
     os.close(fd)
     lock = checkpoint.SharedLock(checkpoint.canonical_shared_lock_dir() if lock_path is None else lock_path,
-                                 recovery_required=True)
+                                 recovery_required=True, allow_pending_batch_audit=True)
     with lock:
         try:
             raw = automatic._read_private(receipt_path, 1024 * 1024)

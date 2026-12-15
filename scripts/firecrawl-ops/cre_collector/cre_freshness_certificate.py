@@ -330,6 +330,9 @@ def _validate_run(
         for field in ("query_execution_ok", "quality_no_regression", "readback_ok"):
             if validation.get(field) is not True:
                 _failure(failures, "integrity_failure", f"validation {field} is not true", run_path=run_path)
+        batch_audit = (manifest.get("pipeline") or {}).get("batch_audit")
+        if "audit_brokerage" in validation or (batch_audit is not None and batch_audit.get("status") != "passed"):
+            _failure(failures, "full_audit", "certificate requires a passed full database audit", run_path=run_path)
         if validation.get("absolute_quality_ok") is not True or validation.get("absolute_quality_failures") not in ([], None):
             _failure(failures, "absolute_quality", "final validation lacks clean absolute-quality proof", run_path=run_path)
         if validation.get("failed_readback_sources") not in ([], None) or validation.get("quality_failures") not in ([], None):

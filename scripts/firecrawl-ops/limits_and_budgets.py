@@ -47,6 +47,11 @@ CRE_SERIES_HOST_SAMPLE_MAX_AGE_SECONDS = 60
 CRE_DISPATCH_HISTORY_DAYS = 14
 CRE_DISPATCH_HISTORY_RUNS = 3
 
+# Time one more Colliers window needs before the work deadline: in a batch, two
+# brokerage checks, the write, then the batch's full audit. Audits averaged 133
+# seconds on 2026-12-15 and the write about 36, so three audits bound the total.
+CRE_COLLIERS_WRITE_RESERVE_SECONDS = 450
+
 # Observe short Linux comparison runs without spawning a process per poll.
 CRE_TRIAL_SAMPLE_SECONDS = 0.1
 # A single instantaneous observation cannot qualify a source.

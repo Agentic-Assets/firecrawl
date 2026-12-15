@@ -403,6 +403,8 @@ def test_certificate_rejects_subset_union(tmp_path):
         (lambda manifest, _path: manifest["config"].update(transactions=["sale"]), "subset_scope"),
         (lambda manifest, _path: manifest["aggregate_gate"].update(hold_sources=["jll"]), "baseline_hold"),
         (lambda manifest, _path: manifest.update(status="additive_scope_complete_coverage_hold"), "run_not_terminal"),
+        (lambda manifest, _path: manifest["validation"].update(audit_brokerage="cbre"), "full_audit"),
+        (lambda manifest, _path: manifest.update(pipeline={"batch_audit": {"status": "pending"}}), "full_audit"),
     ],
 )
 def test_certificate_rejects_nonadmissible_run_contracts(tmp_path, mutation, expected):

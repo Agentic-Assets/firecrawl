@@ -7,7 +7,7 @@ import cre_checkpoint_series as series
 import cre_series_control
 from scheduling.priority import after_deadline
 from tests.test_colliers_partial_series import mixed_child
-from tests.test_pipeline_configuration import PARENT_START, RUN_ID, config
+from tests.test_pipeline_configuration import PARENT_START, RUN_ID, as_batch_load, config
 
 
 def case(tmp_path, monkeypatch):
@@ -60,6 +60,19 @@ def test_next_generation_derives_order_from_settled_bound_evidence(tmp_path, mon
     assert result["previous_series"] == prior_dir.name
     assert len(result["previous_manifest_sha256"]) == 64
     assert prior["sources"]["cbre"]["state"] == "interrupted"
+
+
+def test_batch_stopped_before_its_full_audit_still_orders_the_next_dispatch(tmp_path, monkeypatch):
+    # A deadline stop always owes that audit, so requiring it here would end reordering.
+    prior_dir, current_dir, current, _prior, child, _receipt = case(tmp_path, monkeypatch)
+    child["pipeline"]["units"][0]["sources"] = ["cbre"]
+    child["pipeline"]["source_results"]["colliers"] = {"state": "failed"}
+    child["sources"]["colliers"] = {"state": "pending", "attempts": []}
+    child["sources"]["cbre"]["state"] = "ingested"
+    run = prior_dir / "runs" / RUN_ID
+    (run / "manifest.json").write_text(json.dumps(as_batch_load(run, child, "pending")))
+    assert series.scheduled_deadline_priority(tmp_path, current_dir, current)["order"] == [
+        "colliers", "savills", "cbre"]
 
 
 @pytest.mark.parametrize("tamper", ["unknown_write", "unsettled", "foreign_child", "foreign_target", "altered_report"])

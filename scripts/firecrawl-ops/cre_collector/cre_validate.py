@@ -27,6 +27,7 @@ from cre_ingest import (
     INVENTORY_ONLY_SOURCE_DEFINITIONS,
     MAX_NORMALIZED_SALE_PRICE_USD,
     MIN_PLAUSIBLE_CAP_RATE,
+    SOURCE_KEYS_BY_SLUG,
     SOURCE_TO_BROKERAGE,
     assert_expected_database_target,
     find_psql,
@@ -40,9 +41,13 @@ from cre_source_policy import load_source_policy
 
 FULL_VALIDATION_PROFILE = "full"
 CHECKPOINT_PREFLIGHT_PROFILE = "checkpoint-preflight"
+# Every family, limited to the one brokerage a batch is loading. Never a full
+# audit: the report names its brokerage and every full-report reader refuses it.
+BROKERAGE_PROFILE = "brokerage"
 VALIDATION_AUDIT_SCOPES = {
     FULL_VALIDATION_PROFILE: "full_standalone_post_ingest_or_recovery",
     CHECKPOINT_PREFLIGHT_PROFILE: "checkpoint_before_collection_only",
+    BROKERAGE_PROFILE: "one_brokerage_around_one_batch_load_only",
 }
 CHECKPOINT_PREFLIGHT_QUERY_NAMES = (
     "lifecycle_schema_contract",
@@ -567,6 +572,8 @@ LIFECYCLE_SCHEMA_CONTRACT_ITEMS = (
 # Probe the effective role in the same snapshot, outside the timed frame.
 _MARKET_COUNT = "SELECT 'v_cre_market_summary', count(*)::text FROM credeals.v_cre_market_summary"
 _RESTRICTED_MARKET = "SELECT 'v_cre_market_summary', 'not granted'::text"
+# The market summary view has no brokerage column.
+_UNSCOPED_MARKET = "SELECT 'v_cre_market_summary', 'not scoped'::text"
 
 # Group before fetching parents. Only conflicting listing IDs need a lookup.
 PRIMARY_CONFLICTS_SQL = """
@@ -1267,6 +1274,63 @@ ORDER BY smoke;
 HISTORICAL_PRIMARY_CHILD_CONFLICTS_QUERY = _primary_conflicts(active=False)
 
 
+# These stay database-wide in a brokerage audit: the catalog, children whose
+# listing is gone (so no brokerage is known), the search function, and probes
+# already bound to one artifact or source.
+_FAMILIES_WITHOUT_BROKERAGE = frozenset((
+    "lifecycle_schema_contract",
+    "orphans",
+    "search_smoke",
+    "artifact_run_jobs",
+    "transwestern_image_state",
+))
+
+
+def _scope_to_brokerage(name, sql, brokerage, *, projected=False):
+    """Add one brokerage's predicates to a family's own SQL.
+
+    A canonical family must contain every anchor, so a rewritten family fails
+    here instead of silently auditing the wrong rows. A projected variant reads
+    relations that already hold only this brokerage, so its anchors may be gone.
+    """
+    if name in _FAMILIES_WITHOUT_BROKERAGE:
+        return sql
+    slug = _sql_literal(brokerage)
+    owned = f"brokerage_id = (SELECT id FROM credeals.cre_brokerages WHERE slug = {slug})"
+    source_keys = ", ".join(map(_sql_literal, sorted(SOURCE_KEYS_BY_SLUG[brokerage])))
+    listings = (("ON b.id = l.brokerage_id", f" AND b.slug = {slug}"),)
+    primary = (("WHERE is_primary",
+                f" AND listing_id IN (SELECT id FROM credeals.cre_listings WHERE {owned})"),)
+    predicates = {
+        "totals": (
+            ("FROM credeals.cre_listings WHERE deleted_at IS NULL", f" AND {owned}"),
+            *((f"FROM credeals.{view}", f" WHERE {owned}") for view in (
+                "v_cre_listings_full", "v_cre_active_for_sale", "v_cre_active_for_lease")),
+        ),
+        "source_counts": listings,
+        "inventory_generation_fingerprints": (
+            *listings, ("FROM credeals.cre_source_index", f" WHERE {owned}")),
+        "freshness_generations": listings,
+        "inventory_only_index": (
+            ("ON b.slug = definitions.brokerage_slug", f" AND b.slug = {slug}"),),
+        "enrichment_queue_health": (
+            ("WHERE done_at IS NULL", f" AND source_key IN ({source_keys})"),),
+        "quality_by_source": listings,
+        "listing_basis_quality": listings,
+        "coordinate_conflicts": listings,
+        "duplicates": listings,
+        "child_counts": listings,
+        "bad_child_urls": (("WHERE l.deleted_at IS NULL", f" AND l.{owned}"),),
+        "primary_child_conflicts": primary,
+        "historical_primary_child_conflicts": primary,
+    }[name]
+    for anchor, predicate in predicates:
+        if anchor not in sql and not projected:
+            raise ValueError(f"validation family cannot be limited to one brokerage: {name}")
+        sql = sql.replace(anchor, anchor + predicate)
+    return sql.replace(_MARKET_COUNT, _UNSCOPED_MARKET)
+
+
 def parse_tsv(output):
     lines = [line for line in output.splitlines() if line.strip()]
     if not lines:
@@ -1286,7 +1350,10 @@ def parse_tsv(output):
 def queries_for_profile(
     profile=FULL_VALIDATION_PROFILE, *, expected_artifact_run_key=None
 ):
-    """Select unchanged SQL; reduced preflight never substitutes for readback."""
+    """Select unchanged SQL; reduced preflight never substitutes for readback.
+
+    A brokerage audit selects every full family. The runner adds its predicates.
+    """
     if not isinstance(profile, str) or profile not in VALIDATION_AUDIT_SCOPES:
         raise ValueError("unknown validation profile")
     if profile == CHECKPOINT_PREFLIGHT_PROFILE:
@@ -1334,14 +1401,18 @@ def _report_profile(report):
         "audit_scope"
     ) != VALIDATION_AUDIT_SCOPES[profile]:
         raise ValueError("validation report audit scope does not match its profile")
+    if ("audit_brokerage" in report) != (profile == BROKERAGE_PROFILE):
+        raise ValueError("validation report brokerage does not match its profile")
     return profile
 
 
-def require_checkpoint_preflight_report(report, *, expected_profile=None):
+def require_checkpoint_preflight_report(report, *, expected_profile=None, brokerage=None):
     """Fail closed on every before-report family consumed by checkpoints."""
     profile = _report_profile(report)
     if expected_profile is not None and profile != expected_profile:
         raise ValueError("validation report does not match the requested profile")
+    if brokerage is not None or profile == BROKERAGE_PROFILE:
+        require_brokerage_validation_report(report, brokerage)
     queries = report.get("queries")
     if report.get("ok") is not True or not isinstance(queries, dict):
         raise ValueError("checkpoint preflight report is unavailable")
@@ -1363,18 +1434,41 @@ def require_full_validation_report(report):
     if _report_profile(report) != FULL_VALIDATION_PROFILE:
         raise ValueError("a full validation report is required")
     if "validation_profile" in report or "audit_scope" in report:
-        queries = report.get("queries")
-        expected = set(QUERIES)
-        if isinstance(queries, dict) and "artifact_run_jobs" in queries:
-            expected.add("artifact_run_jobs")
-        if isinstance(queries, dict) and "atomic_settlement" in queries:
-            expected.add("atomic_settlement")
-        _require_query_families(queries, expected)
-        historical = report.get("historical_primary_child_conflicts")
-        if not isinstance(historical, list) or any(
-            not isinstance(row, dict) for row in historical
-        ):
-            raise ValueError("full validation historical diagnostic is incomplete")
+        _require_every_family(report)
+
+
+def require_brokerage_validation_report(report, brokerage):
+    """Accept every family for exactly the brokerage the caller names."""
+    if (
+        _report_profile(report) != BROKERAGE_PROFILE
+        or brokerage not in SOURCE_KEYS_BY_SLUG
+        or report["audit_brokerage"] != brokerage
+    ):
+        raise ValueError("a validation report for the loaded brokerage is required")
+    _require_every_family(report)
+
+
+def require_audit_report(report, brokerage=None):
+    """Require a full audit unless the caller names the brokerage it expects."""
+    if brokerage is None:
+        require_full_validation_report(report)
+    else:
+        require_brokerage_validation_report(report, brokerage)
+
+
+def _require_every_family(report):
+    queries = report.get("queries")
+    expected = set(QUERIES)
+    if isinstance(queries, dict) and "artifact_run_jobs" in queries:
+        expected.add("artifact_run_jobs")
+    if isinstance(queries, dict) and "atomic_settlement" in queries:
+        expected.add("atomic_settlement")
+    _require_query_families(queries, expected)
+    historical = report.get("historical_primary_child_conflicts")
+    if not isinstance(historical, list) or any(
+        not isinstance(row, dict) for row in historical
+    ):
+        raise ValueError("full validation historical diagnostic is incomplete")
 
 
 def _run_psql_script(psql, db_url, script, *, variables=None, timeout=None):
@@ -1810,8 +1904,13 @@ def _supports_shared_validation_projection(db_url):
         return False
 
 
-def _build_query_batch_script(queries, *, share_projection=False):
+def _build_query_batch_script(queries, *, share_projection=False, brokerage=None):
     projection, variants = _shared_validation_queries(queries) if share_projection else ("", {})
+    if brokerage is not None:
+        queries = {name: _scope_to_brokerage(name, sql, brokerage) for name, sql in queries.items()}
+        # source_counts fills the projection the other variants read.
+        variants = {name: _scope_to_brokerage(name, sql, brokerage, projected=name != "source_counts")
+                    for name, sql in variants.items()}
     shared_primary = "historical_primary_child_conflicts" in variants
     statements = [r"\o :CRE_VALIDATION_RESULTS"]
     if variants:
@@ -1882,12 +1981,12 @@ def _build_query_batch_script(queries, *, share_projection=False):
     return "\n".join(statements) + "\n"
 
 
-def run_queries_with_timings(psql, db_url, queries):
+def run_queries_with_timings(psql, db_url, queries, *, brokerage=None):
     """Run one read-only snapshot with isolated result and timing channels."""
-    script = (
-        _build_query_batch_script(queries, share_projection=True)
-        if _supports_shared_validation_projection(db_url)
-        else _build_query_batch_script(queries)
+    script = _build_query_batch_script(
+        queries,
+        share_projection=_supports_shared_validation_projection(db_url),
+        brokerage=brokerage,
     )
     with tempfile.TemporaryDirectory(prefix="cre-validate-results-") as temp_dir:
         result_path = Path(temp_dir) / "query-results.tsv"
@@ -1960,6 +2059,13 @@ def render_markdown(report):
         parts.extend(
             [
                 "Reduced checkpoint before-collection audit only. This is not full validation or freshness proof.",
+                "",
+            ]
+        )
+    if report.get("validation_profile") == BROKERAGE_PROFILE:
+        parts.extend(
+            [
+                f"Audit of brokerage `{report['audit_brokerage']}` only. This is not a full audit.",
                 "",
             ]
         )
@@ -2056,9 +2162,14 @@ def main():
         "--profile",
         choices=tuple(VALIDATION_AUDIT_SCOPES),
         default=FULL_VALIDATION_PROFILE,
-        help="full by default; checkpoint-preflight is a reduced before-collection audit only",
+        help="full by default; checkpoint-preflight is a reduced before-collection audit only; "
+             "brokerage runs every family for one brokerage around one batch load",
     )
+    parser.add_argument("--brokerage", choices=tuple(sorted(SOURCE_KEYS_BY_SLUG)), default=None,
+                        help="the one brokerage slug a brokerage profile audits")
     args = parser.parse_args()
+    if (args.brokerage is not None) != (args.profile == BROKERAGE_PROFILE):
+        parser.error("the brokerage profile and --brokerage must be supplied together")
     if args.expected_ingest_attempt is not None and (
         not re.fullmatch(r"[a-f0-9]{32}", args.expected_ingest_attempt)
         or not args.expected_artifact_run_key or not args.expected_db_target_sha256
@@ -2070,10 +2181,10 @@ def main():
     if args.expected_settlement_source is not None and args.expected_ingest_attempt is None:
         parser.error("atomic settlement requires a bound ingest attempt")
     if args.transwestern_image_state and (
-        args.profile != FULL_VALIDATION_PROFILE or not args.expected_artifact_run_key
-        or not args.expected_db_target_sha256
+        args.profile == CHECKPOINT_PREFLIGHT_PROFILE or args.brokerage not in (None, "transwestern")
+        or not args.expected_artifact_run_key or not args.expected_db_target_sha256
     ):
-        parser.error("Transwestern image state requires bound full validation")
+        parser.error("Transwestern image state requires bound full or Transwestern validation")
     try:
         queries = queries_for_profile(
             args.profile, expected_artifact_run_key=args.expected_artifact_run_key
@@ -2101,6 +2212,8 @@ def main():
         "query_timings": {},
         "psql_warnings": [],
     }
+    if args.brokerage is not None:
+        report["audit_brokerage"] = args.brokerage
     if args.expected_ingest_attempt is not None:
         report["artifact_run_probe"] = {
             "database_target_sha256": args.expected_db_target_sha256,
@@ -2113,12 +2226,12 @@ def main():
             "generation_id": args.expected_settlement_generation,
         }
     report["queries"], report["query_timings"], stderr = run_queries_with_timings(
-        psql, db_url, queries
+        psql, db_url, queries, brokerage=args.brokerage
     )
     _require_query_families(report["queries"], queries)
     if args.transwestern_image_state:
         report["transwestern_image_state"] = report["queries"].pop("transwestern_image_state")
-    if args.profile == FULL_VALIDATION_PROFILE:
+    if args.profile != CHECKPOINT_PREFLIGHT_PROFILE:
         report["historical_primary_child_conflicts"] = report["queries"].pop(
             "historical_primary_child_conflicts"
         )

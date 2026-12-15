@@ -10,11 +10,12 @@ import cre_refresh_pipeline as pipeline
 
 
 @pytest.mark.parametrize("order", [("lyon-stahl", "franklin-street"), ("franklin-street", "lyon-stahl")])
-def test_mixed_partial_unit_uses_distinct_source_claims_in_both_orders(tmp_path, monkeypatch, order):
+def test_mixed_partial_batch_uses_distinct_source_claims_in_both_orders(tmp_path, monkeypatch, order):
     root = tmp_path / "run"
     root.mkdir()
     manifest = refresh.new_manifest(root, git_sha="a" * 40, git_dirty=False, sources=order, page_cap=1,
         concurrency=1, pipeline=True, database_target={"algorithm": "sha256", "value": "b" * 64})
+    manifest["preflight"]["shared_lock"] = str(tmp_path / "private.lock")
     manifest["pipeline"] = {"source_timings": {source: {} for source in order}, "commit_sequence": 0}
     for source in order:
         artifact = root / (source + ".json")
@@ -28,24 +29,22 @@ def test_mixed_partial_unit_uses_distinct_source_claims_in_both_orders(tmp_path,
             **{claim_key: {"path": str(claim), "sha256": refresh.sha256_file(claim), "attempt_id": "c" * 32}})
     before = root / "before.json"
     before.write_text("{}")
-    evidence = root / "pipeline" / "unit-1"
     events = []
-    unit = {"sources": list(order), "unit_id": "unit-1"}
 
     def before_report(_run, _manifest, unit, *_args, **_kwargs):
         unit["before_sha256"] = refresh.sha256_file(before)
         return before
 
-    def aggregate(_run, _manifest, _env, **_kwargs):
-        (evidence / "aggregate-gate.json").write_text("{}")
+    def aggregate(_run, _manifest, _env, *, evidence_dir, **_kwargs):
+        (evidence_dir / "aggregate-gate.json").write_text("{}")
         return {"ok": True}
 
     def ingest_source(_run, state, source, _artifact, _env):
         flags = refresh.subset_ingest_arguments(root, state, source)
         events.append((source, flags[0]))
 
-    def validation(_run, _manifest, _env, **_kwargs):
-        path = evidence / "validation.json"
+    def validation(_run, _manifest, _env, *, evidence_dir, **_kwargs):
+        path = evidence_dir / "validation.json"
         path.write_text("{}")
         return {"path": str(path.relative_to(root))}
 
@@ -58,7 +57,8 @@ def test_mixed_partial_unit_uses_distinct_source_claims_in_both_orders(tmp_path,
     monkeypatch.setattr(refresh, "ingest_source", ingest_source)
     monkeypatch.setattr(refresh, "run_final_validation", validation)
     monkeypatch.setattr(refresh, "save_manifest", lambda *_: None)
-    pipeline.run_database_unit(root, manifest, unit, None, None)
+    for number, source in enumerate(order):
+        pipeline.run_database_unit(root, manifest, {"sources": [source], "unit_id": f"unit-{number}"}, None, None)
     expected = {"lyon-stahl": "--lyon-partial-claims", "franklin-street": "--franklin-site-claims"}
     assert events == [(source, expected[source]) for source in order]
     assert manifest["pipeline"]["commit_sequence"] == 2

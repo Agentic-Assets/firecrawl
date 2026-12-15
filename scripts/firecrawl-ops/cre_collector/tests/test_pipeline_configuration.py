@@ -186,6 +186,46 @@ def qualified_child(run_dir=None):
     return child
 
 
+def as_batch_load(run, child, status):
+    """Make the verified unit a batch load: a brokerage report plus the batch's full audit."""
+    from cre_validate import BROKERAGE_PROFILE, VALIDATION_AUDIT_SCOPES
+    from recovery.batch_audit import brokerage_for
+
+    pipeline = child["pipeline"]
+    (unit,) = pipeline["units"]
+    unit.setdefault("finished_at", child["finished_at"])
+    own = run / unit["validation_path"]
+    full = json.loads(own.read_bytes())
+    files = {
+        own: {
+            **full,
+            "validation_profile": BROKERAGE_PROFILE,
+            "audit_scope": VALIDATION_AUDIT_SCOPES[BROKERAGE_PROFILE],
+            "audit_brokerage": brokerage_for(unit["sources"]),
+        },
+        run / "batch-audit.json": {**full, "generated_at": unit["finished_at"]},
+    }
+    digests = []
+    for path, report in files.items():
+        raw = json.dumps(report).encode()
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        digests.append(hashlib.sha256(raw).hexdigest())
+    for owner in (unit, *(pipeline["source_results"][key] for key in unit["sources"])):
+        owner["validation_sha256"] = digests[0]
+    pipeline["commit_sequence"] = 1
+    if status != "absent":
+        pipeline["batch_audit"] = {"status": status}
+    if status in {"passed", "failed"}:
+        pipeline["batch_audit"].update(
+            path="batch-audit.json",
+            sha256=digests[1],
+            commit_sequence=1,
+            failures=[] if status == "passed" else ["bad_child_urls: 0 -> 1"],
+        )
+    return child
+
+
 def qualification_context(run):
     return {
         "run_dir": run,
@@ -219,6 +259,22 @@ def test_exact_per_source_readback_required(drift, tmp_path):
     assert not series.pipeline_source_qualified(
         child, "jll", **qualification_context(run)
     )
+
+
+@pytest.mark.parametrize("status", ["passed", "failed", "pending", "absent"])
+def test_batch_load_qualifies_only_with_the_batch_full_audit(status, tmp_path):
+    run = tmp_path / RUN_ID
+    child = as_batch_load(run, qualified_child(run), status)
+    context = qualification_context(run)
+    assert series.pipeline_source_qualified(child, "cbre", **context) is (status == "passed")
+    # Cursor recovery and dispatch order read only the loaded brokerage's evidence.
+    assert series.pipeline_source_qualified(child, "cbre", **context, require_batch_audit=False)
+    own = run / "pipeline/unit-0001/validation.json"
+    own.write_bytes(own.read_bytes().replace(b'"audit_brokerage": "cbre"', b'"audit_brokerage": "jll"'))
+    digest = hashlib.sha256(own.read_bytes()).hexdigest()
+    for owner in (child["pipeline"]["units"][0], child["pipeline"]["source_results"]["cbre"]):
+        owner["validation_sha256"] = digest
+    assert not series.pipeline_source_qualified(child, "cbre", **context, require_batch_audit=False)
 
 
 def test_single_pipeline_owner_even_with_partial_success(monkeypatch, tmp_path):
@@ -316,6 +372,10 @@ def test_status_reads_shared_pipeline_owner_once(tmp_path):
     child.update(status="running", finished_at=None)
     (run / "manifest.json").write_text(json.dumps(child))
     assert status.pipeline_progress(manifest, directory / "manifest.json")["verified"] == 1
+    child["sources"]["cbre"]["pipeline_stage"] = "verified"
+    (run / "manifest.json").write_text(json.dumps(as_batch_load(run, child, "pending")))
+    awaiting = status.pipeline_progress(manifest, directory / "manifest.json")
+    assert (awaiting["verified"], awaiting["validating"]) == (0, 1)
     manifest["sources"]["jll"]["checkpoint_run"] = "runs/foreign"
     assert status.pipeline_progress(manifest, directory / "manifest.json") is None
 

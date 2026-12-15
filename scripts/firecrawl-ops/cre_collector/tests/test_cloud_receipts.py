@@ -12,6 +12,7 @@ from tests.test_pipeline_configuration import (
     PARENT_END,
     PARENT_START,
     RUN_ID,
+    as_batch_load,
     qualified_child,
 )
 
@@ -104,6 +105,7 @@ def test_verified_receipts_survive_active_and_failed_parents(series_root, runnin
     assert summary["sources"]["foundry-commercial"] == {
         "lastAttemptAt": "2026-10-15T12:00:50+00:00",
         "inProgress": running,
+        "awaitingAudit": False,
         "receipts": [],
     }
     (saved,) = summary["sources"]["cbre"]["receipts"]
@@ -116,6 +118,19 @@ def test_verified_receipts_survive_active_and_failed_parents(series_root, runnin
         saved["savedCount"] == 1 and saved["heldCount"] is None and not saved["partial"]
     )
     assert saved["completeAt"] == "2026-10-15T12:00:15+00:00"
+
+
+@pytest.mark.parametrize("status", ["pending", "failed", "passed"])
+def test_batch_load_supplies_a_receipt_only_after_the_full_audit(series_root, status):
+    run = _pipeline(series_root, running=status == "pending")
+    path = run / "manifest.json"
+    child = as_batch_load(run, json.loads(path.read_text()), status)
+    child["sources"]["cbre"].update(state="ingested", pipeline_stage="verified")
+    _save(path, child)
+    row = cloud_receipts.read_cloud_receipts(series_root, TARGET, now=NOW)["sources"]["cbre"]
+    assert len(row["receipts"]) == (status == "passed")
+    # Saved rows waiting for the audit are work in progress, not a silent gap.
+    assert row["inProgress"] is row["awaitingAudit"] is (status == "pending")
 
 
 def test_unverified_audit_and_other_target_do_not_supply_receipts(series_root):

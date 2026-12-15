@@ -151,6 +151,13 @@ def _feed_status(source, policy, raw, record, now, valid, condition):
         and now < due + timedelta(seconds=grace)
     )
     started = due is not None and attempt is not None and attempt >= due
+    # A batch publishes receipts only after its one full audit. Its saved feeds
+    # are not stale while that audit is owed, within the same launch grace.
+    awaiting_audit = (
+        raw.get("awaitingAudit") is True
+        and started
+        and now < due + timedelta(seconds=grace)
+    )
     condition(
         f"{source}:unknown_attempt",
         source,
@@ -176,7 +183,7 @@ def _feed_status(source, policy, raw, record, now, valid, condition):
         f"{source}:coverage",
         source,
         f"{coverage}_complete_coverage",
-        failing=coverage != "fresh" and not queued,
+        failing=coverage != "fresh" and not queued and not awaiting_audit,
         recovered=coverage == "fresh",
     )
     return written, {

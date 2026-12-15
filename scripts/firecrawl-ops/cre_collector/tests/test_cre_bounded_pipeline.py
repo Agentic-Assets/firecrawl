@@ -1261,7 +1261,7 @@ def test_deadline_defers_first_colliers_window_without_skipping_historical_disco
 def test_deadline_closes_new_colliers_window_and_keeps_last_verified(tmp_path, monkeypatch):
     manifest, events, failures = run_schedule(
         tmp_path, monkeypatch, 1, sources=("colliers",), colliers_partial="deadline_repeat",
-        colliers_failure_nonzero=True, colliers_work_deadline_seconds=180,
+        colliers_failure_nonzero=True, colliers_work_deadline_seconds=480,
     )
     checkpoint = manifest["sources"]["colliers"]
     assert failures == []
@@ -1275,7 +1275,7 @@ def test_deadline_closes_new_colliers_window_and_keeps_last_verified(tmp_path, m
 def test_deadline_during_unit_prep_keeps_deferred_unit_out_of_the_writer(tmp_path, monkeypatch):
     manifest, events, failures = run_schedule(
         tmp_path, monkeypatch, 1, sources=("colliers",), colliers_partial="accepted",
-        colliers_failure_nonzero=True, colliers_work_deadline_seconds=180,
+        colliers_failure_nonzero=True, colliers_work_deadline_seconds=480,
         colliers_deadline_in_unit=True,
     )
     unit, = manifest["pipeline"]["units"]
@@ -1296,8 +1296,8 @@ def test_deadline_rechecked_at_real_colliers_ingest_marker(tmp_path, monkeypatch
                       subset_ingest_attempt_id="a" * 32)
     monkeypatch.setattr(refresh, "subset_ingest_arguments", lambda *_: [])
     monkeypatch.setattr(refresh, "run_command", lambda *_a, **_kw: pytest.fail("late ingest started"))
-    monkeypatch.setattr(pipeline.time, "monotonic_ns", lambda: 177_000_000_000)
-    token = pipeline._WORK_DEADLINE_NS.set(180_000_000_000)
+    monkeypatch.setattr(pipeline.time, "monotonic_ns", lambda: 477_000_000_000)
+    token = pipeline._WORK_DEADLINE_NS.set(480_000_000_000)
     try:
         with pytest.raises(pipeline.ColliersWorkAdmissionClosed):
             refresh.ingest_source(tmp_path, manifest, "colliers", tmp_path / "colliers.json", None)
@@ -1328,7 +1328,7 @@ def test_admitted_colliers_write_always_runs_exact_validation_and_cursor(tmp_pat
         pipeline.require_colliers_work_budget()
         events.append("ingest")
         checkpoint["state"] = "ingested"
-        now[0] = 177_000_000_000
+        now[0] = 477_000_000_000
 
     def validate(*_a, evidence_dir, **_kw):
         assert not pipeline._colliers_work_budget_available()
@@ -1347,7 +1347,7 @@ def test_admitted_colliers_write_always_runs_exact_validation_and_cursor(tmp_pat
     monkeypatch.setattr(refresh, "_admit_current_inventory", lambda *_a, **_kw: None)
     monkeypatch.setattr(refresh, "ingest_source", ingest)
     monkeypatch.setattr(refresh, "run_final_validation", validate)
-    token = pipeline._WORK_DEADLINE_NS.set(180_000_000_000)
+    token = pipeline._WORK_DEADLINE_NS.set(480_000_000_000)
     try:
         pipeline.run_database_unit(tmp_path, manifest, unit, None, None)
     finally:

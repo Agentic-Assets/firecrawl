@@ -87,6 +87,8 @@ python3 tests/run_selective_refresh_postgres.py --execute-disposable-fixture
 bash tests/run_om_facts_postgres_contract.sh  # opt-in disposable PostgreSQL 17 contract
 bash tests/run_listing_lifecycle_postgres_contract.sh  # opt-in local PostgreSQL 14+ contract
 bash tests/run_cre_validate_timing_postgres_contract.sh  # opt-in native psql timing contract
+python3 tests/run_cre_validate_projection_postgres_contract.py  # opt-in full, preflight and one-brokerage report parity contract
+python3 tests/run_brokerage_audit_postgres_contract.py  # opt-in one-brokerage and batch audit fault contract
 bash tests/run_ingest_institutional_postgres_contract.sh  # opt-in disposable institutional UPDATE contract
 bash tests/run_cre_quality_postgres_contract.sh  # opt-in active/historical scope + bounded financial fallback contract
 python3 tests/run_daum_subset_postgres_contract.py "$(mktemp -d)/proof"  # opt-in WSL/Linux DAUM subset transaction contract

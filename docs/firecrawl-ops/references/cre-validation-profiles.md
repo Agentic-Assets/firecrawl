@@ -3,21 +3,45 @@ Linear parent: [AGENTIC-2895](https://linear.app/agenticassets/issue/AGENTIC-289
 # CRE validation profiles
 
 The checkpoint runs a database audit before collection and a full audit after
-ingest. The before-collection profile executes the eight query families its
-consumers need, avoiding repeated diagnostics that are only used after ingest.
-Both profiles use one repeatable-read, read-only transaction. Credentials,
+ingest, or after the last ingest of a multi-source batch. The before-collection
+profile executes the eight query families its consumers need, avoiding repeated
+diagnostics that are only used after ingest. Every profile uses one repeatable-read, read-only transaction. Credentials,
 database target binding and query-result parsing follow the same path.
 
 | Profile | Use | Evidence |
 |---|---|---|
 | `full` (default) | Standalone validation, post-ingest audit and recovery | All normal validation queries, historical child diagnostic and optional exact artifact-job query |
+| `brokerage` | Before and after one load of a multi-source batch | Every `full` family for one brokerage, named in `audit_brokerage` |
 | `checkpoint-preflight` | Checkpoint before collection only | Lifecycle schema contract, source counts, duplicates, bad child URLs, primary child conflicts, orphans, quality by source and child counts |
 
-The retained SQL is identical between profiles. Lifecycle admission, unsupported
+The SQL of a family is identical in the full and preflight profiles. Lifecycle admission, unsupported
 active-source detection and before/after regression comparisons still receive
 their required query families. Inventory fingerprints, freshness generations,
 queue health, search smoke, totals and historical diagnostics remain in the
 full audit. A preflight report cannot replace that audit or certify freshness.
+
+## One full audit per batch
+
+A run with several sources audits only the loaded brokerage around each load and
+runs one full audit after the last load
+([AGENTIC-7028](https://linear.app/agenticassets/issue/AGENTIC-7028)). The scope is
+the brokerage, not the feed, because CBRE, JLL and Colliers each hold two feeds
+that share identities. The brokerage predicate is added to the full audit's own
+SQL, so there is no second copy of a family. The lifecycle contract, orphans and
+search smoke have no brokerage and stay database-wide.
+
+The full audit is compared with the batch's starting report plus the change each
+load's own check already judged. An improvement from one load therefore cannot
+hide a regression somewhere else. A finding fails the batch. A run with one
+source, recovery and rollback keep a full audit.
+
+A brokerage report uses scope `one_brokerage_around_one_batch_load_only`. Every
+reader that needs a full report uses the batch's passed audit or refuses. A
+stopped batch leaves its audit owed: see
+[stage overlap](../../../scripts/firecrawl-ops/cre_collector/START_HERE.md#opt-in-stage-overlap).
+
+`tests/run_brokerage_audit_postgres_contract.py` plants one fault per family in a
+disposable PostgreSQL database and requires the same finding from both scopes.
 
 Reusable SQL helpers can return fragments intended for nesting. A standalone
 validation caller must terminate each statement before the timing frames and

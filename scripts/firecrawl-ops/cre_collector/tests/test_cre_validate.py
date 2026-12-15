@@ -1211,7 +1211,7 @@ def _patch_main(monkeypatch):
     monkeypatch.setattr(
         cre_validate,
         "run_queries_with_timings",
-        lambda psql, url, queries: (
+        lambda psql, url, queries, **_kwargs: (
             {name: _DUMMY_ROWS for name in queries},
             {
                 name: {
@@ -1343,7 +1343,7 @@ def test_main_collects_warnings(monkeypatch, capsys):
     monkeypatch.setattr(
         cre_validate,
         "run_queries_with_timings",
-        lambda psql, url, queries: (
+        lambda psql, url, queries, **_kwargs: (
             {name: _DUMMY_ROWS for name in queries},
             {
                 name: {
@@ -1370,7 +1370,7 @@ def test_main_warnings_deduped(monkeypatch, capsys):
     monkeypatch.setattr(
         cre_validate,
         "run_queries_with_timings",
-        lambda psql, url, queries: (
+        lambda psql, url, queries, **_kwargs: (
             {name: _DUMMY_ROWS for name in queries},
             {
                 name: {
@@ -1422,7 +1422,7 @@ def test_main_terminates_transwestern_fragment_in_timed_batch(monkeypatch, capsy
     )
     monkeypatch.setattr(cre_validate, "find_psql", lambda: "psql")
 
-    def fake_run(_psql, _url, queries):
+    def fake_run(_psql, _url, queries, **_kwargs):
         captured["queries"] = dict(queries)
         return (
             {name: [{"value": "1"}] for name in queries},
