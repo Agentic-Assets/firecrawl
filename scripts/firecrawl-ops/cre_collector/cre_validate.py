@@ -502,6 +502,11 @@ LIFECYCLE_SCHEMA_CONTRACT_ITEMS = (
 )
 
 
+# The cloud role has no access to downstream market classification data.
+# Probe the effective role in the same snapshot, outside the timed frame.
+_MARKET_COUNT = "SELECT 'v_cre_market_summary', count(*)::text FROM credeals.v_cre_market_summary"
+_RESTRICTED_MARKET = "SELECT 'v_cre_market_summary', 'not granted'::text"
+
 QUERIES = {
     "lifecycle_schema_contract": """
 WITH contract (contract_item, ok) AS (
@@ -680,7 +685,7 @@ SELECT contract_item, CASE WHEN ok THEN 'ok' ELSE 'missing' END AS status
 FROM contract
 ORDER BY contract_item;
 """,
-    "totals": """
+    "totals": f"""
 SELECT 'cre_listings_active' AS metric, count(*)::text AS value
 FROM credeals.cre_listings WHERE deleted_at IS NULL
 UNION ALL
@@ -690,7 +695,7 @@ SELECT 'v_cre_active_for_sale', count(*)::text FROM credeals.v_cre_active_for_sa
 UNION ALL
 SELECT 'v_cre_active_for_lease', count(*)::text FROM credeals.v_cre_active_for_lease
 UNION ALL
-SELECT 'v_cre_market_summary', count(*)::text FROM credeals.v_cre_market_summary
+{_MARKET_COUNT}
 ORDER BY metric;
 """,
     # Share the decoded root across observation/recursive-flag reads without
@@ -1673,6 +1678,10 @@ def _build_query_batch_script(queries):
         PIN_STRING_LITERALS,
     ]
     for ordinal, (name, sql) in enumerate(queries.items()):
+        if name == "totals" and sql == QUERIES["totals"]:
+            statements.append(r"SELECT current_user='cre_cloud_collector' AS cloud_role \gset")
+            restricted = sql.replace(_MARKET_COUNT, _RESTRICTED_MARKET)
+            sql = "\n".join((r"\if :cloud_role", restricted, r"\else", sql, r"\endif"))
         if name == "atomic_settlement":
             # Finish the ordinary consistent snapshot. A new READ COMMITTED
             # transaction takes a fresh statement snapshot *after* the lock.
