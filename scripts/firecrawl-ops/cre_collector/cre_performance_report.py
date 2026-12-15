@@ -30,6 +30,11 @@ from cre_series_status import (
     resolve_series_path,
 )
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from limits_and_budgets import (
+    CRE_PERFORMANCE_VALIDATION_MAX_TOTAL_BYTES as MAX_TOTAL_VALIDATION_BYTES,
+)
+
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_JOURNAL_BYTES = 1024 * 1024
 MAX_RECORD_BYTES = 4096
@@ -38,7 +43,6 @@ MAX_CPU_BYTES = 4 * 1024 * 1024
 MAX_FILES_PER_SOURCE = 1024
 MAX_TOTAL_JOURNAL_BYTES = 16 * 1024 * 1024
 MAX_VALIDATION_UNITS = 1024
-MAX_TOTAL_VALIDATION_BYTES = 16 * 1024 * 1024
 MAX_LOG_DIRECTORY_ENTRIES = 4096
 MAX_COMMANDS_PER_SOURCE = 2048
 RUN_ID = re.compile(r"\d{4}-\d{2}-\d{2}T\d{6}Z(?P<child>-[0-9a-f]{12})?\Z")

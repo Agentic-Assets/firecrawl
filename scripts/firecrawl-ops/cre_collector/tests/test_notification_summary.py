@@ -2541,3 +2541,129 @@ def test_failed_post_write_check_does_not_erase_independent_units(evidence, faul
     assert not result["complete"]
     assert result["failed_source_keys"] == result["unverifiable_source_keys"] == ["matthews"]
     assert [(r["source_key"], r["verified_listings"]) for r in result["per_source_summaries"]] == [(SOURCE, 3)]
+def test_settled_atomic_ingest_failure_notifies_only_verified_peer(evidence):
+    setup = pipeline_evidence(evidence, second_source="daum-commercial")
+    child = setup["child"]
+    child["sources"]["daum-commercial"]["state"] = "settled_ingest_failed"
+    child["pipeline"]["source_results"]["daum-commercial"] = {
+        "state": "failed", "reason": "settled_ingest_failure", "unit_id": "unit-0002"}
+    child["pipeline"]["units"].append({"unit_id": "unit-0002", "sources": ["daum-commercial"], "state": "source_held"})
+    evidence["save"]()
+    result = read_pipeline(evidence, source_keys=[SOURCE, "daum-commercial"])
+    assert result["verified"] is True and result["complete"] is False
+    assert result["failed_source_keys"] == ["daum-commercial"]
+    assert [row["source_key"] for row in result["per_source_summaries"]] == [SOURCE]
+    assert "verified_listings" not in result
+
+
+@pytest.mark.parametrize("case", ["valid", "tampered", "oversized", "first_recheck", "final_recheck"])
+def test_pipeline_many_singleton_validation_reports_are_bounded_and_verified(evidence, monkeypatch, case):
+    setup = pipeline_evidence(evidence)
+    qualify_pipeline_second_source(evidence, setup)
+    parent, child = setup["parent"], setup["child"]
+    sources = [SOURCE, "cbre"] + [f"peer-{index:02d}" for index in range(50)]
+    for source in sources[2:]:
+        setup["source2"] = source
+        qualify_pipeline_second_source(evidence, setup)
+    parent["config"]["sources"] = sources
+    child["config"]["sources"] = sources
+    pipeline = child["pipeline"]
+    template = pipeline["units"][0]
+    report_path = evidence["series"] / "runs" / RUN / template["validation_path"]
+    report = json.loads(report_path.read_bytes())
+    # Model a report near the observed 538–797 kB range using synthetic
+    # historical diagnostic rows, rather than an opaque padding field.
+    report["historical_primary_child_conflicts"] = [
+        {"source_key": f"peer-{index % 50:02d}", "external_id": f"listing-{index:06d}",
+         "child_type": "images", "primary_count": "2", "listing_status": "inactive"}
+        for index in range(5400)
+    ]
+    raw = json.dumps(report, separators=(",", ":")).encode()
+    assert 538398 <= len(raw) <= 797116
+    assert len(raw) * len(sources) > 32 * 1024 * 1024
+    digest = hashlib.sha256(raw).hexdigest()
+    pipeline["units"] = []
+    for index, source in enumerate(sources, 1):
+        unit_id = f"unit-{index:04d}"
+        relative = f"pipeline/{unit_id}/validation.json"
+        unit = copy.deepcopy(template)
+        unit.update(unit_id=unit_id, sources=[source], validation_path=relative, validation_sha256=digest)
+        pipeline["units"].append(unit)
+        path = evidence["series"] / "runs" / RUN / relative
+        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        result = pipeline["source_results"][source]
+        result.update(unit_id=unit_id, validation_path=relative, validation_sha256=digest)
+        parent["sources"][source]["pipeline_result"] = copy.deepcopy(result)
+    last_path = evidence["series"] / "runs" / RUN / pipeline["units"][-1]["validation_path"]
+    if case == "tampered":
+        last_path.write_bytes(raw + b" ")
+    elif case == "oversized":
+        last_path.write_bytes(raw + b" " * summary.MAX_VALIDATION_REPORT_BYTES)
+    evidence["save"]()
+    if case in {"first_recheck", "final_recheck"}:
+        original_read = summary.safe._read_at
+        validation_reads = 0
+        first_path = evidence["series"] / "runs" / RUN / pipeline["units"][0]["validation_path"]
+
+        def change_after_validation(descriptor, name, limit=16384):
+            nonlocal validation_reads
+            value = original_read(descriptor, name, limit)
+            if name == "validation.json":
+                validation_reads += 1
+                boundary = len(sources) * (2 if case == "final_recheck" else 1)
+                if validation_reads == boundary:
+                    first_path.write_bytes(raw + b" ")
+            return value
+
+        monkeypatch.setattr(summary.safe, "_read_at", change_after_validation)
+    if case != "valid":
+        with pytest.raises(REFUSED):
+            read_pipeline(evidence, source_keys=sources)
+        if case in {"first_recheck", "final_recheck"}:
+            assert validation_reads >= len(sources) * (2 if case == "final_recheck" else 1)
+            assert first_path.read_bytes() == raw + b" "
+        return
+    import tracemalloc
+
+    tracemalloc.start()
+    try:
+        result = read_pipeline(evidence, source_keys=sources)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert result["verified"] is True
+    assert {row["source_key"] for row in result["per_source_summaries"]} == set(sources)
+    # The existing child-manifest reader temporarily reserves its 32 MiB cap.
+    # Completed validation reports must not accumulate beyond that fixed cost.
+    assert peak < 48 * 1024 * 1024
+
+
+def test_pipeline_interleaved_grouped_reports_remain_supported(evidence):
+    setup = pipeline_evidence(evidence)
+    qualify_pipeline_second_source(evidence, setup)
+    setup["source2"] = "hanley"
+    qualify_pipeline_second_source(evidence, setup)
+    parent, child = setup["parent"], setup["child"]
+    sources = [SOURCE, "cbre", "hanley"]
+    parent["config"]["sources"] = child["config"]["sources"] = sources
+    pipeline = child["pipeline"]
+    grouped = pipeline["units"][0]
+    grouped["sources"].remove("cbre")
+    singleton = copy.deepcopy(grouped)
+    singleton.update(unit_id="unit-0002", sources=["cbre"],
+                     validation_path="pipeline/unit-0002/validation.json")
+    pipeline["units"].append(singleton)
+    root = evidence["series"] / "runs" / RUN
+    path = root / singleton["validation_path"]
+    path.parent.mkdir(mode=0o700)
+    path.write_bytes((root / grouped["validation_path"]).read_bytes())
+    path.chmod(0o600)
+    result = pipeline["source_results"]["cbre"]
+    result.update(unit_id=singleton["unit_id"], validation_path=singleton["validation_path"])
+    parent["sources"]["cbre"]["pipeline_result"] = copy.deepcopy(result)
+    evidence["save"]()
+    result = read_pipeline(evidence, source_keys=sources)
+    assert result["complete"] is True
+    assert {row["source_key"] for row in result["per_source_summaries"]} == set(sources)

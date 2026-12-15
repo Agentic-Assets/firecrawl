@@ -111,7 +111,9 @@ Exactly bound standard `hold` and `first_seen` refusals become terminal
 `gate_blocked` and `baseline_seed_required` source failures; other eligible
 sources continue. Their artifact and gate evidence remain in the checkpoint,
 outside sealed membership. Malformed, foreign, changed or unknown evidence,
-failed admission proof, and any refusal after sealing still stop all lanes.
+failed admission proof and unresolved writes stop all lanes. After sealing,
+a failed ingest can release the writer only after the owner and worker have
+settled and the attempt-bound rollback checks prove that nothing committed.
 For Essex, an uncapped pipeline capture with matching archive and sitemap
 proof can refresh a verified subset around historical identity conflicts. The
 checkpoint binds the original source gate and the held parent, index and child
@@ -157,11 +159,11 @@ generation and any uncertain writes before deciding the next invocation.
 One refresh owner keeps collecting while owned artifact inspection and database
 commands wait. Buildout shares one acquisition lane; existing JLL/CBRE family
 exclusions remain. Colliers Main runs alone through the complete database unit.
-A ready unit seals immediately with 1–5 artifacts, then runs existing gates,
-dry runs and one transaction per source, followed by a complete audit and exact
-member generation readback. Audit quality is enforced after the unit, so an
-audit failure can leave earlier source commits in place and global regressions
-can offset within that unit. Verified counts appear only after this audit.
+The writer seals one ready source at a time. It gates and dry-runs that source,
+then verifies the commit with a full audit and exact generation readback before
+writing the next source. A confirmed rollback leaves that source failed and
+preserves the last verified audit as the next comparison baseline. Never retry
+an uncertain write or count an unaudited commit as verified.
 
 Outside a sealed unit, ready plus in-flight reservations are capped at five.
 Dispatch pauses at a 512 MiB soft pending-byte watermark, charging at least
@@ -243,9 +245,8 @@ run together. Each site's `--concurrency` stays independent.
 setting. The checkpoint coordinator remains the only manifest writer.
 
 Serial mode waits for the selected artifacts before gates and deterministic
-ingestion. Pipeline mode seals ready units of one to five sources, runs their
-gates and dry runs, then commits each source serially. Verified counts are
-published only after the unit's full audit and exact generation readback.
+ingestion. Pipeline mode overlaps collection with the single-source write and
+verification sequence described above.
 A later pipeline failure can leave earlier source commits in place; partial
 completion is not all-source success. Reconcile the exact failed attempt before
 further work rather than replaying uncertain writes.

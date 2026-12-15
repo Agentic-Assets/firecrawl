@@ -605,7 +605,7 @@ def test_pipeline_refills_during_slow_compute_and_db(tmp_path, monkeypatch, work
     )
     assert any(e[0] == "start" and first_db[2] <= e[2] < first_post[2] for e in events)
     assert len(first_db[1]) == 1  # did not wait to fill a ready cohort
-    assert all(len(unit["sources"]) <= 5 for unit in manifest["pipeline"]["units"])
+    assert all(len(unit["sources"]) == 1 for unit in manifest["pipeline"]["units"])
 
 
 def test_pipeline_same_provider_releases_lane_before_prior_db_finishes(
@@ -721,12 +721,12 @@ def test_pipeline_local_invalid_artifact_is_excluded_before_unit_seals(
     assert manifest["pipeline"]["source_results"]["transwestern"]["state"] == "verified"
 
 
-def test_pipeline_drains_ready_cohort_of_five_without_waiting_to_fill(
+def test_pipeline_drains_ready_sources_as_validated_singleton_units(
     tmp_path, monkeypatch
 ):
     manifest, _, failures = run_schedule(tmp_path, monkeypatch, 4)
     assert not failures
-    assert [len(unit["sources"]) for unit in manifest["pipeline"]["units"]] == [1, 5]
+    assert [len(unit["sources"]) for unit in manifest["pipeline"]["units"]] == [1] * len(SOURCES)
 
 
 @pytest.mark.parametrize("retained_cache", [False, True])
@@ -1530,6 +1530,16 @@ def test_verified_buildout_partition_preserves_later_unit(tmp_path, monkeypatch,
     assert result["emitted_count"] == 2 and result["held_count"] == 1
     assert pipeline_state["source_results"]["hanley"]["state"] == "verified"
     assert [event[1] for event in events if event[0] == "db_start" and source in event[1]] == [(source,)]
+
+
+@pytest.mark.parametrize("pair", [("cbre", "cbre-dealflow"), ("jll", "jll-investor"), ("colliers", "colliers-main")])
+def test_folded_brokerage_sources_each_reach_verified_singleton_unit(tmp_path, monkeypatch, pair):
+    manifest, events, failures = run_schedule(tmp_path, monkeypatch, 2, sources=pair)
+    assert failures == []
+    assert manifest["pipeline"]["status"] == "complete"
+    assert all(manifest["pipeline"]["source_results"][source]["state"] == "verified" for source in pair)
+    units = [event[1] for event in events if event[0] == "db_start"]
+    assert len(units) == 2 and set(units) == {(pair[0],), (pair[1],)}
 
 
 def test_daum_all_held_preseal_keeps_peer_running(tmp_path, monkeypatch):

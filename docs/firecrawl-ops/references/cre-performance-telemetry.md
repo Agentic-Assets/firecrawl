@@ -161,6 +161,12 @@ are attributed once to the owning run/unit rather than to every brokerage.
 Unit before/post timings follow their declared paths and SHA bindings; changed
 or missing reports become gaps. Reused initial/post snapshots are counted once,
 even when the initial snapshot is copied into a unit's evidence directory.
+The timing reader retains a 4 MiB per-report bound and a 64 MiB aggregate
+validation-read budget, owned by `scripts/firecrawl-ops/limits_and_budgets.py`.
+At 797,116 bytes per report, 52 per-source audits and one initial report need
+about 40.3 MiB after deduplication. The aggregate budget leaves
+headroom for growth and retries. Exhausted budgets and invalid report bindings
+remain explicit gaps, with already measured timings retained.
 Per-source rates use collection-to-verified wall time when available; the
 separate acquisition rate retains its collection-only meaning.
 
@@ -600,7 +606,7 @@ An offline report reads at most 1,024 journals and 16 MiB of journal content per
 checkpoint, retaining parsed measurements and reporting a gap if the byte
 budget is exhausted. This accommodates multi-source runs without multiplying
 the same journal scan by the number of brokerages.
-Query timing reads separately allow up to 1,024 unit entries and 16 MiB of
+Query timing reads separately allow up to 1,024 unit entries and 64 MiB of
 report content per checkpoint. Retried preparation units can outnumber sources;
 they do not erase known audit timings. Exhausted budgets retain measurements
 already read and add an explicit evidence gap.

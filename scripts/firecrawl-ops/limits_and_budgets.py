@@ -34,6 +34,10 @@ DOCUMENT_BENCH_MAX_ID_CHARS = 80
 # A single NAI identity preimage exceeded 6 MiB. Allow a broad child to retain
 # multiple proofs without widening parent, validation, artifact or log limits.
 CRE_NOTIFICATION_PIPELINE_CHILD_MANIFEST_MAX_BYTES = 32 * 1024 * 1024
+# Dec 15 full validation reports reached 797,116 bytes. A 52-feed singleton
+# series plus an initial report needs about 40.3 MiB after reused-file dedup;
+# 64 MiB leaves headroom for report growth and retries without unbounded reads.
+CRE_PERFORMANCE_VALIDATION_MAX_TOTAL_BYTES = 64 * 1024 * 1024
 
 # Scope watch-mode reads and limit the age of host samples shown as current.
 CRE_SERIES_ACTIVITY_FILE_MAX_BYTES = 16 * 1024 * 1024

@@ -8,11 +8,11 @@ import os
 import shutil
 import subprocess
 from datetime import datetime, timezone
+from itertools import pairwise
 from pathlib import Path
 
-import pytest
-
 import cre_performance_report as report
+import pytest
 
 RUN = "2026-09-13T120000Z-0123456789ab"
 SERIES = "2026-09-13T115959Z"
@@ -24,7 +24,7 @@ LOG = "jll-collect-attempt-1.log"
 METRICS = f"jll-collect-attempt-1.{COMMAND}.scrape-performance.json"
 
 
-def pipeline_query_evidence(tmp_path, count):
+def pipeline_query_evidence(tmp_path, count, *, report_bytes=0):
     run = tmp_path / RUN
     run.mkdir()
     manifest = {
@@ -41,7 +41,7 @@ def pipeline_query_evidence(tmp_path, count):
                 "source_counts": {"status": "available", "elapsed_ms": 5}
             },
         }
-    ).encode()
+    ).encode().ljust(report_bytes)
     for number in range(1, count + 1):
         name = f"unit-{number:04d}"
         path = run / "pipeline" / name / "validation.json"
@@ -66,6 +66,24 @@ def test_retry_units_beyond_source_count_retain_query_metrics(tmp_path):
     assert (
         sum(frame["queries"]["source_counts"]["elapsed_ms"] for frame in frames) == 260
     )
+
+
+def test_full_registry_production_sized_reports_retain_all_query_metrics(tmp_path):
+    # Dec 15's 39 production reports ranged from 538,398 to 797,116 bytes.
+    # Whitespace gives the synthetic timing fixture that upper observed size
+    # without retaining production query results or allocating many fake rows.
+    run, manifest, size = pipeline_query_evidence(tmp_path, 52, report_bytes=797_116)
+    assert size * 52 > 16 * 1024 * 1024
+    units = manifest["pipeline"]["units"]
+    for previous, unit in pairwise(units):
+        # The previous post-report is reused by the next singleton unit.
+        unit["before_path"] = previous["validation_path"]
+        unit["before_sha256"] = previous["validation_sha256"]
+    frames = report._validation_timings(run, manifest)
+    assert len(frames) == 52
+    assert all("unavailable_code" not in frame for frame in frames)
+    assert all(frame["validation_profile"] == "full" for frame in frames)
+    assert sum(frame["queries"]["source_counts"]["elapsed_ms"] for frame in frames) == 260
 
 
 def test_query_unit_budget_preserves_known_frames_and_exposes_gap(
