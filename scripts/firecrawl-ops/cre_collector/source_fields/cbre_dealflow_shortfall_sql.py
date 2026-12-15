@@ -93,6 +93,9 @@ FROM _flow_offer p CROSS JOIN LATERAL (VALUES
     ('id',p.external_id), ('url',p.source_url), ('pv',p.pv)
 ) v(kind,value)
 WHERE NOT p.detail_held;
+-- Without the actual owner count the planner can expand every brokerage's
+-- URLs and raw JSON before restricting the lock and match passes to CBRE.
+ANALYZE _flow_owner;
 ANALYZE _flow_keys;
 DO $$ BEGIN
   IF (SELECT count(*) FROM _flow_owner) <> 1 THEN

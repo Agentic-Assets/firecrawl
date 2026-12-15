@@ -28,6 +28,7 @@ CASES = {
     "small": [(40, 2500, 2500), (100, 5000, 5000)],
     "large": [(607, 2324, 2340), (1342, 26274, 25866)],
 }
+FLOW_PEER_ROWS = 60_000
 ATTEMPT = "1" * 32
 PROFILE = """
 LOAD 'auto_explain';
@@ -320,6 +321,11 @@ def measure(source, shape, *, shared_first):
         migration = (ROOT.parent / "sql/022_cre_cloud_collector.sql").read_text()
         run(migration.replace("ON DATABASE postgres", "ON DATABASE fixture"))
         run("REVOKE TEMPORARY ON DATABASE fixture FROM PUBLIC;")
+        # Unrelated keys are not inputs to the match budget. A single-broker
+        # fixture cannot expose plans that expand the entire database first.
+        peers = FLOW_PEER_ROWS if source == "flow" and shape == CASES["small"][1] else 0
+        if peers:
+            run(seed("avison", peers, peers))
         run(seed(source, owners, indexed))
         _, log, write_ms = run(PROFILE + write)
         output, second, read_ms = run(PROFILE + read)
@@ -339,6 +345,7 @@ def measure(source, shape, *, shared_first):
             "offers": count,
             "owners": owners,
             "index": indexed,
+            "unrelated_rows_per_table": peers,
             "saved": saved,
             "held": count - saved,
             "write_client_ms": write_ms,
