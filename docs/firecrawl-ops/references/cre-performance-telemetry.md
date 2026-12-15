@@ -586,6 +586,9 @@ python3 tests/run_database_benchmark.py --execute-disposable-fixture --repeats 3
 | CBRE Deal Flow, small | 100 | 5,000 | 5,000 |
 | CBRE Deal Flow, large | 1,342 | 26,274 | 25,866 |
 
+The small Deal Flow case also seeds 60,000 unrelated listings and 60,000
+unrelated source-index rows. These are outside the matching workload and its
+budget. Compare small-case timings only with the same peer population.
 The fixtures include wide Avison evidence, competing aliases and native IDs,
 and deliberate holds. The benchmark runs the actual writers and verifies exact
 receipt membership. It alternates shared projection and direct fallback

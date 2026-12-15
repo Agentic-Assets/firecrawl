@@ -900,8 +900,10 @@ def test_actual_historical_readback_mismatch_is_source_local_except_target(incid
         "preimage": [], "artifact_finished_at": "finish", "job_id": "job", "history_holds": {},
         "binding": {"emitted_count": 100}}
     monkeypatch.setattr(partial, "ingest_subset_context", lambda *args, **kwargs: context)
-    monkeypatch.setattr(partial, "partial_readback_sql",
-        lambda *args: ("SELECT 1", {"conflict": "held"} if mismatch == "held_partition" else {}))
+    def historical_readback(*args, historical):
+        assert historical
+        return "SELECT 1", {"conflict": "held"} if mismatch == "held_partition" else {}
+    monkeypatch.setattr(partial, "partial_readback_sql", historical_readback)
     monkeypatch.setattr(ingest, "load_db_url", lambda _: ("synthetic", None))
     monkeypatch.setattr(ingest, "database_target_fingerprint_from_url",
         lambda _: {"value": "f" * 64 if mismatch == "target" else target})

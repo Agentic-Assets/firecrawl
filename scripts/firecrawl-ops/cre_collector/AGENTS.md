@@ -404,6 +404,11 @@ Key behavior:
   matches) only when the ZIP resolves to that county in the listing's state;
   otherwise verbatim. `cre_validate.py` `quality_by_source` reports `geo_inputs_without_cbsa`
   and `geo_inputs_underived` (report-only).
+- **Partial inserts:** Deal Flow and Colliers use the stored ZIP. NAI and
+  Lyon use the location admitted by their source-specific checks. These paths
+  derive geography only for eligible new parents and verify it on readback.
+  They leave prior geography intact. A missing CBSA can be valid outside a
+  metro area. Historical corrections are a separate operation (AGENTIC-5133).
 - **Coordinate guard:** before geo derives, `guard_row_coordinates` drops lat/lng
   on a provider default pin (`cre_geo.PLACEHOLDER_POINTS`) or in another state
   (nearest centroid within 50 km is elsewhere, none of the listing's state is,

@@ -194,6 +194,59 @@ FROM credeals.cre_brokerages WHERE slug='nai-global';
         assert sql("SELECT count(*) FROM credeals.cre_listings WHERE external_id='infabode:1' AND title='Existing title' AND lat=45.123456789012345 AND lng IS NULL") == "1"
         assert sql("BEGIN; UPDATE credeals.cre_listings SET lat=0 WHERE external_id='infabode:5'; " + gap_readback + "; ROLLBACK;") == "1|1|1"
         sql("""
+INSERT INTO credeals.cre_listings
+ (brokerage_id,external_id,source_url,status,scraped_at,raw_data,county,cbsa_code,cbsa_name,geo_source)
+SELECT id,'infabode:20','https://infabode.com/services/listings/20','active','2026-11-05T09:00:00Z',
+ '{"sourceKey":"nai-global","id":"infabode:20"}'::jsonb,
+ 'Miami-Dade County, FL','33100','Miami-Fort Lauderdale-West Palm Beach, FL','source'
+FROM credeals.cre_brokerages WHERE slug='nai-global';
+""")
+        geo_rows = []
+        for number, region, path in (
+                (20, "CA", "Los Angeles, CA, United States"),
+                (21, "CA", "Los Angeles, CA, United States"),
+                (22, "CA", "Los Angeles, CA"),
+                (23, "FL", "Miami, FL, United States"),
+                (24, "ON", "Toronto, ON, Canada"),
+                (25, "CA", "Los Angeles, CA, United States"),
+                (26, "ON", "Los Angeles, ON, United States"),
+                (27, None, "Los Angeles, United States")):
+            source = post(number)
+            source.update(state=region, country="US", postalCode="90012")
+            location = {"path": path}
+            if number != 25:
+                source.update(latitude=34.066, longitude=-118.2386)
+                location["geometry"] = {"coordinates": [source["longitude"], source["latitude"]]}
+            source["publicPost"]["locations"] = [location]
+            geo_rows.append(stage_post(source, "gen-1"))
+        geo_probe = sql(identity_probe_sql(geo_rows)).split("|", 3)
+        geo_held, geo_before = json.loads(geo_probe[2]), json.loads(geo_probe[3], parse_float=Decimal)
+        assert geo_held == []
+        geo_job = str(uuid.uuid4())
+        start, finish = "2026-11-05T09:59:00Z", "2026-11-05T10:01:00Z"
+        sql(build_partial_sql(geo_rows, geo_held, geo_before, geo_job, start, finish))
+        geo_readback = partial_readback_sql(geo_rows, geo_held, geo_before, geo_job, start, finish)
+        assert sql(geo_readback) == "1|8|0"
+        assert sql("""
+BEGIN;
+UPDATE credeals.cre_listings SET cbsa_code=NULL WHERE external_id='infabode:21';
+UPDATE credeals.cre_listings SET county='Los Angeles County, CA' WHERE external_id='infabode:22';
+""" + geo_readback + "; ROLLBACK;") == "1|8|2"
+        assert json.loads(sql("""
+SELECT json_object_agg(external_id,json_build_array(county,cbsa_code,cbsa_name,geo_source))
+FROM credeals.cre_listings WHERE external_id IN
+ ('infabode:20','infabode:21','infabode:22','infabode:23','infabode:24','infabode:25','infabode:26','infabode:27');
+""")) == {
+            "infabode:20": ["Miami-Dade County, FL", "33100", "Miami-Fort Lauderdale-West Palm Beach, FL", "source"],
+            "infabode:21": ["Los Angeles County, CA", "31080", "Los Angeles-Long Beach-Anaheim, CA", "crosswalk_latlng"],
+            "infabode:22": [None, None, None, None],
+            "infabode:23": [None, None, None, None],
+            "infabode:24": [None, None, None, None],
+            "infabode:25": [None, None, None, None],
+            "infabode:26": [None, None, None, None],
+            "infabode:27": ["Los Angeles County, CA", "31080", "Los Angeles-Long Beach-Anaheim, CA", "crosswalk_latlng"],
+        }
+        sql("""
 INSERT INTO credeals.cre_listings (brokerage_id,external_id,source_url,canonical_url,status,scraped_at,raw_data)
 SELECT id,'infabode:88','https://infabode.com/services/listings/88',
  'https://www.naiglobal.com/listings/?propertyId=post-89','active','2026-11-05T09:00:00Z',
