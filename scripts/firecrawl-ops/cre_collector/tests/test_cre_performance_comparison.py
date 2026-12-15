@@ -21,6 +21,7 @@ def saved_report(*, wall=100, count=20, readback=True):
                 "source": "hanley",
                 "status": "ingested",
                 "staged_unique": count,
+                "verified_current_inventory_unique": count,
                 "database_readback_ok": readback,
                 "quality_no_regression": True,
                 "collection_seconds": wall / 2,
@@ -63,6 +64,16 @@ def test_verified_current_inventory_rate_is_compared_as_a_separate_readback_metr
         "change": 12,
     }
     assert result["causal_improvement_established"] is False
+
+
+@pytest.mark.parametrize("verified", [10, None, True])
+def test_same_staging_with_different_or_unknown_verification_is_unmatched(verified):
+    current, baseline = saved_report(wall=50), saved_report()
+    baseline["sources"][0]["verified_current_inventory_unique"] = 20
+    current["sources"][0]["verified_current_inventory_unique"] = verified
+    comparison = compare_reports(current, baseline)
+    assert comparison["elapsed"]["reduction_percent"] is None
+    assert "hanley:verified_count_changed_or_unknown" in comparison["context_differences"]
 
 
 @pytest.mark.parametrize(

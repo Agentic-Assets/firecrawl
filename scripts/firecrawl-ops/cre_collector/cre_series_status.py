@@ -227,7 +227,7 @@ def child_progress(
         return None
 
 
-def _board_row(phase, checkpoint, result):
+def _board_row(phase, checkpoint, result, *, source=None):
     """Project only bounded counts and flags after the normal qualification check."""
     row = {"phase": phase}
     recovery = checkpoint.get("ingest_recovery")
@@ -235,6 +235,28 @@ def _board_row(phase, checkpoint, result):
         row["rolled_back"] = True
     if phase != "verified":
         return row
+    count, partial = verified_pipeline_counts(source, checkpoint, result)
+    if partial:
+        row["partial"] = True
+    if count is not None:
+        row["count"] = count
+    return row
+
+
+def verified_pipeline_counts(source, checkpoint, result, *, unique=False):
+    """Project saved rows and partial coverage only after pipeline_source_qualified."""
+    windows = checkpoint.get("partial_windows")
+    if source == "colliers" and windows:
+        # Qualification checks each archived window, not the last-result pointer.
+        counts = [item["result"].get("emitted_count") for item in windows
+                  if item["state"] == "verified"]
+        # Multiple writes alone do not prove distinct identities across windows.
+        if not counts or (unique and len(counts) > 1) or any(
+            type(n) is not int or n < 0 for n in counts
+        ):
+            return None, True
+        total = sum(counts)
+        return (total if total <= 999_999_999 else None), True
     readback = checkpoint.get("readback")
     if not isinstance(readback, Mapping):
         readback = {}
@@ -245,13 +267,16 @@ def _board_row(phase, checkpoint, result):
         or readback.get("whole_source_coverage") is False
         or result.get("baseline_hold_retained") is True
     )
-    count = readback.get("expected_staged_unique")
-    if partial:
-        row["partial"] = True
-        count = result.get("emitted_count", count)
-    if type(count) is int and 0 <= count <= 999_999_999:
-        row["count"] = count
-    return row
+    expected = readback.get("expected_staged_unique")
+    count = expected
+    if result.get("partial") is True:
+        # Older DAUM receipts bind the count only through the qualified readback.
+        count = result.get("emitted_count", expected)
+        if expected is not None and (type(expected) is not int or count != expected):
+            return None, True
+    if type(count) is not int or not 0 <= count <= 999_999_999:
+        count = None
+    return count, partial
 
 
 def pipeline_progress(
@@ -356,7 +381,7 @@ def pipeline_progress(
             else:
                 phase = "pending"
             counts[phase] += 1
-            rows[key] = _board_row(phase, checkpoint, results.get(key))
+            rows[key] = _board_row(phase, checkpoint, results.get(key), source=key)
         progress = {"source_workers": config["source_workers"], "rows": rows, **counts}
         if type(child.get("schema_version")) is int and child["schema_version"] == 2:
             activity = active_collection(root, run, manifest, child, fetching, now)

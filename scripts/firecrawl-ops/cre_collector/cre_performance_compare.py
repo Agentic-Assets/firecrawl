@@ -201,6 +201,13 @@ def compare_reports(current: Mapping, baseline: Mapping) -> dict:
         if now.get("staged_unique") != before.get("staged_unique"):
             differences.append(f"{source}:staged_count_changed")
             same_work = False
+        counts = (
+            now.get("verified_current_inventory_unique"),
+            before.get("verified_current_inventory_unique"),
+        )
+        if any(type(n) is not int or n < 0 for n in counts) or counts[0] != counts[1]:
+            differences.append(f"{source}:verified_count_changed_or_unknown")
+            same_work = False
         if now.get("acquisition_quality_signals") != before.get(
             "acquisition_quality_signals"
         ):
