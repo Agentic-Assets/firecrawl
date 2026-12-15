@@ -512,7 +512,8 @@ test("Cushman rejected detail shells never stamp freshness or empty children", a
   }
 });
 
-test("strict Cushman authoritative inventory bypasses cache and never renders details", async () => {
+test("fresh Cushman bypasses cache for both inventory-only and rendered runs", async () => {
+  const oldProperty = process.env.CRE_REQUIRE_FRESH_PROPERTY_DETAILS;
   const oldScrape = firecrawl.scrape;
   const oldStrict = process.env.CRE_REQUIRE_FRESH_DETAILS;
   const oldMode = process.env.CUSHMAN_DETAIL_MODE;
@@ -539,7 +540,8 @@ test("strict Cushman authoritative inventory bypasses cache and never renders de
     }
     return {
       rawHtml: "<html><h1>Strict Property</h1></html>",
-      markdown: "Strict Property",
+      markdown: "# Strict Property\n100 Main Street",
+      metadata: { sourceURL: url, statusCode: 200 },
       links: [],
     };
   };
@@ -561,7 +563,18 @@ test("strict Cushman authoritative inventory bypasses cache and never renders de
     );
     assert.equal(result.listings[0].preserveChildCollections, true);
     assert.equal(result.listings[0].detailObservedAt, undefined);
+
+    delete process.env.CRE_REQUIRE_FRESH_DETAILS;
+    process.env.CRE_REQUIRE_FRESH_PROPERTY_DETAILS = "1";
+    calls.length = 0;
+    const rendered = await srcCushman("sale", 1, false);
+    assert.equal(rendered.listings[0].detailError, undefined);
+    assert.equal(rendered.listings[0].freshnessProvenance.detailScope, "detail_page");
+    assert.equal(calls.length, 2);
+    assert.ok(calls.every((options) => options.maxAge === 0));
   } finally {
+    if (oldProperty === undefined) delete process.env.CRE_REQUIRE_FRESH_PROPERTY_DETAILS;
+    else process.env.CRE_REQUIRE_FRESH_PROPERTY_DETAILS = oldProperty;
     (firecrawl as any).scrape = oldScrape;
     if (oldStrict === undefined) delete process.env.CRE_REQUIRE_FRESH_DETAILS;
     else process.env.CRE_REQUIRE_FRESH_DETAILS = oldStrict;

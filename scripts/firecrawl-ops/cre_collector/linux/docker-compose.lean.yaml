@@ -1,0 +1,8 @@
+# Opt-in trial for a dedicated synchronous CRE scraper. Do not use this on a
+# shared API that accepts async jobs. Change one variable so the comparison
+# can isolate the cost of idle NuQ workers. Keep all five services and the
+# existing browser capacity. Provisioning always starts with the baseline.
+services:
+  api:
+    environment:
+      NUQ_WORKER_COUNT: "0"

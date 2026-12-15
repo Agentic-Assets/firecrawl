@@ -6,7 +6,7 @@ staged value that the database rejects (a field shifted by an unescaped tab, a
 non-integer in an integer column, a value outside a CHECK constraint, or a
 duplicate upsert key) aborts the whole transaction and loses every source's
 rows for that run. These tests run the real ``cre_ingest.py --dry-run`` CLI on
-synthetic collector artifacts that cover the cloud-eligible source partition, then
+synthetic collector artifacts that cover the original cloud source partition, then
 parse the generated SQL and check every staged row against the checked-in
 DDL under ``scripts/firecrawl-ops/sql``. No database, network, or env file is
 used: ``--dry-run`` returns before any credential lookup.
@@ -31,8 +31,9 @@ import cre_ingest
 COLLECTOR = Path(__file__).resolve().parents[1]
 SQL_DIR = COLLECTOR.parent / "sql"
 
-# Mirrors CLOUD_BLOCKED_SOURCE_KEYS in linux/cre_series_launcher.py on the
-# unmerged Linux server kit (PR #579). Keep the two in sync when it lands.
+# Historical offline fixture scope, excluding the eight IP-restricted feeds.
+# Keep testing Marcus & Millichap here. Its separate publisher hold only
+# governs live access in linux/cre_series_launcher.py.
 CLOUD_BLOCKED_SOURCE_KEYS = frozenset(
     {
         "cbre",
