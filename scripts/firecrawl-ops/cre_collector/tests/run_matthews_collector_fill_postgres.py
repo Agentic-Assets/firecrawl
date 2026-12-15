@@ -59,7 +59,7 @@ SELECT id, x, 'https://www.matthews.com/properties/'||x,'https://www.matthews.co
         code, dirty=refresh.git_identity()
         assert not dirty, "test must run on a clean committed tree"
         with tempfile.TemporaryDirectory(prefix="matthews-owned-fixture-") as scratch:
-            work=Path(scratch); root=work/"fixture-generation"; (root/"rejected").mkdir(parents=True)
+            work=Path(scratch).resolve(); root=work/"fixture-generation"; (root/"rejected").mkdir(parents=True)
             original=root/"rejected"/"matthews.json"; original.write_bytes(raw); os.chmod(original,0o600)
             attempt={"number":1,"rc":1,"started_at":started,"finished_at":finished,
                 "rejected_artifact":"rejected/matthews.json","rejected_artifact_sha256":hashlib.sha256(raw).hexdigest()}
