@@ -4,13 +4,21 @@ import uuid
 from collections import defaultdict
 
 from cre_ingest import lifecycle_transaction_lock_sql, sql_lit
+from cre_partial_identity_sql import (
+    CHILDREN,
+    child_snapshot_sql,
+    competing_owners_sql,
+    lock_ownership_sql,
+    postimage_digest_sql,
+    url_key_sql,
+)
 from source_fields.postgres_input import (
     has_invalid_json_text,
     project_raw_display_fields,
     project_stage_display_fields,
 )
 
-from avison.partition import _owned_url, _urls, encode, stage
+from avison.partition import SOURCE, _owned_url, _urls, encode, stage
 
 # Columns mapped by the ordinary production normalizer. Identity, lifecycle,
 # source clocks and coordinates are guarded separately.
@@ -26,7 +34,6 @@ FILL_FIELDS = (
     "price_per_unit", "grm", "price_per_acre", "num_rooms", "revpar", "clear_height_ft", "dock_doors",
     "drive_in_doors", "power_service", "rail_served",
 )
-CHILDREN = ("contacts", "documents", "images", "media", "links")
 HISTORY = "avisonPositiveObservations"
 
 
@@ -54,23 +61,6 @@ def _payload(data, generation, digest, attempt):
             **{field: row.get(field) or [] for field in CHILDREN},
         })
     return result
-
-
-def _url(value):
-    """Conservatively detect historic URLs with tracking suffixes or HTTP spelling."""
-    return (
-        f"(regexp_replace(lower(substring({value} from '^https?://[^/?#]+')), '^http:', 'https:')"
-        f" || rtrim(split_part(split_part(substring({value} from '^https?://[^/?#]+(.*)$'), '?', 1), '#', 1), '/'))"
-    )
-
-
-def _table_children(listing):
-    fields = ", ".join(
-        f"'{name}',COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) "
-        f"FROM credeals.cre_listing_{name} c WHERE c.listing_id={listing}.id),'[]'::jsonb)"
-        for name in CHILDREN
-    )
-    return f"jsonb_build_object({fields})"
 
 
 def _same_geography(stored, incoming, fields=("address", "city", "state", "zip")):
@@ -104,8 +94,13 @@ def build_sql(data, binding, attempt_id):
     assignments = ",\n  ".join(f"{field}={_fill(field)}" for field in FILL_FIELDS)
     projected = ", ".join(FILL_FIELDS)
     input_columns = ", ".join("staged." + field for field in FILL_FIELDS)
+    conflicts = competing_owners_sql("_avison_resolved", """
+      SELECT s.firm, s.external_id, 'url' AS kind, a.url AS value
+      FROM _avison_resolved s
+      CROSS JOIN LATERAL jsonb_array_elements_text(s.payload->'aliases') a(url)""")
     return f"""
 BEGIN;
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
 SET LOCAL TIME ZONE 'UTC';
 SET LOCAL extra_float_digits=3;
 SET LOCAL standard_conforming_strings=on;
@@ -119,39 +114,12 @@ DO $$ BEGIN
   IF (SELECT count(*) FROM _avison_resolved) <> {len(payload)} THEN
     RAISE EXCEPTION 'Avison brokerage or staged records changed';
   END IF;
-  -- Match the ordinary writer's index-before-parent lock order. The current
-  -- brokerage's index and parents are bounded by the source, and this also
-  -- protects stored historical URL owners that were absent from the feed.
-  PERFORM si.id FROM credeals.cre_source_index si
-    WHERE si.brokerage_id=(SELECT id FROM credeals.cre_brokerages WHERE slug='avison-young')
-    ORDER BY si.id FOR UPDATE;
-  PERFORM l.id FROM credeals.cre_listings l
-    WHERE l.brokerage_id=(SELECT id FROM credeals.cre_brokerages WHERE slug='avison-young')
-    ORDER BY l.id FOR UPDATE;
+{lock_ownership_sql(SOURCE)}
 END $$;
 CREATE TEMP TABLE _avison_before ON COMMIT DROP AS
--- Normalize each historical owner once under the same locks and snapshot.
--- Keep inactive, deleted and unidentified owners in the conflict set.
-WITH owners AS MATERIALIZED (
-  SELECT l.brokerage_id AS firm, l.external_id, {_url('u.url')} AS url
-  FROM credeals.cre_listings l
-  CROSS JOIN LATERAL (VALUES (l.source_url), (l.canonical_url)) u(url)
-  WHERE l.brokerage_id IN (SELECT firm FROM _avison_resolved)
-  UNION ALL
-  SELECT si.brokerage_id, si.external_id, {_url('si.url')}
-  FROM credeals.cre_source_index si
-  WHERE si.brokerage_id IN (SELECT firm FROM _avison_resolved)
-), aliases AS MATERIALIZED (
-  SELECT s.firm, s.external_id, a.url
-  FROM _avison_resolved s
-  CROSS JOIN LATERAL jsonb_array_elements_text(s.payload->'aliases') a(url)
-), conflicts AS (
-  SELECT DISTINCT a.firm, a.external_id
-  FROM aliases a JOIN owners o ON o.firm=a.firm AND o.url COLLATE "C"=a.url
-    AND o.external_id IS DISTINCT FROM a.external_id
-)
+WITH {conflicts}
 SELECT s.external_id, own.id AS listing_id, to_jsonb(own) AS prior,
-       {_table_children("own")} AS children,
+       {child_snapshot_sql("own")} AS children,
        conflict.firm IS NOT NULL OR EXISTS (
          SELECT 1 FROM credeals.cre_source_index si
          WHERE si.brokerage_id=s.firm AND si.external_id=s.external_id
@@ -160,7 +128,7 @@ SELECT s.external_id, own.id AS listing_id, to_jsonb(own) AS prior,
        ) OR (own.id IS NOT NULL AND (
          own.deleted_at IS NOT NULL OR own.status IS DISTINCT FROM 'active'
          OR own.source_url IS DISTINCT FROM s.source_url
-         OR (own.canonical_url IS NOT NULL AND NOT COALESCE(s.payload->'aliases' ? {_url("own.canonical_url")},false))
+         OR (own.canonical_url IS NOT NULL AND NOT COALESCE(s.payload->'aliases' ? {url_key_sql("own.canonical_url")},false))
          OR jsonb_typeof(own.raw_data) IS DISTINCT FROM 'object'
          OR COALESCE(own.raw_data->>'sourceKey',own.raw_data#>>'{{primary,sourceKey}}') IS DISTINCT FROM 'avison-young'
          OR COALESCE(own.raw_data#>>'{{secondary_pass,sourceKey}}','avison-young') <> 'avison-young'
@@ -204,11 +172,11 @@ DO $$ BEGIN
      OR EXISTS (
        SELECT 1 FROM _avison_before b
        JOIN credeals.cre_listings l ON l.id=b.listing_id
-       WHERE (b.held AND (b.prior IS DISTINCT FROM to_jsonb(l) OR b.children <> {_table_children("l")}))
+       WHERE (b.held AND (b.prior IS DISTINCT FROM to_jsonb(l) OR b.children <> {child_snapshot_sql("l")}))
          OR (NOT b.held AND (l.deleted_at IS NOT NULL OR l.status IS DISTINCT FROM 'active'
             OR (l.raw_data - '{HISTORY}') IS DISTINCT FROM ((b.prior->'raw_data') - '{HISTORY}')
             OR NOT (l.raw_data->'{HISTORY}') @> COALESCE(b.prior#>'{{raw_data,{HISTORY}}}', '[]'::jsonb)
-            OR NOT {_table_children("l")} @> b.children
+            OR NOT {child_snapshot_sql("l")} @> b.children
             OR EXISTS (
                SELECT 1 FROM jsonb_each(b.prior) value(key,value)
                WHERE value.key NOT IN ('raw_data','updated_at')
@@ -231,8 +199,9 @@ SELECT {sql_lit(job_id)}::uuid,b.id,'partial',
           'held',COALESCE((SELECT jsonb_agg(external_id ORDER BY external_id) FROM _avison_before WHERE held),'[]'::jsonb),
           'written',COALESCE((SELECT jsonb_agg(jsonb_build_object(
              'external_id',l.external_id,'listing_id',l.id,'transaction_type',l.transaction_type,
-             'digest',{_postimage_digest("l")}) ORDER BY l.external_id)
-             FROM _avison_written a JOIN credeals.cre_listings l ON l.id=a.id),'[]'::jsonb)
+             'digest',{postimage_digest_sql("l", "membership.records")}) ORDER BY l.external_id)
+             FROM _avison_written a JOIN credeals.cre_listings l ON l.id=a.id
+             LEFT JOIN membership ON membership.id=l.id),'[]'::jsonb)
        )::text,
        {sql_lit("avison-partial:" + attempt_id)}
 FROM credeals.cre_brokerages b WHERE b.slug='avison-young';
@@ -245,24 +214,24 @@ def _digest_inputs(ids):
     return f"""
 listing_keys AS MATERIALIZED (
   SELECT l.id, l.brokerage_id, l.external_id,
-         {_url('l.source_url')} AS source, {_url('l.canonical_url')} AS canonical
+         {url_key_sql('l.source_url')} AS source, {url_key_sql('l.canonical_url')} AS canonical
   FROM credeals.cre_listings l WHERE l.id IN ({ids})
-), index_keys AS MATERIALIZED (
-  SELECT idx.id, idx.brokerage_id, idx.external_id, {_url('idx.url')} AS url, to_jsonb(idx) AS original
+), index_rows AS MATERIALIZED (
+  SELECT idx.id, idx.brokerage_id, idx.external_id, {url_key_sql('idx.url')} AS url, to_jsonb(idx) AS original
   FROM credeals.cre_source_index idx
   WHERE idx.brokerage_id IN (SELECT brokerage_id FROM listing_keys)
+), index_keys AS MATERIALIZED (
+  SELECT idx.id, idx.brokerage_id, k.kind, k.value
+  FROM index_rows idx CROSS JOIN LATERAL (VALUES ('id',idx.external_id), ('url',idx.url)) k(kind,value)
+), pairs AS (
+  SELECT DISTINCT l.id AS listing_id, idx.id AS index_id
+  FROM listing_keys l CROSS JOIN LATERAL (VALUES ('id',l.external_id), ('url',l.source), ('url',l.canonical)) k(kind,value)
+  JOIN index_keys idx ON idx.brokerage_id=l.brokerage_id AND idx.kind=k.kind AND idx.value=k.value
 ), membership AS MATERIALIZED (
-  SELECT k.id, jsonb_agg(idx.original ORDER BY idx.id) AS records
-  FROM listing_keys k JOIN index_keys idx ON idx.brokerage_id=k.brokerage_id
-    AND (idx.external_id=k.external_id OR idx.url IN (k.source,k.canonical))
-  GROUP BY k.id
+  SELECT p.listing_id AS id, jsonb_agg(idx.original ORDER BY idx.id) AS records
+  FROM pairs p JOIN index_rows idx ON idx.id=p.index_id
+  GROUP BY p.listing_id
 )"""
-
-
-def _postimage_digest(listing):
-    index_rows = f"COALESCE((SELECT records FROM membership WHERE id={listing}.id),'[]'::jsonb)"
-    return (f"encode(sha256(convert_to(jsonb_build_object('listing',to_jsonb({listing}),"
-            f"'children',{_table_children(listing)},'sourceIndex',{index_rows})::text,'UTF8')),'hex')")
 
 
 def _append_children():
@@ -328,9 +297,10 @@ WITH occupied AS (
   SELECT e.value AS entry
   FROM job j CROSS JOIN LATERAL jsonb_array_elements(j.receipt->'written') e(value)
 ), {_digest_inputs("SELECT (entry->>'listing_id')::uuid FROM expected")}, current AS (
-  SELECT e.entry,l.id,l.external_id,l.transaction_type,{_postimage_digest("l")} AS digest
+  SELECT e.entry,l.id,l.external_id,l.transaction_type,{postimage_digest_sql("l", "membership.records")} AS digest
   FROM expected e LEFT JOIN credeals.cre_listings l ON l.id=(e.entry->>'listing_id')::uuid
     AND l.external_id=e.entry->>'external_id' AND l.status='active' AND l.deleted_at IS NULL
+  LEFT JOIN membership ON membership.id=l.id
 )
 SELECT jsonb_build_object(
   'occupied',(SELECT hits FROM occupied),

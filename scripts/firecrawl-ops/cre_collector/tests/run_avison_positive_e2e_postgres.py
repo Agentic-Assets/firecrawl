@@ -19,6 +19,7 @@ from avison.admission import check_result
 from avison.partition import project, stage
 from avison.sql import build_sql, readback_sql
 from cre_ingest import database_target_fingerprint_from_url, find_psql, sql_lit
+from cre_partial_identity_sql import postimage_digest_sql
 from run_franklin_partial_e2e_postgres import disposable_cluster
 from test_avison_property_mode_contract import collect
 from test_avison_settled_rate_limit import bind_capture, spool_from_fixture
@@ -224,11 +225,23 @@ SELECT id,'9003',{sale},'active','Existing sale title',NULL,'{{"sourceKey":"avis
 FROM credeals.cre_brokerages WHERE slug='avison-young';
 INSERT INTO credeals.cre_listing_documents (listing_id,url,title)
 SELECT id,'https://example.test/prior.pdf','Historic PDF' FROM credeals.cre_listings WHERE external_id='9003';
+INSERT INTO credeals.cre_source_index (brokerage_id,external_id,source_key,url)
+SELECT id,'9003','avison-young',{sale} FROM credeals.cre_brokerages WHERE slug='avison-young';
 """)
         first = "1" * 32
         psql(root, build_sql(data, binding, first))
-        result = check_result(data, binding, json.loads(psql(root, readback_sql(data, binding, first))[-1]))
+        receipt = json.loads(psql(root, readback_sql(data, binding, first))[-1])
+        result = check_result(data, binding, receipt)
         assert result["active_count"] == 2, result
+        # ID and both URL columns lead to the same index row. The digest uses
+        # that row once, with the original JSON and stable UUID ordering.
+        expected_digest = psql(root, f"""
+SET TIME ZONE 'UTC'; SET extra_float_digits=3;
+SELECT {postimage_digest_sql('l', 'jsonb_build_array(to_jsonb(si))')}
+FROM credeals.cre_listings l
+JOIN credeals.cre_source_index si USING (brokerage_id,external_id) WHERE l.external_id='9003';
+""")
+        assert [row["digest"] for row in receipt["receipt"]["written"] if row["external_id"] == "9003"] == expected_digest
         # The normalized historical owner can have no external ID. Duplicate
         # matches across listing columns must still hold exactly one candidate.
         foreign_owner = f"""
@@ -238,7 +251,8 @@ FROM credeals.cre_brokerages WHERE slug='avison-young';
 """
         held_attempt = "9" * 32
         probe = build_sql(data, binding, held_attempt).removesuffix("COMMIT;\n")
-        assert psql(root, probe.replace("BEGIN;", "BEGIN;" + foreign_owner, 1) + """
+        partition = "CREATE TEMP TABLE _avison_before"
+        assert psql(root, probe.replace(partition, foreign_owner + partition, 1) + """
 SELECT external_id FROM _avison_before WHERE held ORDER BY external_id;
 ROLLBACK;
 """) == ["9006"]
