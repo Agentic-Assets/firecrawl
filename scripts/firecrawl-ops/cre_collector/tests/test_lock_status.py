@@ -97,5 +97,7 @@ def test_replaced_authority_path_is_unknown(tmp_path, monkeypatch):
     replacement.write_text("v1 neutral\n")
     original_lstat = os.lstat
     calls = iter([original_lstat(path), original_lstat(replacement)])
-    monkeypatch.setattr(os, "lstat", lambda _path: next(calls))
-    assert observe(path) == "unsafe"
+    # The two simulated inode reads must end before fixture cleanup checks locks.
+    with monkeypatch.context() as probe:
+        probe.setattr(os, "lstat", lambda _path: next(calls))
+        assert observe(path) == "unsafe"
