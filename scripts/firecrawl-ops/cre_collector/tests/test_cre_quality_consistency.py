@@ -29,10 +29,11 @@ def psf_assignment():
 
 def test_primary_conflicts_only_gate_active_parents():
     sql = cre_validate.QUERIES["primary_child_conflicts"]
-    assert sql.count("JOIN credeals.cre_listings l ON l.id = c.listing_id") == 2
-    assert sql.count("l.deleted_at IS NULL") == 2
+    assert sql.count("JOIN credeals.cre_listings l ON l.id = c.listing_id") == 1
+    assert "l.deleted_at IS NULL AS active" in sql
+    assert "WHERE active ORDER BY child_type" in sql
     historical = cre_validate.HISTORICAL_PRIMARY_CHILD_CONFLICTS_QUERY
-    assert historical.count("l.deleted_at IS NOT NULL") == 2
+    assert "WHERE NOT active ORDER BY child_type" in historical
     assert "historical_primary_child_conflicts" not in cre_validate.QUERIES
 
 

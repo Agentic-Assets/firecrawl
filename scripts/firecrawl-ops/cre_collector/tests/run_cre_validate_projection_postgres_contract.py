@@ -59,6 +59,27 @@ FROM credeals.cre_listings WHERE external_id = 'investor:prefix'
 UNION ALL
 SELECT id, 'https://fixture.test/property.pdf'
 FROM credeals.cre_listings WHERE external_id = 'investor:prefix';
+
+UPDATE credeals.cre_listing_contacts SET is_primary = true;
+INSERT INTO credeals.cre_listing_images(listing_id, url, is_primary)
+SELECT id, 'https://fixture.test/' || n, true FROM credeals.cre_listings
+CROSS JOIN generate_series(1, 2) n WHERE external_id = 'legacy-deleted';
+
+-- Broken historical links must count as orphans, never as active or deleted
+-- parent conflicts. Only this disposable fixture drops the FK.
+ALTER TABLE credeals.cre_listing_images DROP CONSTRAINT cre_listing_images_listing_id_fkey;
+INSERT INTO credeals.cre_listing_images(listing_id, url, is_primary)
+SELECT '00000000-0000-0000-0000-000000000001', 'https://fixture.test/orphan/' || n, true
+FROM generate_series(1, 2) n;
+
+-- Simulate a historical source index with repeated and stale identities.
+DROP INDEX credeals.cre_source_index_uq;
+INSERT INTO credeals.cre_source_index(brokerage_id, external_id, source_key, last_enumerated_at)
+SELECT brokerage_id, external_id, source_key, clock::timestamptz
+FROM credeals.cre_listings CROSS JOIN (VALUES
+    ('jll-investor', '2040-01-01Z'), ('jll-investor', '2040-02-01Z'),
+    ('jll-investor', NULL), ('jll', '2041-01-01Z')
+) clocks(source_key, clock) WHERE external_id = 'investor:prefix';
 """
 
 
@@ -177,6 +198,19 @@ def main():
                 reduced = assert_same_report(db_url, preflight, snapshot)
                 assert all(seeded[name] == reduced[name] for name in preflight)
                 assert seeded["freshness_generations"]
+                investor = next(row for row in seeded["inventory_generation_fingerprints"]
+                                if row["source_key"] == "jll-investor")
+                assert investor["row_count"] == "2"
+                assert investor["max_observation_at"] == "2040-02-01 00:00:00Z"
+                assert seeded["primary_child_conflicts"] == [
+                    {"child_type": "contacts", "listings": "1"}
+                ]
+                assert seeded["historical_primary_child_conflicts"] == [
+                    {"child_type": "images", "listings": "1"}
+                ]
+                assert [row for row in seeded["orphans"] if row["orphan_rows"] != "0"] == [
+                    {"child_type": "images", "orphan_rows": "2"}
+                ]
                 assert any(
                     row["source_key"] == "jll" and row["soft_deleted"] == "1"
                     for row in seeded["source_counts"]

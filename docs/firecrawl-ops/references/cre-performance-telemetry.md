@@ -216,8 +216,8 @@ are newly on the market. Its `refreshed_since` instead filters `scraped_at`, the
 detail-observation clock. Inventory-only updates and child-preserving updates
 without admitted current detail proof can retain an older clock, so this value
 is not a complete inventory-refresh count. Report these fields separately from
-generation-qualified counts. Each report query uses its own read-only
-transaction; while a writer is active, the report is not one atomic snapshot.
+generation-qualified counts. All sections use one repeatable-read, read-only
+snapshot, including when a writer is active.
 
 A refreshed existing row is also not necessarily a changed business record.
 The current upsert updates existing rows and their `updated_at` even when the
@@ -350,6 +350,14 @@ fail-closed. Missing, malformed, duplicated, or structurally invalid optional
 timing output becomes a bounded `unavailable_code` and does not invalidate an
 otherwise complete result frame. Timing metadata never stores SQL, raw psql
 output, credentials, connection strings, or provider bodies.
+
+On a session that supports temporary tables, the validator gathers planner
+statistics on its private listing projection after `source_counts`. That setup
+is included only in command wall time. When the report includes both primary
+conflict checks, the active check computes both groups once and the historical
+check reads its own totals. Compare the two timings together across versions.
+The historical group stays outside active quality decisions. Without session
+affinity or temporary-table privileges, the checks run independently.
 
 Request latency excludes backoff. Histogram percentiles are approximate upper
 bounds; overflow has no finite upper bound and is unknown in the summary.

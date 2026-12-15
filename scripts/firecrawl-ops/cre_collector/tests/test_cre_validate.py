@@ -371,10 +371,13 @@ def test_inventory_generation_fingerprint_matches_consumer_readback_tuple():
     assert SOURCE_KEY_SQL in sql
     assert "JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id" in sql
     assert (
-        "coalesce(source_identity.last_enumerated_at, canonical.last_seen_at)" in sql
+        "coalesce(si.last_enumerated_at, canonical.last_seen_at)" in sql
     )
     assert "si.source_key = canonical.source_id" in sql
-    assert "ORDER BY si.last_enumerated_at DESC NULLS LAST, si.id DESC" in sql
+    assert "max(last_enumerated_at) AS last_enumerated_at" in sql
+    assert "GROUP BY brokerage_id, external_id, source_key" in sql
+    assert "si.brokerage_id = canonical.brokerage_id" in sql
+    assert "si.external_id = canonical.external_id" in sql
     assert "WHERE l.deleted_at IS NULL" in sql
     assert "l.brokerage_id::text" not in sql
     assert "source_identity.source_key" not in sql
@@ -1120,6 +1123,21 @@ def test_validation_profiles_share_one_narrow_projection_in_source_counts(profil
     projection, variants = cre_validate._shared_validation_queries(queries)
     decode = "l.raw_data #> '{}'::text[]"
     assert projection.count(decode) == 1
+    script = cre_validate._build_query_batch_script(queries, share_projection=True)
+    analyze = "ANALYZE pg_temp.cre_validate_listings (id, deleted_at, source_key);"
+    assert script.count(analyze) == 1
+    assert script.index("INSERT INTO pg_temp.cre_validate_listings") < script.index(analyze)
+    assert script.index(analyze) < script.index(variants["child_counts"])
+    assert analyze not in cre_validate._build_query_batch_script(queries)
+    assert "count(i.listing_id)" in variants["child_counts"]
+    if profile == cre_validate.FULL_VALIDATION_PROFILE:
+        primary = variants["primary_child_conflicts"]
+        history = variants["historical_primary_child_conflicts"]
+        assert primary.count("credeals.cre_listing_images") == 1
+        assert "credeals." not in history
+        assert "WHERE NOT active" in history
+    else:
+        assert cre_validate.PRIMARY_SUMMARY not in script
     assert variants["source_counts"].count(decode) == 1
     assert all(decode not in sql for name, sql in variants.items() if name != "source_counts")
     assert " AS raw_data" not in projection.split("FROM credeals.cre_listings", 1)[0]
