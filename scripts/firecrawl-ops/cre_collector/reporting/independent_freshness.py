@@ -151,10 +151,10 @@ def _feed_status(source, policy, raw, record, now, valid, condition):
         and now < due + timedelta(seconds=grace)
     )
     started = due is not None and attempt is not None and attempt >= due
-    # A batch publishes receipts only after its one full audit. Its saved feeds
-    # are not stale while that audit is owed, within the same launch grace.
+    # The host only extends grace for saved feeds with a live batch owner.
     awaiting_audit = (
         raw.get("awaitingAudit") is True
+        and raw.get("inProgress") is True
         and started
         and now < due + timedelta(seconds=grace)
     )

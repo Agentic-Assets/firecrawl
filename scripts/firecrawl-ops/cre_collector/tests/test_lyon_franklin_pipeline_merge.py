@@ -11,11 +11,14 @@ import cre_refresh_pipeline as pipeline
 
 @pytest.mark.parametrize("order", [("lyon-stahl", "franklin-street"), ("franklin-street", "lyon-stahl")])
 def test_mixed_partial_batch_uses_distinct_source_claims_in_both_orders(tmp_path, monkeypatch, order):
-    root = tmp_path / "run"
+    root = tmp_path / "2026-07-29T120000Z"
     root.mkdir()
     manifest = refresh.new_manifest(root, git_sha="a" * 40, git_dirty=False, sources=order, page_cap=1,
         concurrency=1, pipeline=True, database_target={"algorithm": "sha256", "value": "b" * 64})
-    manifest["preflight"]["shared_lock"] = str(tmp_path / "private.lock")
+    before = root / "pre-validation.json"
+    before.write_text("{}")
+    manifest["preflight"].update(shared_lock=str(tmp_path / "private.lock"),
+                                 validation_path=before.name, validation_sha256=refresh.sha256_file(before))
     manifest["pipeline"] = {"source_timings": {source: {} for source in order}, "commit_sequence": 0}
     for source in order:
         artifact = root / (source + ".json")

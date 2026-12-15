@@ -373,6 +373,11 @@ def test_batch_load_counts_only_after_the_batch_full_audit(tmp_path, status, qua
     row = result["sources"][0]
     assert row["quality_no_regression"] is quality
     assert row["verified_current_inventory_unique"] == (1 if status == "passed" else None)
+    if status == "passed":
+        (run / "batch-audit.json").unlink()
+        missing = report.build_report(series_dir, now=PIPELINE_NOW)["sources"][0]
+        assert missing["verified_current_inventory_unique"] is None
+        assert missing["quality_no_regression"] is None
 
 
 @pytest.mark.parametrize(

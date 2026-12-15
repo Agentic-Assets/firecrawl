@@ -246,16 +246,17 @@ def test_saved_feed_is_not_stale_while_its_batch_audit_is_owed(monkeypatch):
     old = (NOW - timedelta(hours=25)).isoformat()
     db["jobs"][0]["completed"] = host["sources"]["svn"]["receipts"][0]["completeAt"] = old
 
-    def incidents(now, awaiting):
+    def incidents(now, awaiting, *, in_progress):
         db["checkedAt"] = host["observedAt"] = now.isoformat()
-        host["sources"]["svn"].update(inProgress=awaiting, awaitingAudit=awaiting)
+        host["sources"]["svn"].update(inProgress=in_progress, awaitingAudit=awaiting)
         cfg, ev = cloud.observe(TARGET, host, db, {}, now)
         return cloud.monitor.evaluate(cfg, ev, now=now)[0]["activeIncidentIds"]
 
-    assert "svn:coverage" not in incidents(NOW, True)
-    assert "svn:coverage" in incidents(NOW, False)
+    assert "svn:coverage" not in incidents(NOW, True, in_progress=True)
+    assert "svn:coverage" in incidents(NOW, True, in_progress=False)
+    assert "svn:coverage" in incidents(NOW, False, in_progress=False)
     # The 03:00 UTC start plus the 20-hour grace bounds an audit that never ends.
-    assert "svn:coverage" in incidents(NOW.replace(hour=23), True)
+    assert "svn:coverage" in incidents(NOW.replace(hour=23), True, in_progress=True)
 
 
 def test_pending_delivery_keeps_intervening_incident(monkeypatch, tmp_path, capsys):

@@ -30,8 +30,8 @@ def read_record(lock_path, name):
     finally:
         os.close(directory)
     data = json.loads(raw)
-    if not isinstance(data, dict):
-        raise ValueError("partial cursor evidence invalid")
+    if not isinstance(data, dict) or not data:
+        raise ValueError("empty or malformed owner record")
     return data
 
 

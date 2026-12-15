@@ -11,7 +11,7 @@ database target binding and query-result parsing follow the same path.
 | Profile | Use | Evidence |
 |---|---|---|
 | `full` (default) | Standalone validation, post-ingest audit and recovery | All normal validation queries, historical child diagnostic and optional exact artifact-job query |
-| `brokerage` | Before and after one load of a multi-source batch | Every `full` family for one brokerage, named in `audit_brokerage` |
+| `brokerage` | Before and after one load of a multi-source batch | Families attributable to the brokerage named in `audit_brokerage`, plus the lifecycle schema check and applicable exact artifact probes |
 | `checkpoint-preflight` | Checkpoint before collection only | Lifecycle schema contract, source counts, duplicates, bad child URLs, primary child conflicts, orphans, quality by source and child counts |
 
 The SQL of a family is identical in the full and preflight profiles. Lifecycle admission, unsupported
@@ -27,8 +27,9 @@ runs one full audit after the last load
 ([AGENTIC-7028](https://linear.app/agenticassets/issue/AGENTIC-7028)). The scope is
 the brokerage, not the feed, because CBRE, JLL and Colliers each hold two feeds
 that share identities. The brokerage predicate is added to the full audit's own
-SQL, so there is no second copy of a family. The lifecycle contract, orphans and
-search smoke have no brokerage and stay database-wide.
+SQL, so there is no second copy of a family. The lifecycle schema check still
+runs for each load. Orphan counts are compared between the startup and final
+audits. Search smoke runs in the final audit.
 
 The full audit is compared with the batch's starting report plus the change each
 load's own check already judged. An improvement from one load therefore cannot
@@ -37,8 +38,20 @@ source, recovery and rollback keep a full audit.
 
 A brokerage report uses scope `one_brokerage_around_one_batch_load_only`. Every
 reader that needs a full report uses the batch's passed audit or refuses. A
-stopped batch leaves its audit owed: see
-[stage overlap](../../../scripts/firecrawl-ops/cre_collector/START_HERE.md#opt-in-stage-overlap).
+stopped batch leaves a pending record beside the writer lock. It identifies the
+run directory, target and original startup report digest. If the comparison
+evidence is missing or has changed, the debt stays pending and the next writer
+cannot proceed. A completed comparison that finds a regression fails the run
+and records the finding before clearing the pending record.
+
+An uncatchable stop can also leave the separate owner recovery fence active.
+Resolve the original writer's settlement through the existing recovery procedure
+before a fresh owner can perform the full audit. The simulated debt test does
+not exercise recovery of a killed lock holder. Before restoring a checkout or
+timer pin that predates this protocol, verify under writer exclusion that no
+pending debt remains. Older code cannot enforce this fence. Keep the scheduled
+writer held until the debt is settled by a compatible checkout. See the
+[stage overlap procedure](../../../scripts/firecrawl-ops/cre_collector/START_HERE.md#opt-in-stage-overlap).
 
 `tests/run_brokerage_audit_postgres_contract.py` plants one fault per family in a
 disposable PostgreSQL database and requires the same finding from both scopes.

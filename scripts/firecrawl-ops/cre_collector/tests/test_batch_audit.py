@@ -4,7 +4,10 @@ import json
 import os
 import signal
 
+import cre_checkpoint_refresh as refresh
+import cre_validate
 import pytest
+from recovery import batch_audit
 from test_cre_pipeline_preseal_gate import TARGET
 from test_cre_pipeline_preseal_gate import closed_pipeline as _closed_pipeline
 from test_cre_preflight_validation_profile import (
@@ -12,10 +15,6 @@ from test_cre_preflight_validation_profile import (
     declared_full,
     reduced,
 )
-
-import cre_checkpoint_refresh as refresh
-import cre_validate
-from recovery import batch_audit
 
 closed_pipeline = _closed_pipeline
 FEEDS = ("cbre", "cbre-dealflow", "svn")
@@ -108,6 +107,25 @@ def test_fault_outside_every_loaded_brokerage_fails_the_batch(batch, hidden):
         batch_audit.passed_audit(batch.root, batch.manifest)
 
 
+@pytest.mark.parametrize("closed_pipeline", [("cbre", "svn")], indirect=True)
+def test_batch_compares_orphans_only_in_database_wide_reports(batch):
+    def add_orphan(report, written):
+        if report.get("audit_brokerage") is not None:
+            assert "orphans" not in report["queries"]
+            assert "search_smoke" not in report["queries"]
+        elif written:
+            report["queries"]["orphans"] = [{"child_type": "images", "orphan_rows": "1"}]
+
+    batch.mutations["audit"] = add_orphan
+    with pytest.raises(refresh.GlobalStageError, match="full batch audit failed"):
+        batch.run()
+
+    debt = batch.manifest["pipeline"]["batch_audit"]
+    assert debt["status"] == "failed"
+    assert any("orphans" in failure for failure in debt["failures"])
+    assert not marker(batch).exists()
+
+
 def rewrite_audit(root, child, *, rebind=True, **changes):
     path = root / "batch-audit.json"
     report = {**json.loads(path.read_text()), **changes}
@@ -139,6 +157,7 @@ def test_killed_batch_forces_a_full_audit_before_the_next_write(
     kill_during_second_write(batch)
     record = json.loads(marker(batch).read_text())
     assert record["runId"] == batch.root.name and record["targetSha256"] == TARGET
+    assert record["beforeSha256"] == batch.manifest["preflight"]["validation_sha256"]
     assert json.loads((batch.root / "manifest.json").read_text())["status"] == "running"
 
     # Any other listing writer, and any other batch, is refused outright.
@@ -195,6 +214,65 @@ def test_killed_batch_forces_a_full_audit_before_the_next_write(
     assert paid["run_id"] == batch.root.name
     assert paid["status"] == ("failed" if fault else "passed")
     assert not marker(batch).exists()
+
+
+@pytest.mark.parametrize("closed_pipeline", [("cbre", "svn")], indirect=True)
+@pytest.mark.parametrize(
+    "fault", ["missing_baseline", "rebound_baseline", "changed_target", "escaped_unit", "linked_unit"]
+)
+def test_stopped_batch_incomplete_evidence_keeps_debt(batch, tmp_path, monkeypatch, fault):
+    kill_during_second_write(batch)
+    record_bytes = marker(batch).read_bytes()
+    manifest_path = batch.root / "manifest.json"
+    stopped = json.loads(manifest_path.read_bytes())
+    baseline = batch.root / stopped["preflight"]["validation_path"]
+    first = stopped["pipeline"]["units"][0]
+    if fault == "missing_baseline":
+        baseline.unlink()
+    elif fault == "rebound_baseline":
+        baseline.write_bytes(baseline.read_bytes() + b"\n")
+        stopped["preflight"]["validation_sha256"] = refresh.sha256_file(baseline)
+    elif fault == "changed_target":
+        stopped["preflight"]["database_target"]["value"] = "f" * 64
+    else:
+        original = batch.root / first["before_path"]
+        external = tmp_path / "other-before.json"
+        original.rename(external)
+        if fault == "escaped_unit":
+            first["before_path"] = "../other-before.json"
+        else:
+            original.symlink_to(external)
+    manifest_path.write_text(json.dumps(stopped))
+
+    argv, calls, collected = configure_checkpoint(monkeypatch, tmp_path, reduced())
+    monkeypatch.setattr(
+        refresh, "database_target_fingerprint", lambda _: {"algorithm": "sha256", "value": TARGET}
+    )
+    with pytest.raises(refresh.GlobalStageError, match="full batch audit incomplete"):
+        refresh.main(argv)
+
+    assert collected == []
+    assert all("cre_validate.py" not in str(command) for command in calls)
+    assert marker(batch).read_bytes() == record_bytes
+    (path,) = (tmp_path / "runs").glob("*/manifest.json")
+    assert "stopped_batch_audit" not in json.loads(path.read_bytes())["preflight"]
+
+
+@pytest.mark.parametrize("closed_pipeline", [("cbre", "svn")], indirect=True)
+def test_batch_requires_its_original_debt_before_every_write(batch):
+    record = marker(batch)
+
+    def change_debt():
+        pending = json.loads(record.read_bytes())
+        pending["beforeSha256"] = "f" * 64
+        record.write_text(json.dumps(pending))
+
+    batch.mutations["write"] = change_debt
+    with pytest.raises(refresh.GlobalStageError, match="audit debt changed before a write"):
+        batch.run()
+
+    assert len([event for event in batch.events if event[0] == "write"]) == 1
+    assert json.loads(record.read_bytes())["beforeSha256"] == "f" * 64
 
 
 @pytest.mark.parametrize("closed_pipeline", [("cbre", "svn")], indirect=True)
@@ -258,6 +336,13 @@ def test_only_the_passed_full_audit_of_every_load_is_accepted(batch, spoil):
 @pytest.mark.parametrize("name", sorted(cre_validate.queries_for_profile()))
 def test_every_family_is_scoped_or_declared_database_wide(name):
     sql = cre_validate.queries_for_profile()[name]
+    scoped = cre_validate.queries_for_profile(cre_validate.BROKERAGE_PROFILE)
+    if name in cre_validate.GLOBAL_ONLY_QUERY_NAMES:
+        assert name not in scoped
+        with pytest.raises(ValueError, match="cannot be limited to one brokerage"):
+            cre_validate._scope_to_brokerage(name, sql, "jll")
+        return
+    assert name in scoped
     if name in cre_validate._FAMILIES_WITHOUT_BROKERAGE:
         assert cre_validate._scope_to_brokerage(name, sql, "jll") == sql
         return
@@ -267,7 +352,7 @@ def test_every_family_is_scoped_or_declared_database_wide(name):
 
 
 def test_shared_projection_is_filled_only_for_the_audited_brokerage(monkeypatch):
-    queries = cre_validate.queries_for_profile()
+    queries = cre_validate.queries_for_profile(cre_validate.BROKERAGE_PROFILE)
     cre_validate._build_query_batch_script(queries, share_projection=True, brokerage="jll")
     shared = cre_validate._shared_validation_queries
 

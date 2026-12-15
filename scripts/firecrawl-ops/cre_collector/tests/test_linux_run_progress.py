@@ -154,3 +154,14 @@ def test_activity_lines_are_bounded_accessible_and_clear_on_exit():
         )
         assert "CBRE" not in body
     assert "SVN" not in progress.card(snapshot, 130, ended=True)["text"]
+
+
+def test_batch_progress_reports_brokerage_checks_as_awaiting_full_audit():
+    snapshot = evidence.Progress(3, 0, 0, 1, awaiting_audit=2)
+    card = progress.card(snapshot, 120)
+
+    assert card["blocks"][0]["text"]["text"] == "☁️ CRE listings | Final checks"
+    for body in (card["text"], card["blocks"][1]["text"]["text"]):
+        assert "3 of 3 selected feeds processed" in body
+        assert "2 checked, awaiting full audit  ·  1 failed" in body
+        assert "Last verified" not in body and "complete" not in body

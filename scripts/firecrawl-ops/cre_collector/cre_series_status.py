@@ -340,16 +340,33 @@ def pipeline_progress(
         results = pipeline.get("source_results") if isinstance(pipeline, Mapping) else None
         if not isinstance(results, Mapping):
             results = {}
-        audit = pipeline.get("batch_audit") if isinstance(pipeline, Mapping) else None
-        # Saved rows stay in validation until the batch's one full audit passes.
-        awaiting_audit = isinstance(audit, Mapping) and audit.get("status") == "pending"
+        audit_status = None
+        if isinstance(pipeline, Mapping) and "batch_audit" in pipeline:
+            audit = pipeline["batch_audit"]
+            audit_status = audit.get("status") if isinstance(audit, Mapping) else None
+            if audit_status == "pending":
+                if (
+                    manifest.get("status") != "running"
+                    or child.get("status") != "running"
+                    or pipeline.get("status") == "reconciliation_required"
+                ):
+                    audit_status = "owed_after_stop"
+            elif audit_status == "passed":
+                from recovery.batch_audit import passed_audit
+
+                try:
+                    passed_audit(path.parent / run, child)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    audit_status = "unverifiable"
+            elif audit_status != "failed":
+                audit_status = "unverifiable"
         for key, checkpoint in child["sources"].items():
             if not isinstance(checkpoint, Mapping):
                 return None
             state = checkpoint.get("pipeline_stage") or checkpoint.get("state")
             if state is not None and not isinstance(state, str):
                 return None
-            if pipeline_source_qualified(
+            if audit_status in (None, "passed") and pipeline_source_qualified(
                 child,
                 key,
                 run_dir=path.parent / run,
@@ -366,8 +383,12 @@ def pipeline_progress(
                 fetching.add(key)
             elif state in {"ingesting", "committing", "ingest_recovery_required"}:
                 phase = "committing"
-            elif state in {"validating", "validating_artifact"} or (awaiting_audit and state == "verified"):
+            elif state in {"validating", "validating_artifact"}:
                 phase = "validating"
+            elif state == "verified" and audit_status in (
+                "pending", "owed_after_stop", "failed", "unverifiable"
+            ):
+                phase = "validating" if audit_status == "pending" else "failed"
             elif state in {
                 "failed",
                 "collect_failed",
@@ -386,6 +407,8 @@ def pipeline_progress(
             counts[phase] += 1
             rows[key] = _board_row(phase, checkpoint, results.get(key), source=key)
         progress = {"source_workers": config["source_workers"], "rows": rows, **counts}
+        if audit_status is not None:
+            progress["batch_audit"] = audit_status
         if type(child.get("schema_version")) is int and child["schema_version"] == 2:
             activity = active_collection(root, run, manifest, child, fetching, now)
             if activity is not None:
@@ -804,6 +827,9 @@ def render(snapshot: Mapping[str, Any], *, color: bool) -> str:
         lines.append("Pipeline stages        " + " / ".join(
             f"{key} {pipeline[key]}" for key in
             ("fetching", "pending", "validating", "committing", "verified", "failed")))
+        audit = pipeline.get("batch_audit")
+        if audit is not None:
+            lines.append(f"Batch full audit       {_safe_text(audit).replace('_', ' ')}")
         lines.extend(_activity_lines(pipeline.get("active_collection")))
     if snapshot["elapsed_seconds"] is not None:
         lines.append(

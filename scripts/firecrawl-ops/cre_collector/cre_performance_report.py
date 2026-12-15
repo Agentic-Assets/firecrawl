@@ -984,10 +984,8 @@ def _source_report(
             else None
         ),
         # A batch load counts only once the batch's one full audit has passed.
-        "quality_no_regression": {"passed": True, "failed": False}.get(
-            _object(_object(manifest.get("pipeline")).get("batch_audit")).get(
-                "status", "passed"
-            )
+        "quality_no_regression": {"passed": True if verified_current_inventory else None, "failed": False}.get(
+            _object(pipeline.get("batch_audit")).get("status", "passed")
         )
         if result.get("state") == "verified"
         else _object(manifest.get("validation")).get("quality_no_regression")

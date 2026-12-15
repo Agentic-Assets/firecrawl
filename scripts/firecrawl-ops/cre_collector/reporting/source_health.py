@@ -227,6 +227,9 @@ def _child_queue_health(
     )
     if not isinstance(raw, Mapping) or raw.get("source_key") != source:
         return None
+    if raw.get("ownership_conflict_count", "0") != "0":
+        # A conflict can hide a dead letter. Clear even prior counts until reconciled.
+        return dict.fromkeys(_COUNT_FIELDS)
     mapping = {
         "backlogCount": "backlog_count",
         "retryCount": "retry_count",

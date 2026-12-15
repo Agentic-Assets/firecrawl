@@ -9624,21 +9624,23 @@ def verify_absolute_validation_quality(
         if count:
             failures.append(f"{context}/listings is nonzero: {count}")
 
-    orphan_rows = _absolute_rows(queries, "orphans", failures)
-    orphan_child_types = {
-        row.get("child_type") for row in orphan_rows if isinstance(row, dict)
-    }
-    missing_orphan_types = ABSOLUTE_ORPHAN_CHILD_TYPES - orphan_child_types
-    if missing_orphan_types:
-        failures.append(
-            "orphans is missing child types: " + ", ".join(sorted(missing_orphan_types))
-        )
-    for row in orphan_rows:
-        identity = row.get("child_type") or "unknown"
-        context = f"orphans/{identity}"
-        count = _absolute_count(row, "orphan_rows", context, failures)
-        if count:
-            failures.append(f"{context}/orphan_rows is nonzero: {count}")
+    # Orphans have no brokerage. Only the full audit can prove their absence.
+    if brokerage is None:
+        orphan_rows = _absolute_rows(queries, "orphans", failures)
+        orphan_child_types = {
+            row.get("child_type") for row in orphan_rows if isinstance(row, dict)
+        }
+        missing_orphan_types = ABSOLUTE_ORPHAN_CHILD_TYPES - orphan_child_types
+        if missing_orphan_types:
+            failures.append(
+                "orphans is missing child types: " + ", ".join(sorted(missing_orphan_types))
+            )
+        for row in orphan_rows:
+            identity = row.get("child_type") or "unknown"
+            context = f"orphans/{identity}"
+            count = _absolute_count(row, "orphan_rows", context, failures)
+            if count:
+                failures.append(f"{context}/orphan_rows is nonzero: {count}")
 
     for row in _absolute_rows(queries, "quality_by_source", failures):
         source_key = row.get("source_key")

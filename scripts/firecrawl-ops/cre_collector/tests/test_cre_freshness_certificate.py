@@ -394,6 +394,33 @@ def test_certificate_rejects_subset_union(tmp_path):
     assert "source_union" in _codes(result)
 
 
+def test_certificate_verifies_the_batch_report_instead_of_trusting_a_passed_flag(tmp_path):
+    from cre_validate import QUERIES, VALIDATION_AUDIT_SCOPES
+
+    runs = _valid_runs(tmp_path)
+    path = runs[0] / "manifest.json"
+    manifest = json.loads(path.read_text())
+    report = runs[0] / "batch-audit.json"
+    at = (NOW - timedelta(minutes=30)).isoformat()
+    report.write_text(json.dumps({
+        "ok": True, "generated_at": at, "validation_profile": "full",
+        "audit_scope": VALIDATION_AUDIT_SCOPES["full"], "historical_primary_child_conflicts": [],
+        "queries": {name: [] for name in QUERIES},
+    }))
+    binding = {"path": report.name, "sha256": _sha(report)}
+    manifest["validation"].update(binding)
+    manifest["pipeline"] = {
+        "units": [{"finished_at": at}], "commit_sequence": 1,
+        "batch_audit": {**binding, "status": "passed", "commit_sequence": 1, "failures": []},
+    }
+    path.write_text(json.dumps(manifest))
+    assert certificate.build_freshness_certificate(runs, max_source_age_hours=2, now=NOW)["status"] == "valid"
+    report.write_text("{}")
+    assert "full_audit" in _codes(certificate.build_freshness_certificate(runs, max_source_age_hours=2, now=NOW))
+    report.unlink()
+    assert "full_audit" in _codes(certificate.build_freshness_certificate(runs, max_source_age_hours=2, now=NOW))
+
+
 @pytest.mark.parametrize(
     "mutation,expected",
     [

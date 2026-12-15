@@ -149,7 +149,7 @@ class Fixture:
         result = subprocess.run(
             [tool("psql"), "-XqAt", "-v", "ON_ERROR_STOP=1", "-h", str(self.cluster.root),
              "-p", str(self.cluster.port), "-d", db],
-            input=statement, text=True, capture_output=True, env=self.cluster.env, timeout=60,
+            input=statement, text=True, capture_output=True, env=self.cluster.env, timeout=60, check=False,
         )
         assert result.returncode == 0, result.stderr
 
@@ -196,7 +196,8 @@ def prove_scope_is_exactly_one_brokerage(fixture):
     """With every fault in every brokerage, scoped equals a database of only that one."""
     planted = [
         fault(family, slug) for slug in SECOND_FEED for family in FAULTS
-        if family not in validate._FAMILIES_WITHOUT_BROKERAGE and family != "totals"
+        if family not in validate._FAMILIES_WITHOUT_BROKERAGE | validate.GLOBAL_ONLY_QUERY_NAMES
+        and family != "totals"
     ]
     case = fixture.copy(*planted, FAULTS["orphans"])
     scoped, mixed = case.audit("scoped.json", brokerage=LOADED), case.audit("mixed.json")
@@ -209,6 +210,9 @@ def prove_scope_is_exactly_one_brokerage(fixture):
         DELETE FROM credeals.cre_listings WHERE {foreign};""")
     alone = case.audit("alone.json")
     for family in FAULTS:
+        if family in validate.GLOBAL_ONLY_QUERY_NAMES:
+            assert family not in scoped["queries"]
+            continue
         expected = rows(alone, family)
         if family in validate._FAMILIES_WITHOUT_BROKERAGE:
             expected = rows(mixed, family)
@@ -218,7 +222,13 @@ def prove_scope_is_exactly_one_brokerage(fixture):
         elif family == "inventory_only_index":
             expected = [row for row in expected if row["source_key"] == "cbre-dealflow"] + [
                 row for row in rows(scoped, family) if row["source_key"] != "cbre-dealflow"]
-        assert sorted(map(str, rows(scoped, family))) == sorted(map(str, expected)), family
+        elif family == "enrichment_queue_health":
+            expected = [{**row, "ownership_conflict_count": "0"} for row in expected]
+        elif family == "child_counts":
+            expected = [row for row in expected if row["source_key"] != "transwestern"]
+        assert sorted(rows(scoped, family), key=lambda row: sorted(row.items())) == sorted(
+            expected, key=lambda row: sorted(row.items())
+        ), family
         if family not in validate._FAMILIES_WITHOUT_BROKERAGE:
             assert rows(scoped, family) != rows(mixed, family), family
     case.drop()
@@ -229,6 +239,9 @@ def prove_planted_faults(fixture):
     scoped, full = clean.audit("scoped.json", brokerage=LOADED), clean.audit("full.json")
     clean.drop()
     for family in FAULTS:
+        if family in validate.GLOBAL_ONLY_QUERY_NAMES:
+            assert family not in scoped["queries"]
+            continue  # The terminal audit fault cases exercise these global families.
         inside = fixture.copy(fault(family, LOADED))
         seen, expected = inside.audit("scoped.json", brokerage=LOADED), inside.audit("full.json")
         found = changes(scoped, seen, family)
@@ -253,11 +266,36 @@ def prove_planted_faults(fixture):
         outside = fixture.copy(fault(family, OUTSIDE))
         unseen, expected = outside.audit("scoped.json", brokerage=LOADED), outside.audit("full.json")
         for other in FAULTS:
-            if other not in validate._FAMILIES_WITHOUT_BROKERAGE:
+            if other not in validate._FAMILIES_WITHOUT_BROKERAGE | validate.GLOBAL_ONLY_QUERY_NAMES:
                 assert not changes(scoped, unseen, other), (family, other)
         assert changes(full, expected, family), family
         outside.drop()
     return scoped
+
+
+def prove_queue_ownership_conflicts_remain_visible(fixture):
+    case = fixture.copy("""
+INSERT INTO credeals.cre_enrichment_queue (brokerage_id, source_key, external_id, reason, attempts)
+SELECT b.id, q.source_key, q.external_id, 'changed', 9
+FROM (VALUES ('cbre', 'colliers-main', 'mislabeled-owned'),
+             ('cbre', NULL, 'missing-source'),
+             ('colliers', 'cbre-dealflow', 'mislabeled-foreign'),
+             ('colliers', 'colliers-main', 'consistent-foreign'),
+             (NULL, 'cbre-dealflow', 'missing-owner')) q(slug, source_key, external_id)
+LEFT JOIN credeals.cre_brokerages b USING (slug);
+""")
+    report = case.audit("scoped-queue.json", brokerage=LOADED)
+    validate.require_brokerage_validation_report(report, LOADED)
+    queue = {row["source_key"]: row for row in rows(report, "enrichment_queue_health")}
+    assert set(queue) == {"cbre", "cbre-dealflow", "colliers-main", ""}
+    for source, backlog, conflicts in (
+        ("cbre", "6", "0"), ("cbre-dealflow", "6", "2"),
+        ("colliers-main", "0", "1"), ("", "0", "1"),
+    ):
+        row = queue[source]
+        assert (row["backlog_count"], row["retry_count"], row["dead_letter_count"],
+                row["ownership_conflict_count"]) == (backlog, backlog, "0", conflicts)
+    case.drop()
 
 
 def run_batch(case, statement):
@@ -332,6 +370,7 @@ def main():
         fixture.sql(FIXTURE)
         assert set(FAULTS) == set(validate.queries_for_profile())
         prove_scope_is_exactly_one_brokerage(fixture)
+        prove_queue_ownership_conflicts_remain_visible(fixture)
         scoped = prove_planted_faults(fixture)
         assert refresh.inventory_coverage_error(rows(scoped, "inventory_generation_fingerprints")) is None
         for (family, slug), failures in prove_batch_audit_catches_what_no_load_check_could(fixture).items():

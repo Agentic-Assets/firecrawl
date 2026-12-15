@@ -188,7 +188,11 @@ def qualified_child(run_dir=None):
 
 def as_batch_load(run, child, status):
     """Make the verified unit a batch load: a brokerage report plus the batch's full audit."""
-    from cre_validate import BROKERAGE_PROFILE, VALIDATION_AUDIT_SCOPES
+    from cre_validate import (
+        BROKERAGE_PROFILE,
+        BROKERAGE_QUERY_NAMES,
+        VALIDATION_AUDIT_SCOPES,
+    )
     from recovery.batch_audit import brokerage_for
 
     pipeline = child["pipeline"]
@@ -202,6 +206,7 @@ def as_batch_load(run, child, status):
             "validation_profile": BROKERAGE_PROFILE,
             "audit_scope": VALIDATION_AUDIT_SCOPES[BROKERAGE_PROFILE],
             "audit_brokerage": brokerage_for(unit["sources"]),
+            "queries": {key: full["queries"][key] for key in BROKERAGE_QUERY_NAMES},
         },
         run / "batch-audit.json": {**full, "generated_at": unit["finished_at"]},
     }

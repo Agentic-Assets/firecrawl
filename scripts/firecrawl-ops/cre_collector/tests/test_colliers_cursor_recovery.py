@@ -108,7 +108,11 @@ def test_bound_local_evidence_qualifies_without_writing(incident):
 
 @pytest.mark.parametrize("damage", [None, "other_brokerage", "single_source"])
 def test_batch_window_binds_its_own_colliers_before_report(incident, monkeypatch, damage):
-    from cre_validate import BROKERAGE_PROFILE, QUERIES, VALIDATION_AUDIT_SCOPES
+    from cre_validate import (
+        BROKERAGE_PROFILE,
+        BROKERAGE_QUERY_NAMES,
+        VALIDATION_AUDIT_SCOPES,
+    )
 
     series_dir, run, owner, _, _, child = incident
     child["config"]["sources"] = ["colliers"] if damage == "single_source" else ["cbre", "colliers"]
@@ -118,7 +122,7 @@ def test_batch_window_binds_its_own_colliers_before_report(incident, monkeypatch
         "ok": True, "validation_profile": BROKERAGE_PROFILE,
         "audit_scope": VALIDATION_AUDIT_SCOPES[BROKERAGE_PROFILE],
         "audit_brokerage": "cbre" if damage == "other_brokerage" else "colliers",
-        "queries": {name: [] for name in QUERIES}, "historical_primary_child_conflicts": [],
+        "queries": {name: [] for name in BROKERAGE_QUERY_NAMES}, "historical_primary_child_conflicts": [],
     })
     child["pipeline"]["units"][1].update(
         before_path="pipeline/unit-0054/before.json", before_sha256=refresh.sha256_file(before))

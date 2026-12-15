@@ -209,8 +209,9 @@ def main():
                 )
                 seeded = assert_same_report(db_url, full, snapshot)
                 reduced = assert_same_report(db_url, preflight, snapshot)
+                brokerage = validate.queries_for_profile(validate.BROKERAGE_PROFILE)
                 for slug in ("jll", "cbre", "svn"):
-                    scoped = assert_same_report(db_url, full, snapshot, brokerage=slug)
+                    scoped = assert_same_report(db_url, brokerage, snapshot, brokerage=slug)
                     assert {row["brokerage_slug"] for row in scoped["source_counts"]} == {slug}
                 assert all(seeded[name] == reduced[name] for name in preflight)
                 assert seeded["freshness_generations"]

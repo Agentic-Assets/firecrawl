@@ -20,7 +20,7 @@ from test_notification_summary import pipeline_evidence, read_pipeline
 
 import cre_checkpoint_refresh as refresh
 import cre_refresh_pipeline as pipeline
-from cre_validate import FULL_VALIDATION_PROFILE, QUERIES, VALIDATION_AUDIT_SCOPES
+from cre_validate import BROKERAGE_QUERY_NAMES, FULL_VALIDATION_PROFILE, QUERIES, VALIDATION_AUDIT_SCOPES
 
 evidence = notification_tests.evidence
 
@@ -215,6 +215,7 @@ def closed_pipeline(tmp_path, monkeypatch, request):
             brokerage = argv[argv.index("--brokerage") + 1] if "--brokerage" in argv else None
             if brokerage is not None:
                 report["audit_brokerage"] = brokerage
+                report["queries"] = {key: report["queries"][key] for key in BROKERAGE_QUERY_NAMES}
             written = {source for event, source in events if event == "write"}
             report["queries"]["freshness_generations"] = [
                 freshness_generation_row(source, generation_id=root.name)
@@ -331,7 +332,7 @@ def test_preseal_hold_writes_nothing_while_other_unit_gets_full_audit_and_readba
     assert units[0]["state"] == "verified"
     assert units[0]["unit_id"] == "unit-0001"
     report = json.loads((case.root / units[0]["validation_path"]).read_text())
-    assert set(report["queries"]) == set(QUERIES) and len(report["queries"]) == 16
+    assert set(report["queries"]) == set(BROKERAGE_QUERY_NAMES)
     assert case.manifest["pipeline"]["status"] == "partial"
     assert (case.root / "sources/cbre.json").is_file()
     gate = held["gate"]
