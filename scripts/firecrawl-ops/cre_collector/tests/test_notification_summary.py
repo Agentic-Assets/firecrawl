@@ -433,6 +433,79 @@ def pipeline_evidence(evidence, primary_source=SOURCE, second_source="cbre"):
     return {"source": primary_source, "source2": source2, "parent": parent, "child": child}
 
 
+def bind_interra_pipeline_proof(child, *, held=("101",)):
+    from cre_current_inventory_admission import SCHEMA, SCOPE, configuration
+
+    source = "interra-realty"
+    admission = configuration(source)
+    child["config"].update(
+        additive=True, mark_missing=False, status_activation=False, max_items=0,
+        current_inventory_admissions={source: admission},
+    )
+    checkpoint = child["sources"][source]
+    artifact = checkpoint["artifact"]
+    target = child["preflight"]["database_target"]["value"]
+    unit = child["pipeline"]["units"][0]
+    unit_id = unit["unit_id"]
+    unit.update(candidate_sources=[source], state="verified")
+    unit["aggregate_gate"] = {
+        "path": f"pipeline/{unit_id}/aggregate-gate.json",
+        "sha256": "e" * 64, "rc": 0, "non_ok_sources": [],
+    }
+    checkpoint["gate"] = {
+        "path": "gates/interra-realty.json", "sha256": "f" * 64,
+        "verdict": "ok_additive_current_inventory", "mark_missing_safe": False,
+        "current_inventory_proof": {
+            "schema": SCHEMA,
+            "scope": SCOPE,
+            "artifact_sha256": artifact["sha256"],
+            "collector_git_sha": child["collector_git_sha"],
+            "database_target_sha256": target,
+            "source_policy_sha256": admission["source_policy_sha256"],
+            "generation_id": child["run_id"],
+            "generation_started_at": child["started_at"],
+            "emitted_count": artifact["staged_unique"],
+        },
+    }
+    binding = {
+        "schema": "interra-identity-partial-v1",
+        "generation_id": child["run_id"],
+        "artifact_sha256": artifact["sha256"],
+        "database_target_sha256": target,
+        "attempt_id": "d" * 32,
+        "producer_sha": child["collector_git_sha"],
+    }
+    checkpoint["ingest"].update(
+        attempt_id=binding["attempt_id"], interra_identity_binding=binding,
+        interra_pipeline_unit_id=unit_id,
+    )
+    count = artifact["staged_unique"] - len(held)
+    proof = {**binding, "outcome": "exact_commit", "staged_count": artifact["staged_unique"],
+             "emitted_count": count, "held_external_ids": list(held)}
+    checkpoint["readback"].update(
+        expected_staged_unique=count, latest_inventory_batch_active=count,
+        interra_identity_proof=proof,
+    )
+    if held:
+        checkpoint["readback"].update(kind="interra_identity_partial", whole_source_coverage=False)
+        child["pipeline"]["source_results"][source].update(
+            qualification="qualified_partial_subset", partial=True, whole_source_coverage=False,
+            emitted_count=count, held_count=len(held),
+        )
+    return proof
+
+
+def bind_interra_commit_recovery(checkpoint, *, proved=True):
+    checkpoint["ingest"].update(rc=9, recovered_from_exact_readback=True)
+    checkpoint["ingest_recovery"] = {
+        "reason": "settled_ingest_failure",
+        "subprocess_rc": 9,
+        "rc": 0,
+        "artifact_run_job_match_ok": proved,
+        "readback_ok": True,
+    }
+
+
 def qualify_pipeline_second_source(evidence, setup):
     """Turn the second fixture source into a peer verified by the same unit."""
     source = setup["source2"]
@@ -1084,6 +1157,78 @@ def test_explicit_interra_additive_scope_is_qualified_without_whole_source_claim
     result = read(evidence, source=source)
     assert result["source"] == source and result["verified_listings"] == 3
     assert "whole_source_coverage" not in result
+
+
+@pytest.mark.parametrize("fault", [None, "recovered", "unproved_recovery", "readback", "counts", "gate", "parent_coverage"])
+def test_pipeline_interra_reports_only_the_verified_partition(evidence, fault):
+    source = "interra-realty"
+    setup = pipeline_evidence(evidence, primary_source=source)
+    parent, child = setup["parent"], setup["child"]
+    peer = setup["source2"]
+    qualify_pipeline_second_source(evidence, setup)
+    target = {"algorithm": "sha256", "value": "d" * 64}
+    parent["database_target"] = child["preflight"]["database_target"] = target
+    child["status"] = parent["status"] = evidence["values"]["control"]["status"] = "qualified_partial_subset"
+    child["pipeline"]["status"] = "partial"
+    for checkpoint in parent["sources"].values():
+        checkpoint["checkpoint_status"] = child["status"]
+    unit = child["pipeline"]["units"][0]
+    unit["sources"] = [source]
+    run = evidence["files"]["child"].parent
+    second_path = "pipeline/unit-0002/validation.json"
+    peer_report = run / second_path
+    peer_report.parent.mkdir()
+    peer_report.write_bytes((run / unit["validation_path"]).read_bytes())
+    peer_report.chmod(0o600)
+    child["pipeline"]["units"].append({
+        **unit, "sources": [peer], "unit_id": "unit-0002", "validation_path": second_path,
+    })
+    child["pipeline"]["source_results"][peer].update(unit_id="unit-0002", validation_path=second_path)
+    proof = bind_interra_pipeline_proof(child)
+    if fault in {"recovered", "unproved_recovery"}:
+        bind_interra_commit_recovery(child["sources"][source], proved=fault == "recovered")
+    parent["config"]["current_inventory_admissions"] = child["config"]["current_inventory_admissions"]
+    parent["sources"][source]["state"] = "qualified_partial_subset" if fault != "parent_coverage" else "complete"
+    source_gate = child["sources"][source]["gate"]
+    gate_raw = json.dumps({"per_source": {source: source_gate}}).encode()
+    for gate in (source_gate, unit["aggregate_gate"]):
+        gate_path = run / gate["path"]
+        gate_path.parent.mkdir(exist_ok=True)
+        gate_path.write_bytes(gate_raw)
+        gate_path.chmod(0o600)
+        gate["sha256"] = hashlib.sha256(gate_raw).hexdigest()
+    if fault == "gate":
+        (run / unit["aggregate_gate"]["path"]).write_bytes(gate_raw + b"\n")
+    path = run / unit["validation_path"]
+    report = json.loads(path.read_bytes())
+    report["interra_identity_readback"] = dict(proof)
+    if fault == "readback":
+        report["interra_identity_readback"]["held_external_ids"] = ["102"]
+    if fault == "counts":
+        child["pipeline"]["source_results"][source]["held_count"] = 2
+    raw = json.dumps(report).encode()
+    path.write_bytes(raw)
+    unit["validation_sha256"] = hashlib.sha256(raw).hexdigest()
+    child["pipeline"]["source_results"][source]["validation_sha256"] = unit["validation_sha256"]
+    evidence["save"]()
+
+    result = read_pipeline(evidence, [source, setup["source2"]])
+    assert result["complete"] is False
+    rows = {row["source_key"]: row for row in result["per_source_summaries"]}
+    assert rows[peer]["verified_listings"] == 3
+    if fault not in {None, "recovered"}:
+        assert result["unverifiable_source_keys"] == [source]
+        assert source not in rows
+        return
+    assert result["qualified_subset_source_keys"] == [source]
+    row = rows[source]
+    assert row["source_key"] == source and row["partial"] is True
+    assert row["whole_source_coverage"] is False
+    assert (row["verified_listings"], row["held_count"], row["inventory_count"]) == (2, 1, 3)
+    assert row["transaction_breakdown"] == {
+        "sale": 2, "lease": 0, "both": 0,
+        "measurement": "current_staged_inventory_transaction_types",
+    }
 
 
 @pytest.mark.parametrize(

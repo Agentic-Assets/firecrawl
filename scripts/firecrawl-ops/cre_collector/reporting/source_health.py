@@ -310,6 +310,12 @@ def _whole_source_observation(
 
     detail_earliest = readback.get("earliest_detail_observed_at")
     detail_latest = readback.get("latest_detail_observed_at")
+    if readback.get("evidence_class") == "authoritative_inventory_feed":
+        # PostgreSQL renders absent optional detail timestamps as empty cells.
+        if detail_earliest == "":
+            detail_earliest = None
+        if detail_latest == "":
+            detail_latest = None
     if detail_earliest is not None or detail_latest is not None:
         if not validate(detail_earliest, select=True) or not validate(
             detail_latest, select=False
@@ -381,10 +387,11 @@ def _paired_pipeline_result(checkpoint, child, source):
 
 
 def _qualified_whole_pipeline_peer(series_dir, manifest, checkpoint, child, source, observation, unit_cache):
-    """A settled broad run can contain both a held Buildout subset and a complete peer."""
+    """A settled broad run can contain both an exact held subset and a complete peer."""
+    clean_admission = child is not None and child.get("status") == "additive_scope_complete_current_inventory"
     if (checkpoint.get("state") != "complete" or child is None
-            or child.get("status") not in {"qualified_partial_subset", "failed"}
-            or manifest.get("status") not in {"qualified_partial_subset", "failed"}
+            or (not clean_admission and child.get("status") not in {"qualified_partial_subset", "failed"})
+            or manifest.get("status") not in ({"complete"} if clean_admission else {"qualified_partial_subset", "failed"})
             or checkpoint.get("checkpoint_status") != child.get("status")
             or checkpoint.get("checkpoint_run") != f"runs/{child.get('run_id')}"):
         return False
@@ -393,11 +400,18 @@ def _qualified_whole_pipeline_peer(series_dir, manifest, checkpoint, child, sour
         document_incomplete,
         pipeline_source_qualified,
     )
-    from reporting.partial_qualification import buildout_partial_child
+
+    from reporting.partial_qualification import (
+        buildout_partial_child,
+        interra_ingest_settled,
+        interra_partial_child,
+        interra_readback_matches,
+    )
 
     pipeline, config = _mapping(child.get("pipeline")), _mapping(child.get("config"))
     target = _mapping(manifest.get("database_target"))
-    if (pipeline.get("status") != "partial" or pipeline.get("commit_outcome_unknown") is True
+    if (pipeline.get("status") != ("complete" if clean_admission else "partial")
+            or pipeline.get("commit_outcome_unknown") is True
             or pipeline.get("cursor_recovery_outcome_unknown") is True
             or config.get("pipeline") is not True or config.get("max_items") != 0
             or config.get("transactions") != ["sale", "lease"]
@@ -405,8 +419,7 @@ def _qualified_whole_pipeline_peer(series_dir, manifest, checkpoint, child, sour
             or config.get("status_activation") is not False
             or not target or target != _mapping(child.get("preflight")).get("database_target")
             or child.get("collector_git_dirty") is not False
-            or child.get("collector_git_sha") != manifest.get("collector_git_sha")
-            or not any(buildout_partial_child(child, key) for key in PILOT_SOURCES)):
+            or child.get("collector_git_sha") != manifest.get("collector_git_sha")):
         return False
     parent_config = _mapping(manifest.get("config"))
     try:
@@ -414,6 +427,32 @@ def _qualified_whole_pipeline_peer(series_dir, manifest, checkpoint, child, sour
             return False
     except (AttributeError, KeyError, TypeError, ValueError):
         return False
+    run_dir = series_dir / checkpoint["checkpoint_run"]
+    parent_finished = manifest.get("finished_at") or manifest.get("updated_at")
+    if clean_admission or not any(buildout_partial_child(child, key) for key in PILOT_SOURCES):
+        interra_source = "interra-realty"
+        interra = _mapping(_mapping(manifest.get("sources")).get(interra_source))
+        interra_result = _paired_pipeline_result(interra, child, interra_source)
+        interra_checkpoint = _source_checkpoint(child, interra_source)
+        if clean_admission:
+            proof = _mapping(interra_checkpoint.get("readback")).get("interra_identity_proof")
+            interra_qualified = interra_readback_matches(child, proof) and not proof["held_external_ids"]
+        else:
+            interra_qualified = interra_partial_child(child, result=interra_result)
+        if (
+            interra.get("state") != ("complete" if clean_admission else "qualified_partial_subset")
+            or interra.get("checkpoint_status") != child.get("status")
+            or interra.get("checkpoint_run") != checkpoint["checkpoint_run"]
+            or interra_result is None
+            or not interra_qualified
+            or not interra_ingest_settled(interra_checkpoint)
+            or not pipeline_source_qualified(
+                child, interra_source, run_dir=run_dir,
+                parent_started_at=manifest.get("started_at"), parent_finished_at=parent_finished,
+                unit_cache=unit_cache, parent_attempts=interra.get("attempts"),
+            )
+        ):
+            return False
     result = _paired_pipeline_result(checkpoint, child, source)
     peer = _source_checkpoint(child, source)
     gate = _mapping(peer.get("gate"))
@@ -429,8 +468,8 @@ def _qualified_whole_pipeline_peer(series_dir, manifest, checkpoint, child, sour
             or None in (start, observed, finish) or not start <= observed <= finish):
         return False
     return pipeline_source_qualified(
-        child, source, run_dir=series_dir / checkpoint["checkpoint_run"],
-        parent_started_at=manifest.get("started_at"), parent_finished_at=manifest.get("finished_at") or manifest.get("updated_at"),
+        child, source, run_dir=run_dir,
+        parent_started_at=manifest.get("started_at"), parent_finished_at=parent_finished,
         unit_cache=unit_cache, parent_attempts=checkpoint.get("attempts"),
     )
 
@@ -469,13 +508,20 @@ def _qualified_subset_attempt(checkpoint, child, observation, *, computed_at, so
             and _within_clock_skew(child.get("finished_at"), computed_at)
         )
     if source_key == "interra-realty" and checkpoint.get("state") == "qualified_partial_subset" and isinstance(child, Mapping):
-        from reporting.partial_qualification import interra_partial_child
+        from reporting.partial_qualification import (
+            interra_ingest_settled,
+            interra_partial_child,
+        )
 
+        pipeline = _mapping(child.get("config")).get("pipeline") is True
+        result = _paired_pipeline_result(checkpoint, child, source_key) if pipeline else None
         start, observed, finished = (_parse_timestamp(value) for value in
             (child.get("started_at"), observation, child.get("finished_at")))
         return (
-            interra_partial_child(child)
-            and child.get("status") == "qualified_partial_subset"
+            (not pipeline or (result is not None and interra_ingest_settled(_source_checkpoint(child, source_key))))
+            and interra_partial_child(child, result=result)
+            and (child.get("status") == "qualified_partial_subset"
+                 or (pipeline and child.get("status") == "failed"))
             and _source_checkpoint(child, source_key).get("state") == "ingested"
             and None not in (start, observed, finished) and start <= observed <= finished
             and _within_clock_skew(observation, computed_at)

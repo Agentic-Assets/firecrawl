@@ -705,6 +705,8 @@ def preseal_source_gate(run_dir: Path, manifest: dict, source: str, env_file) ->
             f"pre-seal gate evidence changed or is invalid: {source}"
         )
     if refresh.gate_verdict_is_admitted(manifest, gate["verdict"], source=source):
+        if source == "interra-realty":
+            gate["sha256"] = digest
         return (preseal_essex_identity(run_dir, manifest, artifact, env_file, path, digest, dict(gate))
                 if source == "essex-realty" else True)
     if (gate["verdict"], gate["rc"]) not in {
@@ -1065,6 +1067,7 @@ def reconcile_pipeline_ingests(
     pipeline; a new generation can begin only after ordinary owner settlement.
     """
     import cre_checkpoint_refresh as refresh
+    from interra import checkpoint as interra
 
     if probe_allowed and _OWNER_CHECK.get() is not None:
         try:
@@ -1075,6 +1078,10 @@ def reconcile_pipeline_ingests(
         source
         for source, checkpoint in manifest["sources"].items()
         if checkpoint.get("state") in {"ingesting", "ingest_recovery_required"}
+        # A child can exit successfully just before the coordinator loses
+        # validation. Probe the original attempt only, never repeat its write.
+        or (source == interra.SOURCE and checkpoint.get("state") == "ingested"
+            and interra.write_outcome_unresolved(run_dir, manifest))
     ]
     unresolved = False
     manifest["pipeline"]["commit_outcome_unknown"] = bool(uncertain)
@@ -1613,6 +1620,7 @@ def run_bounded_pipeline(
                         buildout_partial_child,
                         colliers_main_held_candidate,
                         colliers_main_held_summary,
+                        interra_partial_child,
                     )
 
                     colliers_main_summary = {}
@@ -1640,12 +1648,16 @@ def run_bounded_pipeline(
                         }
                         if source == "colliers-main":
                             state["source_results"][source].update(colliers_main_summary)
-                        elif buildout_partial_child(manifest, source):
-                            proof = checkpoint["readback"]["buildout_partition_proof"]
+                        elif buildout_partial_child(manifest, source) or (
+                            source == "interra-realty" and interra_partial_child(manifest)
+                        ):
+                            readback = checkpoint["readback"]
+                            proof = (readback["interra_identity_proof"] if source == "interra-realty"
+                                     else readback["buildout_partition_proof"])
                             state["source_results"][source].update(
                                 qualification="qualified_partial_subset", partial=True,
                                 whole_source_coverage=False,
-                                emitted_count=proof["emitted_count"], held_count=proof["held_count"],
+                                emitted_count=proof["emitted_count"], held_count=len(proof["held_external_ids"]),
                             )
                         elif refresh.dealflow_shortfall_candidate(manifest, source):
                             from source_fields.cbre_dealflow_checkpoint import qualified_summary

@@ -1315,6 +1315,20 @@ def verified_pipeline_summary(
             source_artifact = checkpoint.get("artifact")
             source_readback = checkpoint.get("readback")
             source_ingest = checkpoint.get("ingest")
+            interra_partial_candidate = source == "interra-realty" and (
+                parent_entry.get("state") == "qualified_partial_subset"
+                or result.get("partial") is True
+                or (isinstance(source_readback, dict)
+                    and source_readback.get("kind") == "interra_identity_partial")
+            )
+            if (
+                interra_partial_candidate
+                and not interrupted
+                and parent_entry.get("state") != "qualified_partial_subset"
+            ):
+                failed.append(source)
+                unverifiable.append(source)
+                continue
             buildout_partition_candidate = (
                 (isinstance(source_ingest, dict) and source_ingest.get("buildout_partial_readback") is not None)
                 or (isinstance(source_readback, dict) and source_readback.get("kind") == "buildout_identity_partial")
@@ -1470,6 +1484,7 @@ def verified_pipeline_summary(
                     or (source == "pyramid-brokerage" and __import__("cre_checkpoint_series").pyramid_partial_child(child))
                     or jll_partial_candidate or colliers_partial_candidate or lyon_partial_candidate
                     or franklin_partial_candidate or matthews_partial_candidate or nai_partial_candidate
+                    or interra_partial_candidate
                     or buildout_partition_candidate or colliers_main_candidate
                     or cushman_partial_candidate or dealflow_partial or avison_candidate or foundry_candidate or essex_partial_candidate) else "complete"))
                 and parent_entry.get("pipeline_result") == result
@@ -1541,6 +1556,39 @@ def verified_pipeline_summary(
                 franklin_partial_candidate = True
             if source == "nai-global" and "nai_post_partial_readback" in validation:
                 nai_partial_candidate = True
+            interra_proven = False
+            if source == "interra-realty" and (
+                interra_partial_candidate
+                or "interra_identity_readback" in validation
+                or (isinstance(source_ingest, dict) and "interra_identity_binding" in source_ingest)
+                or (isinstance(source_readback, dict) and "interra_identity_proof" in source_readback)
+            ):
+                from cre_checkpoint_series import _interra_unit_gates_match
+                from reporting.partial_qualification import (
+                    _exact_json_equal,
+                    interra_ingest_settled,
+                    interra_partial_child,
+                    interra_readback_matches,
+                )
+
+                proof = validation.get("interra_identity_readback")
+                try:
+                    interra_proven = (
+                        unit["sources"] == [source]
+                        and interra_ingest_settled(checkpoint)
+                        and interra_readback_matches(child, proof)
+                        and isinstance(source_readback, dict)
+                        and _exact_json_equal(proof, source_readback.get("interra_identity_proof"))
+                        and bool(proof["held_external_ids"]) == interra_partial_candidate
+                        and (not interra_partial_candidate or interra_partial_child(child, result=result))
+                        and _interra_unit_gates_match(child_fd, unit, checkpoint)
+                    )
+                except (OSError, AttributeError, KeyError, TypeError, ValueError):
+                    interra_proven = False
+                if not interra_proven:
+                    failed.append(source)
+                    unverifiable.append(source)
+                    continue
             if dealflow_partial or (source == "cbre-dealflow" and DEALFLOW_REPORT in validation):
                 from cre_checkpoint_series import _pipeline_member_report_matches
                 from source_fields.cbre_dealflow_checkpoint import qualified_summary
@@ -1865,7 +1913,9 @@ def verified_pipeline_summary(
                     continue
             else:
                 require(checkpoint.get("state") == "ingested")
-                require(type(checkpoint.get("ingest", {}).get("rc")) is int and checkpoint["ingest"]["rc"] == 0)
+                require(interra_proven or (
+                    type(checkpoint.get("ingest", {}).get("rc")) is int and checkpoint["ingest"]["rc"] == 0
+                ))
                 artifact, readback = checkpoint["artifact"], checkpoint["readback"]
             count = readback["expected_staged_unique"]
             artifact_sha = artifact.get("sha256")
@@ -1943,6 +1993,13 @@ def verified_pipeline_summary(
             staged_stats = artifact.get("transaction_breakdown")
             if source in {"lyon-stahl", "franklin-street", "nai-global"} and row.get("partial") is True:
                 breakdown_reason = "source_membership_not_transaction_authority"
+            elif source == "interra-realty" and row.get("partial") is True:
+                breakdown = {
+                    "sale": count, "lease": 0, "both": 0,
+                    "measurement": "current_staged_inventory_transaction_types",
+                }
+                breakdown_basis = "bound_emitted_partition"
+                breakdown_reason = None
             elif source == "matthews" and row.get("partial") is True:
                 breakdown = _matthews_updated_breakdown(checkpoint)
                 breakdown_basis = "bound_emitted_partition" if breakdown else "none"

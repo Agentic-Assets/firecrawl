@@ -31,7 +31,7 @@ from cre_series_status import _checkpoint_run, load_manifest
 from cre_source_policy import load_source_policy
 from cre_validate import require_full_validation_report
 from linux.cre_series_launcher import cloud_eligible_source_keys
-from reporting.partial_qualification import interra_readback_matches
+from reporting.partial_qualification import interra_partial_child, interra_readback_matches
 from reporting.series_activity import read_local_file
 from reporting.source_health import (
     TERMINAL_SUCCESS,
@@ -195,7 +195,6 @@ def _receipt(child, source, result, target, now, *, serial_partial=False, audit=
     publication = _mapping(readback.get("inventory_fingerprint")).get(
         "publicationStatus"
     )
-    interra = _mapping(readback.get("interra_identity_proof"))
     partial = (
         serial_partial
         or result.get("baseline_hold_retained") is True
@@ -206,8 +205,37 @@ def _receipt(child, source, result, target, now, *, serial_partial=False, audit=
     )
     saved = result.get("emitted_count", readback.get("expected_staged_unique"))
     held = _safe_count(result.get("held_count"))
-    if interra:
+    if source == "interra-realty" and (
+        "interra_identity_proof" in readback
+        or "interra_identity_readback" in _mapping(audit)
+        or "interra_identity_binding" in _mapping(checkpoint.get("ingest"))
+    ):
+        interra = readback.get("interra_identity_proof")
+        if not (
+            interra_readback_matches(child, interra)
+            and _exact_json_equal(interra, _mapping(audit).get("interra_identity_readback"))
+            and _exact_json_equal(interra["emitted_count"], readback.get("expected_staged_unique"))
+        ):
+            return None
+        pipeline = child["config"].get("pipeline") is True
+        if pipeline:
+            # A matched pipeline proof requires an audit-aware runtime. Older
+            # pins still qualify their serial Interra receipts without this API.
+            from reporting.partial_qualification import interra_ingest_settled
+
+            if not interra_ingest_settled(checkpoint):
+                return None
         saved, held = interra["emitted_count"], len(interra["held_external_ids"])
+        if held:
+            # The observer also runs this reader against older pinned runtimes.
+            qualified = (
+                interra_partial_child(child, result=result)
+                if pipeline
+                else interra_partial_child(child)
+            )
+            if not qualified:
+                return None
+            partial = True
     if _safe_count(saved) is None:
         return None
     key, job = _job_identity(source, checkpoint, child["run_id"], target)

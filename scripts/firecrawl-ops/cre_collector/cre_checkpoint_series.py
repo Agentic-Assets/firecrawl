@@ -91,7 +91,9 @@ from reporting.partial_qualification import (
     colliers_main_held_summary,
     colliers_partial_child,
     franklin_partial_child,
+    interra_ingest_settled,
     interra_partial_child,
+    interra_readback_matches,
     lyon_partial_child,
     matthews_partial_child,
     partial_member_report_matches,
@@ -2030,6 +2032,7 @@ def _verified_pipeline_source_state(child, source, config):
         or (source == "pyramid-brokerage" and pyramid_partial_child(child))
         or (source == "jll-investor" and jll_partial_child(child))
         or (source == "essex-realty" and essex_positive_child(child))
+        or (source == "interra-realty" and interra_partial_child(child))
         or (source == "franklin-street" and franklin_partial_child(child))
         or (source == "matthews" and matthews_partial_child(child))
         or colliers_subset
@@ -2045,6 +2048,20 @@ def _verified_pipeline_source_state(child, source, config):
         or buildout_partial_child(child, source)
     )
     return "qualified_partial_subset" if partial else "complete"
+
+
+def _record_qualified_pipeline_result(row, child, source):
+    result = child["pipeline"]["source_results"][source]
+    row["pipeline_result"] = result
+    if source == "pyramid-brokerage" and pyramid_partial_child(child):
+        row["subset_counts"] = pyramid_subset_counts(child)
+    elif source == "interra-realty" and interra_partial_child(child, result=result):
+        proof = child["sources"][source]["readback"]["interra_identity_proof"]
+        row["subset_counts"] = {
+            "inventory": proof["staged_count"],
+            "emitted": proof["emitted_count"],
+            "held": len(proof["held_external_ids"]),
+        }
 
 
 def reconcile_pipeline_series(series_dir: Path, manifest: dict, *, publish: bool = True,
@@ -2129,9 +2146,7 @@ def reconcile_pipeline_series(series_dir: Path, manifest: dict, *, publish: bool
         )
         if row["state"] in {"complete", "qualified_partial_subset"}:
             row["error"] = None
-            row["pipeline_result"] = child["pipeline"]["source_results"][key]
-            if key == "pyramid-brokerage" and pyramid_partial_child(child):
-                row["subset_counts"] = pyramid_subset_counts(child)
+            _record_qualified_pipeline_result(row, child, key)
         row["attempts"][-1]["finished_at"] = child["finished_at"]
     if publish:
         save_manifest(series_dir, manifest)
@@ -2417,6 +2432,34 @@ def _pipeline_member_report_matches(
                 and binding.get("whole_source_coverage") is False)
     staged = artifact["staged_unique"]
     ingest = checkpoint.get("ingest") or {}
+    interra_partial = False
+    if source == "interra-realty" and (
+        "interra_identity_binding" in ingest
+        or "interra_identity_proof" in readback
+        or "interra_identity_readback" in report
+        or readback.get("kind") == "interra_identity_partial"
+    ):
+        observed = report.get("interra_identity_readback")
+        if (
+            not isinstance(observed, dict)
+            or not _exact_json_equal(observed, readback.get("interra_identity_proof"))
+            or observed.get("outcome") != "exact_commit"
+            or observed.get("generation_id") != run_id
+            or observed.get("artifact_sha256") != artifact.get("sha256")
+            or type(staged) is not int
+            or not _exact_json_equal(observed.get("staged_count"), staged)
+            or type(observed.get("emitted_count")) is not int
+            or not isinstance(observed.get("held_external_ids"), list)
+            or not 0 < observed["emitted_count"] == staged - len(observed["held_external_ids"])
+            or any(not _exact_json_equal(readback.get(field), observed["emitted_count"])
+                   for field in ("expected_staged_unique", "latest_inventory_batch_active"))
+        ):
+            return False
+        interra_partial = bool(observed["held_external_ids"])
+        if (interra_partial != (readback.get("kind") == "interra_identity_partial")
+                or interra_partial != (readback.get("whole_source_coverage") is False)):
+            return False
+        staged = observed["emitted_count"]
     partition = ingest.get("buildout_partial_readback")
     if ingest.get("buildout_partial_attempt"):
         held_count = buildout_observation_held_count(checkpoint, source, run_id)
@@ -2538,7 +2581,10 @@ def _pipeline_member_report_matches(
     if (
         len(fingerprint_rows) != 1
         or fingerprint["sourceId"] != source
-        or fingerprint["publicationStatus"] != ("partial" if partition is not None or colliers_main_partial or cushman_partial else "complete")
+        or fingerprint["publicationStatus"] != (
+            "partial" if partition is not None or colliers_main_partial or cushman_partial or interra_partial
+            else "complete"
+        )
         or type(fingerprint["rowCount"]) is not int
         or int(fingerprint_rows[0]["row_count"]) != fingerprint["rowCount"]
     ):
@@ -2551,6 +2597,26 @@ def _pipeline_member_report_matches(
             ("max_observation_at", "maxObservationAt"),
         )
     )
+
+
+def _interra_unit_gates_match(run_dir, unit, checkpoint):
+    """Re-read the bound singleton gates before publishing Interra's result."""
+    from reporting.series_activity import read_local_file
+
+    source_gate = checkpoint["gate"]
+    for gate in (source_gate, unit["aggregate_gate"]):
+        raw = read_local_file(run_dir, Path(gate["path"]), limit=32 * 1024 * 1024)
+        if hashlib.sha256(raw).hexdigest() != gate["sha256"]:
+            return False
+        sources = json.loads(raw)["per_source"]
+        if set(sources) != {"interra-realty"}:
+            return False
+        proof = sources["interra-realty"]
+        if (proof.get("verdict") != source_gate["verdict"]
+                or proof.get("mark_missing_safe") is not False
+                or not _exact_json_equal(proof.get("current_inventory_proof"), source_gate["current_inventory_proof"])):
+            return False
+    return True
 
 
 def _colliers_windows_qualified(child, *, run_dir, parent_started_at, parent_finished_at,
@@ -2831,6 +2897,30 @@ def pipeline_source_qualified(
             checkpoint = child["sources"][key]
             proof = results[key]
             binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
+            interra_partial = False
+            if key == "interra-realty":
+                config = child["config"]
+                ingest = checkpoint.get("ingest") or {}
+                readback = checkpoint["readback"]
+                if ("interra-realty" in (config.get("current_inventory_admissions") or {})
+                        or "interra_identity_binding" in ingest or "interra_pipeline_unit_id" in ingest
+                        or "interra_identity_proof" in readback or "interra_identity_readback" in report
+                        or readback.get("kind") == "interra_identity_partial"
+                        or (checkpoint.get("gate") or {}).get("verdict") == "ok_additive_current_inventory"):
+                    observed = report.get("interra_identity_readback")
+                    if (members != [key] or ingest.get("interra_pipeline_unit_id") != unit_id
+                            or not interra_ingest_settled(checkpoint)
+                            or not interra_readback_matches(child, observed)
+                            or not _interra_unit_gates_match(run_dir, unit, checkpoint)):
+                        return False
+                    interra_partial = bool(observed["held_external_ids"])
+                    if interra_partial:
+                        if not interra_partial_child(child, result=proof):
+                            return False
+                    elif (proof.get("qualification") == "qualified_partial_subset"
+                            or proof.get("whole_source_coverage") is False
+                            or ("held_count" in proof and not _exact_json_equal(proof["held_count"], 0))):
+                        return False
             from cushman.partial import SCHEMA as CUSHMAN_SCHEMA, SOURCE as CUSHMAN, qualified_summary as cushman_summary
             cushman_partial = key == CUSHMAN and (
                 (checkpoint.get("artifact") or {}).get("cushman_partial") is True
@@ -2905,7 +2995,8 @@ def pipeline_source_qualified(
             if ((key == "daum-commercial" and current_subset(child.get("config") or {}))
                     or any((pyramid_partial, jll_partial, franklin_partial, colliers_partial,
                             lyon_partial, nai_partial, buildout_partial, colliers_main_partial,
-                            cushman_partial, dealflow_partial, avison_partial, foundry_partial, essex_partial, matthews_partial))):
+                            cushman_partial, dealflow_partial, avison_partial, foundry_partial, essex_partial,
+                            matthews_partial, interra_partial))):
                 if (proof.get("qualification") != "qualified_partial_subset"
                     or proof.get("partial") is not True
                     or proof.get("whole_source_coverage") is not False
@@ -3190,9 +3281,7 @@ def run_pipeline_series(
                 parent_attempts=row["attempts"]):
             qualified.add(key)
             row.update(state=_verified_pipeline_source_state(child, key, config), error=None)
-            row["pipeline_result"] = child["pipeline"]["source_results"][key]
-            if key == "pyramid-brokerage" and pyramid_partial_child(child):
-                row["subset_counts"] = pyramid_subset_counts(child)
+            _record_qualified_pipeline_result(row, child, key)
         else:
             state = child.get("sources", {}).get(key, {}).get("state")
             if (key, state) in {("pyramid-brokerage", "pyramid_historical_guard_refused"), ("transwestern", "transwestern_image_guard_refused"), ("jll", "jll_image_guard_refused")}:
