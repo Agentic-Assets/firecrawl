@@ -118,6 +118,53 @@ def test_probe_batch_requires_delivery_and_recovery_requires_new_write(
                 assert invoke()["status"] == "healthy"
 
 
+def test_daily_launch_recovery_requires_a_write_from_that_full_series(monkeypatch):
+    monkeypatch.setattr(cloud, "cloud_eligible_source_keys", lambda: ["svn"])
+    host, db = inputs()
+    host["latestFullStartAt"] = None
+    cfg, ev = cloud.observe(TARGET, host, db, {}, NOW)
+    _, state = cloud.monitor.evaluate(cfg, ev, now=NOW)
+    assert "pipeline:launch" in state["incidents"]
+
+    later = NOW + timedelta(hours=1)
+    start = NOW + timedelta(minutes=20)
+    host.update(latestFullStartAt=start.isoformat(), latestFullSeriesId="full")
+    db["checkedAt"] = host["observedAt"] = later.isoformat()
+    receipt = host["sources"]["svn"]["receipts"][0]
+    for series, minutes in [("subset", 10), ("subset", 30), ("full", 10)]:
+        receipt["seriesId"] = series
+        db["jobs"][0]["completed"] = (NOW + timedelta(minutes=minutes)).isoformat()
+        cfg, ev = cloud.observe(TARGET, host, db, {}, later)
+        report, state = cloud.monitor.evaluate(cfg, ev, state, now=later)
+        assert report["sources"]["svn"]["lastVerifiedWriteAt"]
+        assert "pipeline:launch" in report["activeIncidentIds"]
+    db["jobs"][0]["completed"] = later.isoformat()
+    cfg, ev = cloud.observe(TARGET, host, db, {}, later)
+    report, state = cloud.monitor.evaluate(cfg, ev, state, now=later)
+    assert [(e["incidentId"], e["kind"]) for e in report["events"]] == [
+        ("pipeline:launch", "recovered")
+    ]
+    assert not cloud.monitor.evaluate(cfg, ev, state, now=later)[0]["events"]
+
+
+def test_ssh_loss_after_queue_grace_preserves_only_existing_feed_incidents(monkeypatch):
+    monkeypatch.setattr(cloud, "cloud_eligible_source_keys", lambda: ["svn"])
+    host, db = inputs()
+    late = NOW.replace(hour=23, minute=30)
+    db["checkedAt"] = host["observedAt"] = late.isoformat()
+    host["sources"]["svn"]["receipts"][0]["partial"] = True
+    cfg, ev = cloud.observe(TARGET, host, db, {}, late)
+    _, before = cloud.monitor.evaluate(cfg, ev, now=late)
+    cfg, ev = cloud.observe(TARGET, {}, db, {}, late)
+    offline, state = cloud.monitor.evaluate(cfg, ev, before, now=late)
+    assert offline["sources"]["svn"]["coverage"] == "unknown"
+    assert [e["incidentId"] for e in offline["events"]] == ["pipeline:host"]
+    assert state["incidents"]["svn:coverage"] == before["incidents"]["svn:coverage"]
+    assert not cloud.monitor.evaluate(cfg, ev, state, now=late)[0]["events"]
+    cfg, ev = cloud.observe(TARGET, host, db, {}, late)
+    assert not cloud.monitor.evaluate(cfg, ev, state, now=late)[0]["events"]
+
+
 def test_pin_missing_start_and_empty_queue(monkeypatch):
     monkeypatch.setattr(cloud, "cloud_eligible_source_keys", lambda: ["svn"])
     host, db = inputs()

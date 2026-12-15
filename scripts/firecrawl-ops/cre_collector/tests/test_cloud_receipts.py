@@ -107,6 +107,7 @@ def test_verified_receipts_survive_active_and_failed_parents(series_root, runnin
         "receipts": [],
     }
     (saved,) = summary["sources"]["cbre"]["receipts"]
+    assert saved["seriesId"] == summary["latestFullSeriesId"] == run.parent.parent.name
     assert (
         saved["artifactKey"]
         == "ingest:v1:ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"

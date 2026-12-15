@@ -307,6 +307,7 @@ def read_cloud_receipts(
     }
     target = {"algorithm": "sha256", "value": target_id}
     latest_full = None
+    latest_full_id = None
     for path in sorted(series_root.glob("*/manifest.json"), reverse=True):
         try:
             parent = load_manifest(path)
@@ -326,6 +327,7 @@ def read_cloud_receipts(
                 and (latest_full is None or started > latest_full)
             ):
                 latest_full = started
+                latest_full_id = parent["series_id"]
             _read_series(path.parent, parent, sources, target, started, now)
         except (
             OSError,
@@ -341,6 +343,7 @@ def read_cloud_receipts(
         "observedAt": now.isoformat(),
         "freeBytes": shutil.disk_usage(series_root).free,
         "latestFullStartAt": latest_full.isoformat() if latest_full else None,
+        "latestFullSeriesId": latest_full_id,
         "sources": sources,
     }
 
@@ -488,8 +491,10 @@ def _append_receipt(
         serial_partial=serial_partial,
         audit=audit,
     )
-    if receipt is not None and receipt not in row["receipts"]:
-        row["receipts"].append(receipt)
+    if receipt is not None:
+        receipt["seriesId"] = directory.name
+        if receipt not in row["receipts"]:
+            row["receipts"].append(receipt)
 
 
 if __name__ == "__main__":
