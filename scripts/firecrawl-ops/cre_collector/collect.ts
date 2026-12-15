@@ -68,7 +68,7 @@ import { preserveSrsRaw } from "./sources/pure/srs-raw-retention.js";
 import { preserveBuildoutRaw } from "./sources/pure/buildout-raw-retention.js";
 import { preserveKidderRaw } from "./sources/pure/kidder-raw-retention.js";
 import { preserveNewmarkNimRaw } from "./sources/pure/newmark-nim-raw-retention.js";
-import { srcTranswestern } from "./sources/transwestern.js";
+import { transwesternRun } from "./sources/transwestern.js";
 import { SOURCE_KEYS, SourceKey, SourceResult, Tx } from "./types.js";
 import { prune } from "./lib/util.js";
 import { RetainedSourceError } from "./lib/source-observations.js";
@@ -128,6 +128,7 @@ const UNSUPPORTED: Record<string, string> = {};
 // ---------- main ----------
 
 const runFoundry = foundryRun(MAX_ITEMS, MONITOR, txArg === "both" && PAGE_CAP === 0);
+const runTranswestern = transwesternRun(MAX_ITEMS, MONITOR, txArg === "both" && PAGE_CAP === 0);
 let providerExit: number | undefined;
 
 async function runSource(key: SourceKey, tx: Tx, max: number, monitor: boolean,
@@ -209,7 +210,7 @@ async function runSource(key: SourceKey, tx: Tx, max: number, monitor: boolean,
     case "nai-global":
       return srcNaiGlobal(tx, max, monitor, Boolean(OUT_PATH) && requestedSources.length === 1);
     case "transwestern":
-      return srcTranswestern(tx, max, monitor);
+      return runTranswestern(tx);
     case "matthews":
       return srcMatthews(tx, max, monitor, spools.matthews);
     case "franklin-street":

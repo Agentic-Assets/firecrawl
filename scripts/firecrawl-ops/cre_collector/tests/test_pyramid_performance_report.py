@@ -102,6 +102,7 @@ def test_direct_cardinality_allows_exact_finite_role_matrix():
                 ["current_archive", "closed_archive", "sitemap", "detail"],
             ),
             ("pyramid-brokerage", ["current_archive", "detail"]),
+            ("matthews", ["sitemap", "detail"]),
         )
         for transaction in ("sale", "lease", "unknown")
         for role in roles
@@ -111,7 +112,7 @@ def test_direct_cardinality_allows_exact_finite_role_matrix():
         for transaction in ("sale", "lease", "both", "unknown")
         for role in ("sitemap", "facet", "detail")
     )
-    assert len(decoded(records)) == 30
+    assert len(decoded(records)) == 36
     assert decoded([direct(transaction="both")]) == []
     assert decoded([*records, direct()]) == []
 
@@ -223,7 +224,7 @@ def test_real_mixed_typescript_producer_is_consumed_and_rendered(tmp_path):
     result = report.build_report(run, now=NOW)
     scrape = result["sources"][0]["commands"][0]["scrape"]
     assert scrape["coverage"]["direct_provider_requests"] == (
-        "essex_pyramid_foundry_only_other_direct_sources_unknown"
+        "essex_pyramid_foundry_matthews_only_other_direct_sources_unknown"
     )
     assert {
         (row["source"], row["transaction"]): row["attempts_completed"]

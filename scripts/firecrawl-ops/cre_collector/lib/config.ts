@@ -25,3 +25,7 @@ if (!/^\+?\d+$/.test(pageCapText) || !Number.isSafeInteger(PAGE_CAP) || PAGE_CAP
 }
 export const CONCURRENCY = Math.max(1, Math.min(6, Number(flags.concurrency ?? "3")));
 export const OUT_PATH = flags.out ?? null;
+
+// Retain the overlapping Transwestern detail responses between tenure passes.
+// A full cache forces live refetches and never limits listing coverage.
+export const TRANSWESTERN_DETAIL_REUSE_MAX_BYTES = 64 * 1024 * 1024;

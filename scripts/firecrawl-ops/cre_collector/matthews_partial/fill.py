@@ -183,12 +183,12 @@ DO $$ BEGIN
  THEN RAISE EXCEPTION 'duplicate Matthews candidate'; END IF;
 END $$;
 CREATE TEMP TABLE _matthews_index_locked ON COMMIT DROP AS
-SELECT si.id FROM credeals.cre_source_index si
+SELECT c.external_id, si.id FROM credeals.cre_source_index si
 JOIN credeals.cre_brokerages b ON b.id=si.brokerage_id AND b.slug='matthews'
 JOIN _matthews_candidates c ON c.external_id=si.external_id OR lower(c.external_id)={_historical_url_key('si.url')}
 ORDER BY si.id FOR UPDATE OF si;
 CREATE TEMP TABLE _matthews_locked ON COMMIT DROP AS
-SELECT l.id FROM credeals.cre_listings l
+SELECT c.external_id, l.id FROM credeals.cre_listings l
 JOIN credeals.cre_brokerages b ON b.id=l.brokerage_id AND b.slug='matthews'
 JOIN _matthews_candidates c ON c.external_id=l.external_id OR lower(c.external_id)
  IN ({_historical_url_key('l.source_url')},{_historical_url_key('l.canonical_url')})
@@ -215,7 +215,9 @@ SELECT l.id, to_jsonb(l) AS full_row, to_jsonb(l) - ARRAY[{excluded}]::text[] AS
  {_children('l')} AS children
 FROM credeals.cre_listings l JOIN _matthews_eligible e ON e.id=l.id;
 CREATE TEMP TABLE _matthews_held ON COMMIT DROP AS
-SELECT c.external_id, 'identity_conflict_or_unknown'::text AS reason FROM _matthews_candidates c
+SELECT c.external_id, CASE WHEN EXISTS (SELECT 1 FROM _matthews_locked l WHERE l.external_id=c.external_id)
+ OR EXISTS (SELECT 1 FROM _matthews_index_locked si WHERE si.external_id=c.external_id)
+ THEN 'identity_conflict_or_unknown' ELSE 'no_existing_parent' END AS reason FROM _matthews_candidates c
 LEFT JOIN _matthews_eligible e USING (external_id) WHERE e.id IS NULL;
 CREATE TEMP TABLE _matthews_updated (id uuid PRIMARY KEY) ON COMMIT DROP;
 DO $$ DECLARE candidate record; changed uuid;
@@ -298,6 +300,7 @@ WITH matched AS (
  AND listings_discovered={len(staged)} AND listings_scraped=listings_discovered-jsonb_array_length(held)
  AND listings_saved=jsonb_array_length(receipt->'updated')
  AND CASE WHEN receipt->>'schema'='matthews-partial-receipt-v1' THEN NOT receipt ? 'partition_sha256'
+          AND NOT jsonb_path_exists(receipt->'held_reasons', '$.* ? (@ == "no_existing_parent")')
           ELSE receipt->>'partition_sha256'={_partition_digest("held", "receipt->'held_reasons'", "receipt->'updated'")} END
  AND receipt->>'postimage_sha256'=({_postimage_query(staged)})
 ), verified AS (

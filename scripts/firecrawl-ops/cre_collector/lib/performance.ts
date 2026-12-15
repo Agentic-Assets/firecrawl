@@ -43,11 +43,12 @@ export type DirectProviderRequestRole =
   | "facet"
   | "detail";
 
-export type DirectProviderSource = "essex-realty" | "pyramid-brokerage" | "foundry-commercial";
+export type DirectProviderSource = "essex-realty" | "pyramid-brokerage" | "foundry-commercial" | "matthews";
 const DIRECT_PROVIDER_ROLES = new Map<DirectProviderSource, readonly DirectProviderRequestRole[]>([
   ["essex-realty", ["current_archive", "closed_archive", "sitemap", "detail"]],
   ["pyramid-brokerage", ["current_archive", "detail"]],
   ["foundry-commercial", ["sitemap", "facet", "detail"]],
+  ["matthews", ["sitemap", "detail"]],
 ]);
 
 export type DirectProviderErrorCategory = PerformanceErrorCategory | "response_too_large";
@@ -445,7 +446,7 @@ export class PerformanceRecorder {
         error_categories: emptyDirectProviderErrors(),
         status_counts: new Map<number, number>(),
         other_valid_statuses: 0,
-        ...(source === "foundry-commercial" ? {
+        ...(source === "foundry-commercial" || source === "matthews" ? {
           initial_fetches: 0, retries: 0, redirects: 0, responses_received: 0, bodies_measured: 0,
           payload_method: "http_decoded_body" as const,
           refusals: { denial: 0, challenge: 0, delay: 0, cleanup_unknown: 0 },
@@ -470,7 +471,7 @@ export class PerformanceRecorder {
   ): DirectProviderAttemptToken {
     const startedMs = this.readMonotonic();
     const counts = this.directProviderCountsFor(role, context, source, shared);
-    if (counts.source === "foundry-commercial") {
+    if (counts.initial_fetches !== undefined) {
       const field = kind === "initial" ? "initial_fetches" : kind === "retry" ? "retries" : "redirects";
       counts[field] = safeAdd(counts[field] ?? 0);
     }
@@ -486,7 +487,7 @@ export class PerformanceRecorder {
       completed: false,
     };
     // A large detail inventory must not force a disk rewrite on every GET.
-    this.flush(false, source !== "foundry-commercial" || counts.attempts_started === 1);
+    this.flush(false, counts.initial_fetches === undefined || counts.attempts_started === 1);
     return token;
   }
 
@@ -564,7 +565,7 @@ export class PerformanceRecorder {
       scheduledMs: boundedScheduledMs,
       completed: false,
     };
-    this.flush(false, true);
+    this.flush(false, source !== "matthews" || counts.pacing_waits_started === 1);
     return token;
   }
 
@@ -856,11 +857,12 @@ export class PerformanceRecorder {
       },
       coverage: {
         client_requests: "firecrawl_scrape_only",
-        direct_provider_requests: "essex_pyramid_foundry_only_other_direct_sources_unknown",
+        direct_provider_requests: "essex_pyramid_foundry_matthews_only_other_direct_sources_unknown",
         direct_provider_request_sources: {
           "essex-realty": "instrumented",
           "pyramid-brokerage": "instrumented",
           "foundry-commercial": "instrumented",
+          matthews: "instrumented",
           other_direct_adapters: "unknown_uninstrumented",
         },
         jll_detail_cache: "instrumented",

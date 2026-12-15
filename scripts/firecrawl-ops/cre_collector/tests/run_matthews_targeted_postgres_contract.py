@@ -20,6 +20,71 @@ import cre_ingest as ingest  # noqa: E402
 from test_matthews_targeted_refresh import fixture_batch  # noqa: E402
 
 
+def prove_claim_order(sql):
+    """Exercise the actual guarded claim ordering against production table definitions."""
+    sql("""INSERT INTO credeals.cre_listings(brokerage_id,external_id,source_url,title,city,transaction_type,scraped_at)
+SELECT b.id, f.external_id, 'https://www.matthews.com/properties/'||f.external_id,
+       CASE WHEN f.external_id='incomplete' THEN NULL ELSE 'Synthetic' END,
+       'Test city','sale',now()-CASE WHEN f.external_id='overdue' THEN interval '8 days' ELSE interval '1 hour' END
+FROM credeals.cre_brokerages b
+CROSS JOIN unnest(ARRAY['operator','aged','new','returning','changed','retry','released','reclaim',
+    'incomplete','overdue','old-event','wrong-event-url','ordinary','low-priority','inactive','deleted',
+    'not-present','index-retired','index-url','index-source','no-index','fresh-claim','dead','done','other-source']) f(external_id)
+WHERE b.slug='matthews';
+UPDATE credeals.cre_listings SET status='inactive' WHERE external_id='inactive';
+UPDATE credeals.cre_listings SET deleted_at=now() WHERE external_id='deleted';
+INSERT INTO credeals.cre_source_index(brokerage_id,external_id,source_key,url,observation_present,soft_deleted,presence_generation)
+SELECT l.brokerage_id,l.external_id,CASE WHEN l.external_id='index-source' THEN 'svn' ELSE 'matthews' END,
+       l.source_url||CASE WHEN l.external_id='index-url' THEN '-mismatch' ELSE '' END,
+       l.external_id<>'not-present',l.external_id='index-retired',1
+FROM credeals.cre_listings l WHERE l.external_id NOT IN ('no-index','test-sale','leasing-test-lease');
+INSERT INTO credeals.cre_listing_events(listing_id,brokerage_id,event_type,source_url,detected_at,presence_generation)
+SELECT id,brokerage_id,CASE WHEN external_id IN ('returning','old-event','wrong-event-url') THEN 'reappeared' ELSE 'price_change' END,
+       source_url||CASE WHEN external_id='wrong-event-url' THEN '-previous' ELSE '' END,
+       now()-CASE WHEN external_id='old-event' THEN interval '2 hours' ELSE interval '10 minutes' END,1
+FROM credeals.cre_listings WHERE external_id IN ('returning','changed','old-event','wrong-event-url');
+INSERT INTO credeals.cre_enrichment_queue(id,brokerage_id,source_key,external_id,url,reason,priority,enqueued_at,attempts,last_error,claimed_at,done_at)
+SELECT ('20000000-0000-4000-8000-'||lpad(f.nr::text,12,'0'))::uuid,b.id,
+       CASE WHEN f.external_id='other-source' THEN 'svn' ELSE 'matthews' END,
+       f.external_id,'https://www.matthews.com/properties/'||f.external_id,f.reason,f.priority,
+       date_trunc('hour',now())-f.age, f.attempts,
+       CASE WHEN f.external_id='released' THEN 'Synthetic previous error' END,
+       CASE f.external_id WHEN 'fresh-claim' THEN now() WHEN 'reclaim' THEN now()-interval '2 hours' END,
+       CASE WHEN f.external_id='done' THEN now() END
+FROM credeals.cre_brokerages b CROSS JOIN (VALUES
+  (1,'operator','changed',20,interval '0',0), (2,'aged','changed',100,interval '48 hours',0),
+  (3,'new','new',100,interval '0',0), (4,'returning','changed',100,interval '0',0),
+  (5,'changed','changed',100,interval '0',0), (6,'retry','changed',100,interval '0',2),
+  (7,'released','changed',100,interval '0',0), (8,'reclaim','changed',100,interval '0',0),
+  (9,'incomplete','changed',100,interval '0',0), (10,'overdue','changed',100,interval '0',0),
+  (11,'old-event','changed',100,interval '0',0), (12,'wrong-event-url','changed',100,interval '0',0),
+  (13,'ordinary','changed',100,interval '0',0), (14,'low-priority','new',150,interval '48 hours',0),
+  (15,'new','changed',100,interval '0',0), (16,'inactive','new',100,interval '0',0),
+  (17,'deleted','new',100,interval '0',0), (18,'not-present','new',100,interval '0',0),
+  (19,'index-retired','new',100,interval '0',0), (20,'index-url','new',100,interval '0',0),
+  (21,'index-source','new',100,interval '0',0), (22,'no-index','new',100,interval '0',0),
+  (23,'unmatched','new',100,interval '0',0), (24,'fresh-claim','new',100,interval '0',0),
+  (25,'dead','new',100,interval '0',5), (26,'done','new',100,interval '0',0),
+  (27,'other-source','new',100,interval '0',0)
+) f(nr,external_id,reason,priority,age,attempts) WHERE b.slug='matthews';""")
+    claim = worker.build_claim_sql(10, source="matthews", targeted=True)
+    first = worker._parse_claimed([line.split("|") for line in sql(claim).stdout.splitlines() if line])
+    assert [row["external_id"] for row in first] == [
+        "operator", "aged", "new", "returning", "changed", "retry", "released", "reclaim", "incomplete", "overdue",
+    ]
+    assert first[2]["reason"] == "new" and first[5]["attempts"] == 2
+    left = sql("""SELECT external_id||':'||reason FROM credeals.cre_enrichment_queue
+          WHERE claimed_at IS NULL ORDER BY id""").stdout.splitlines()
+    assert left == [
+        "old-event:changed", "wrong-event-url:changed", "ordinary:changed", "low-priority:new", "new:changed",
+        "inactive:new", "deleted:new", "not-present:new", "index-retired:new", "index-url:new", "index-source:new",
+        "no-index:new", "unmatched:new", "dead:new", "done:new", "other-source:new",
+    ]
+    assert sql("SELECT last_error FROM credeals.cre_enrichment_queue WHERE external_id='released'").stdout.strip() == (
+        "Synthetic previous error"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--container-id", required=True)
@@ -352,6 +417,8 @@ def main():
         checks.append(
             {"case": "exact_current_proof_completes_owned_claims", "pass": True}
         )
+        prove_claim_order(sql)
+        checks.append({"case": "guarded_claims_preserve_priority_eligibility_and_order", "pass": True})
         print(
             json.dumps({"database": database, "checks": len(checks), "all_pass": True})
         )

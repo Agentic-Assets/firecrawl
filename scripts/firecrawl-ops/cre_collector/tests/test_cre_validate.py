@@ -1112,6 +1112,17 @@ def test_run_queries_preserves_every_query_sql_byte_for_byte(monkeypatch):
     assert captured["script"].count("ROLLBACK;") == 1
 
 
+def test_cloud_totals_keep_listing_checks_without_classification_access():
+    script = cre_validate._build_query_batch_script({"totals": QUERIES["totals"]})
+    probe, choices = script.split(r"\if :cloud_role")
+    limited, ordinary = choices.split(r"\else")
+    assert probe.index("current_user='cre_cloud_collector'") < probe.index(r"\timing on")
+    assert "FROM credeals.v_cre_market_summary" not in limited
+    assert "'not granted'" in limited
+    assert QUERIES["totals"] in ordinary
+    assert limited.count("FROM credeals.") == 4
+
+
 def test_run_queries_failed_psql_cleans_script_and_result_tempfiles(monkeypatch):
     captured = {}
 

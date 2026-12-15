@@ -10,8 +10,9 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
-import cre_performance_report as report
 import pytest
+
+import cre_performance_report as report
 
 RUN = "2026-09-13T120000Z-0123456789ab"
 SERIES = "2026-09-13T115959Z"
@@ -865,6 +866,11 @@ def test_real_typescript_snapshot_is_consumed_by_python_report(tmp_path):
           clock += 125;
           recordDirectProviderAttemptCompleted(attempt, {outcome:'succeeded', status:200});
         });
+        await withPerformanceSource('matthews', 'lease', async () => {
+          const attempt = recordDirectProviderAttemptStarted('detail', 'matthews');
+          clock += 125;
+          recordDirectProviderAttemptCompleted(attempt, {outcome:'succeeded', status:200, payloadBytes:150000});
+        });
         clock = 2000;
         for (const token of tokens) recorder.recordClientAttemptCompleted(token, 'succeeded');
         recorder.flush(true);
@@ -897,13 +903,17 @@ def test_real_typescript_snapshot_is_consumed_by_python_report(tmp_path):
     assert scrape["collector_process"]["rss_bytes"] == 200_000_000
     assert (
         scrape["coverage"]["direct_provider_requests"]
-        == "essex_pyramid_foundry_only_other_direct_sources_unknown"
+        == "essex_pyramid_foundry_matthews_only_other_direct_sources_unknown"
     )
     direct = scrape["direct_provider_requests"]
-    assert len(direct) == 1
+    assert len(direct) == 2
     assert direct[0]["role"] == "current_archive"
     assert direct[0]["attempts_completed"] == 1
     assert direct[0]["status_counts"] == {"200": 1}
+    assert direct[1]["source"] == "matthews"
+    assert direct[1]["transaction"] == "lease"
+    assert direct[1]["payload_bytes"] == 150_000
+    assert direct[1]["payload_method"] == "http_decoded_body"
     assert direct[0]["latency_histogram"] == {
         "bounds_ms": [100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000],
         "counts": [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],

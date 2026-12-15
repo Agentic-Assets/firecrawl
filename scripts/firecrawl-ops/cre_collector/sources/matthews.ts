@@ -218,10 +218,17 @@ export function matthewsProviderIdentity(
   url: string,
   strict = requireFreshDetails()
 ): string | null {
+  return matthewsIdentityFromDom(cheerio.load(html), url, strict);
+}
+
+function matthewsIdentityFromDom(
+  $: cheerio.CheerioAPI,
+  url: string,
+  strict: boolean
+): string | null {
   const requested = normalizedMatthewsPropertyUrl(url, MATTHEWS_HOST);
   const requestedComparison = matthewsPropertyComparisonUrl(url, MATTHEWS_HOST);
   if (!requested || !requestedComparison) return null;
-  const $ = cheerio.load(html);
   const declaredRaw =
     $("link[rel='canonical']").first().attr("href") ??
     $("meta[property='og:url']").first().attr("content") ??
@@ -257,12 +264,14 @@ export function matthewsProviderNotFound(
   tx: Tx
 ): boolean {
   if (
-    !matthewsProviderIdentity(html, url, true)
+    !html.includes("NEXT_REDIRECT;replace;/listings;307;")
+    || !/404\s*-\s*Page Not Found/i.test(html)
     || matthewsTenureFromUrl(url) !== tx
   ) {
     return false;
   }
   const $ = cheerio.load(html);
+  if (!matthewsIdentityFromDom($, url, true)) return false;
   const hasPropertyDetailDom = Boolean(
     $("#propertyTitle").length
     || $("#propertyAddress").length
@@ -272,11 +281,7 @@ export function matthewsProviderNotFound(
     || $("#propertyDocumentLink").length
     || $('a[id="agentName"]').length
   );
-  return (
-    !hasPropertyDetailDom
-    && html.includes("NEXT_REDIRECT;replace;/listings;307;")
-    && /404\s*-\s*Page Not Found/i.test(html)
-  );
+  return !hasPropertyDetailDom;
 }
 
 export function parseMatthewsDetail(
@@ -287,11 +292,7 @@ export function parseMatthewsDetail(
 ): any | null {
   const $ = cheerio.load(html);
   const strict = context.strict ?? requireFreshDetails();
-  const identity = matthewsProviderIdentity(
-    html,
-    url,
-    strict
-  );
+  const identity = matthewsIdentityFromDom($, url, strict);
   if (!identity || matthewsTenureFromUrl(url) !== tx) return null;
   const propertyTitle = clean($("#propertyTitle").first().text());
   if (strict) {
