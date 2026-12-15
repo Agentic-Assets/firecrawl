@@ -270,7 +270,8 @@ def verified_pipeline_counts(source, checkpoint, result, *, unique=False):
     expected = readback.get("expected_staged_unique")
     count = expected
     if result.get("partial") is True:
-        count = result.get("emitted_count")
+        # Older DAUM receipts bind the count only through the qualified readback.
+        count = result.get("emitted_count", expected)
         if expected is not None and (type(expected) is not int or count != expected):
             return None, True
     if type(count) is not int or not 0 <= count <= 999_999_999:

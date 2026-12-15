@@ -3,6 +3,7 @@
 import copy
 import pytest
 import cre_checkpoint_series as series
+from cre_series_status import verified_pipeline_counts
 import cre_current_inventory_admission as admission
 import test_notification_summary as support
 
@@ -424,6 +425,8 @@ def test_handled_pipeline_partial_requalifies_saved_unit_without_dispatch(
         lambda *a, **kw: pytest.fail("handled partial dispatched another source/apply"),
     )
     assert series.run_pipeline_series(tmp_path, manifest, env_file=None) == 0
+    assert "emitted_count" not in result
+    assert verified_pipeline_counts(SOURCE, child["sources"][SOURCE], result) == (1, True)
     result["readback_ok"] = False
     with pytest.raises(series.SeriesError, match="no longer qualifies"):
         series.run_pipeline_series(tmp_path, manifest, env_file=None)

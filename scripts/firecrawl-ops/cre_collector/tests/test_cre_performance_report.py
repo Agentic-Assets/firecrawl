@@ -329,6 +329,7 @@ def test_verified_subset_uses_bound_emissions_instead_of_staged_rows(tmp_path, t
     else:
         assert row["status"] == "qualified_partial_subset"
         assert row["verified_current_inventory_basis"] == "pipeline_verified_subset"
+        assert result["first_positive_readback_from_queue_seconds"] == 61
         assert "Verified subset: 2" in report.render(result)
 
 
