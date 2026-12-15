@@ -1074,6 +1074,7 @@ def test_pipeline_settled_provider_stop_is_archived_and_unrelated_peer_verifies(
 
 @pytest.mark.parametrize("source,exit_code", [
     ("essex-realty", refresh.PROVIDER_CLEANUP_UNKNOWN_EXIT),
+    ("nai-global", refresh.PROVIDER_CLEANUP_UNKNOWN_EXIT),
     ("colliers-main", refresh.PROVIDER_CLEANUP_UNKNOWN_EXIT),
     ("kidder-mathews", refresh.COHORT_KIDDER_CLEANUP_UNKNOWN_EXIT),
 ])
