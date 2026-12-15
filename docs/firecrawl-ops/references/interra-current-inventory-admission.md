@@ -8,8 +8,9 @@ or accepting duplicate database records.
 
 The explicit checkpoint option `--admit-current-inventory-source interra-realty`
 admits one complete current Interra inventory when its historical baseline is
-absent. It is valid only with `--sources interra-realty --transactions both`,
-unlimited full collection, a clean collector checkout, and without
+absent. A serial run must select only Interra. A multi-source pipeline must
+explicitly admit Interra and seal it alone in its database unit. Both require
+`--transactions both`, unlimited full collection, a clean collector checkout, and no
 `--admit-baseline-hold-additively` or `--allow-dirty`. The option is validated
 before credentials or output creation. Disabled runs retain their existing
 configuration; enabling, disabling or changing the source-policy digest on a
@@ -41,7 +42,7 @@ admission refuses this mode, even if an ordinary gate would report `ok`.
 
 The raw verdict, reason, floor and median remain visible. The admitted verdict
 is `ok_additive_current_inventory`, its scope is `additive_current_inventory`,
-and `mark_missing_safe` remains false. Successful checkpoints use status
+and `mark_missing_safe` remains false. Fully saved serial checkpoints use status
 `additive_scope_complete_current_inventory` and scope kind
 `collector_registry_additive_current_inventory`. These labels distinguish
 current provider inventory evidence from historical-baseline acceptance. The
@@ -67,10 +68,17 @@ and accepts only a child with the exact matching opt-in configuration and scope.
 A completed Interra-only series does not publish whole-registry producer health.
 Default runs, other sources and incremental tiers do not inherit the option.
 
-Before listing upsert, ingestion refuses exact source-URL collisions between
-Interra's numeric provider IDs and different existing, non-soft-deleted IDs of
-the same brokerage. Legacy `listing/<slug>` IDs require a separately reviewed
-identity or lifecycle repair; this admission never aliases, merges or retires
-those rows. An absent legacy ID in a numeric-ID feed is not provider-absence
-evidence. The guard runs under the existing transaction-wide lifecycle lock,
-so its failure rolls back the transaction instead of leaving duplicate inserts.
+## Legacy URL conflicts
+
+The [daily pipeline](https://linear.app/agenticassets/issue/AGENTIC-7033)
+uses the [serial hold procedure](https://linear.app/agenticassets/issue/AGENTIC-5907)
+inside the existing write transaction. A numeric ID whose URL matches exactly
+one active legacy `listing/<slug>` record is held. The other listings can
+refresh. A partial result requires an exact saved count, the complementary
+held IDs and proof that the held records and their history stayed unchanged.
+Never count those held listings as saved or infer disappearance.
+
+Ambiguous collisions, an entirely held cohort or a replay still refuse the
+write. After a failure, only a verified rollback permits the next unit to
+proceed. Never rekey a listing based on its URL. The historical repair
+procedure covers only its separately approved mappings.

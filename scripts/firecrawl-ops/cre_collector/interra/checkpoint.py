@@ -12,6 +12,7 @@ from cre_current_inventory_admission import (
     admission_configuration,
     configuration,
     interra_artifact_binding,
+    verify_interra_singleton_gate,
 )
 
 SCHEMA = "interra-identity-partial-v1"
@@ -19,11 +20,18 @@ SCHEMA = "interra-identity-partial-v1"
 
 def eligible(manifest, source):
     config = manifest["config"]
+    pipeline = config.get("pipeline") is True
+    # A configured pipeline candidate must prove its unit before it writes.
+    # Do not route an explicitly admitted candidate through ordinary ingest if
+    # the unit later turns out to be mixed or otherwise invalid.
+    selected = (
+        source in config.get("sources", ()) and "current_inventory_admissions" in config
+        if pipeline else config.get("sources") == [SOURCE]
+    )
     return (
         source == SOURCE
-        and config.get("sources") == [SOURCE]
+        and selected
         and config.get("transactions") == ["sale", "lease"]
-        and config.get("pipeline") is not True
         and config.get("additive") is True
         and config.get("mark_missing") is False
         and config.get("status_activation") is False
@@ -31,8 +39,20 @@ def eligible(manifest, source):
     )
 
 
-def ingest_binding(artifact, manifest, attempt_id):
+def _verify_pipeline_gate(artifact, manifest, official, record, relative):
+    from cre_code_handoff_git import read_file
+
+    if record.get("path") != relative or type(record.get("rc")) is not int or record["rc"] != 0:
+        raise ValueError("Interra pipeline gate receipt differs")
+    raw = read_file(artifact.parent.parent / relative)
+    if hashlib.sha256(raw).hexdigest() != record.get("sha256"):
+        raise ValueError("Interra pipeline gate bytes differ")
+    return verify_interra_singleton_gate(artifact, manifest, json.loads(raw), official)
+
+
+def ingest_binding(artifact, manifest, attempt_id, *, active=True):
     from cre_checkpoint_refresh import git_identity
+    from reporting.partial_qualification import interra_pipeline_unit
 
     if not eligible(manifest, SOURCE) or not re.fullmatch(r"[a-f0-9]{32}", attempt_id or ""):
         raise ValueError("Interra hold scope or attempt differs")
@@ -40,15 +60,26 @@ def ingest_binding(artifact, manifest, attempt_id):
     official = interra_artifact_binding(
         artifact, manifest, current_code_sha=sha, current_git_dirty=dirty
     )
-    source = manifest["sources"][SOURCE]
-    gate = source["gate"]
-    aggregate = manifest["aggregate_gate"]
+    checkpoint = manifest["sources"][SOURCE]
+    gate = checkpoint["gate"]
+    pipeline = manifest["config"].get("pipeline") is True
+    unit = interra_pipeline_unit(manifest, checkpoint, active=active) if pipeline else None
+    aggregate = unit["aggregate_gate"] if pipeline else manifest["aggregate_gate"]
     if (gate.get("verdict") != VERDICT
             or gate.get("current_inventory_proof") != official
             or aggregate.get("rc") != 0
             or aggregate.get("non_ok_sources") != []
-            or source["artifact"].get("staged_unique") != official["emitted_count"]):
+            or checkpoint["artifact"].get("staged_unique") != official["emitted_count"]):
         raise ValueError("Interra admitted artifact or gate differs")
+    if pipeline:
+        source_gate = _verify_pipeline_gate(artifact, manifest, official, gate, f"gates/{SOURCE}.json")
+        if any(gate.get(key) != source_gate.get(key) for key in (
+            "reason", "raw_verdict", "raw_reason", "admission_scope", "mark_missing_safe",
+        )):
+            raise ValueError("Interra source gate receipt differs from its report")
+        _verify_pipeline_gate(
+            artifact, manifest, official, aggregate, f"pipeline/{unit['unit_id']}/aggregate-gate.json",
+        )
     return {
         "schema": SCHEMA,
         "generation_id": official["generation_id"],
@@ -165,7 +196,7 @@ def run_readback(run_dir, manifest, env_file):
     if checkpoint["artifact"]["path"] != str(artifact.relative_to(run_dir)):
         raise ValueError("Interra readback artifact path differs")
     ingest = checkpoint["ingest"]
-    binding = ingest_binding(artifact, manifest, ingest["attempt_id"])
+    binding = ingest_binding(artifact, manifest, ingest["attempt_id"], active=False)
     if binding != ingest["interra_identity_binding"]:
         raise ValueError("Interra stored ingest binding differs")
     original = read_file(artifact)
@@ -188,7 +219,7 @@ def run_readback(run_dir, manifest, env_file):
     current_url, _ = load_db_url(env_file)
     assert_expected_database_target(current_url, target)
     if (read_file(artifact) != original
-            or ingest_binding(artifact, manifest, ingest["attempt_id"]) != binding):
+            or ingest_binding(artifact, manifest, ingest["attempt_id"], active=False) != binding):
         raise ValueError("Interra readback inputs changed")
     return qualify_readback(json.loads(payload[0]["result"]), rows, binding)
 
