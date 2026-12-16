@@ -392,6 +392,8 @@ try:
         assert sql("SELECT title FROM credeals.cre_listings WHERE external_id='property/Synthetic-1';", db).stdout.strip() == "Changed"
         checks.append(f"identity_v{version}_no_holds")
         sql("DROP DATABASE " + db + ";")
+    from daum_stable_postgres_fixture import verify_stable_children
+    verify_stable_children(sql, generated, row, schema, checks)
     if unknown_mode:
         # Source producer -> authenticated read-only probe -> both gates ->
         # production staging SQL -> real-schema DB -> freshness readback.

@@ -238,6 +238,10 @@ def _board_row(phase, checkpoint, result, *, source=None):
     count, partial = verified_pipeline_counts(source, checkpoint, result)
     if partial:
         row["partial"] = True
+        if source == "daum-commercial":
+            from cre_daum_current_inventory import stable_exclusions
+            if excluded := stable_exclusions(checkpoint, count):
+                row["inventory_excluded_count"] = excluded
     if count is not None:
         row["count"] = count
     return row

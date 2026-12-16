@@ -83,6 +83,8 @@ def render(snapshot, width, height, page):
             note = "Rolled back, no write"
         elif row.get("partial"):
             label, role, note = "Partial", "Review", "Verified subset"
+            if excluded := row.get("inventory_excluded_count"):
+                note = f"{excluded:,} unstable URLs excluded"
         elif not running and row["phase"] not in {"verified", "failed"}:
             label, role = "Held", "Review"
         elif key in active:

@@ -129,7 +129,8 @@ def bind_jobs(sources, jobs, *, full_series=None):
             if latest is None or written > latest:
                 latest = written
                 attempts[source].update(
-                    savedCount=job["saved"], heldCount=receipt.get("heldCount")
+                    savedCount=job["saved"], heldCount=receipt.get("heldCount"),
+                    inventoryExcludedCount=receipt.get("inventoryExcludedCount"),
                 )
             proof = bound.setdefault(source, {})
             identity = hashlib.sha256(job["id"].encode()).hexdigest()
@@ -160,6 +161,7 @@ def bind_jobs(sources, jobs, *, full_series=None):
                 and whole
                 and whole <= written
                 and not receipt.get("heldCount")
+                and not receipt.get("inventoryExcludedCount")
                 and (
                     "completeEvidenceId" not in proof
                     or whole > monitor.clock(proof["lastCompleteObservationAt"])

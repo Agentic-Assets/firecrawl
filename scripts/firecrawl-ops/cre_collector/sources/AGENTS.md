@@ -577,7 +577,15 @@ conflict checks. It preserves resolved tenure and excludes that held ID from
 both transaction sets. Empty-only typed observations bind to complete detail
 receipts. V2 can use the card title only when the unique document title
 corroborates it with the exact publisher suffix and identity checks pass.
-Preserve the fallback evidence. V1 excludes this fallback. Never invent a
+Preserve the fallback evidence. V1 excludes this fallback.
+The separate shared-runner policy `stable-cards-v3` retains V2 detail rules.
+Only a private singleton capture with three complete sets of pages rejected for
+cross-page duplicates may fall back to exact unchanged cards unique on all three
+passes. Recompute this set at admission. Keep both transaction passes truncated,
+all excluded inventory private, and existing child data additive on that path.
+The [subset contract](../../../../docs/firecrawl-ops/references/daum-verified-subset.md)
+defines the distinction between excluded URLs and held native identities.
+Never invent a
 placeholder. Policy joins scope, generation and start in cache identity.
 Conflicts, malformed details, ownership or identity uncertainty fail the attempt.
 All-member historical compatibility and emitted lifecycle preconditions run

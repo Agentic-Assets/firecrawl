@@ -1688,6 +1688,8 @@ def run_bounded_pipeline(
                                 whole_source_coverage=False,
                                 emitted_count=binding.get("emitted_count"), held_count=binding.get("held_count"),
                             )
+                            if source == "daum-commercial" and "inventory_excluded_count" in binding:
+                                state["source_results"][source]["inventory_excluded_count"] = binding["inventory_excluded_count"]
                             if binding.get("schema") == "matthews-existing-parent-partial-v1":
                                 observed = (checkpoint.get("readback") or {}).get("observation") or {}
                                 state["source_results"][source].update(

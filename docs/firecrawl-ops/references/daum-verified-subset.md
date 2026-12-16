@@ -25,7 +25,27 @@ original contract. Complete and subset acquisitions cannot reuse each other's
 cached result, including failures. Either subset always reports partial,
 even with no holds; it cannot supply complete-source proof.
 
-## What must be proved
+## Repeated public search cards
+
+For a Linux series with DAUM subset admission, select
+`--daum-subset-policy stable-cards-v3` explicitly. The normal two matching
+inventories still take priority. The collector keeps V2 detail rules and proof
+schema. The sealed configuration and admission binding record the chosen policy.
+
+If all three uncapped passes fail solely because cards repeat across pages,
+keep the original parsed pages privately and require the same advertised total
+and every page and slot. Only identical cards seen exactly once in each pass
+advance to fresh detail checks. The verifier independently reconstructs the set.
+Access refusals, missing evidence and failed details cannot qualify by this rule.
+
+Both transaction passes stay truncated. `reported_slots` is the publisher count.
+`inventory_excluded_count` counts distinct observed URLs outside the stable set.
+It does not measure missing listings. Inside that set, `inventory_count` equals
+`emitted_count` plus `held_count`. Require at least 100 emitted identities after
+target checks. Preserve previous child collections additively. Never advance
+whole-source or lease coverage, retire missing rows or treat exclusions as sales.
+
+## What must be proved for ordinary V1 and V2 inventory
 
 Two fresh, complete inventories must match. Every member must then have a fresh,
 valid detail response, owned canonical URL, literal property-path identity,

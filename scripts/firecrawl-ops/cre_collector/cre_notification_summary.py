@@ -233,13 +233,20 @@ def _subset_summary_fields(child, source, count):
                 and sum(missing.values()) >= binding["incomplete_count"])
     unknown = binding.get("retained_unknown_tenure_count", 0)
     require(type(unknown) is int and 0 <= unknown <= count and (not pyramid or unknown == 0))
-    lease_coverage = "unknown" if binding["held_count"] or unknown or (pyramid and (binding.get("incomplete_count") or binding.get("transition_count"))) else "proved"
+    excluded = binding.get("inventory_excluded_count", 0)
+    if "inventory_excluded_count" in binding:
+        require(v2 and binding.get("subset_policy") == current_inventory.DAUM_STABLE_POLICY
+                and type(excluded) is int and excluded > 0 and count >= 100
+                and type(binding.get("reported_slots")) is int
+                and binding["reported_slots"] > binding["inventory_count"])
+    lease_coverage = "unknown" if binding["held_count"] or excluded or unknown or (pyramid and (binding.get("incomplete_count") or binding.get("transition_count"))) else "proved"
     require(binding.get("whole_lease_coverage") == lease_coverage)
     return {"measurement": "generation_exact_verified_subset",
             "qualification": "qualified_partial_subset", "partial": True,
             "whole_source_coverage": False,
             **{key: binding[key] for key in ("inventory_count", "emitted_count", "held_count")},
             "whole_lease_coverage": lease_coverage,
+            **({"inventory_excluded_count": excluded} if excluded else {}),
             **({"retained_unknown_tenure_count": unknown} if "retained_unknown_tenure_count" in binding else {}),
             **({"incomplete_count": binding["incomplete_count"], "transition_count": binding["transition_count"],
                 "missing_field_counts": binding["missing_field_counts"]} if pyramid and "incomplete_count" in binding else {})}

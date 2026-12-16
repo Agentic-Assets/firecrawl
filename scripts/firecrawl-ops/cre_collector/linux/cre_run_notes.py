@@ -37,6 +37,8 @@ def broker_note(row: dict) -> str:
             ("identity_conflict_count", "held for conflicting property paths"),
             ("unconfirmed_count", "awaiting confirmation"),
         ]
+    elif row.get("source_key") == "daum-commercial":
+        fields.append(("inventory_excluded_count", "unstable inventory URLs excluded"))
     elif row.get("source_key") == "matthews":
         fields.append(("source_held_count", "source observations held before staging"))
     elif row.get("source_key") == "avison-young":
