@@ -4612,10 +4612,14 @@ WHERE p.image_id IS NULL;
     essex_positive_source = (f"s.slug='essex-realty' AND s.external_id IN ({essex_id_list})"
                              if essex_positive_ids else "FALSE")
     additive_children = essex_positive_source
+    preserve_existing_assets = ""
     if daum_verified_subset_claims and "inventory_excluded_count" in daum_verified_subset_claims["binding"]:
         # Stable cards prove positive observations only. Retain prior children,
         # primary images and contact details even when today's detail succeeded.
         additive_children = "s.slug='daum-commercial'"
+        # A repeated card is no authority to rewrite an existing asset label,
+        # order or observation clock. The insert paths still add new URLs.
+        preserve_existing_assets = " AND s.slug <> 'daum-commercial'"
     essex_positive_target = (f"EXCLUDED.external_id IN ({essex_id_list}) AND "
                              "EXISTS (SELECT 1 FROM credeals.cre_brokerages WHERE id=EXCLUDED.brokerage_id "
                              "AND slug='essex-realty')" if essex_positive_ids else "FALSE")
@@ -6975,7 +6979,7 @@ FROM _up u
 JOIN _src s USING (brokerage_id, external_id)
 CROSS JOIN LATERAL jsonb_array_elements(s.images) x
 WHERE u.id IN (SELECT id FROM _child_additive)
-  {tw_additive_filter}
+  {tw_additive_filter}{preserve_existing_assets}
   AND i.listing_id = u.id
   AND jsonb_typeof(s.images) = 'array'
   AND COALESCE((x->>'isPrimary')::boolean, false);
@@ -6986,7 +6990,7 @@ WITH incoming AS (
   JOIN _src s USING (brokerage_id, external_id)
   CROSS JOIN LATERAL jsonb_array_elements(s.images) x
   WHERE u.id IN (SELECT id FROM _child_additive)
-    {tw_additive_filter}
+    {tw_additive_filter}{preserve_existing_assets}
     AND jsonb_typeof(s.images) = 'array'
     AND x->>'url' IS NOT NULL
 )
@@ -7019,7 +7023,7 @@ WITH incoming AS (
   FROM _up u
   JOIN _src s USING (brokerage_id, external_id)
   CROSS JOIN LATERAL jsonb_array_elements(s.documents) x
-  WHERE u.id IN (SELECT id FROM _child_additive)
+  WHERE u.id IN (SELECT id FROM _child_additive){preserve_existing_assets}
     AND jsonb_typeof(s.documents) = 'array'
     AND x->>'url' IS NOT NULL
 )

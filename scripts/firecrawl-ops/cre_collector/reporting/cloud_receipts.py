@@ -258,6 +258,8 @@ def _receipt(child, source, result, target, now, *, serial_partial=False, audit=
         "completeAt": complete,
         "savedCount": saved,
         "heldCount": held,
+        **({"inventoryExcludedCount": excluded} if source == "daum-commercial" and partial
+           and (excluded := _safe_count(result.get("inventory_excluded_count"))) else {}),
         "partial": partial,
     }
 

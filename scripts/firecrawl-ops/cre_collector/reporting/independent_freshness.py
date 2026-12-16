@@ -196,6 +196,8 @@ def _feed_status(source, policy, raw, record, now, valid, condition):
         else None,
         "coverage": coverage,
         "heldCount": count(raw.get("heldCount")),
+        **({"inventoryExcludedCount": excluded}
+           if (excluded := count(raw.get("inventoryExcludedCount"))) else {}),
         "savedCount": count(raw.get("savedCount")),
         "unverifiedCount": count(raw.get("unverifiedCount")),
     }

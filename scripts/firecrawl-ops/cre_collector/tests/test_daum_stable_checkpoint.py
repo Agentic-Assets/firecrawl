@@ -3,6 +3,7 @@
 import pytest
 import test_essex_current_inventory as helpers
 from test_daum_current_inventory import produce
+from test_daum_unknown_tenure import worker_validate
 from test_daum_verified_subset import context, envelope
 
 import cre_current_inventory_admission as admission
@@ -24,7 +25,10 @@ def test_stable_subset_excludes_repeated_card_and_never_authorizes_absence(
     )
     monkeypatch.setattr(helpers, "SOURCE", daum.SOURCE)
     prepared = helpers.setup(tmp_path, generated)
-    _, _, artifact, manifest, _ = prepared
+    _, path, artifact, manifest, _ = prepared
+    validated = worker_validate(path, generated[2], generated[3], tmp_path)
+    assert validated["ok"] is True, validated
+    assert validated["value"]["staged_unique"] == 101
     manifest["config"].update(
         page_cap=0,
         current_inventory_admission=admission.subset_configuration(
@@ -43,6 +47,22 @@ def test_stable_subset_excludes_repeated_card_and_never_authorizes_absence(
     assert fields["partial"] and fields["whole_source_coverage"] is False
     assert fields["whole_lease_coverage"] == "unknown"
     assert "1 unstable inventory" in broker_note(dict(fields, source_key=daum.SOURCE))
+    from datetime import UTC, datetime
+
+    from cre_series_status import _board_row
+    from reporting.cloud_receipts import _receipt
+
+    checkpoint = manifest["sources"][daum.SOURCE]
+    row = _board_row("verified", checkpoint, fields, source=daum.SOURCE)
+    assert row == {
+        "phase": "verified",
+        "partial": True,
+        "count": 101,
+        "inventory_excluded_count": 1,
+    }
+    receipt = _receipt(manifest, daum.SOURCE, fields, "b" * 64, datetime.now(UTC))
+    assert receipt["inventoryExcludedCount"] == 1 and receipt["heldCount"] == 0
+    assert receipt["completeAt"] is None and receipt["savedCount"] == 101
     rows = [
         to_row(row, {}, artifact["runMeta"]["finishedAt"])
         for row in artifact["listings"]

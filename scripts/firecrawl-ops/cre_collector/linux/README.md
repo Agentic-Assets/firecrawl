@@ -117,7 +117,9 @@ For an approved DAUM subset, add `--admit-daum-verified-subset`. The launcher
 resolves the shared runner's policy (default `tenure-and-empty-title-v2`) and
 records the exact policy in its audit. Use uncapped sale and lease collection.
 Omit DAUM's complete admission flag. Mixed feeds require pipeline mode.
-Disagreeing inventories remain review evidence. A verified subset never
+Use [`--daum-subset-policy stable-cards-v3`](../../../../docs/firecrawl-ops/references/daum-verified-subset.md#repeated-public-search-cards)
+to admit verified stable cards after three duplicate-only public inventories.
+Keep inconsistent cards as private review evidence. A verified subset never
 establishes disappearance or complete inventory.
 
 ## Automated provisioning

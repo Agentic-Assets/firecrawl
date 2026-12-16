@@ -238,6 +238,10 @@ def _board_row(phase, checkpoint, result, *, source=None):
     count, partial = verified_pipeline_counts(source, checkpoint, result)
     if partial:
         row["partial"] = True
+        if source == "daum-commercial" and isinstance(result, Mapping):
+            excluded = result.get("inventory_excluded_count")
+            if type(excluded) is int and 0 < excluded <= 999_999_999:
+                row["inventory_excluded_count"] = excluded
     if count is not None:
         row["count"] = count
     return row
