@@ -3970,10 +3970,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
     )
     parser.add_argument("--admit-daum-verified-subset", action="store_true")
-    parser.add_argument("--daum-subset-policy", choices=("tenure-only-v1", "tenure-and-empty-title-v2"), default=None)
+    import cre_current_inventory_admission as current_inventory
+    parser.add_argument("--daum-subset-policy", choices=current_inventory.DAUM_SUBSET_POLICIES, default=None)
     parser.add_argument("--nice", type=int, default=10)
     args = parser.parse_args(argv)
-    import cre_current_inventory_admission as current_inventory
     try:
         args.daum_subset_policy = current_inventory.invocation_subset_policy(
             args.daum_subset_policy, args.admit_daum_verified_subset, args.resume)

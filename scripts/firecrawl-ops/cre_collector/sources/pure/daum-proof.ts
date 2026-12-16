@@ -47,6 +47,7 @@ export function daumProof(
     return {
       schema: "daum-verified-subset-v2", ...identity, kind: "verified_subset_with_holds", ...base,
       subsetPolicy: "tenure-and-empty-title-v2", cohort: members, details, titleObservations,
+      ...(cohort.snapshot.stableInventory ? { stableInventory: structuredClone(cohort.snapshot.stableInventory) } : {}),
       ...(titleFallbackObservations.length ? { titleFallbackObservations } : {}),
       retainedUnknownTenure: held.filter(row => row[1] === "unknown_inventory_and_detail_tenure").map(row => row[0]),
       held, ...heldObservations(held),

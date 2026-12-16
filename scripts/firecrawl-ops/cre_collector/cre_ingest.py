@@ -4611,6 +4611,11 @@ WHERE p.image_id IS NULL;
     essex_id_list = ", ".join(sql_lit(key) for key in sorted(essex_positive_ids))
     essex_positive_source = (f"s.slug='essex-realty' AND s.external_id IN ({essex_id_list})"
                              if essex_positive_ids else "FALSE")
+    additive_children = essex_positive_source
+    if daum_verified_subset_claims and "inventory_excluded_count" in daum_verified_subset_claims["binding"]:
+        # Stable cards prove positive observations only. Retain prior children,
+        # primary images and contact details even when today's detail succeeded.
+        additive_children = "s.slug='daum-commercial'"
     essex_positive_target = (f"EXCLUDED.external_id IN ({essex_id_list}) AND "
                              "EXISTS (SELECT 1 FROM credeals.cre_brokerages WHERE id=EXCLUDED.brokerage_id "
                              "AND slug='essex-realty')" if essex_positive_ids else "FALSE")
@@ -6497,7 +6502,7 @@ JOIN _src s USING (brokerage_id, external_id)
 WHERE NOT jsonb_path_exists(s.raw_data, '$.**.detailError')
   AND NOT ({avison_price_sql.get('transition_predicate', 'false')})
   AND (
-    (NOT ({essex_positive_source}) AND NOT jsonb_path_exists(
+    (NOT ({additive_children}) AND NOT jsonb_path_exists(
       s.raw_data,
       '$.**.preserveChildCollections ? (@ == true || @ == "true")'
     ))
@@ -6528,7 +6533,7 @@ WHERE (p.id IS NOT NULL OR (
                       WHERE b.id=s.brokerage_id AND {jll_price_withheld_stage_sql})
       ))
   AND (({avison_price_sql.get('transition_predicate', 'false')})
-   OR ({essex_positive_source})
+   OR ({additive_children})
    OR jsonb_path_exists(s.raw_data, '$.**.detailError')
    OR jsonb_path_exists(
         s.raw_data,
@@ -6597,7 +6602,7 @@ FROM _up u
 JOIN credeals.cre_brokerages b ON b.id=u.brokerage_id
 WHERE u.brokerage_id=s.brokerage_id AND u.external_id=s.external_id
   AND ((b.slug='jll' AND {jll_partial_source_sql} AND s.raw_data->>'sourceKey'='jll-investor')
-       OR ({essex_positive_source}))
+       OR ({additive_children}))
   AND jsonb_typeof(s.images)='array';
 
 -- Partial observations retain prior contact facts when they conflict; the new
@@ -6612,7 +6617,7 @@ WHERE (b.slug = 'daum-commercial'
        AND s.raw_data->'daumUnknownTenure' = 'true'::jsonb)
    OR (b.slug = 'jll' AND s.raw_data->>'sourceKey' = 'jll-investor'
        AND {jll_partial_source_sql})
-   OR ({essex_positive_source});
+   OR ({additive_children});
 
 -- Preserve every observed contact in raw_data; choose the first matching
 -- identity for canonical child writes so duplicates in one batch cannot race

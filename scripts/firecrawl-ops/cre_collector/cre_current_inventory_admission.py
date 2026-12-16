@@ -20,7 +20,8 @@ VERDICT = "ok_additive_current_inventory"
 SCOPE = "additive_current_inventory"
 DAUM_SUBSET_SCOPE = "daum_verified_subset_v1"
 DAUM_SUBSET_SCOPE_V2 = "daum_verified_subset_v2"
-DAUM_SUBSET_POLICIES = ("tenure-only-v1", "tenure-and-empty-title-v2")
+DAUM_STABLE_POLICY = "stable-cards-v3"
+DAUM_SUBSET_POLICIES = ("tenure-only-v1", "tenure-and-empty-title-v2", DAUM_STABLE_POLICY)
 DAUM_SUBSET_STATUS = "qualified_partial_subset"
 DAUM_SUBSET_VERDICT = "ok_additive_verified_subset"
 
@@ -57,7 +58,7 @@ def subset_configuration(policy="tenure-only-v1") -> dict:
     """The separately approved DAUM-only partial scope; complete is unchanged."""
     require(policy in DAUM_SUBSET_POLICIES)
     result = {**configuration("daum-commercial"), "admission_scope": DAUM_SUBSET_SCOPE}
-    if policy == "tenure-and-empty-title-v2":
+    if policy in {"tenure-and-empty-title-v2", DAUM_STABLE_POLICY}:
         result.update(admission_scope=DAUM_SUBSET_SCOPE_V2, subset_policy=policy)
     return result
 

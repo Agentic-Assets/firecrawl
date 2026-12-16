@@ -628,7 +628,9 @@ async function main() {
     Object.assign(out.runMeta, { evidenceOnly: true, evidencePurpose: "local_feed_sample" });
   }
   const json = JSON.stringify(out);
-  const privateEvidence = localSample || providerExit !== undefined || avisonPrivateEvidence || partialCaptureAttached || sources.some((source) => Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0) ||
+  const privateEvidence = localSample || providerExit !== undefined || avisonPrivateEvidence || partialCaptureAttached || sources.some(source =>
+    source.currentInventoryProof?.schema === "daum-verified-subset-v2" && source.currentInventoryProof.stableInventory) ||
+    sources.some((source) => Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0) ||
     listings.some((listing) => listing.srsRawRetention || listing.buildoutRawRetention || listing.kidderRawRetention || listing.newmarkNimRawRetention);
   const franklinFallback = !partialCaptureAttached && sources.some(source => source.sourceKey === "franklin-street" &&
       Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0) &&

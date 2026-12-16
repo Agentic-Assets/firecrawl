@@ -33,6 +33,7 @@ def produce(
     corroborated_title=False,
     empty_title_all=False,
     recover_duplicate_pass=False,
+    persistent_duplicate=False,
 ):
     preload = folder / "transport.mts"
     fixtures = ROOT / "tests/fixtures/daum-proof-pages.ts"
@@ -49,7 +50,7 @@ globalThis.fetch=async(input,init)=>{
  if(init?.method==='POST' && /^https:\/\/daumcommercial[.]com\/property-search\/(?:page\/2\/)?$/.test(url)){
   const posts=calls.filter(x=>x[0]==='POST').length;
   let html=daumProofPage(__TOTAL__,url.endsWith('/page/2/')?2:1,__ALL_SALE__,__REORDER__ && posts>2);
-  if(__RECOVER_DUPLICATE_PASS__ && [2,6].includes(posts)){
+  if((__RECOVER_DUPLICATE_PASS__ && [2,6].includes(posts)) || (__PERSISTENT_DUPLICATE__ && posts % 2 === 0)){
    const changed=html.replaceAll('Synthetic-90/','Synthetic-89/');
    if(changed===html)throw Error('DUPLICATE_PASS_FIXTURE_MUTATION_MISSED');
    html=changed;
@@ -81,6 +82,7 @@ process.on('exit',()=>console.error('OFFLINE_CALLS '+JSON.stringify(calls)));
         .replace("__UNKNOWN_INVENTORY__", str(unknown_inventory).lower())
         .replace("__REORDER__", str(reorder).lower())
         .replace("__RECOVER_DUPLICATE_PASS__", str(recover_duplicate_pass).lower())
+        .replace("__PERSISTENT_DUPLICATE__", str(persistent_duplicate).lower())
     )
     start = (datetime.now(UTC) - timedelta(seconds=2)).isoformat()
     generation = "2026-10-15T172001Z-123456abcdef"
