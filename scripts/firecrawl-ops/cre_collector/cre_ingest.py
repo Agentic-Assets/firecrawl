@@ -1248,6 +1248,11 @@ def strict_full_source_scope(
     if (source_key == "colliers-main" and not allow_colliers_main_unavailable
             and colliers_main_retains_observations(matching)):
         raise ValueError("colliers_main_retained_unavailable_members")
+    if source_key == "newmark":
+        from source_fields.newmark_mirrors import validate_mirrors
+
+        if validate_mirrors(data):
+            raise ValueError("newmark_mirrors_additive_only")
     transactions = [entry.get("transaction") for entry in matching]
     if (
         len(matching) != len(expected_transactions)

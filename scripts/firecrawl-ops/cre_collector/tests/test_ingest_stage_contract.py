@@ -367,6 +367,19 @@ def assert_rows_satisfy_checks(columns: list[str], rows: list[list]) -> None:
 # --------------------------------------------------------------------------
 
 
+def test_optional_cloud_feeds_obey_the_same_stage_contract(tmp_path):
+    sources = sorted(CLOUD_BLOCKED_SOURCE_KEYS)
+    listings = [_listing(key, index, "sale") for index, key in enumerate(sources)]
+    proc, sql = run_dry_ingest(tmp_path, [_write(tmp_path / "optional.json", _artifact(listings))])
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    columns, rows = parse_copy(sql, "_stage")
+    assert len(rows) == len(sources)
+    assert {row[columns.index("slug")] for row in rows} == {
+        cre_ingest.SOURCE_TO_BROKERAGE[key][0] for key in sources
+    }
+    assert_rows_satisfy_checks(columns, rows)
+
+
 def test_cloud_eligible_partition_includes_mcgraw():
     assert CLOUD_BLOCKED_SOURCE_KEYS <= set(cre_ingest.SOURCE_TO_BROKERAGE)
     assert len(CLOUD_ELIGIBLE_SOURCE_KEYS) == 44

@@ -56,6 +56,22 @@ def _directives(text: str) -> list[str]:
     return [line for line in text.splitlines() if "=" in line and not line.startswith("#")]
 
 
+def test_partial_cloud_additions_reach_daily_and_age_units():
+    roster = "svn,daum-commercial,newmark"
+    units = _units(launcher_args=[
+        *LAUNCHER_ARGS[:-3], "--sources", roster, "--pipeline",
+        "--allow-cloud-blocked-source", "daum-commercial",
+        "--allow-cloud-blocked-source", "newmark",
+        "--cloud-blocked-override-reason", "Approved recurring inventory checks",
+        "--admit-daum-verified-subset", "--daum-subset-policy", "tenure-and-empty-title-v2",
+    ])
+    daily = units["cre-series-daily.service"]
+    assert '"--admit-daum-verified-subset" "--daum-subset-policy" "tenure-and-empty-title-v2"' in daily
+    assert daily.count('"--allow-cloud-blocked-source"') == 2
+    for unit in (daily, units["cre-data-age-daily.service"]):
+        assert f'"--sources" "{roster}"' in unit
+
+
 def test_series_unit_is_a_bounded_oneshot_without_restart_loops():
     service = _units()["cre-series-daily.service"]
     directives = _directives(service)

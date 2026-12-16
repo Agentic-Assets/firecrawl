@@ -1,14 +1,19 @@
 """Read-only cloud checkpoint receipt tests with frozen audit files."""
 
+import copy
 import hashlib
 import json
 from datetime import UTC, datetime
+from uuid import UUID
 
 import pytest
 
 import cre_series_control
 from reporting import cloud_receipts
-from tests.test_notification_summary import bind_interra_commit_recovery, bind_interra_pipeline_proof
+from tests.test_notification_summary import (
+    bind_interra_commit_recovery,
+    bind_interra_pipeline_proof,
+)
 from tests.test_pipeline_configuration import (
     PARENT_ATTEMPTS,
     PARENT_END,
@@ -31,7 +36,7 @@ def _save(path, payload):
 def series_root(monkeypatch, tmp_path):
     monkeypatch.setattr(
         cloud_receipts,
-        "cloud_eligible_source_keys",
+        "monitored_source_keys",
         lambda: ("cbre", "foundry-commercial"),
     )
     return tmp_path
@@ -120,6 +125,23 @@ def test_verified_receipts_survive_active_and_failed_parents(series_root, runnin
         saved["savedCount"] == 1 and saved["heldCount"] is None and not saved["partial"]
     )
     assert saved["completeAt"] == "2026-10-15T12:00:15+00:00"
+
+
+def test_monitored_addition_remains_visible_without_a_successful_receipt(series_root, monkeypatch):
+    monkeypatch.setattr(
+        cloud_receipts, "monitored_source_keys",
+        lambda: ("cbre", "foundry-commercial", "jll-investor"),
+    )
+    _pipeline(series_root)
+
+    summary = cloud_receipts.read_cloud_receipts(series_root, TARGET, now=NOW)
+
+    assert set(summary["sources"]) == {"cbre", "foundry-commercial", "jll-investor"}
+    assert summary["sources"]["jll-investor"] == {
+        "lastAttemptAt": None, "inProgress": False, "awaitingAudit": False, "receipts": [],
+    }
+    assert len(summary["sources"]["cbre"]["receipts"]) == 1
+    assert summary["latestFullStartAt"] is summary["latestFullSeriesId"] is None
 
 
 @pytest.mark.parametrize(
@@ -284,7 +306,7 @@ def test_namespace_only_coverage_requires_bound_enumeration_and_scope_clock(
     source = "cbre-dealflow"
     monkeypatch.setattr(
         cloud_receipts,
-        "cloud_eligible_source_keys",
+        "monitored_source_keys",
         lambda: (source, "foundry-commercial"),
     )
     run = _pipeline(series_root, running=True)
@@ -444,3 +466,192 @@ def test_sealed_partial_is_pending_only_until_foreground_decision(source):
     )
     child["pipeline"]["source_results"][source] = {"state": "failed", "partial": True}
     assert not cloud_receipts._awaiting_partial_review(child, source, checkpoint)
+
+
+def _colliers_windows(series_root, monkeypatch, *, tail="gate_blocked", batch=None):
+    import cre_colliers_partial_checkpoint as partial
+    from cre_validate import BROKERAGE_QUERY_NAMES, VALIDATION_AUDIT_SCOPES
+    from tests.test_colliers_partial_series import mixed_child
+
+    monkeypatch.setattr(cloud_receipts, "monitored_source_keys", lambda: ("colliers",))
+    run = _pipeline(series_root)
+    parent_path = run.parent.parent / "manifest.json"
+    parent = json.loads(parent_path.read_text())
+    child = mixed_child(run)
+    child.update(schema_version=2, collector_git_dirty=False,
+                 status="interrupted" if tail == "partial_window_pending" else "failed",
+                 config={"pipeline": True, "sources": ["colliers"],
+                         "transactions": ["sale", "lease"], "max_items": 0,
+                         "additive": True, "mark_missing": False, "status_activation": False})
+    child["preflight"]["database_target"]["value"] = TARGET
+    first = copy.deepcopy(child["sources"]["colliers"])
+    first_result = copy.deepcopy(child["pipeline"]["source_results"]["colliers"])
+    first_unit = copy.deepcopy(child["pipeline"]["units"][0])
+    full = json.loads((run / first_unit["validation_path"]).read_text())
+    windows, units = [], []
+    private = run / "colliers-partial"
+    private.mkdir(mode=0o700)
+    for index, cursor, next_cursor in ((1, 1, 4), (2, 4, 7)):
+        checkpoint = copy.deepcopy(first)
+        digest = str(index) * 64
+        attempt = str(index) * 32
+        base = "colliers-partial/window-1" + (f"-{index}" if index > 1 else "")
+        checkpoint["artifact"].update(path=base + "-artifact.json", sha256=digest)
+        binding = checkpoint["gate"]["current_inventory_proof"]
+        binding.update(cursor=cursor, next_cursor=next_cursor, artifact_sha256=digest,
+                       database_target_sha256=TARGET)
+        checkpoint["subset_ingest_attempt_id"] = attempt
+        checkpoint["partial_cursor_settlement"].update(
+            cursor=cursor, next_cursor=next_cursor, artifact_sha256=digest, attempt_id=attempt)
+        observed = checkpoint["readback"]["observation"]
+        observed.update(artifact_sha256=digest, attempt_id=attempt, database_target_sha256=TARGET)
+        receipt = {"artifact": {"sha256": digest}, "proposedCursor": next_cursor,
+                   "firstPosition": cursor, "sourceStopped": False, "rotationComplete": False,
+                   "admitted": 1, "held": 2, "unattempted": 0}
+        if index > 1:
+            receipt["stopBeforePosition"] = 1
+        receipt_path = run / (base + "-receipt.json")
+        _save(receipt_path, receipt)
+        receipt_path.chmod(0o600)
+        receipt_digest = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
+        checkpoint["colliers_partial_worker"] = {
+            "state": "settled", "attempt": 1, "window_index": index, "cursor": cursor,
+            "receipt_path": base + "-receipt.json", "receipt_sha256": receipt_digest,
+            "artifact_path": checkpoint["artifact"]["path"],
+            "completion": {key: receipt[key] for key in ("firstPosition", "rotationComplete",
+                "sourceStopped", "proposedCursor", "admitted", "held", "unattempted")},
+        }
+        unit = copy.deepcopy(first_unit)
+        unit.update(unit_id=f"unit-{index:04d}", sources=["colliers"],
+                    validation_path=f"pipeline/unit-{index:04d}/validation.json")
+        unit["validation"]["path"] = unit["validation_path"]
+        if index > 1:
+            unit.update(started_at="2026-10-15T12:01:01Z", finished_at="2026-10-15T12:01:50Z")
+        report = {**full, "colliers_partial_readback": copy.deepcopy(observed),
+                  "generated_at": "2026-10-15T12:00:30Z" if index == 1 else "2026-10-15T12:01:10Z"}
+        if batch is not None:
+            report.update(validation_profile="brokerage", audit_brokerage="colliers",
+                          audit_scope=VALIDATION_AUDIT_SCOPES["brokerage"],
+                          queries={key: full["queries"][key] for key in BROKERAGE_QUERY_NAMES})
+        _save(run / unit["validation_path"], report)
+        unit["validation_sha256"] = hashlib.sha256((run / unit["validation_path"]).read_bytes()).hexdigest()
+        result = {**first_result, "unit_id": unit["unit_id"], "artifact_sha256": digest,
+                  "validation_path": unit["validation_path"], "validation_sha256": unit["validation_sha256"]}
+        windows.append({"index": index, "state": "verified", "unit_id": unit["unit_id"],
+                        "first_position": 1, "cursor": cursor, "next_cursor": next_cursor,
+                        "artifact_sha256": digest, "attempt_id": attempt, "outcome": "exact_commit",
+                        "receipt_path": base + "-receipt.json", "receipt_sha256": receipt_digest,
+                        "checkpoint": checkpoint, "result": result})
+        units.append(unit)
+    current = copy.deepcopy(windows[-1]["checkpoint"])
+    current.update(state=tail, attempts=[{"started_at": "2026-10-15T12:00:05Z"}],
+                   partial_windows=windows)
+    child["sources"] = {"colliers": current}
+    child["pipeline"].update(units=units, source_results={"colliers": {"state": "failed"}},
+                             status="reconciliation_required", commit_outcome_unknown=False)
+    if batch is not None:
+        _save(run / "batch-audit.json", {**full, "generated_at": "2026-10-15T12:01:51Z"})
+        child["pipeline"].update(commit_sequence=2, batch_audit={
+            "status": batch, "path": "batch-audit.json", "commit_sequence": 2,
+            "sha256": hashlib.sha256((run / "batch-audit.json").read_bytes()).hexdigest(),
+            "failures": [] if batch == "passed" else ["unpassed"],
+        })
+    parent.update(collector_git_sha=child["collector_git_sha"], status=child["status"],
+                  config={"sources": ["colliers"], "transactions": ["sale", "lease"], "pipeline": True, "page_cap": 0},
+                  sources={"colliers": {"state": "interrupted" if child["status"] == "interrupted" else "failed_global", "checkpoint_run": f"runs/{RUN_ID}",
+                                        "attempts": copy.deepcopy(PARENT_ATTEMPTS)}})
+    _save(parent_path, parent)
+    _save(run / "manifest.json", child)
+
+    def verified(path, projected, **_kwargs):
+        checkpoint = projected["sources"]["colliers"]
+        assert path == run / checkpoint["colliers_partial_worker"]["artifact_path"]
+        return {"receipt": json.loads((run / checkpoint["colliers_partial_worker"]["receipt_path"]).read_bytes()),
+                "staged": []}
+
+    monkeypatch.setattr(partial, "verify_worker_artifact", verified)
+    return run, child
+
+
+@pytest.mark.parametrize("tail", ["gate_blocked", "partial_window_pending"])
+@pytest.mark.parametrize("batch", [None, "passed", "pending", "failed"])
+def test_colliers_receipts_bind_each_committed_window_after_a_later_stop(series_root, monkeypatch, tail, batch):
+    _colliers_windows(series_root, monkeypatch, tail=tail, batch=batch)
+    receipts = cloud_receipts.read_cloud_receipts(series_root, TARGET, now=NOW)["sources"]["colliers"]["receipts"]
+    if batch in {"pending", "failed"}:
+        assert receipts == []
+    else:
+        assert receipts == [{"artifactKey": None, "jobId": str(UUID(str(index) * 32)),
+                             "completeAt": None, "savedCount": 1, "heldCount": 2, "partial": True,
+                             "seriesId": "2026-10-15T120000Z"} for index in (1, 2)]
+
+
+@pytest.mark.parametrize("fault", ["audit", "receipt", "clock", "cursor", "attempt", "unknown_write", "unknown_cursor"])
+def test_colliers_windows_refuse_changed_or_unsettled_proof(series_root, monkeypatch, fault):
+    run, child = _colliers_windows(series_root, monkeypatch)
+    window = child["sources"]["colliers"]["partial_windows"][0]
+    if fault == "audit":
+        path = run / window["result"]["validation_path"]
+        path.write_bytes(path.read_bytes() + b" ")
+    elif fault == "receipt":
+        path = run / window["receipt_path"]
+        path.write_bytes(path.read_bytes() + b" ")
+    elif fault == "clock":
+        child["pipeline"]["units"][0]["finished_at"] = "2026-10-15T12:10:00Z"
+    elif fault == "cursor":
+        child["sources"]["colliers"]["partial_windows"][1]["cursor"] = 8
+    elif fault == "attempt":
+        window["checkpoint"]["subset_ingest_attempt_id"] = "f" * 32
+    elif fault == "unknown_write":
+        child["pipeline"]["commit_outcome_unknown"] = True
+    else:
+        child["sources"]["colliers"]["colliers_partial_worker"]["state"] = "settlement_unknown"
+    _save(run / "manifest.json", child)
+    assert cloud_receipts.read_cloud_receipts(series_root, TARGET, now=NOW)["sources"]["colliers"]["receipts"] == []
+
+
+@pytest.mark.parametrize("sibling_finished, expected_count", [
+    ("2026-10-15T12:01:50Z", 2),
+    ("2026-10-15T12:01:52Z", 0),
+])
+def test_colliers_batch_audit_covers_unprojected_sibling_loads(
+    series_root, monkeypatch, sibling_finished, expected_count
+):
+    run, child = _colliers_windows(series_root, monkeypatch, batch="passed")
+    child["config"]["sources"].append("foundry-commercial")
+    child["sources"]["foundry-commercial"] = {"state": "verified"}
+    child["pipeline"]["units"].append({
+        "unit_id": "unit-0003", "sources": ["foundry-commercial"], "state": "verified",
+        "started_at": "2026-10-15T12:01:50Z", "finished_at": sibling_finished,
+    })
+    child["pipeline"]["commit_sequence"] = 3
+    child["pipeline"]["batch_audit"]["commit_sequence"] = 3
+    _save(run / "manifest.json", child)
+    receipts = cloud_receipts.read_cloud_receipts(series_root, TARGET, now=NOW)["sources"]["colliers"]["receipts"]
+    assert len(receipts) == expected_count
+
+
+def test_colliers_no_write_window_adds_no_receipt_and_preserves_committed_windows(series_root, monkeypatch):
+    run, child = _colliers_windows(series_root, monkeypatch)
+    windows = child["sources"]["colliers"]["partial_windows"]
+    checkpoint = copy.deepcopy(windows[-1]["checkpoint"])
+    worker = checkpoint["colliers_partial_worker"]
+    path = "colliers-partial/window-1-3-receipt.json"
+    receipt = {"artifact": {"sha256": "3" * 64}, "proposedCursor": 9, "firstPosition": 7,
+               "stopBeforePosition": 1, "sourceStopped": True, "rotationComplete": False,
+               "admitted": 0, "held": 2, "unattempted": 0}
+    _save(run / path, receipt)
+    (run / path).chmod(0o600)
+    digest = hashlib.sha256((run / path).read_bytes()).hexdigest()
+    worker.update(state="settled_no_write", window_index=3, cursor=7, cursor_attempt_id="3" * 32,
+                  receipt_path=path, receipt_sha256=digest,
+                  artifact_path="colliers-partial/window-1-3-artifact.json",
+                  completion={key: receipt[key] for key in ("firstPosition", "rotationComplete",
+                      "sourceStopped", "proposedCursor", "admitted", "held", "unattempted")})
+    windows.append({"index": 3, "state": "settled_no_write", "first_position": 1,
+                    "cursor": 7, "next_cursor": 9, "artifact_sha256": "3" * 64,
+                    "attempt_id": "3" * 32, "outcome": "settled_no_write",
+                    "receipt_path": path, "receipt_sha256": digest, "checkpoint": checkpoint})
+    _save(run / "manifest.json", child)
+    receipts = cloud_receipts.read_cloud_receipts(series_root, TARGET, now=NOW)["sources"]["colliers"]["receipts"]
+    assert [receipt["jobId"] for receipt in receipts] == [str(UUID(str(index) * 32)) for index in (1, 2)]

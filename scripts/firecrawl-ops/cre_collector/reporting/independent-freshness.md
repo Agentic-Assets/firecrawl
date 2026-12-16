@@ -40,6 +40,18 @@ privileges than the read-only transaction. No grant changes are needed.
   Check the [Linux launcher](../linux/cre_series_launcher.py) for eligibility.
   Review clock, scope, SSH directory and cache on intentional schedule or
   roster changes. Never silently clear an incident on a removed feed.
+- Both receipt collection and the observer use the launcher's
+  `monitored_source_keys()`: the default cloud roster plus exact approved
+  additions from `/etc/cre/monitored-sources` on Linux and
+  `~/.config/cre/monitored-sources` on the observer. Keep file content identical,
+  with one added source key per line. This monitoring scope does not authorize
+  collection or change default cloud eligibility. Host receipts must contain
+  exactly the observer's monitored roster; missing or extra keys leave host and
+  feed evidence unknown. A series covering only the previous roster cannot
+  establish a full-roster start after an addition. Stage the two files outside
+  those paths and activate both when the expanded series first starts. Changing
+  the monitored roster earlier would incorrectly flag the preceding daily run
+  as missed. Verify the exact new scope and the timer independently.
 - During SSH loss, report the host outage and retain open feed incidents.
   Feed status stays unknown until receipts return. Keep checking Supabase
   independently, without sending a missed-start alert for each feed.

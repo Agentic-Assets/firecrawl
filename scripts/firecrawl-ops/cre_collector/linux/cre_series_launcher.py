@@ -186,6 +186,22 @@ def cloud_eligible_source_keys(collector_dir: Path | None = None) -> tuple[str, 
     )
 
 
+def monitored_source_keys(path: Path | None = None) -> tuple[str, ...]:
+    """Monitor explicit additions without granting the launcher write authority."""
+    if path is None:
+        directory = Path("/etc/cre") if sys.platform.startswith("linux") else Path.home() / ".config/cre"
+        path = directory / "monitored-sources"
+    default = cloud_eligible_source_keys()
+    try:
+        additions = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return default
+    allowed = CLOUD_BLOCKED_SOURCE_KEYS - {PUBLISHER_HOLD}
+    if not additions or len(set(additions)) != len(additions) or not set(additions) <= allowed:
+        raise LauncherUsageError("invalid monitored cloud source additions")
+    return (*default, *additions)
+
+
 @dataclass(frozen=True)
 class Invocation:
     sources: tuple[str, ...]
@@ -205,6 +221,7 @@ class Invocation:
     check_only: bool = False
     sources_defaulted: bool = field(default=False)
     duration_priority: bool = False
+    daum_subset_policy: str | None = None
 
     def series_command(self, python: str, collector_dir: Path) -> list[str]:
         command = [
@@ -227,6 +244,8 @@ class Invocation:
             command.append("--admit-baseline-hold-additively")
         for key in self.admissions:
             command += ["--admit-current-inventory-source", key]
+        if self.daum_subset_policy:
+            command += ["--admit-daum-verified-subset", "--daum-subset-policy", self.daum_subset_policy]
         return command
 
     def audit_fields(self) -> dict:
@@ -243,6 +262,7 @@ class Invocation:
             "workDeadlineSeconds": self.work_deadline_seconds,
             "acknowledgeDatabaseWrites": True,
             "currentInventoryAdmissions": list(self.admissions),
+            "daumSubsetPolicy": self.daum_subset_policy,
             "admitBaselineHoldAdditively": self.admit_baseline_hold_additively,
             "cloudBlockedOverride": (
                 {
@@ -280,6 +300,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--duration-priority", action="store_true",
                         help="use prior collection times to order a fresh uncapped two-worker pipeline")
     parser.add_argument("--admit-current-inventory-source", action="append", default=[])
+    parser.add_argument("--admit-daum-verified-subset", action="store_true")
+    parser.add_argument("--daum-subset-policy")
     parser.add_argument("--admit-baseline-hold-additively", action="store_true")
     parser.add_argument("--allow-cloud-blocked-source", action="append", default=[])
     parser.add_argument("--cloud-blocked-override-reason")
@@ -316,6 +338,7 @@ def parse_invocation(argv: list[str] | None, collector_dir: Path | None = None) 
             or args.acknowledge_database_writes or args.pipeline or args.page_cap
             or args.duration_priority
             or args.admit_current_inventory_source or args.admit_baseline_hold_additively
+            or args.admit_daum_verified_subset or args.daum_subset_policy is not None
             or args.allow_cloud_blocked_source
         ):
             raise LauncherUsageError("--check-only accepts only --min-available-memory-gib")
@@ -407,6 +430,23 @@ def parse_invocation(argv: list[str] | None, collector_dir: Path | None = None) 
         raise LauncherUsageError("each admission must name an exact selected source")
     if len(admissions) > 1 and not args.pipeline:
         raise LauncherUsageError("multiple admissions require --pipeline")
+    daum_policy = None
+    if args.admit_daum_verified_subset or args.daum_subset_policy is not None:
+        if not args.admit_daum_verified_subset or args.page_cap:
+            raise LauncherUsageError("DAUM subset requires explicit uncapped subset admission")
+        from cre_current_inventory_admission import (
+            invocation_subset_policy,
+            validate_options,
+        )
+
+        try:
+            daum_policy = invocation_subset_policy(args.daum_subset_policy, True)
+            validate_options(
+                admissions, sources, ("sale", "lease"), pipeline=args.pipeline,
+                daum_verified_subset=True, daum_subset_policy=daum_policy,
+            )
+        except ValueError as exc:
+            raise LauncherUsageError("invalid DAUM subset scope or policy") from exc
     if args.admit_baseline_hold_additively and (
         sources != ("savills",) or args.pipeline or admissions
     ):
@@ -425,6 +465,7 @@ def parse_invocation(argv: list[str] | None, collector_dir: Path | None = None) 
         pipeline=args.pipeline,
         source_workers=workers,
         admissions=admissions,
+        daum_subset_policy=daum_policy,
         admit_baseline_hold_additively=args.admit_baseline_hold_additively,
         cloud_blocked_overrides=overrides,
         cloud_blocked_override_reason=reason,

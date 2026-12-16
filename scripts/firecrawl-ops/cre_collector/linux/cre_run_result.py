@@ -350,7 +350,7 @@ def _age_alert(unit, context):
         # Custom units can check a different roster or interval. State our
         # independent scope instead of attributing it to the original check.
         hours = age.DEFAULT_MAX_AGE_HOURS
-        sources = age.cre_series_launcher.cloud_eligible_source_keys()
+        sources = age.cre_series_launcher.monitored_source_keys()
         report = age.evaluate(sources, max_age_hours=hours)
         gaps = []
         for row in report["sources"]:

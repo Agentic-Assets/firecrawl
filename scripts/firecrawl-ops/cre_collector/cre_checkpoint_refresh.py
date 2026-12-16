@@ -3700,6 +3700,13 @@ def _validate_source_artifact_local(
     artifact_listings = data.get("listings")
     if not isinstance(artifact_listings, list):
         artifact_listings = []
+    if expected_source == "newmark":
+        from source_fields.newmark_mirrors import validate_mirrors
+
+        try:
+            validate_mirrors(data)
+        except ValueError as exc:
+            raise ArtifactValidationError("Newmark mirror evidence is not bound") from exc
 
     def canonical_count_for_transaction(transaction: str, total: int) -> int:
         if expected_source not in INVENTORY_ONLY_SOURCE_DEFINITIONS:

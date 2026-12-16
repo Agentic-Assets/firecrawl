@@ -12,7 +12,7 @@ from pathlib import Path
 
 import cre_ingest as ingest
 from cre_posix import fcntl
-from linux.cre_series_launcher import cloud_eligible_source_keys
+from linux.cre_series_launcher import monitored_source_keys
 from reporting import independent_freshness as monitor
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -174,7 +174,7 @@ def bind_jobs(sources, jobs, *, full_series=None):
 
 
 def observe(target, host, db, prior_disk, now):
-    sources = cloud_eligible_source_keys()
+    sources = monitored_source_keys()
     today = now.replace(hour=3, minute=0, second=0, microsecond=0)
     due = (
         today
@@ -254,6 +254,45 @@ def main():
         return run_check(target, args.ack)
 
 
+def evaluate_monitored_roster(config, evidence, previous, *, now):
+    """Keep removed feeds' existing incidents visible without scheduling them."""
+    retained = {}
+    if isinstance(previous, dict) and isinstance(previous.get("incidents"), dict):
+        for key, incident in previous["incidents"].items():
+            if not isinstance(key, str):
+                continue
+            source, _, reason = key.partition(":")
+            if (
+                source in ingest.SOURCE_TO_BROKERAGE
+                and source not in config["sources"]
+                and reason in {"unknown_attempt", "missed_start", "coverage"}
+            ):
+                retained[key] = incident
+    if retained:
+        # Reuse the strict cache validator, including target, scope and clocks.
+        # A removed feed gets neither current evidence nor a recovery event.
+        retained = monitor.load_incidents(
+            {**previous, "incidents": retained}, config["targetId"], "feeds", retained, now
+        )
+        previous = {
+            **previous,
+            "incidents": {
+                key: value
+                for key, value in previous["incidents"].items()
+                if key not in retained
+            },
+        }
+    report, state = monitor.evaluate(config, evidence, previous, now=now)
+    if retained:
+        state["incidents"].update(retained)
+        report.update(
+            status="attention",
+            activeIncidentIds=sorted(state["incidents"]),
+            retainedOutOfScopeIncidentIds=sorted(retained),
+        )
+    return report, state
+
+
 def run_check(target, ack):
     pending, active, disk = (
         STATE / name for name in ("pending.json", "active.json", "disk.json")
@@ -287,8 +326,22 @@ def run_check(target, ack):
         {"database": {"targetId": target, "checkedAt": db.get("checkedAt")}},
     )
     prior = monitor.read_cache(disk)
-    config, evidence = observe(target, host, db, prior, now)
-    report, state = monitor.evaluate(
+    try:
+        config, evidence = observe(target, host, db, prior, now)
+    except (OSError, ValueError):
+        if not batches:
+            raise
+        # An unreadable roster cannot prove freshness or erase earlier alerts.
+        batch = batches[0]
+        digest = hashlib.sha256(json.dumps(batch["events"], sort_keys=True).encode())
+        if digest.hexdigest()[:20] != batch["batchId"]:
+            raise ValueError("invalid pending delivery") from None
+        print(json.dumps({
+            "status": "unknown", "error": "check_failed", "deliveryPending": True,
+            "batchId": batch["batchId"], "events": batch["events"],
+        }))
+        return 2
+    report, state = evaluate_monitored_roster(
         config,
         evidence,
         outbox["state"] if outbox else monitor.read_cache(active),
