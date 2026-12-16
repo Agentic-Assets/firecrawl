@@ -162,7 +162,33 @@ def test_dry_run_prints_the_alert_and_sends_nothing(monkeypatch, capsys, wire):
     handler = wire()
     code, captured = _run(monkeypatch, capsys, ["--unit", "cre-data-age-daily.service", "--dry-run"])
     assert code == 0 and handler.requests == []
-    assert "Freshness check failed" in json.loads(captured.out)["text"]
+    assert "Freshness unknown" in json.loads(captured.out)["text"]
+
+
+def test_age_warning_reports_current_cloud_gaps_without_claiming_a_run_failure(monkeypatch):
+    import cre_data_age_check as age
+
+    unit = "cre-data-age-daily.service"
+    for key, value in {"UNIT": unit, "SERVICE_RESULT": "exit-code", "EXIT_CODE": "exited", "EXIT_STATUS": "1"}.items():
+        monkeypatch.setenv("MONITOR_" + key, value)
+    monkeypatch.setattr(age.cre_series_launcher, "cloud_eligible_source_keys",
+                        lambda: ("berger-commercial", "svn", "srs"))
+    rows = [
+        {"source": "berger-commercial", "state": "missing"},
+        {"source": "svn", "state": "stale", "ageHours": 40.5},
+        {"source": "srs", "state": "fresh"},
+    ]
+    monkeypatch.setattr(age, "evaluate", lambda *a, **kw: {"sources": rows, "manifestsUnreadable": 0})
+    result = notify.message(unit)["text"]
+    assert "1 of 3" in result and "36h" in result
+    assert "• Berger Commercial  ·  No recent result" in result and "\n• SVN  ·  40.5h" in result
+    assert "failed" not in result.lower() and "database" in result
+    rows[0]["state"] = rows[1]["state"] = "fresh"
+    assert "Freshness unknown" in notify.message(unit)["text"]
+    monkeypatch.setattr(age, "evaluate", lambda *a, **kw: (_ for _ in ()).throw(OSError("private")))
+    assert "private" not in notify.message(unit)["text"]
+    monkeypatch.setenv("MONITOR_SERVICE_RESULT", "timeout")
+    assert "Freshness unknown" in notify.message(unit)["text"]
 
 
 def test_message_time_is_utc():
