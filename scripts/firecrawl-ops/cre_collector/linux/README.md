@@ -268,6 +268,9 @@ replies for exceptions, brokerages and measured diagnostics when available.
 List every brokerage on its own bullet with its count or status. Show
 unverified, pending and partial feeds first. Never combine multiple brokerages
 on a line or omit a feed to shorten a long summary.
+“Finished with partial coverage” means the run exited successfully and
+every selected feed had verified saves, but some inventories were incomplete.
+Unverified feeds, failed runs and partial feeds with zero saves still warn.
 The data-age service reports failures only. Keep raw errors, secrets and
 individual listing data out of the channel. Notification failure
 leaves the collector exit unchanged. Without this option no Slack message is sent.
@@ -334,6 +337,11 @@ CRE_ENV_FILE=/srv/cre/.config/cre/equire.env bash cre_status.sh --scheduler exte
 The check reads existing series manifests only. Stale, future-dated or
 missing successful receipts trigger exit 1 and a failed timer service in
 `systemctl --failed`. Verify database freshness separately.
+On an age warning, Slack shows a new read of the cloud-eligible roster at
+the default 36-hour threshold. A custom unit can use a different roster or
+threshold. “Freshness unknown” means the notifier could not confirm a gap.
+Neither message establishes a collector outage. Check the timer and the
+latest database receipts before retrying.
 `cre_status.sh --scheduler external` adds the database, lock, API and checkout
 view; its legacy monitor/enrich/weekly warnings are expected on a series-only
 host and are not by themselves a failed series refresh.

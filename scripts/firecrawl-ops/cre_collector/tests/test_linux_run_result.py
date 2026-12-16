@@ -272,3 +272,10 @@ def test_trial_snapshot_preserves_verified_totals_and_shows_failed_check():
     assert "59,333 verified" in cards[0]["text"] and "Needs attention" in cards[0]["text"]
     assert "0 updated, 0 unchanged, 4,820 held for review" in cards[1]["text"]
     assert "7 source observations held before staging" in cards[1]["text"]
+    rows[-1]["verified_listings"] = 12
+    audit["wrapperExitCode"] = 0
+    cards = report._result(audit, result, False, "Cloud", threaded=True)
+    assert "Finished with partial coverage" in cards[0]["text"]
+    assert "Needs attention" not in cards[0]["text"]
+    assert "retrying" not in str(cards)
+    assert "Needs attention" in report._result(audit, result, True, "Cloud")["text"]
