@@ -2624,7 +2624,12 @@ def _colliers_windows_qualified(child, *, run_dir, parent_started_at, parent_fin
     """Requalify each original partial unit without trusting the latest pointer."""
     import copy
 
-    from cre_colliers_partial_checkpoint import _read_private_file, _window_base, verify_worker_artifact
+    from cre_colliers_partial_checkpoint import (
+        _read_private_file,
+        _window_base,
+        verify_worker_artifact,
+    )
+    from recovery.batch_audit import passed_audit
 
     try:
         checkpoint = child["sources"]["colliers"]
@@ -2636,6 +2641,9 @@ def _colliers_windows_qualified(child, *, run_dir, parent_started_at, parent_fin
                 or (checkpoint.get("colliers_partial_worker") or {}).get("state") in
                     {"cursor_publishing", "cursor_recovery_required", "settlement_unknown"}):
             return False
+        if require_batch_audit and "batch_audit" in pipeline:
+            # Window projection must not hide a sibling load after the full audit.
+            passed_audit(run_dir, child)
         anchor = windows[0]["first_position"]
         if type(anchor) is not int or anchor < 1:
             return False

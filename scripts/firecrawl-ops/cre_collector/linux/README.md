@@ -103,6 +103,23 @@ these and configures no proxy (`PROXY_SERVER` stays unset), so `proxy:
 "stealth"` reaches the same local browser. Whether the server keeps the shared
 plugin is an owner decision recorded on the live refresh issue.
 
+### Adding productive feeds
+
+Keep the default exclusions in place. For each permitted addition, record the
+decision on AGENTIC-6915, verify ordinary source access and include the key in
+the explicit daily `--sources` roster with its own
+`--allow-cloud-blocked-source KEY` and the recorded override reason.
+The installer derives the age unit from the same roster. Check both rendered
+units and synchronize the [observer additions](../reporting/independent-freshness.md)
+on both machines. A monitoring entry grants no collection rights.
+
+For an approved DAUM subset, add `--admit-daum-verified-subset`. The launcher
+resolves the shared runner's policy (default `tenure-and-empty-title-v2`) and
+records the exact policy in its audit. Use uncapped sale and lease collection.
+Omit DAUM's complete admission flag. Mixed feeds require pipeline mode.
+Disagreeing inventories remain review evidence. A verified subset never
+establishes disappearance or complete inventory.
+
 ## Automated provisioning
 
 Use a fresh Ubuntu 24.04 x86_64 VM with systemd, Linux PSI, cgroup v2 and at
@@ -337,7 +354,7 @@ CRE_ENV_FILE=/srv/cre/.config/cre/equire.env bash cre_status.sh --scheduler exte
 The check reads existing series manifests only. Stale, future-dated or
 missing successful receipts trigger exit 1 and a failed timer service in
 `systemctl --failed`. Verify database freshness separately.
-On an age warning, Slack shows a new read of the cloud-eligible roster at
+On an age warning, Slack shows a new read of the monitored roster at
 the default 36-hour threshold. A custom unit can use a different roster or
 threshold. “Freshness unknown” means the notifier could not confirm a gap.
 Neither message establishes a collector outage. Check the timer and the
@@ -428,6 +445,5 @@ Check leases, coverage and host capacity separately.
 
 ## Not ported
 
-- DAUM verified-subset admission: `daum-commercial` is cloud-blocked.
 - Monitor and enrich incremental tiers: series only.
 - Windows stdout/stderr capture files: journald captures the runner output.

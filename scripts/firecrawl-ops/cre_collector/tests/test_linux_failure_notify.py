@@ -171,7 +171,7 @@ def test_age_warning_reports_current_cloud_gaps_without_claiming_a_run_failure(m
     unit = "cre-data-age-daily.service"
     for key, value in {"UNIT": unit, "SERVICE_RESULT": "exit-code", "EXIT_CODE": "exited", "EXIT_STATUS": "1"}.items():
         monkeypatch.setenv("MONITOR_" + key, value)
-    monkeypatch.setattr(age.cre_series_launcher, "cloud_eligible_source_keys",
+    monkeypatch.setattr(age.cre_series_launcher, "monitored_source_keys",
                         lambda: ("berger-commercial", "svn", "srs"))
     rows = [
         {"source": "berger-commercial", "state": "missing"},

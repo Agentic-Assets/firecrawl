@@ -71,6 +71,42 @@ def test_blocked_keys_are_registry_keys_and_default_selection_excludes_them():
 REASON = "supervised residential-IP comparison approved for this one run"
 
 
+def test_monitor_additions_are_exact_and_never_authorize_a_writer(tmp_path):
+    path = tmp_path / "monitored-sources"
+    default = launcher.cloud_eligible_source_keys()
+    assert launcher.monitored_source_keys(path) == default
+    path.write_text("newmark\ndaum-commercial\n")
+    assert launcher.monitored_source_keys(path) == (*default, "newmark", "daum-commercial")
+    assert launcher.parse_invocation(_series_argv()).sources == default
+    for invalid in ("", "svn", "unknown", "marcus-millichap", "newmark\nnewmark"):
+        path.write_text(invalid)
+        with pytest.raises(launcher.LauncherUsageError):
+            launcher.monitored_source_keys(path)
+
+
+def test_daum_subset_requires_exact_uncapped_scope_and_records_forwarded_policy():
+    args = _series_argv("/x", "--sources", "daum-commercial",
+                        "--allow-cloud-blocked-source", "daum-commercial",
+                        "--cloud-blocked-override-reason", REASON)
+    subset = "--admit-daum-verified-subset"
+    for requested in ([], ["--daum-subset-policy", "tenure-only-v1"]):
+        invocation = launcher.parse_invocation([*args, subset, *requested])
+        expected = requested[-1] if requested else "tenure-and-empty-title-v2"
+        assert invocation.audit_fields()["daumSubsetPolicy"] == expected
+        assert invocation.series_command("python3", COLLECTOR_DIR)[-3:] == [
+            subset, "--daum-subset-policy", expected,
+        ]
+    for invalid in (
+        [*args, "--daum-subset-policy", "tenure-only-v1"],
+        [*args, subset, "--page-cap", "1"],
+        [*args, subset, "--admit-current-inventory-source", "daum-commercial"],
+        [*_series_argv(), subset],
+        ["--check-only", subset],
+    ):
+        with pytest.raises(launcher.LauncherUsageError):
+            launcher.parse_invocation(invalid)
+
+
 @pytest.mark.parametrize(
     "extra, message",
     [

@@ -30,8 +30,11 @@ from cre_ingest import (
 from cre_series_status import _checkpoint_run, load_manifest
 from cre_source_policy import load_source_policy
 from cre_validate import require_full_validation_report
-from linux.cre_series_launcher import cloud_eligible_source_keys
-from reporting.partial_qualification import interra_partial_child, interra_readback_matches
+from linux import cre_series_launcher as launcher
+from reporting.partial_qualification import (
+    interra_partial_child,
+    interra_readback_matches,
+)
 from reporting.series_activity import read_local_file
 from reporting.source_health import (
     TERMINAL_SUCCESS,
@@ -40,6 +43,10 @@ from reporting.source_health import (
     _safe_count,
     _whole_source_observation,
 )
+
+# A streamed reader may arrive before its paired launcher upgrade. The observer
+# still rejects the old roster as soon as it expects any extra feeds.
+monitored_source_keys = getattr(launcher, "monitored_source_keys", launcher.cloud_eligible_source_keys)
 
 # The monitor streams the policy with this script to older pinned runtimes.
 if __name__ == "__main__":
@@ -71,6 +78,7 @@ JOB_ATTEMPT_SCOPES = {
     "foundry_active_peers": "foundry-active-peers:",
     "dealflow_shortfall": None,
     "lyon_partial": None,
+    "colliers_partial": None,
     "nai_post_partial": None,
 }
 
@@ -324,11 +332,11 @@ def _complete_at(child, checkpoint, source, now, *, audit=None):
 def read_cloud_receipts(
     series_root: Path, target_id: str, *, now: datetime | None = None
 ):
-    """Read every recent eligible source without collecting, querying or writing."""
+    """Read every monitored source without collecting, querying or writing."""
     if not re.fullmatch(r"[0-9a-f]{64}", target_id):
         raise ValueError("target must be a lowercase SHA-256 fingerprint")
     now = now or datetime.now(UTC)
-    roster = set(cloud_eligible_source_keys())
+    roster = set(monitored_source_keys())
     sources = {
         key: {"lastAttemptAt": None, "inProgress": False, "awaitingAudit": False, "receipts": []}
         for key in sorted(roster)
@@ -536,6 +544,25 @@ def _append_receipt(
             unit_cache=unit_cache,
             allow_running=True,
         ):
+            return
+        if source == "colliers" and child["sources"][source].get("partial_windows"):
+            # Qualify the complete journal above before exposing any individual
+            # commit. The current checkpoint can describe a later held tail.
+            for window in child["sources"][source]["partial_windows"]:
+                if window["state"] != "verified":
+                    continue
+                projected = {
+                    **child,
+                    "sources": {**child["sources"], source: window["checkpoint"]},
+                    "pipeline": {
+                        **pipeline,
+                        "units": [unit for unit in pipeline["units"]
+                                  if unit["unit_id"] == window["unit_id"]],
+                        "source_results": {**pipeline["source_results"], source: window["result"]},
+                    },
+                }
+                _append_receipt(directory, parent, relative, projected, source, slot,
+                                row, target, now, unit_cache)
             return
         result = pipeline["source_results"][source]
         # Qualification caches the byte-verified audit under its original unit binding.

@@ -575,8 +575,10 @@ The distinct `tenure-and-empty-title-v2` policy additionally holds an exactly
 one-container empty visible title after canonical/native identity and tenure
 conflict checks. It preserves resolved tenure and excludes that held ID from
 both transaction sets. Empty-only typed observations bind to complete detail
-receipts; this empty-title policy does not apply to V1. No title fallback or placeholder
-listing is permitted. Policy joins scope, generation and start in cache identity.
+receipts. V2 can use the card title only when the unique document title
+corroborates it with the exact publisher suffix and identity checks pass.
+Preserve the fallback evidence. V1 excludes this fallback. Never invent a
+placeholder. Policy joins scope, generation and start in cache identity.
 Conflicts, malformed details, ownership or identity uncertainty fail the attempt.
 All-member historical compatibility and emitted lifecycle preconditions run
 before upserts. Empty-title held parents/children/index remain untouched.
@@ -1447,7 +1449,13 @@ records every held provider ID and keeps parsed snapshots within 1 MB per row
 and 8 MB total per pass. A missing raw snapshot signals a size or format hold.
 The artifact is evidence only and remains outside canonical ingest and whole-source
 acceptance. Both owners of a duplicate canonical ID are held before
-the sample cap. Invalid US website identities retain a provider reference
+the sample cap unless an exact legacy Buildout mirror is proved. For the
+single-property sale migration, require the identical publisher URL and
+Buildout document reference, creation time, geography, measurements and
+terms. Keep the older record privately, bind both provider IDs to the
+selected record, preserve both photos and recheck the evidence in Python.
+Never use the document reference to fetch files or grant absence authority.
+Invalid US website identities retain a provider reference
 and source position without the unsafe URL. Strict provider-page shape,
 global provider reconciliation and admission checks remain in force.
 

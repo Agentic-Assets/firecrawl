@@ -2,7 +2,7 @@
 
 import json
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -73,13 +73,53 @@ def test_exact_job_partial_and_old_complete():
     )
 
 
+@pytest.mark.parametrize("added", ["cbre", "jll-investor"])
+def test_approved_roster_addition_receives_its_own_database_proof(monkeypatch, added):
+    monkeypatch.setattr(cloud, "monitored_source_keys", lambda: ("svn", added))
+    host, db = inputs()
+    receipt = host["sources"]["svn"]["receipts"][0] | {
+        "jobId": "added-job", "artifactKey": "added-key",
+    }
+    host["sources"][added] = {"lastAttemptAt": EARLIER, "receipts": [receipt]}
+    db["jobs"].append(db["jobs"][0] | {
+        "slug": cloud.ingest.SOURCE_TO_BROKERAGE[added][0],
+        "id": "added-job", "key": "added-key",
+    })
+
+    config, evidence = cloud.observe(TARGET, host, db, {}, NOW)
+
+    assert set(config["sources"]) == {"svn", added}
+    assert evidence["hostAvailable"] is True
+    assert evidence["database"]["sources"][added]["lastVerifiedWriteAt"] == cloud.monitor.stamp(
+        cloud.monitor.clock(EARLIER)
+    )
+    assert evidence["sources"][added]["savedCount"] == 5
+
+
+@pytest.mark.parametrize("mismatch", ["missing", "extra"])
+def test_host_roster_mismatch_cannot_supply_feed_evidence(monkeypatch, mismatch):
+    monkeypatch.setattr(cloud, "monitored_source_keys", lambda: ("svn", "jll-investor"))
+    host, db = inputs()
+    if mismatch == "extra":
+        host["sources"].update({"jll-investor": {"receipts": []}, "srs": {"receipts": []}})
+
+    config, evidence = cloud.observe(TARGET, host, db, {}, NOW)
+    report, _ = cloud.monitor.evaluate(config, evidence, now=NOW)
+
+    assert set(config["sources"]) == {"svn", "jll-investor"}
+    assert evidence["hostAvailable"] is False
+    assert evidence["sources"] == evidence["database"]["sources"] == {}
+    assert "pipeline:host" in report["activeIncidentIds"]
+    assert all(row["coverage"] == "unknown" for row in report["sources"].values())
+
+
 def test_probe_batch_requires_delivery_and_recovery_requires_new_write(
     monkeypatch, tmp_path, capsys
 ):
     host, db = inputs()
     monkeypatch.setattr(cloud, "CONFIG", tmp_path)
     monkeypatch.setattr(cloud, "STATE", tmp_path)
-    monkeypatch.setattr(cloud, "cloud_eligible_source_keys", lambda: ["svn"])
+    monkeypatch.setattr(cloud, "monitored_source_keys", lambda: ["svn"])
     (tmp_path / "monitor-target.sha256").write_text(TARGET)
     with (
         patch.object(cloud, "host_receipts", side_effect=TimeoutError),
@@ -119,7 +159,7 @@ def test_probe_batch_requires_delivery_and_recovery_requires_new_write(
 
 
 def test_daily_launch_recovery_requires_a_write_from_that_full_series(monkeypatch):
-    monkeypatch.setattr(cloud, "cloud_eligible_source_keys", lambda: ["svn"])
+    monkeypatch.setattr(cloud, "monitored_source_keys", lambda: ["svn"])
     host, db = inputs()
     host["latestFullStartAt"] = None
     cfg, ev = cloud.observe(TARGET, host, db, {}, NOW)
@@ -148,7 +188,7 @@ def test_daily_launch_recovery_requires_a_write_from_that_full_series(monkeypatc
 
 
 def test_ssh_loss_after_queue_grace_preserves_only_existing_feed_incidents(monkeypatch):
-    monkeypatch.setattr(cloud, "cloud_eligible_source_keys", lambda: ["svn"])
+    monkeypatch.setattr(cloud, "monitored_source_keys", lambda: ["svn"])
     host, db = inputs()
     late = NOW.replace(hour=23, minute=30)
     db["checkedAt"] = host["observedAt"] = late.isoformat()
@@ -166,7 +206,7 @@ def test_ssh_loss_after_queue_grace_preserves_only_existing_feed_incidents(monke
 
 
 def test_pin_missing_start_and_empty_queue(monkeypatch):
-    monkeypatch.setattr(cloud, "cloud_eligible_source_keys", lambda: ["svn"])
+    monkeypatch.setattr(cloud, "monitored_source_keys", lambda: ["svn"])
     host, db = inputs()
     host["latestFullStartAt"] = None
     host["sources"]["svn"] = {"receipts": []}
@@ -187,7 +227,7 @@ def test_pin_missing_start_and_empty_queue(monkeypatch):
 def test_partial_cannot_recover_coverage_and_unmatched_job_cannot_recover_host(
     monkeypatch,
 ):
-    monkeypatch.setattr(cloud, "cloud_eligible_source_keys", lambda: ["svn"])
+    monkeypatch.setattr(cloud, "monitored_source_keys", lambda: ["svn"])
     host, db = inputs()
     cfg, ev = cloud.observe(TARGET, host, {}, {}, NOW)
     _, state = cloud.monitor.evaluate(cfg, ev, now=NOW)
@@ -220,7 +260,7 @@ def test_partial_cannot_recover_coverage_and_unmatched_job_cannot_recover_host(
 
 
 def test_zero_save_holds_are_visible_but_never_renew_freshness(monkeypatch):
-    monkeypatch.setattr(cloud, "cloud_eligible_source_keys", lambda: ["svn"])
+    monkeypatch.setattr(cloud, "monitored_source_keys", lambda: ["svn"])
     host, db = inputs()
     host["sources"]["svn"]["receipts"].append(
         {"jobId": "zero", "savedCount": 0, "heldCount": 4820, "partial": True}
@@ -241,7 +281,7 @@ def test_zero_save_holds_are_visible_but_never_renew_freshness(monkeypatch):
 
 
 def test_saved_feed_is_not_stale_while_its_batch_audit_is_owed(monkeypatch):
-    monkeypatch.setattr(cloud, "cloud_eligible_source_keys", lambda: ["svn"])
+    monkeypatch.setattr(cloud, "monitored_source_keys", lambda: ["svn"])
     host, db = inputs()
     old = (NOW - timedelta(hours=25)).isoformat()
     db["jobs"][0]["completed"] = host["sources"]["svn"]["receipts"][0]["completeAt"] = old
@@ -263,7 +303,7 @@ def test_pending_delivery_keeps_intervening_incident(monkeypatch, tmp_path, caps
     host, db = inputs()
     monkeypatch.setattr(cloud, "CONFIG", tmp_path)
     monkeypatch.setattr(cloud, "STATE", tmp_path)
-    monkeypatch.setattr(cloud, "cloud_eligible_source_keys", lambda: ["svn"])
+    monkeypatch.setattr(cloud, "monitored_source_keys", lambda: ["svn"])
     monkeypatch.setattr(cloud, "host_receipts", lambda _: host)
     monkeypatch.setattr(cloud, "database", lambda _: db)
     monkeypatch.setattr(cloud.monitor, "_live_now", lambda *_: NOW)
@@ -285,7 +325,7 @@ def test_pending_delivery_keeps_intervening_incident(monkeypatch, tmp_path, caps
 
 
 def test_authoritative_zero_inventory_is_separate_from_positive_write(monkeypatch):
-    monkeypatch.setattr(cloud, "cloud_eligible_source_keys", lambda: ["svn"])
+    monkeypatch.setattr(cloud, "monitored_source_keys", lambda: ["svn"])
     host, db = inputs()
     db["jobs"][0]["saved"] = host["sources"]["svn"]["receipts"][0]["savedCount"] = 0
     cfg, ev = cloud.observe(TARGET, host, db, {}, NOW)
@@ -303,3 +343,112 @@ def test_authoritative_zero_inventory_is_separate_from_positive_write(monkeypatc
     assert report["sources"]["svn"]["coverage"] == "stale"
     assert "svn:coverage" in report["activeIncidentIds"]
     assert not cloud.monitor.evaluate(cfg, ev, state, now=later)[0]["events"]
+
+
+def test_roster_addition_and_rollback_preserve_pending_delivery(monkeypatch, tmp_path, capsys):
+    host, db = inputs()
+    selected = ["svn"]
+    host["latestFullStartAt"] = None
+    monkeypatch.setattr(cloud, "STATE", tmp_path)
+    monkeypatch.setattr(cloud, "monitored_source_keys", lambda: selected)
+    monkeypatch.setattr(cloud, "host_receipts", lambda _: host)
+    monkeypatch.setattr(cloud, "database", lambda _: db)
+    monkeypatch.setattr(cloud.monitor, "_live_now", lambda *_: NOW)
+
+    def check(ack=None):
+        cloud.run_check(TARGET, ack)
+        return json.loads(capsys.readouterr().out or "{}")
+
+    first = check()
+    selected.append("jll-investor")
+    host["sources"]["jll-investor"] = {"lastAttemptAt": EARLIER, "receipts": []}
+    expanded = check()
+    assert expanded["batchId"] == first["batchId"]
+    pending = tmp_path / "pending.json"
+    outbox = json.loads(pending.read_text())
+    assert len(outbox["batches"]) == 2
+    assert "jll-investor:coverage" in outbox["state"]["incidents"]
+    incidents = outbox["state"]["incidents"]
+    before = pending.read_bytes()
+    with monkeypatch.context() as invalid:
+        invalid.setattr(cloud, "monitored_source_keys", Mock(side_effect=ValueError()))
+        assert cloud.run_check(TARGET, None) == 2
+        unavailable = json.loads(capsys.readouterr().out)
+        assert unavailable["status"] == "unknown"
+        assert unavailable["batchId"] == first["batchId"]
+        assert unavailable["events"] == first["events"]
+        assert pending.read_bytes() == before
+
+    selected.remove("jll-investor")
+    host["sources"].pop("jll-investor")
+    rolled_back = check()
+    assert rolled_back["status"] == "attention"
+    assert rolled_back["retainedOutOfScopeIncidentIds"] == ["jll-investor:coverage"]
+    assert rolled_back["batchId"] == first["batchId"]
+    assert pending.read_bytes() == before
+    with pytest.raises(ValueError, match="unexpected pending target"):
+        cloud.run_check("b" * 64, None)
+    assert pending.read_bytes() == before
+
+    for batch in outbox["batches"]:
+        check(batch["batchId"])
+    assert not pending.exists()
+    assert json.loads((tmp_path / "active.json").read_text())["incidents"] == incidents
+    assert check()["retainedOutOfScopeIncidentIds"] == ["jll-investor:coverage"]
+
+
+@pytest.mark.parametrize("mutation", ["target", "scope", "unknown_source", "extra", "future"])
+def test_removed_incidents_keep_strict_cache_validation(monkeypatch, mutation):
+    monkeypatch.setattr(cloud, "monitored_source_keys", lambda: ("svn",))
+    host, db = inputs()
+    config, evidence = cloud.observe(TARGET, host, db, {}, NOW)
+    key = "jll-investor:coverage"
+    previous = {"version": 2, "targetId": TARGET, "scope": "feeds", "incidents": {
+        key: {"openedAt": EARLIER, "baselineWriteAt": None},
+    }}
+    if mutation == "target":
+        previous["targetId"] = "b" * 64
+    elif mutation == "scope":
+        previous["scope"] = "pipeline"
+    elif mutation == "unknown_source":
+        previous["incidents"]["unknown-feed:coverage"] = previous["incidents"].pop(key)
+    elif mutation == "extra":
+        previous["incidents"][key]["extra"] = "untrusted"
+    else:
+        previous["incidents"][key]["openedAt"] = (NOW + timedelta(hours=1)).isoformat()
+    with pytest.raises(ValueError):
+        cloud.evaluate_monitored_roster(config, evidence, previous, now=NOW)
+
+
+def test_readded_feed_needs_new_bound_evidence_to_recover_retained_incident(monkeypatch):
+    selected = ["svn"]
+    monkeypatch.setattr(cloud, "monitored_source_keys", lambda: selected)
+    host, db = inputs()
+    key = "jll-investor:coverage"
+    previous = {"version": 2, "targetId": TARGET, "scope": "feeds", "incidents": {
+        key: {"openedAt": NOW.isoformat(), "baselineWriteAt": None},
+    }}
+
+    config, evidence = cloud.observe(TARGET, host, db, {}, NOW)
+    held, state = cloud.evaluate_monitored_roster(config, evidence, previous, now=NOW)
+    assert key in held["activeIncidentIds"] and "jll-investor" not in held["sources"]
+    selected.append("jll-investor")
+    host["sources"]["jll-investor"] = {"lastAttemptAt": EARLIER, "receipts": []}
+    config, evidence = cloud.observe(TARGET, host, db, {}, NOW)
+    unresolved, state = cloud.evaluate_monitored_roster(config, evidence, state, now=NOW)
+    assert key in unresolved["activeIncidentIds"]
+    assert "retainedOutOfScopeIncidentIds" not in unresolved
+
+    later = NOW + timedelta(hours=1)
+    host["observedAt"] = db["checkedAt"] = later.isoformat()
+    host["sources"]["jll-investor"]["receipts"] = [{
+        "jobId": "recovery", "savedCount": 2, "partial": False, "completeAt": later.isoformat(),
+    }]
+    db["jobs"].append({
+        "slug": "jll", "id": "recovery", "key": None, "saved": 2,
+        "status": "completed", "completed": later.isoformat(),
+    })
+    config, evidence = cloud.observe(TARGET, host, db, {}, later)
+    recovered, _ = cloud.evaluate_monitored_roster(config, evidence, state, now=later)
+    assert key not in recovered["activeIncidentIds"]
+    assert any(event["incidentId"] == key and event["kind"] == "recovered" for event in recovered["events"])

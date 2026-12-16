@@ -1,6 +1,6 @@
 import { NEWMARK_HELD_BYTES, NEWMARK_ROW_BYTES } from "../lib/evidence-limits.js";
 import { captureNewmarkNimRaw, preserveNewmarkNimRaw } from "./pure/newmark-nim-raw-retention.js";
-import { NEWMARK_NIM_HELD_IDENTITY_SCHEMA, newmarkNimCanonicalIdentity, NewmarkNimIdentityError, NewmarkNimStagingWebsiteUrl } from "./pure/newmark-nim-identity.js";
+import { NEWMARK_NIM_HELD_IDENTITY_SCHEMA, newmarkBuildoutMirror, newmarkNimCanonicalIdentity, NewmarkNimIdentityError, NewmarkNimStagingWebsiteUrl } from "./pure/newmark-nim-identity.js";
 export { newmarkNimCanonicalIdentity } from "./pure/newmark-nim-identity.js";
 import { publishNativeJsonFeed, nativeJsonFeedCaptureEnabled, NativeJsonFeedCaptureError } from "../lib/source-evidence/native-json-feed.js";
 import { observationNow } from "../lib/observation-clock.js";
@@ -1028,8 +1028,8 @@ export async function srcNewmark(
   }
 
   const inventoryObservedAt = observationNow();
-  const mapped: Array<{ listing: NonNullable<ReturnType<typeof mapNewmarkNimListing>>; record: any }> = [];
-  const counts = new Map<string, number>();
+  type Entry = { listing: NonNullable<ReturnType<typeof mapNewmarkNimListing>>; record: any };
+  const owners = new Map<string, Entry[]>();
   // Keep every held identity. Share the old eight 1 MB snapshots' budget
   // across the actual observations instead of dropping everything after #8.
   let remainingBytes = NEWMARK_HELD_BYTES;
@@ -1049,8 +1049,10 @@ export async function srcNewmark(
     try {
       const listing = mapNewmarkNimListing(record, tx, inventoryObservedAt, strict);
       if (listing !== null) {
-        mapped.push({ listing, record });
-        counts.set(listing.id, (counts.get(listing.id) ?? 0) + 1);
+        const entry = { listing, record };
+        const group = owners.get(listing.id) ?? [];
+        group.push(entry);
+        owners.set(listing.id, group);
       }
     } catch (error) {
       if (!(error instanceof NewmarkNimIdentityError)) throw error;
@@ -1063,12 +1065,31 @@ export async function srcNewmark(
       retain(record, heldRecords);
     }
   }
-  // A provider can publish two different deals at the same canonical slug.
-  // Neither is safe to choose, even if only one would be inside the sample cap.
+  // Reconcile before the cap. Keep both snapshots or hold the entire collision.
+  const aliases = [];
   const usListings = [];
-  for (const { listing, record } of mapped) {
-    if (counts.get(listing.id) === 1) usListings.push(listing);
-    else retain(record, duplicateRecords);
+  for (const [id, group] of owners) {
+    if (group.length === 1) {
+      usListings.push(group[0].listing);
+      continue;
+    }
+    if (strict && !_monitor && max === Infinity && tx === "sale" && group.length === 2 &&
+        group.every(entry => entry.listing.newmarkNimRawRetention?.status === "complete")) {
+      const [prior, current] = group[0].record.externalSourceSystem === "buildout" ? group : [group[1], group[0]];
+      const rawRecord = prior.listing.rawNewmarkNimRecord;
+      const size = Buffer.byteLength(JSON.stringify(rawRecord));
+      if (size <= remainingBytes && newmarkBuildoutMirror(prior.record, current.record, id)) {
+        remainingBytes -= size;
+        aliases.push({ listingId: id, providerId: current.record.id, rawRecord });
+        usListings.push({
+          ...current.listing, newmarkMirrorProviderId: prior.record.id,
+          photos: [...new Set([...current.listing.photos,
+            ...prior.listing.photos.filter((url: string) => /^https:\/\//i.test(url))])],
+        });
+        continue;
+      }
+    }
+    for (const { record } of group) retain(record, duplicateRecords);
   }
   const heldCount = heldRecords.length + invalidIdentities.length + duplicateRecords.length;
   const capped = usListings.slice(
@@ -1083,16 +1104,19 @@ export async function srcNewmark(
     totalAvailable: heldCount > 0 ? null : usListings.length,
     listings: capped,
     truncated: heldCount > 0 || capped.length < usListings.length,
-    ...(heldCount > 0 ? {
-      note: `${heldCount} inventory row(s) held for website identity review`,
+    ...(heldCount > 0 || aliases.length ? {
+      ...(heldCount > 0 ? { note: `${heldCount} inventory row(s) held for website identity review` } : {}),
       retainedObservations: [
-        { reason: "staging_website_url", heldRecords },
-        { reason: "invalid_website_identity", heldRecords: invalidIdentities },
-        { reason: "duplicate_canonical_identity", heldRecords: duplicateRecords },
-      ].filter(group => group.heldRecords.length).map(group => ({
-        schema: NEWMARK_NIM_HELD_IDENTITY_SCHEMA, transaction: tx, inventoryObservedAt,
-        heldCount: group.heldRecords.length, ...group,
-      })),
+        ...(aliases.length ? [{ schema: "newmark-nim-buildout-mirrors-v1", transaction: tx, inventoryObservedAt, aliases }] : []),
+        ...[
+          { reason: "staging_website_url", heldRecords },
+          { reason: "invalid_website_identity", heldRecords: invalidIdentities },
+          { reason: "duplicate_canonical_identity", heldRecords: duplicateRecords },
+        ].filter(group => group.heldRecords.length).map(group => ({
+          schema: NEWMARK_NIM_HELD_IDENTITY_SCHEMA, transaction: tx, inventoryObservedAt,
+          heldCount: group.heldRecords.length, ...group,
+        })),
+      ],
     } : {}),
   };
 }
