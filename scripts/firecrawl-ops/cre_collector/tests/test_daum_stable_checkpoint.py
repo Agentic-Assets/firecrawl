@@ -53,6 +53,8 @@ def test_stable_subset_excludes_repeated_card_and_never_authorizes_absence(
     from reporting.cloud_receipts import _receipt
 
     checkpoint = manifest["sources"][daum.SOURCE]
+    # Never credit a result-only count. Even the serial receipt has a sealed gate.
+    fields["inventory_excluded_count"] = 33
     row = _board_row("verified", checkpoint, fields, source=daum.SOURCE)
     assert row == {
         "phase": "verified",
@@ -63,6 +65,15 @@ def test_stable_subset_excludes_repeated_card_and_never_authorizes_absence(
     receipt = _receipt(manifest, daum.SOURCE, fields, "b" * 64, datetime.now(UTC))
     assert receipt["inventoryExcludedCount"] == 1 and receipt["heldCount"] == 0
     assert receipt["completeAt"] is None and receipt["savedCount"] == 101
+    checkpoint["readback"] = {"expected_staged_unique": 101}
+    serial = _receipt(
+        manifest, daum.SOURCE, {}, "b" * 64, datetime.now(UTC), serial_partial=True
+    )
+    assert serial == receipt
+    assert (
+        daum.stable_exclusions({**checkpoint, "artifact": {"sha256": "0" * 64}}, 101)
+        is None
+    )
     rows = [
         to_row(row, {}, artifact["runMeta"]["finishedAt"])
         for row in artifact["listings"]

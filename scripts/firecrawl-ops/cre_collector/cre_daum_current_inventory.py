@@ -503,6 +503,27 @@ def checkpoint_retained_unknown_ids(data):
     require(seen == set(retained))
     return frozenset(retained)
 
+def stable_exclusions(checkpoint, saved):
+    """Read the gate-bound URL count after a qualified serial or pipeline save."""
+    try:
+        binding = checkpoint["gate"]["current_inventory_proof"]
+        excluded = binding["inventory_excluded_count"]
+        if (binding["subset_policy"] == DAUM_STABLE_POLICY
+                and binding["scope"] == SUBSET_SCOPE_V2
+                and binding["artifact_sha256"] == checkpoint["artifact"]["sha256"]
+                and binding["whole_source_coverage"] is False
+                and binding["whole_lease_coverage"] == "unknown"
+                and type(saved) is int and saved == binding["emitted_count"] >= 100
+                and type(binding["held_count"]) is int and binding["held_count"] >= 0
+                and binding["inventory_count"] == saved + binding["held_count"]
+                and binding["reported_slots"] > binding["inventory_count"]
+                and type(excluded) is int and 0 < excluded <= 999_999_999):
+            return excluded
+    except (KeyError, TypeError):
+        pass
+    return None
+
+
 def admit(artifact_path, manifest, report, **kwargs):
     return _admit(artifact_path, manifest, report, subset=False, **kwargs)
 

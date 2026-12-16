@@ -246,6 +246,16 @@ def _receipt(child, source, result, target, now, *, serial_partial=False, audit=
             partial = True
     if _safe_count(saved) is None:
         return None
+    excluded = None
+    if source == "daum-commercial" and partial:
+        binding = _mapping(_mapping(checkpoint.get("gate")).get("current_inventory_proof"))
+        if "inventory_excluded_count" in binding:
+            # Older pinned hosts have no stable gate or projection helper.
+            from cre_daum_current_inventory import stable_exclusions
+
+            excluded = stable_exclusions(checkpoint, saved)
+            if excluded:
+                held = binding["held_count"]
     key, job = _job_identity(source, checkpoint, child["run_id"], target)
     complete = (
         _complete_at(child, checkpoint, source, now, audit=audit)
@@ -258,8 +268,7 @@ def _receipt(child, source, result, target, now, *, serial_partial=False, audit=
         "completeAt": complete,
         "savedCount": saved,
         "heldCount": held,
-        **({"inventoryExcludedCount": excluded} if source == "daum-commercial" and partial
-           and (excluded := _safe_count(result.get("inventory_excluded_count"))) else {}),
+        **({"inventoryExcludedCount": excluded} if excluded else {}),
         "partial": partial,
     }
 
