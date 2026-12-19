@@ -1,4 +1,5 @@
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -163,8 +164,6 @@ def test_real_short_lived_descendant_after_leader_exit_settles():
     # Production regression (Dec 17): `node --import tsx` exits while its
     # esbuild service child lingers ~25 ms. Normal completion must not be
     # reported as unknown settlement, which latched the collector lock.
-    import sys
-
     child = "import time; time.sleep(0.2)"
     leader = (
         "import subprocess,sys; "

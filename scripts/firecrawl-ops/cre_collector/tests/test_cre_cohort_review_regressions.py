@@ -410,7 +410,7 @@ def test_cleanup_skips_log_already_closed_by_finalization(tmp_path, monkeypatch)
         start_new_session=True,
     )
     while subprocess.run(["ps", "-o", "stat=", "-p", str(worker.pid)],
-                         capture_output=True, text=True).stdout.strip()[:1] not in ("Z", ""):
+                         capture_output=True, text=True, check=False).stdout.strip()[:1] not in ("Z", ""):
         time.sleep(0.01)
     log = io.StringIO()
     log.close()
