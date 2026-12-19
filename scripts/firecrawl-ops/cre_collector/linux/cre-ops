@@ -151,8 +151,23 @@ for run in sorted((d / "runs").glob("*")):
     for g in ("host-cpu-guard.jsonl", "host-memory-guard.jsonl"):
         f = run / "logs" / g
         if f.exists():
-            trips = [l for l in f.read_text().splitlines() if '"tripped"' in l]
-            for l in trips[-3:]: print(f"{g} TRIP: {l[:400]}")
+            lines = f.read_text(errors="replace").splitlines()
+            states = collections.Counter()
+            gaps = []
+            for l in lines:
+                try:
+                    r = json.loads(l)
+                except Exception:
+                    continue
+                states[r.get("state")] += 1
+                if r.get("state") == "gap_tolerated":
+                    gaps.append(str(r.get("reason", ""))[:60])
+            print(f"{g}: {len(lines)} records, states={dict(states)}")
+            for gtxt in gaps[-5:]: print(f"{g} gap: {gtxt}")
+            trips = [i for i, l in enumerate(lines) if '"tripped"' in l]
+            for i in trips[-3:]:
+                for l in lines[max(0, i - 4):i]: print(f"{g} before-trip: {l[:300]}")
+                print(f"{g} TRIP: {lines[i][:600]}")
 errs = collections.Counter(str(v.get("error"))[:160] for v in (m.get("sources") or {}).values() if isinstance(v, dict) and v.get("error"))
 for e, n in errs.most_common(8): print(f"source error x{n}: {e}")
 pl = d / "logs" / "pipeline.log"

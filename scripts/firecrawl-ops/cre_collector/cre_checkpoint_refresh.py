@@ -125,6 +125,13 @@ LEGACY_CPU_SAMPLE_SECONDS = 5.0
 DEFAULT_MAX_HOST_CPU_PERCENT = 90.0
 DEFAULT_CPU_SUSTAIN_SECONDS = 30.0
 DEFAULT_CPU_SAMPLE_SECONDS = 2.0
+# Linux CPU percentages come from cumulative kernel tick counters, so a sample
+# taken after a late or slow read still averages the whole interval since the
+# previous read. A starved guard thread (GIL held by a large coordinator step,
+# scheduler delay, VM pause) therefore leaves no unobserved load, and the sample
+# is accepted. Only a guard that has been blind for longer than this cap is
+# treated as failed telemetry.
+CPU_GAP_TOLERANCE_SECONDS = 120.0
 # Outer owners must leave enough time for a nested worker to stop its own
 # separately-sessioned collector before the worker can be force-killed.
 COMMAND_INTERRUPT_GRACE_SECONDS = 15
@@ -678,8 +685,6 @@ class HostCpuGuard:
     previous_observed: float | None = field(default=None, init=False)
     diagnostic_allowance_seconds: float = field(default=0.0, init=False)
     last_incident_snapshot: dict[str, Any] | None = field(default=None, init=False)
-    gap_resampled: bool = field(default=False, init=False)
-    gap_low_since: float | None = field(default=None, init=False)
     dispatch_cpu: tuple[float, float] | None = field(default=None, init=False)
     stop_event: threading.Event = field(default_factory=threading.Event, init=False)
     thread: threading.Thread | None = field(default=None, init=False)
@@ -695,12 +700,21 @@ class HostCpuGuard:
             config["telemetry_scope"] = "linux_kernel_or_vm_not_windows_host"
         return config
 
-    def observe(self, percent: float, *, observed_monotonic: float) -> str | None:
+    def observe(
+        self,
+        percent: float,
+        *,
+        observed_monotonic: float,
+        gap_tolerated: bool = False,
+    ) -> str | None:
         self._validate_clock(observed_monotonic)
         if self.previous_observed is not None and (
             observed_monotonic <= self.previous_observed
-            or observed_monotonic - self.previous_observed
-            > self.sample_seconds * 1.5 + self.diagnostic_allowance_seconds
+            or (
+                not gap_tolerated
+                and observed_monotonic - self.previous_observed
+                > self.sample_seconds * 1.5 + self.diagnostic_allowance_seconds
+            )
         ):
             raise CpuTelemetryError(
                 "host CPU observation time stale (observe gap "
@@ -799,73 +813,45 @@ class HostCpuGuard:
         slow_read = read_seconds > read_budget
         if read_seconds < 0.0 or (slow_read and previous is None):
             raise CpuTelemetryError("host CPU read time stale")
-        # A brief Linux scheduling pause can leave one stale interval, or
-        # stall one read, even when the counters remain readable. Permit an
-        # explicitly recorded recovery only while below threshold, shorter
-        # than a saturation window, then require an independent fresh low
-        # sample. Darwin and arbitrary sampler implementations retain the
-        # original strict rule.
+        # A late or slow read on Linux is not host overload and not a telemetry
+        # failure: the tick counters are cumulative, so the sample averages the
+        # whole gap. Accept any valid in-range sample up to the tolerance cap,
+        # record the gap, and let the normal sustained-threshold rule decide.
+        # Darwin and arbitrary sampler implementations keep the strict rule.
         gap = observed - previous if previous is not None else 0.0
         limit = self.sample_seconds * 1.5 + self.diagnostic_allowance_seconds
+        gap_tolerated = False
         if previous is not None and (gap > limit or slow_read):
-            if (not sys.platform.startswith("linux")
-                    or not isinstance(self.sampler, LinuxCpuSampler)
-                    or self.gap_resampled or was_high
-                    or gap > min(8.0, self.sustain_seconds * 0.8)
-                    or isinstance(percent, bool) or not isinstance(percent, (int, float))
-                    or not math.isfinite(percent) or not 0 <= percent < self.max_percent):
+            try:
+                sample_ok = (not isinstance(percent, bool)
+                             and isinstance(percent, (int, float))
+                             and math.isfinite(percent)
+                             and 0 <= percent <= 100)
+            except (TypeError, ValueError, OverflowError):
+                sample_ok = False
+            refused = [
+                name for name, hit in (
+                    ("non_linux_sampler", not sys.platform.startswith("linux")
+                     or not isinstance(self.sampler, LinuxCpuSampler)),
+                    ("gap_over_cap", gap > CPU_GAP_TOLERANCE_SECONDS),
+                    ("invalid_sample", not sample_ok),
+                ) if hit
+            ]
+            if refused:
                 # Name the exact refusal so a trip is diagnosable from the
-                # journal alone: which rule refused recovery, and by how much.
-                try:
-                    sample_ok = (not isinstance(percent, bool)
-                                 and isinstance(percent, (int, float))
-                                 and math.isfinite(percent)
-                                 and 0 <= percent < self.max_percent)
-                except (TypeError, ValueError, OverflowError):
-                    sample_ok = False
-                refused = [
-                    name for name, hit in (
-                        ("non_linux_sampler", not sys.platform.startswith("linux")
-                         or not isinstance(self.sampler, LinuxCpuSampler)),
-                        ("recovery_cooldown_active", self.gap_resampled),
-                        ("prior_sample_high", was_high),
-                        ("gap_over_cap", gap > min(8.0, self.sustain_seconds * 0.8)),
-                        ("stalled_sample_not_below_threshold", not sample_ok),
-                    ) if hit
-                ]
+                # journal alone: which rule refused, and by how much.
                 raise CpuTelemetryError(
                     ("host CPU read time stale" if slow_read
                      else "host CPU observation time stale")
                     + f" (gap {gap:.3f}s, read {read_seconds:.3f}s, limit {limit:.3f}s, "
-                    + f"refused_by={','.join(refused) or 'none'})")
+                    + f"refused_by={','.join(refused)})")
             stale = f"read {read_seconds:.3f}s" if slow_read else f"observation gap {gap:.3f}s"
-            self._write_record(state="gap_resampling", percent=percent,
-                               reason=f"stale {stale}; fresh sample required")
-            self.gap_resampled = True
-            # The Linux sampler has just captured new kernel counters.
-            time.sleep(0.1)
-            resample_started = time.monotonic()
-            self._validate_clock(resample_started)
-            if resample_started < observed or resample_started - observed > read_budget:
-                raise CpuTelemetryError("host CPU resample time stale")
-            fresh_percent = self.sampler()
-            fresh_observed = time.monotonic()
-            self._validate_clock(fresh_observed)
-            if (fresh_observed < resample_started
-                    or fresh_observed <= observed
-                    or fresh_observed - observed > read_budget
-                    or isinstance(fresh_percent, bool)
-                    or not isinstance(fresh_percent, (int, float))
-                    or not math.isfinite(fresh_percent)
-                    or not 0 <= fresh_percent < self.max_percent):
-                raise CpuTelemetryError("host CPU resample invalid or high")
-            self.previous_observed = observed
-            self.diagnostic_allowance_seconds = 0.0
-            percent, observed = fresh_percent, fresh_observed
-            self._write_record(state="gap_recovered", percent=percent,
-                               reason="fresh below-threshold sample after bounded gap")
-        reason = self.observe(percent, observed_monotonic=observed)
-        if self.high_since is not None or self.gap_resampled:
+            self._write_record(state="gap_tolerated", percent=percent,
+                               reason=f"stale {stale}; cumulative counters cover the gap")
+            gap_tolerated = True
+        reason = self.observe(
+            percent, observed_monotonic=observed, gap_tolerated=gap_tolerated)
+        if self.high_since is not None or gap_tolerated:
             self.dispatch_cpu = None
         if (
             not was_high
@@ -890,21 +876,9 @@ class HostCpuGuard:
             self._write_record(state=state, percent=percent, reason=reason)
         except Exception as exc:  # Adapters must not silently end monitoring.
             raise CpuEvidenceError("host CPU guard log unavailable") from exc
-        if self.gap_resampled:
-            if self.high_since is not None:
-                self.gap_low_since = None
-            elif self.gap_low_since is None:
-                self.gap_low_since = observed
-            elif observed - self.gap_low_since >= 60.0:
-                # All observations in this interval passed the normal
-                # freshness check and their required records were persisted.
-                self._write_record(state="gap_cooldown_complete", percent=percent,
-                                   reason="60 seconds of fresh low samples")
-                self.gap_resampled = False
-                self.gap_low_since = None
         if reason is not None:
             self._trip(reason, percent=percent)
-        elif self.high_since is None and not self.gap_resampled:
+        elif self.high_since is None and not gap_tolerated:
             self.dispatch_cpu = observed, percent
         return percent
 
