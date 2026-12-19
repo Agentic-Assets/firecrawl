@@ -189,3 +189,42 @@ def test_unsafe_stalled_read_fails_closed(setup_guard, prior_high, stale, fresh_
     _stall_reads(guard, now, [1.5, fresh_delay])
     with pytest.raises(refresh.CpuTelemetryError):
         guard.sample_once()
+
+
+@pytest.mark.parametrize("gap,prior_high,cooldown,expected", [
+    (9.0, False, False, "gap_over_cap"),
+    (5.0, True, False, "prior_sample_high"),
+    (5.0, False, True, "recovery_cooldown_active"),
+])
+def test_refused_recovery_names_rule_and_gap(setup_guard, gap, prior_high, cooldown, expected):
+    """A trip must say which rule refused recovery and how long the stall was."""
+    guard, now, _ = setup_guard
+    guard.sample_once()
+    guard.high_since = 0.0 if prior_high else None
+    guard.gap_resampled = cooldown
+    now[0] = gap
+    with pytest.raises(refresh.CpuTelemetryError) as raised:
+        guard.sample_once()
+    message = str(raised.value)
+    assert message.startswith("host CPU observation time stale")
+    assert f"gap {gap:.3f}s" in message
+    assert f"refused_by={expected}" in message
+
+
+def test_stalled_read_trip_reports_read_seconds(setup_guard):
+    guard, now, monkeypatch = setup_guard
+    guard.sample_once()
+    guard.gap_resampled = True
+
+    def slow_sampler(*_):
+        now[0] += 1.5
+        return 20.0
+
+    monkeypatch.setattr(refresh, "linux_cpu_percent", slow_sampler)
+    now[0] = 2.0
+    with pytest.raises(refresh.CpuTelemetryError) as raised:
+        guard.sample_once()
+    message = str(raised.value)
+    assert message.startswith("host CPU read time stale")
+    assert "read 1.500s" in message
+    assert "recovery_cooldown_active" in message
