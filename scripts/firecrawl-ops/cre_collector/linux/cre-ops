@@ -129,11 +129,20 @@ except Exception as e:
 print(f"series {d.name}: status={m.get('status')} sha={str(m.get('collector_git_sha'))[:12]} "
       f"started={m.get('started_at')} finished={m.get('finished_at')}")
 if m.get("error"): print(f"error: {m['error']}")
-outcomes = collections.Counter()
-for src, v in (m.get("sources") or {}).items():
-    a = (v.get("attempts") or [{}])[-1] if isinstance(v, dict) else {}
-    outcomes[(v.get("status") if isinstance(v, dict) else None) or a.get("status") or ("rc=" + str(a.get("rc")) if a else "pending")] += 1
-print("sources:", dict(outcomes))
+series_states = collections.Counter((v or {}).get("state") for v in (m.get("sources") or {}).values())
+print("series source states:", dict(series_states))
+for run in sorted((d / "runs").glob("*"))[-1:]:
+    try:
+        rm = json.loads((run / "manifest.json").read_text())
+    except Exception:
+        continue
+    states = collections.Counter((v or {}).get("state") for v in (rm.get("sources") or {}).values())
+    print(f"latest run {run.name}: status={rm.get('status')} sources={dict(states)}")
+    if rm.get("error"): print(f"run error: {str(rm['error'])[:300]}")
+    if rm.get("resource_stop"): print(f"resource stop: {str(rm['resource_stop'])[:300]}")
+    bad = {k: v.get("state") for k, v in (rm.get("sources") or {}).items()
+           if (v or {}).get("state") not in ("pending", "collecting", "ingested", "collected", "gated", "dry_run", "ingesting")}
+    if bad: print("sources needing attention:", bad)
 if brief: sys.exit()
 for run in sorted((d / "runs").glob("*")):
     rep = run / "report.md"
