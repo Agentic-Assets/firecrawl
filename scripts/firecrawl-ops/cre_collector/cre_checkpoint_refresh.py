@@ -702,7 +702,9 @@ class HostCpuGuard:
             or observed_monotonic - self.previous_observed
             > self.sample_seconds * 1.5 + self.diagnostic_allowance_seconds
         ):
-            raise CpuTelemetryError("host CPU observation time stale")
+            raise CpuTelemetryError(
+                "host CPU observation time stale (observe gap "
+                f"{observed_monotonic - self.previous_observed:.3f}s)")
         try:
             valid = (
                 not isinstance(percent, bool)
@@ -812,9 +814,30 @@ class HostCpuGuard:
                     or gap > min(8.0, self.sustain_seconds * 0.8)
                     or isinstance(percent, bool) or not isinstance(percent, (int, float))
                     or not math.isfinite(percent) or not 0 <= percent < self.max_percent):
+                # Name the exact refusal so a trip is diagnosable from the
+                # journal alone: which rule refused recovery, and by how much.
+                try:
+                    sample_ok = (not isinstance(percent, bool)
+                                 and isinstance(percent, (int, float))
+                                 and math.isfinite(percent)
+                                 and 0 <= percent < self.max_percent)
+                except (TypeError, ValueError, OverflowError):
+                    sample_ok = False
+                refused = [
+                    name for name, hit in (
+                        ("non_linux_sampler", not sys.platform.startswith("linux")
+                         or not isinstance(self.sampler, LinuxCpuSampler)),
+                        ("recovery_cooldown_active", self.gap_resampled),
+                        ("prior_sample_high", was_high),
+                        ("gap_over_cap", gap > min(8.0, self.sustain_seconds * 0.8)),
+                        ("stalled_sample_not_below_threshold", not sample_ok),
+                    ) if hit
+                ]
                 raise CpuTelemetryError(
-                    "host CPU read time stale" if slow_read
-                    else "host CPU observation time stale")
+                    ("host CPU read time stale" if slow_read
+                     else "host CPU observation time stale")
+                    + f" (gap {gap:.3f}s, read {read_seconds:.3f}s, limit {limit:.3f}s, "
+                    + f"refused_by={','.join(refused) or 'none'})")
             stale = f"read {read_seconds:.3f}s" if slow_read else f"observation gap {gap:.3f}s"
             self._write_record(state="gap_resampling", percent=percent,
                                reason=f"stale {stale}; fresh sample required")
