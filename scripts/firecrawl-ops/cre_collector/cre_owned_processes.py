@@ -163,6 +163,9 @@ def settle_owned_groups(
             valid.append(group)
             admissible.append(group)
             send(group, initial_signal)
+        if not valid:
+            # Nothing to signal: bound pure observation by the passive window.
+            deadline = min(deadline, start + COMPLETED_GROUP_EXIT_SECONDS)
         # Do not wait/poll here: preserving the unreaped leader reserves the
         # numeric group ID, including after its OS exit, until the last signal.
         while valid and time.monotonic() < graceful_end:
