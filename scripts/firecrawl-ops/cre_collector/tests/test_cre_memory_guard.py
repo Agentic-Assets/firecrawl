@@ -63,7 +63,7 @@ def test_unknown_or_internal_kernel_enum_is_not_valid_dispatch_level(
         instance.observe(pressure, observed_monotonic=1)
 
 
-@pytest.mark.parametrize("clock", [0, 1, 22, float("nan"), float("inf")])
+@pytest.mark.parametrize("clock", [0, 1, float("nan"), float("inf")])
 def test_stale_nonmonotonic_observations_never_bridge_sustained_window(tmp_path, clock):
     instance, _ = guard(tmp_path)
     instance.observe(2, observed_monotonic=1)
@@ -514,3 +514,53 @@ finally:
     pid = int((tmp_path / "pid").read_text())
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+def _linux_guard(tmp_path, monkeypatch, clocks, readings):
+    """A guard on the real Linux sampler path with a stubbed procfs read."""
+    clock_values = iter(clocks)
+    monkeypatch.setattr(memory.sys, "platform", "linux")
+    monkeypatch.setattr(memory.time, "monotonic", lambda: next(clock_values))
+    pressures = iter(readings)
+    monkeypatch.setattr(memory, "read_memory_pressure", lambda **_: next(pressures))
+    instance, trips = guard(tmp_path)
+    return instance, trips
+
+
+def test_linux_slow_read_and_late_tick_are_tolerated_and_logged(tmp_path, monkeypatch):
+    """The 2026-12-19 18:12 trip: a 1.75 s read after a 3.8 s gap on an idle host."""
+    instance, trips = _linux_guard(
+        tmp_path, monkeypatch, [10.0, 10.1, 12.1, 13.85], [1, 1])
+    instance.preflight()
+    assert instance.sample_once() == 1
+    assert trips == []
+    last = json.loads(instance.log_path.read_text().splitlines()[-1])
+    assert last["state"] == "ok"
+    assert last["sample_read_seconds"] == pytest.approx(1.75)
+    assert last["sample_gap_seconds"] == pytest.approx(3.75)
+
+
+def test_linux_read_beyond_the_cap_is_still_stale(tmp_path, monkeypatch):
+    instance, _ = _linux_guard(
+        tmp_path, monkeypatch, [10.0, 10.1, 12.0, 12.0 + memory.LINUX_MEMORY_READ_TOLERANCE_SECONDS + 1], [1, 1])
+    instance.preflight()
+    with pytest.raises(memory.MemoryTelemetryError, match="read stale"):
+        instance.sample_once()
+
+
+def test_linux_gap_up_to_the_cap_is_tolerated_and_beyond_it_is_not(tmp_path, monkeypatch):
+    instance, trips = _linux_guard(
+        tmp_path, monkeypatch, [10.0, 10.1, 110.0, 110.1, 300.0, 300.1], [1, 1, 1])
+    instance.preflight()
+    assert instance.sample_once() == 1  # 100 s gap, warning window simply restarts
+    with pytest.raises(memory.MemoryTelemetryError, match="sample stale"):
+        instance.sample_once()  # 190 s blind
+    assert trips == []
+
+
+def test_linux_critical_after_a_gap_still_trips_immediately(tmp_path, monkeypatch):
+    instance, trips = _linux_guard(
+        tmp_path, monkeypatch, [10.0, 10.1, 60.0, 60.1], [1, 4])
+    instance.preflight()
+    instance.sample_once()
+    assert trips[0]["reason_code"] == "host_memory_critical"

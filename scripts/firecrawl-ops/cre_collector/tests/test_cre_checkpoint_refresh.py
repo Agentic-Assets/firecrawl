@@ -3468,22 +3468,22 @@ def test_host_cpu_guard_requires_sustained_saturation(tmp_path, monkeypatch):
     guard = refresh.HostCpuGuard(log_path=tmp_path / "cpu-guard.jsonl")
 
     assert guard.config() == {
-        "max_host_cpu_percent": 90.0,
-        "sustain_seconds": 30.0,
+        "max_host_cpu_percent": 95.0,
+        "sustain_seconds": 60.0,
         "sample_seconds": 2.0,
         "action": "interrupt_and_checkpoint",
         "telemetry_failure_action": "interrupt_and_checkpoint",
     }
 
-    assert guard.observe(95.0, observed_monotonic=100.0) is None
-    for observed in range(102, 130, 2):
+    assert guard.observe(96.0, observed_monotonic=100.0) is None
+    for observed in range(102, 160, 2):
         assert guard.observe(99.0, observed_monotonic=float(observed)) is None
-    assert guard.observe(99.0, observed_monotonic=129.9) is None
-    reason = guard.observe(91.0, observed_monotonic=130.0)
+    assert guard.observe(99.0, observed_monotonic=159.9) is None
+    reason = guard.observe(96.0, observed_monotonic=160.0)
 
     assert reason is not None
-    assert "30.0 seconds" in reason
-    assert "90.0%" in reason
+    assert "60.0 seconds" in reason
+    assert "95.0%" in reason
 
 
 def test_host_cpu_guard_captures_one_sanitized_snapshot_per_high_window(
@@ -3495,7 +3495,7 @@ def test_host_cpu_guard_captures_one_sanitized_snapshot_per_high_window(
         captured.append((path, kwargs))
         return {"log": str(path), "observed_at": "2026-08-11T00:00:00+00:00"}
 
-    samples = iter([90.0, 95.0, 20.0, 91.0])
+    samples = iter([95.5, 97.0, 20.0, 96.0])
     monkeypatch.setattr(refresh, "append_incident", snapshot)
     guard = refresh.HostCpuGuard(
         log_path=tmp_path / "cpu-guard.jsonl",
@@ -3554,13 +3554,13 @@ def test_cpu_percent_from_ticks_rejects_zero_delta():
 def test_host_cpu_guard_recovery_resets_saturation_window(tmp_path):
     guard = refresh.HostCpuGuard(log_path=tmp_path / "cpu-guard.jsonl")
 
-    assert guard.observe(95.0, observed_monotonic=100.0) is None
+    assert guard.observe(97.0, observed_monotonic=100.0) is None
     assert guard.observe(20.0, observed_monotonic=102.0) is None
-    assert guard.observe(95.0, observed_monotonic=104.0) is None
-    for observed in range(106, 134, 2):
-        assert guard.observe(95.0, observed_monotonic=float(observed)) is None
-    assert guard.observe(95.0, observed_monotonic=133.9) is None
-    assert guard.observe(90.0, observed_monotonic=134.0) is not None
+    assert guard.observe(97.0, observed_monotonic=104.0) is None
+    for observed in range(106, 164, 2):
+        assert guard.observe(97.0, observed_monotonic=float(observed)) is None
+    assert guard.observe(97.0, observed_monotonic=163.9) is None
+    assert guard.observe(96.0, observed_monotonic=164.0) is not None
 
 
 def test_checkpoint_sigterm_handler_leaves_resource_classification_to_cleanup():

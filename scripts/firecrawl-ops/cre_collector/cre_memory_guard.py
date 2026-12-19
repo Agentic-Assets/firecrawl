@@ -30,6 +30,13 @@ from cre_runtime_observability import sanitize_context
 
 DEFAULT_MEMORY_SUSTAIN_SECONDS = 20.0
 DEFAULT_MEMORY_SAMPLE_SECONDS = 2.0
+# The Linux sampler reads procfs and cgroup files, so a slow read or late tick
+# means the coordinator or host was briefly blocked, not that the reading is
+# wrong: pressure values are current at read time. Accept such a sample up to
+# these caps. Critical pressure still trips immediately, and a longer blind
+# period is still treated as failed telemetry.
+LINUX_MEMORY_READ_TOLERANCE_SECONDS = 10.0
+LINUX_MEMORY_GAP_TOLERANCE_SECONDS = 120.0
 PRESSURE_NORMAL = 1
 PRESSURE_WARNING = 2
 PRESSURE_CRITICAL = 4
@@ -170,7 +177,10 @@ class HostMemoryGuard:
         # A fresh critical observation must stop immediately, even after a gap.
         if pressure == PRESSURE_CRITICAL:
             return "host_memory_critical"
-        if gap is not None and gap > max(self.sustain_seconds, self.sample_seconds * 3):
+        max_gap = max(self.sustain_seconds, self.sample_seconds * 3)
+        if self.sampler is None and sys.platform.startswith("linux"):
+            max_gap = max(max_gap, LINUX_MEMORY_GAP_TOLERANCE_SECONDS)
+        if gap is not None and gap > max_gap:
             raise MemoryTelemetryError("host memory pressure sample stale")
         # Count the entire interval between the last observation and the
         # next read start, including journal and scheduling time. The current
@@ -229,6 +239,12 @@ class HostMemoryGuard:
                     for key, value in context.items()
                     if key in {"phase", "source"} and isinstance(value, str)
                 },
+                **(
+                    {"sample_read_seconds": round(self.sample_read_seconds, 3)}
+                    if self.sample_read_seconds is not None
+                    and self.sample_read_seconds > min(1.0, self.sample_seconds)
+                    else {}
+                ),
                 **(
                     {"sample_gap_seconds": self.sample_gap_seconds}
                     if self.sample_gap_seconds is not None
@@ -317,7 +333,10 @@ class HostMemoryGuard:
             self.sample_gap_seconds = (
                 gap if gap is not None and math.isfinite(gap) else None
             )
-        if not math.isfinite(elapsed) or elapsed < 0 or elapsed > min(1.0, self.sample_seconds):
+        read_budget = min(1.0, self.sample_seconds)
+        if linux_sample:
+            read_budget = max(read_budget, LINUX_MEMORY_READ_TOLERANCE_SECONDS)
+        if not math.isfinite(elapsed) or elapsed < 0 or elapsed > read_budget:
             if self.advisory_failures and type(pressure) is int and pressure == PRESSURE_CRITICAL:
                 self.linux_sample_evidence = self.linux_sampler.last_sample if linux_sample else None
                 self._trip("host_memory_critical", pressure=pressure, telemetry_valid=False)

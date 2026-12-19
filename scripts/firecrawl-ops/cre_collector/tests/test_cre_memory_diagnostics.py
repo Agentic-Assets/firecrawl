@@ -310,7 +310,7 @@ def test_guard_stale_read_and_stale_interval_do_not_publish_diagnostics(
         sampler.proc / "meminfo",
         "MemTotal: 1000000 kB\nMemAvailable: 100000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n",
     )
-    for previous, clocks in [(None, [0, 2]), (0, [21, 21.1])]:
+    for previous, clocks in [(None, [0, 11]), (0, [131, 131.1])]:
         guard.previous_observed = previous
         values = iter(clocks)
         monkeypatch.setattr(memory.time, "monotonic", lambda: next(values))

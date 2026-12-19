@@ -196,6 +196,15 @@ def test_explicit_ceiling_reaches_runner_and_audit(slots):
     assert invocation.audit_fields()["sourceWorkers"] == slots
 
 
+def test_series_guard_pins_use_the_relaxed_ceiling():
+    """The unattended series stops at 95% CPU for a minute, not on a boot spike."""
+    guards = dict(zip(launcher.SERIES_GUARD_ARGUMENTS[::2],
+                      launcher.SERIES_GUARD_ARGUMENTS[1::2], strict=True))
+    assert guards["--max-host-cpu-percent"] == "95"
+    assert guards["--cpu-sustain-seconds"] == "60"
+    assert guards["--memory-sustain-seconds"] == "30"
+
+
 def test_dispatch_pins_match_the_windows_series_launcher():
     """The Linux pins must stay byte-identical to the Windows dispatch."""
     windows = (COLLECTOR_DIR / "windows" / "Invoke-CreGuardedTier.ps1").read_text(encoding="utf-8")

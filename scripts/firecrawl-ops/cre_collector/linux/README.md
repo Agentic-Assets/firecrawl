@@ -59,7 +59,7 @@ keeps every guard it already owns.
 |---|---|
 | Startup budget | One 90-second budget for API readiness and host admission. Direct scopes skip the API wait; mixed scopes defer source readiness to the child. |
 | Readiness | Anonymous `GET http://127.0.0.1:3002/`, 2-second request limit, 1-second retry, no redirect, proxy, cookie or credential. Failure records `local_api_not_ready_no_dispatch`. Docker is never started or restarted |
-| Resource admission | Start-time floor on the smaller of host `MemAvailable` and all visible finite cgroup v2 memory headrooms (default 4 GiB, `--min-available-memory-gib` 1 to 64); CPU is sampled as a diagnostic only. The runner enforces `--max-host-cpu-percent 90` and memory pressure for the whole run |
+| Resource admission | Start-time floor on the smaller of host `MemAvailable` and all visible finite cgroup v2 memory headrooms (default 4 GiB, `--min-available-memory-gib` 1 to 64); CPU is sampled as a diagnostic only. The runner enforces `--max-host-cpu-percent 95` (sustained 60 seconds) and memory pressure for the whole run |
 | Runner guards | Same pins as Windows: `--nice 15`, no resource recoveries, CPU 90% over 30 s sampled every 2 s, memory sustain 20 s sampled every 2 s |
 | Per-source environment | Same pins as Windows (`FIRECRAWL_API_URL`, JLL, Cushman, Colliers and NAI pacing). `POSTGRES_URL*`, `CRE_ENV_FILE` and any inherited `FIRECRAWL_API_URL` are removed from the runner environment |
 | Checkout identity | `--expected-sha` is required; the runner refuses a dirty checkout, a different HEAD or a SHA that is not an `origin` tip |

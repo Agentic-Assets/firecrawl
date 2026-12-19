@@ -99,10 +99,10 @@ CPU_DIAGNOSTIC_SAMPLE_SECONDS = 1.0
 SERIES_GUARD_ARGUMENTS = (
     "--nice", "15",
     "--max-resource-recoveries-per-source", "0",
-    "--max-host-cpu-percent", "90",
-    "--cpu-sustain-seconds", "30",
+    "--max-host-cpu-percent", "95",
+    "--cpu-sustain-seconds", "60",
     "--cpu-sample-seconds", "2",
-    "--memory-sustain-seconds", "20",
+    "--memory-sustain-seconds", "30",
     "--memory-sample-seconds", "2",
 )
 # Variables never inherited by the runner. The database target comes only from
