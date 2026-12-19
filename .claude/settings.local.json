@@ -105,6 +105,6 @@
       "Bash(dnf:*)",
       "Bash(yum:*)"
     ],
-    "defaultMode": "acceptEdits"
+    "defaultMode": "auto"
   }
 }
