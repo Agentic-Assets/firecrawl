@@ -319,6 +319,27 @@ outcomes lost the triggering invocation ID in the host test. A missing credentia
 failure. Check the intended channel after transport acceptance. A machine
 that never starts cannot alert on its own outage.
 
+## Claude runner operations (`cre-ops`)
+
+Claude Code runner threads on vps-cre (Linux users `claude-runner-*`, group
+`claude-runners`) have no general sudo. [`cre-ops`](cre-ops) is the one root
+command they may run, installed at `/usr/local/sbin/cre-ops` with
+`/etc/sudoers.d/claude-runner-ops`
+(`%claude-runners ALL=(root) NOPASSWD: /usr/local/sbin/cre-ops, /usr/local/sbin/cre-ops *`).
+`sudo cre-ops help` lists the commands:
+
+- Read-only: `status`, `logs <series|data-age|stack|notify|result>`, `stack-logs <service>`,
+  `series [id]`, `check` and `history`. Output is redacted.
+- Changes, refused while a series runs: `deploy <sha>`, `rollback`, `start` and `restart-stack`.
+  `deploy` accepts only a commit on `origin/main`. It moves the `cre-series-daily`
+  pin, reloads and runs `--check-only`, and reverts if that check cannot run.
+  While a batch audit is pending it only moves forward.
+
+It never stops a running series, edits locks or prints secrets. Actions are logged
+to `/var/log/cre-ops.log`, and deploy history and unit backups are kept in `/var/lib/cre-ops`.
+To change it, edit this file, review it, then
+`sudo install -o root -g root -m 755 cre-ops /usr/local/sbin/cre-ops`.
+
 ## Rollback and writer handoff
 
 1. Disable new starts. For the daily example use
