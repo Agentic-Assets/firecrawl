@@ -7052,8 +7052,12 @@ def ingest_source(
             try:
                 observed = retry_settlement_readback(
                     lambda: run_readback(run_dir, manifest, env_file, allow_exact_rollback=True),
-                    on_retry=lambda n, exc: readback_retries.append(
-                        {"attempt": n, "error": type(exc).__name__, "at": utc_now()}),
+                    on_retry=lambda n, exc: (
+                        readback_retries.append(
+                            {"attempt": n, "error": type(exc).__name__, "at": utc_now()}),
+                        checkpoint["ingest_recovery"].__setitem__("readback_retries", readback_retries),
+                        save_manifest(run_dir, manifest)),
+                    never_retry=_cleanup_unknown_in_chain,
                 )
             except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
                 if isinstance(exc, RefreshError):

@@ -27,6 +27,7 @@ def retry_settlement_readback(
     delays: tuple[float, ...] = SETTLEMENT_READBACK_DELAYS_SECONDS,
     sleep: Callable[[float], None] | None = None,
     on_retry: Callable[[int, BaseException], None] | None = None,
+    never_retry: Callable[[BaseException], bool] | None = None,
 ) -> Any:
     """Run a read-only readback, repeating it when the database call fails.
 
@@ -34,7 +35,12 @@ def retry_settlement_readback(
     callers raise RuntimeError), a timeout, or an OS error. Runner errors such
     as GlobalStageError or ProcessCleanupUnknown, and ValueError-style proof
     mismatches, are never retried because repeating them cannot change the
-    answer and must not hide uncertain settlement.
+    answer and must not hide uncertain settlement. A caller can also name
+    errors that must pass straight through (``never_retry``), for example
+    cleanup-unknown errors that do not derive from RefreshError.
+
+    Worst case the coordinator waits the delays plus one psql timeout (60 s) per
+    attempt, about 325 s.
     """
     pause = sleep if sleep is not None else time.sleep
     attempt = 0
@@ -44,7 +50,7 @@ def retry_settlement_readback(
         except RefreshError:
             raise
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
-            if attempt >= len(delays):
+            if attempt >= len(delays) or (never_retry is not None and never_retry(exc)):
                 raise
             attempt += 1
             if on_retry is not None:

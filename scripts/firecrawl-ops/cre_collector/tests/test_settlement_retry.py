@@ -111,3 +111,37 @@ def test_ingest_source_stops_in_order_when_the_readback_never_settles(tmp_path, 
     checkpoint = manifest["sources"]["svn"]
     assert checkpoint["state"] == "ingest_recovery_required"
     assert len(checkpoint["ingest_recovery"]["readback_retries"]) == len(SETTLEMENT_READBACK_DELAYS_SECONDS)
+
+
+def test_never_retry_predicate_passes_errors_straight_through():
+    readback, calls = flaky(99, RuntimeError("cleanup unknown"))
+    waits = []
+    with pytest.raises(RuntimeError):
+        retry_settlement_readback(readback, sleep=waits.append, never_retry=lambda exc: "cleanup" in str(exc))
+    assert len(calls) == 1 and waits == []
+
+
+def test_keyboard_interrupt_is_not_swallowed():
+    readback, calls = flaky(99, KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        retry_settlement_readback(readback, sleep=lambda _s: None)
+    assert len(calls) == 1
+
+
+def test_retries_are_saved_to_the_manifest_while_waiting(tmp_path, monkeypatch):
+    run_dir, manifest = avison_manifest(tmp_path, monkeypatch)
+    saved = []
+    real_save = refresh.save_manifest
+    monkeypatch.setattr(refresh, "save_manifest", lambda rd, m: (saved.append(
+        list((m["sources"]["svn"].get("ingest_recovery") or {}).get("readback_retries", []))), real_save(rd, m))[1])
+    calls = []
+
+    def readback(*_a, **_k):
+        calls.append(1)
+        if len(calls) < 2:
+            raise RuntimeError("did not settle")
+        return {"ok": True, "outcome": "exact_commit"}
+
+    monkeypatch.setattr(refresh, "avison_positive_readback", readback)
+    refresh.ingest_source(run_dir, manifest, "svn", Path(run_dir / "sources" / "svn.json"), None)
+    assert any(len(entries) == 1 for entries in saved)
