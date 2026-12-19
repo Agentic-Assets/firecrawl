@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+# cre-ops: the narrow privileged interface Claude runner threads use to keep the
+# CRE pipeline on vps-cre running. Installed root-owned at /usr/local/sbin/cre-ops
+# and allowed for group claude-runners in /etc/sudoers.d/claude-runner-ops.
+# It never prints secrets, never touches lock files and never stops a running
+# series. Audit log: /var/log/cre-ops.log. Deploy history: /var/lib/cre-ops/.
+set -euo pipefail
+umask 022
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+
+P=/srv/cre/production-6915
+COLLECTOR=$P/scripts/firecrawl-ops/cre_collector
+SERIES_DIR=$COLLECTOR/out/checkpoint-series
+PENDING_AUDIT=$COLLECTOR/out/daily/.batch-audit-pending.json
+UNIT=cre-series-daily.service
+UNIT_FILE=/etc/systemd/system/$UNIT
+STACK_UNIT=cre-firecrawl-stack.service
+STACK_DIR=/srv/cre/firecrawl
+STATE=/var/lib/cre-ops
+LOG=/var/log/cre-ops.log
+LOCK=/run/cre-ops.lock
+WHO=${SUDO_USER:-$(id -un)}
+
+die() { echo "cre-ops: $*" >&2; audit "refused: $*"; exit 2; }
+audit() { printf '%s user=%s cmd=%q result=%s\n' "$(date -u +%FT%TZ)" "$WHO" "${CMDLINE:-}" "$1" >>"$LOG" 2>/dev/null || true; }
+redact() {
+  sed -E \
+    -e 's#(postgres(ql)?://)[^[:space:]"'"'"']+#\1REDACTED#g' \
+    -e 's#eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+#REDACTED_JWT#g' \
+    -e 's#(sk-[A-Za-z0-9_-]{8,}|xox[abprs]-[A-Za-z0-9-]+|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]+|vck_[A-Za-z0-9_-]+)#REDACTED#g' \
+    -e 's#((api[_-]?key|token|secret|password|passwd|authorization|bearer)["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?)[^[:space:]"'"'"',}]+#\1REDACTED#Ig'
+}
+need_root() { [[ $EUID -eq 0 ]] || die "run with sudo"; }
+lock() { exec 9>"$LOCK"; flock -n 9 || die "another cre-ops change is running"; }
+series_active() { local s; s=$(systemctl show -p ActiveState --value "$UNIT"); [[ $s == active || $s == activating || $s == deactivating ]]; }
+pinned_sha() { grep -oE -- '"--expected-sha" "[0-9a-f]{40}"' "$UNIT_FILE" | grep -oE '[0-9a-f]{40}' | head -1; }
+head_sha() { git -C "$P" rev-parse HEAD; }
+pending_audit() { [[ -e $PENDING_AUDIT || -L $PENDING_AUDIT ]]; }
+as_cre() { sudo -u cre -H sh -c "cd '$COLLECTOR' && $1"; }
+check_only() { as_cre "python3 linux/cre_series_launcher.py --check-only" 2>&1 | redact; return "${PIPESTATUS[0]}"; }
+
+valid_lines() { [[ ${1:-} =~ ^[0-9]{1,5}$ && $1 -ge 1 && $1 -le 5000 ]] || die "--lines must be 1-5000"; }
+valid_since() {
+  [[ ${1:-} =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}([\ T][0-9]{2}:[0-9]{2}(:[0-9]{2})?)?$ || ${1:-} =~ ^-[0-9]{1,4}(min|m|h|d)$ || ${1:-} == today || ${1:-} == yesterday ]] \
+    || die "--since must be YYYY-MM-DD[ HH:MM[:SS]], -<n>min|h|d, today or yesterday"
+}
+
+usage() {
+  cat <<'EOF'
+cre-ops - keep the CRE pipeline on vps-cre running (run with sudo)
+
+Read-only:
+  status                          units, timers, pin, checkout, latest series
+                                  (a pending batch audit marker is normal while a
+                                  series runs; after a stop, the next run settles it)
+  logs <series|data-age|stack|notify|result> [--since S] [--lines N]
+                                  systemd journal for a pipeline unit (redacted)
+  stack-logs <api|redis|rabbitmq|nuq-postgres|playwright-service> [--lines N]
+                                  Firecrawl container logs (redacted)
+  series [latest|<series-id>]     series manifest, per-source outcome, run report,
+                                  guard trips (redacted)
+  check                           launcher --check-only (read-only admission)
+  history                         past deploys and rollbacks
+
+Changes (refused while a series is running):
+  deploy <40-char-sha>            deploy a commit already on origin/main: fetch,
+                                  check out, move the unit pin, daemon-reload,
+                                  admission check; auto-reverts if the check
+                                  cannot run
+  rollback                        redeploy the commit before the last deploy
+  start                           clear a failed state and start the daily series
+  restart-stack                   restart the local Firecrawl stack and wait for
+                                  the API
+
+It never stops a running series, never edits locks and never prints secrets.
+EOF
+}
+
+cmd_status() {
+  echo "== units"
+  for u in "$UNIT" cre-data-age-daily.service "$STACK_UNIT"; do
+    systemctl show "$u" -p Id -p ActiveState -p SubState -p Result -p ExecMainStatus \
+      -p ExecMainStartTimestamp -p ExecMainExitTimestamp --no-pager | paste -sd' '
+  done
+  echo "== timers"; systemctl list-timers 'cre-*' --all --no-pager | head -6
+  echo "== code"
+  echo "pinned:   $(pinned_sha)"
+  echo "checkout: $(head_sha) dirty_files=$(git -C "$P" status --porcelain | wc -l)"
+  pending_audit && echo "WARNING: pending batch audit marker present: $PENDING_AUDIT"
+  echo "== latest series"; cmd_series latest --brief
+}
+
+cmd_logs() {
+  local key=${1:-} unit since="" lines=300; shift || true
+  case $key in
+    series) unit=$UNIT ;; data-age) unit=cre-data-age-daily.service ;; stack) unit=$STACK_UNIT ;;
+    notify) unit=cre-notify@cre-series-daily.service.service ;; result) unit=cre-result@cre-series-daily.service.service ;;
+    *) die "logs: unit must be series, data-age, stack, notify or result" ;;
+  esac
+  while [[ $# -gt 0 ]]; do
+    case $1 in --since) valid_since "${2:-}"; since=$2; shift 2 ;; --lines) valid_lines "${2:-}"; lines=$2; shift 2 ;; *) die "logs: unknown option $1" ;; esac
+  done
+  if [[ -n $since ]]; then journalctl -u "$unit" --since "$since" -n "$lines" --no-pager -o short-iso | redact
+  else journalctl -u "$unit" -n "$lines" --no-pager -o short-iso | redact; fi
+}
+
+cmd_stack_logs() {
+  local svc=${1:-} lines=300; shift || true
+  case $svc in api|redis|rabbitmq|nuq-postgres|playwright-service) ;; *) die "stack-logs: unknown service" ;; esac
+  if [[ ${1:-} == --lines ]]; then valid_lines "${2:-}"; lines=$2; fi
+  (cd "$STACK_DIR" && docker compose -f docker-compose.yaml -f docker-compose.loopback.yaml logs --no-color --tail "$lines" "$svc") 2>&1 | redact
+}
+
+cmd_series() {
+  local id=${1:-latest} brief=${2:-} d
+  if [[ $id == latest ]]; then
+    id=$(ls -1 "$SERIES_DIR" 2>/dev/null | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z$' | tail -1 || true)
+    [[ -n $id ]] || die "no series found"
+  fi
+  [[ $id =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z$ ]] || die "series id must look like 2026-12-19T153516Z"
+  d=$SERIES_DIR/$id; [[ -d $d ]] || die "series $id not found"
+  python3 - "$d" "$brief" <<'PY' | redact
+import json, sys, collections, pathlib
+d, brief = pathlib.Path(sys.argv[1]), sys.argv[2] == "--brief"
+try:
+    m = json.loads((d / "manifest.json").read_text())
+except Exception as e:
+    print(f"series {d.name}: manifest unreadable ({type(e).__name__})"); sys.exit()
+print(f"series {d.name}: status={m.get('status')} sha={str(m.get('collector_git_sha'))[:12]} "
+      f"started={m.get('started_at')} finished={m.get('finished_at')}")
+if m.get("error"): print(f"error: {m['error']}")
+outcomes = collections.Counter()
+for src, v in (m.get("sources") or {}).items():
+    a = (v.get("attempts") or [{}])[-1] if isinstance(v, dict) else {}
+    outcomes[(v.get("status") if isinstance(v, dict) else None) or a.get("status") or ("rc=" + str(a.get("rc")) if a else "pending")] += 1
+print("sources:", dict(outcomes))
+if brief: sys.exit()
+for run in sorted((d / "runs").glob("*")):
+    rep = run / "report.md"
+    if rep.exists():
+        print(f"\n== run {run.name}"); print(rep.read_text()[:6000])
+    for g in ("host-cpu-guard.jsonl", "host-memory-guard.jsonl"):
+        f = run / "logs" / g
+        if f.exists():
+            trips = [l for l in f.read_text().splitlines() if '"tripped"' in l]
+            for l in trips[-3:]: print(f"{g} TRIP: {l[:400]}")
+errs = collections.Counter(str(v.get("error"))[:160] for v in (m.get("sources") or {}).values() if isinstance(v, dict) and v.get("error"))
+for e, n in errs.most_common(8): print(f"source error x{n}: {e}")
+pl = d / "logs" / "pipeline.log"
+if pl.exists():
+    print("\n== pipeline.log (tail)"); print("\n".join(pl.read_text(errors="replace").splitlines()[-40:]))
+PY
+}
+
+record() { mkdir -p "$STATE"; printf '%s %s %s %s\n' "$(date -u +%FT%TZ)" "$1" "$2" "$WHO" >>"$STATE/history"; }
+
+do_deploy() {
+  local new=$1 mode=$2 old backup rc
+  [[ $new =~ ^[0-9a-f]{40}$ ]] || die "deploy needs a full 40-character commit sha"
+  series_active && die "a series is running; deploy after it finishes"
+  [[ -z $(git -C "$P" status --porcelain) ]] || die "production checkout is dirty"
+  old=$(pinned_sha); [[ -n $old ]] || die "cannot read the current pin from $UNIT_FILE"
+  [[ $old == "$new" ]] && { echo "already deployed: $new"; return 0; }
+  git -C "$P" fetch -q origin main 2>&1 | grep -v 'cannot mark' || true
+  git -C "$P" cat-file -e "$new^{commit}" 2>/dev/null || die "commit $new not found on origin"
+  git -C "$P" merge-base --is-ancestor "$new" origin/main || die "commit $new is not on origin/main"
+  # A stopped batch leaves an audit debt that the current (audit-aware) code settles
+  # on its next run. Moving to older code could skip it, so only forward deploys
+  # are allowed while the marker exists.
+  if pending_audit && ! git -C "$P" merge-base --is-ancestor "$old" "$new"; then
+    die "pending batch audit marker present and $new is not newer than $old; let the next run settle the audit first"
+  fi
+  mkdir -p "$STATE/backups"; backup=$STATE/backups/$(date -u +%Y%m%dT%H%M%SZ)-$old.service
+  cp -p "$UNIT_FILE" "$backup"
+  git -C "$P" checkout -q --detach "$new"
+  sed -i "s/\"--expected-sha\" \"$old\"/\"--expected-sha\" \"$new\"/" "$UNIT_FILE"
+  [[ $(pinned_sha) == "$new" ]] || { cp -p "$backup" "$UNIT_FILE"; git -C "$P" checkout -q --detach "$old"; die "pin update failed; reverted"; }
+  systemctl daemon-reload
+  systemctl reset-failed "$UNIT" 2>/dev/null || true
+  echo "== admission check on $new"
+  set +e; check_only; rc=$?; set -e
+  if [[ $rc -ne 0 && $rc -ne 75 ]]; then
+    cp -p "$backup" "$UNIT_FILE"; git -C "$P" checkout -q --detach "$old"; systemctl daemon-reload
+    record "revert-failed-check" "$new->$old"
+    die "admission check could not run on $new (rc=$rc); reverted to $old"
+  fi
+  record "$mode" "$old->$new"
+  echo "deployed $new (was $old); unit backup $backup"
+  [[ $rc -eq 75 ]] && echo "note: admission refused for resources right now (rc=75); the code is deployed, start later"
+  return 0
+}
+
+cmd_rollback() {
+  local last prev
+  last=$(grep -E ' (deploy|rollback) ' "$STATE/history" 2>/dev/null | tail -1 || true)
+  [[ -n $last ]] || die "no deploy history to roll back"
+  prev=$(awk '{print $3}' <<<"$last" | cut -d'>' -f1 | tr -d -)
+  [[ $prev =~ ^[0-9a-f]{40}$ ]] || die "cannot read the previous commit from history"
+  do_deploy "$prev" rollback
+}
+
+cmd_start() {
+  local rc
+  series_active && { echo "series already running"; systemctl show "$UNIT" -p ActiveState -p ExecMainStartTimestamp --no-pager; return 0; }
+  pending_audit && echo "note: pending batch audit marker present; this run settles it before new writes"
+  [[ $(head_sha) == "$(pinned_sha)" ]] || die "checkout $(head_sha) does not match the unit pin $(pinned_sha)"
+  systemctl reset-failed "$UNIT" 2>/dev/null || true
+  set +e; check_only; rc=$?; set -e
+  [[ $rc -eq 0 ]] || die "admission check refused the start (rc=$rc)"
+  systemctl start --no-block "$UNIT"
+  sleep 30
+  systemctl show "$UNIT" -p ActiveState -p SubState -p ExecMainStartTimestamp --no-pager
+  journalctl -u "$UNIT" --since -2min --no-pager -o cat | tail -5 | redact
+  audit "started"
+}
+
+cmd_restart_stack() {
+  series_active && die "a series is running; restarting the stack would break it"
+  systemctl restart "$STACK_UNIT"
+  for _ in $(seq 1 36); do
+    code=$(curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:3002/ || true)
+    [[ $code == 200 ]] && { echo "stack healthy (API 200)"; return 0; }
+    sleep 5
+  done
+  die "stack restarted but the API did not answer 200 within 180 s"
+}
+
+CMDLINE="$*"
+cmd=${1:-help}; shift || true
+case $cmd in
+  help|-h|--help) usage ;;
+  status) need_root; cmd_status ;;
+  logs) need_root; cmd_logs "$@" ;;
+  stack-logs) need_root; cmd_stack_logs "$@" ;;
+  series) need_root; cmd_series "${1:-latest}" ;;
+  check) need_root; check_only ;;
+  history) cat "$STATE/history" 2>/dev/null || echo "no history" ;;
+  deploy) need_root; lock; [[ $# -eq 1 ]] || die "usage: deploy <sha>"; do_deploy "$1" deploy; audit "deployed $1" ;;
+  rollback) need_root; lock; cmd_rollback; audit "rolled back" ;;
+  start) need_root; lock; cmd_start ;;
+  restart-stack) need_root; lock; cmd_restart_stack; audit "stack restarted" ;;
+  *) usage >&2; die "unknown command: $cmd" ;;
+esac
