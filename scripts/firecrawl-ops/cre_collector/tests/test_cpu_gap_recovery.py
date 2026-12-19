@@ -147,3 +147,45 @@ def test_invalid_sample_during_cooldown_fails_closed(setup_guard, monkeypatch):
     with pytest.raises(refresh.CpuTelemetryError, match="invalid"):
         guard.sample_once()
     assert guard.gap_resampled is True
+
+
+def _stall_reads(guard, now, delays):
+    delays = iter(delays)
+
+    def read_ticks():
+        now[0] += next(delays)
+        return (1, 2, 3, 4)
+
+    guard.sampler.read_ticks = read_ticks
+
+
+def test_one_stalled_linux_read_requires_fresh_sample(setup_guard):
+    guard, now, _ = setup_guard
+    guard.sample_once()
+    now[0] = 2.0
+    _stall_reads(guard, now, [1.5, 0.0])
+    assert guard.sample_once() == 20.0
+    records = [json.loads(line) for line in guard.log_path.read_text().splitlines()]
+    assert [r["state"] for r in records] == ["ok", "gap_resampling", "gap_recovered", "ok"]
+    assert records[1]["reason"].startswith("stale read 1.500s")
+    now[0] += 2.0
+    _stall_reads(guard, now, [1.5])
+    with pytest.raises(refresh.CpuTelemetryError, match="read time stale"):
+        guard.sample_once()
+
+
+@pytest.mark.parametrize("prior_high,stale,fresh_delay", [
+    (True, 20.0, 0.0),
+    (False, 99.0, 0.0),
+    (False, 20.0, 1.1),
+])
+def test_unsafe_stalled_read_fails_closed(setup_guard, prior_high, stale, fresh_delay):
+    guard, now, monkeypatch = setup_guard
+    guard.sample_once()
+    guard.high_since = 0.0 if prior_high else None
+    values = iter([stale, 20.0])
+    monkeypatch.setattr(refresh, "linux_cpu_percent", lambda *_: next(values))
+    now[0] = 2.0
+    _stall_reads(guard, now, [1.5, fresh_delay])
+    with pytest.raises(refresh.CpuTelemetryError):
+        guard.sample_once()
