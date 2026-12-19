@@ -792,26 +792,32 @@ class HostCpuGuard:
         read_budget = min(1.0, self.sample_seconds)
         if self.previous_observed is None:
             read_budget += 2.0
-        if not 0.0 <= observed - started <= read_budget:
-            raise CpuTelemetryError("host CPU read time stale")
-        # A brief Linux scheduling pause can leave one stale interval even
-        # when the counters remain readable. Permit an explicitly recorded
-        # recovery only while below threshold, shorter than a saturation
-        # window, then require an independent fresh low sample. Darwin and
-        # arbitrary sampler implementations retain the original strict rule.
+        read_seconds = observed - started
         previous = self.previous_observed
+        slow_read = read_seconds > read_budget
+        if read_seconds < 0.0 or (slow_read and previous is None):
+            raise CpuTelemetryError("host CPU read time stale")
+        # A brief Linux scheduling pause can leave one stale interval, or
+        # stall one read, even when the counters remain readable. Permit an
+        # explicitly recorded recovery only while below threshold, shorter
+        # than a saturation window, then require an independent fresh low
+        # sample. Darwin and arbitrary sampler implementations retain the
+        # original strict rule.
         gap = observed - previous if previous is not None else 0.0
         limit = self.sample_seconds * 1.5 + self.diagnostic_allowance_seconds
-        if previous is not None and gap > limit:
+        if previous is not None and (gap > limit or slow_read):
             if (not sys.platform.startswith("linux")
                     or not isinstance(self.sampler, LinuxCpuSampler)
                     or self.gap_resampled or was_high
                     or gap > min(8.0, self.sustain_seconds * 0.8)
                     or isinstance(percent, bool) or not isinstance(percent, (int, float))
                     or not math.isfinite(percent) or not 0 <= percent < self.max_percent):
-                raise CpuTelemetryError("host CPU observation time stale")
+                raise CpuTelemetryError(
+                    "host CPU read time stale" if slow_read
+                    else "host CPU observation time stale")
+            stale = f"read {read_seconds:.3f}s" if slow_read else f"observation gap {gap:.3f}s"
             self._write_record(state="gap_resampling", percent=percent,
-                               reason=f"stale observation gap {gap:.3f}s; fresh sample required")
+                               reason=f"stale {stale}; fresh sample required")
             self.gap_resampled = True
             # The Linux sampler has just captured new kernel counters.
             time.sleep(0.1)
