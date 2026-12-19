@@ -289,7 +289,14 @@ Mach counters on macOS and aggregate `/proc/stat` counters on Linux. The code
 defaults are 90% for 30 seconds, sampled every 2 seconds. It rejects a start
 already at the ceiling and, on sustained pressure or telemetry failure,
 terminates its owned collector process group, releases the canonical lock,
-writes `resource_guard_interrupted`, and exits `75`.
+writes `resource_guard_interrupted`, and exits `75`. On Linux a late or slow
+sample is not a failure: the `/proc/stat` percentage is a delta of cumulative
+counters, so it still averages the whole gap. Such a sample is accepted, recorded
+as `gap_tolerated` in `logs/host-cpu-guard.jsonl`, and judged by the normal
+sustained-threshold rule. Only a gap over 120 seconds, an unreadable or
+out-of-range sample, or a non-Linux sampler stops the run as telemetry failure.
+`cre-ops series` prints the guard state counts, recent gaps and the records
+before any trip.
 
 Every checkpoint monitors memory pressure. macOS continues to
 use the Darwin userspace dispatch pressure level. Linux requires kernel memory
