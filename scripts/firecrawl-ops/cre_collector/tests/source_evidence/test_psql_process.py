@@ -157,3 +157,18 @@ def test_hex_encoded_sql_can_exceed_32_mib_within_72_mib_cap(monkeypatch):
     sql = b"x" * (32 * 1024 * 1024 + 1)
     assert psql_process.run(["psql"], sql, {}, max_results_bytes=2) == b"ok"
     assert len(sent) == len(sql)
+
+
+def test_real_short_lived_descendant_after_leader_exit_settles():
+    # Production regression (Dec 17): `node --import tsx` exits while its
+    # esbuild service child lingers ~25 ms. Normal completion must not be
+    # reported as unknown settlement, which latched the collector lock.
+    import sys
+
+    child = "import time; time.sleep(0.2)"
+    leader = (
+        "import subprocess,sys; "
+        f"subprocess.Popen([sys.executable,'-c',{child!r}], stdin=subprocess.DEVNULL, "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print('ok')"
+    )
+    assert psql_process.run([sys.executable, "-c", leader], b"", {"PATH": "/usr/bin:/bin"}) == b"ok\n"

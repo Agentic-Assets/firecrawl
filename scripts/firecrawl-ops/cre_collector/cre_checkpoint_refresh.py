@@ -82,6 +82,7 @@ from cre_linux_telemetry import LinuxTelemetryError, cpu_percent as linux_cpu_pe
 from cre_linux_telemetry import read_cpu_ticks as read_linux_cpu_ticks
 from cre_platform import windows_wsl
 from cre_owned_processes import (
+    COMPLETED_GROUP_EXIT_SECONDS,
     OwnedProcessGroup,
     _defer_cleanup_signals,
     _group_alive,
@@ -285,7 +286,12 @@ def _require_completed_group_settlement(group: OwnedProcessGroup) -> None:
         if group.process.returncode is None:
             raise ProcessCleanupUnknown("completed command leader is not reaped")
         group.reaped = True
-        group.gone = not _group_alive(group.pgid)
+        # Observe only: a short-lived descendant may outlive the leader by a
+        # few milliseconds (tsx's esbuild service on a cold cache).
+        deadline = time.monotonic() + COMPLETED_GROUP_EXIT_SECONDS
+        while (alive := _group_alive(group.pgid)) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        group.gone = not alive
     except (Exception, KeyboardInterrupt) as exc:
         raise ProcessCleanupUnknown(
             "owned process cleanup_unknown after command completion"
@@ -4426,6 +4432,10 @@ def _terminate_cohort_processes(active: Iterable[CohortCollectionProcess]) -> No
     cleanup_errors: list[Exception] = []
 
     def record_log(item: CohortCollectionProcess, message: str) -> None:
+        # Finalization may already have written and closed this log; a closed
+        # informational log is not missing process evidence.
+        if getattr(item.log_handle, "closed", False):
+            return
         try:
             item.log_handle.write(message)
             item.log_handle.flush()

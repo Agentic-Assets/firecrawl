@@ -3,7 +3,9 @@
 Only use from_spawn immediately after Popen(start_new_session=True). The
 direct leader must remain unreaped through the last signal, reserving its PID
 and process-group ID. An already-reaped leader with a live group is ambiguous
-and is never signalled. Once disappearance is observed it is never signalled again. Descendants that create a new session
+and is never signalled; it is only observed, for a bounded window, so that a
+short-lived descendant (for example tsx's esbuild service, which exits on
+stdin EOF a few milliseconds after node) can disappear on its own. Once disappearance is observed it is never signalled again. Descendants that create a new session
 are outside this boundary; local settlement says nothing about remote work.
 """
 
@@ -18,6 +20,10 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
+
+# Bounded passive window for a completed leader's descendants to exit on
+# their own. Observed tsx/esbuild lingering is 20-35 ms; this is generous.
+COMPLETED_GROUP_EXIT_SECONDS = 5.0
 
 
 @dataclass
@@ -134,6 +140,7 @@ def settle_owned_groups(
     with _defer_cleanup_signals():
         valid = []
         admissible = []
+        passive = []
         for group in groups:
             if group.pgid != group.process.pid or group.pgid == os.getpgrp():
                 errors.append("group_identity_changed")
@@ -144,7 +151,11 @@ def settle_owned_groups(
                 continue
             try:
                 if not _leader_owned(group):
-                    errors.append("group_ownership_unknown")
+                    # Already reaped by its owner: never signal this PGID, but
+                    # observe it until the deadline for natural disappearance.
+                    group.reaped = True
+                    passive.append(group)
+                    admissible.append(group)
                     continue
             except (Exception, KeyboardInterrupt):  # noqa: BLE001
                 errors.append("group_ownership_unknown")
@@ -174,6 +185,8 @@ def settle_owned_groups(
                 break
             if not pause(deadline):
                 break
+        if any(not g.gone for g in passive):
+            errors.append("group_ownership_unknown")
     details = tuple(
         {"pgid": g.pgid, "leader_reaped": g.reaped, "group_gone": g.gone}
         for g in groups

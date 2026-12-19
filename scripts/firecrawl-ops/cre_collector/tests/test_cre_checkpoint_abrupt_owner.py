@@ -524,6 +524,7 @@ def test_watchdog_still_alive_keeps_fence(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("probe", [True, "denied", "invalid_identity", "unreaped"])
 def test_post_reap_presence_or_uncertainty_never_signals(monkeypatch, probe):
+    monkeypatch.setattr(refresh, "COMPLETED_GROUP_EXIT_SECONDS", 0.05)
     group = refresh.OwnedProcessGroup(
         SimpleNamespace(pid=99999999, returncode=0), 99999999
     )
@@ -547,9 +548,24 @@ def test_post_reap_presence_or_uncertainty_never_signals(monkeypatch, probe):
         refresh._require_completed_group_settlement(group)
 
 
-def test_real_completed_leader_with_survivor_is_unknown(tmp_path):
+def test_real_completed_leader_with_short_lived_descendant_settles(tmp_path):
+    # tsx's esbuild service outlives node by ~25 ms on a cold cache.
+    argv = [
+        sys.executable,
+        "-c",
+        (
+            "import subprocess,sys; "
+            "subprocess.Popen([sys.executable,'-c','import time; time.sleep(0.2)'])"
+        ),
+    ]
+    assert refresh._run_logged_command(argv, tmp_path / "command.log") == 0
+
+
+def test_real_completed_leader_with_survivor_is_unknown(tmp_path, monkeypatch):
     # The original owner is the only leader reaper. Its same-group grandchild
     # exits naturally, so the test never signals an ambiguous, reaped PGID.
+    # The survivor outlives the bounded passive window.
+    monkeypatch.setattr(refresh, "COMPLETED_GROUP_EXIT_SECONDS", 0.2)
     argv = [
         sys.executable,
         "-c",
