@@ -132,10 +132,12 @@ def test_ordinary_thread_failure_trips_and_signals_instead_of_dying(
     assert details.reason_code == expected
     assert details.telemetry_valid is (failure == "required_log")
     assert details.evidence_valid is (failure != "required_log")
-    assert (
-        json.loads(guard.log_path.read_text().splitlines()[-1])["reason_code"]
-        == expected
-    )
+    tripped = [
+        json.loads(line)
+        for line in guard.log_path.read_text().splitlines()
+        if '"tripped"' in line
+    ]
+    assert tripped[-1]["reason_code"] == expected
 
 
 def test_ordinary_preflight_failure_uses_resource_exit(tmp_path):

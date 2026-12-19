@@ -23,10 +23,10 @@ def test_gap_resets_warning_and_later_samples_can_trip(tmp_path):
                                    advisory_failures=True)
     assert guard.observe(2, observed_monotonic=1) is None
     with pytest.raises(memory.MemoryTelemetryError) as error:
-        guard.observe(2, observed_monotonic=30)
+        guard.observe(2, observed_monotonic=130)
     guard._degrade(error.value)
     assert guard.high_since is None and guard.previous_observed is None
-    for tick in range(31, 52, 2):
+    for tick in range(131, 152, 2):
         result = guard.observe(2, observed_monotonic=tick)
     assert result == "host_memory_warning_sustained"
 

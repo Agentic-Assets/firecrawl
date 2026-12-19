@@ -52,6 +52,7 @@ from checkpoint.errors import (
     SourceGuardRefusal,
 )
 import cre_recovery_guard_journal as recovery_guard_journal
+from cre_guard_stall_trace import StallStackTracer
 from cre_partial_page_custody import PARTIAL_PAGE_SOURCES, partial_env_name
 import cre_current_inventory_admission as current_inventory
 from cre_ingest import (
@@ -122,8 +123,11 @@ DEFAULT_MAX_RESUME_AGE_HOURS = 24.0
 LEGACY_MAX_HOST_CPU_PERCENT = 80.0
 LEGACY_CPU_SUSTAIN_SECONDS = 30.0
 LEGACY_CPU_SAMPLE_SECONDS = 5.0
-DEFAULT_MAX_HOST_CPU_PERCENT = 90.0
-DEFAULT_CPU_SUSTAIN_SECONDS = 30.0
+DEFAULT_MAX_HOST_CPU_PERCENT = 95.0
+DEFAULT_CPU_SUSTAIN_SECONDS = 60.0
+# Extra collection slots are admitted against this fixed reference, so raising
+# the stop ceiling never makes slot admission more permissive.
+EXTRA_SLOT_CPU_REFERENCE_PERCENT = 90.0
 DEFAULT_CPU_SAMPLE_SECONDS = 2.0
 # Linux CPU percentages come from cumulative kernel tick counters, so a sample
 # taken after a late or slow read still averages the whole interval since the
@@ -686,6 +690,17 @@ class HostCpuGuard:
     diagnostic_allowance_seconds: float = field(default=0.0, init=False)
     last_incident_snapshot: dict[str, Any] | None = field(default=None, init=False)
     dispatch_cpu: tuple[float, float] | None = field(default=None, init=False)
+    # Look-back evidence for the run: one summary record is written at stop,
+    # and each high episode that clears below the sustain window is recorded.
+    samples: int = field(default=0, init=False)
+    peak_percent: float = field(default=0.0, init=False)
+    high_episodes: int = field(default=0, init=False)
+    longest_high_seconds: float = field(default=0.0, init=False)
+    episode_peak_percent: float = field(default=0.0, init=False)
+    gap_count: int = field(default=0, init=False)
+    max_gap_seconds: float = field(default=0.0, init=False)
+    summary_written: bool = field(default=False, init=False)
+    stall_tracer: StallStackTracer | None = field(default=None, init=False)
     stop_event: threading.Event = field(default_factory=threading.Event, init=False)
     thread: threading.Thread | None = field(default=None, init=False)
 
@@ -764,6 +779,7 @@ class HostCpuGuard:
         state: str,
         percent: float | None = None,
         reason: str | None = None,
+        extra: Mapping[str, Any] | None = None,
     ) -> None:
         try:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -772,6 +788,8 @@ class HostCpuGuard:
                 "state": state,
                 "max_host_cpu_percent": self.max_percent,
             }
+            if extra:
+                record.update(extra)
             if percent is not None:
                 record["host_cpu_percent"] = round(percent, 2)
             if reason is not None:
@@ -793,6 +811,53 @@ class HostCpuGuard:
                 handle.flush()
         except Exception as exc:  # Required evidence must fail closed.
             raise CpuEvidenceError("host CPU guard log unavailable") from exc
+
+    def _track_look_back(
+        self,
+        percent: float,
+        observed: float,
+        *,
+        was_high: bool,
+        high_started: float | None,
+        gap: float | None,
+    ) -> None:
+        self.samples += 1
+        self.peak_percent = max(self.peak_percent, percent)
+        if gap is not None:
+            self.gap_count += 1
+            self.max_gap_seconds = max(self.max_gap_seconds, gap)
+        if self.high_since is not None:
+            if not was_high:
+                self.high_episodes += 1
+                self.episode_peak_percent = percent
+            else:
+                self.episode_peak_percent = max(self.episode_peak_percent, percent)
+            self.longest_high_seconds = max(
+                self.longest_high_seconds, observed - self.high_since)
+        elif was_high and high_started is not None:
+            self.longest_high_seconds = max(
+                self.longest_high_seconds, observed - high_started)
+
+    def _write_summary(self) -> None:
+        """Best-effort end-of-run record; shutdown never fails on it."""
+        if self.summary_written or self.samples == 0:
+            return
+        self.summary_written = True
+        try:
+            self._write_record(
+                state="summary",
+                extra={
+                    "samples": self.samples,
+                    "peak_host_cpu_percent": round(self.peak_percent, 2),
+                    "high_episodes": self.high_episodes,
+                    "longest_high_seconds": round(self.longest_high_seconds, 1),
+                    "gap_tolerated_count": self.gap_count,
+                    "max_gap_seconds": round(self.max_gap_seconds, 1),
+                    "sustain_seconds": self.sustain_seconds,
+                },
+            )
+        except Exception:  # noqa: BLE001 - evidence only; stopping must not fail
+            pass
 
     def sample_once(self) -> float:
         was_high = self.high_since is not None
@@ -849,8 +914,12 @@ class HostCpuGuard:
             self._write_record(state="gap_tolerated", percent=percent,
                                reason=f"stale {stale}; cumulative counters cover the gap")
             gap_tolerated = True
+        high_started = self.high_since
         reason = self.observe(
             percent, observed_monotonic=observed, gap_tolerated=gap_tolerated)
+        self._track_look_back(
+            percent, observed, was_high=was_high, high_started=high_started,
+            gap=gap if gap_tolerated else None)
         if self.high_since is not None or gap_tolerated:
             self.dispatch_cpu = None
         if (
@@ -858,6 +927,8 @@ class HostCpuGuard:
             and self.high_since is not None
             and self.incident_log_path is not None
         ):
+            if self.stall_tracer is not None:
+                self.stall_tracer.arm(extra_seconds=3.0)  # snapshot runs two subprocesses
             self.last_incident_snapshot = append_incident(
                 self.incident_log_path,
                 host_cpu_percent=percent,
@@ -873,6 +944,12 @@ class HostCpuGuard:
             self.diagnostic_allowance_seconds = min(2.5, finished - observed)
         state = "high" if self.high_since is not None else "ok"
         try:
+            if was_high and self.high_since is None and high_started is not None:
+                self._write_record(
+                    state="high_cleared", percent=percent,
+                    reason=(f"high for {observed - high_started:.1f}s, "
+                            f"peak {self.episode_peak_percent:.1f}%, below the "
+                            f"{self.sustain_seconds:.0f}s sustain window"))
             self._write_record(state=state, percent=percent, reason=reason)
         except Exception as exc:  # Adapters must not silently end monitoring.
             raise CpuEvidenceError("host CPU guard log unavailable") from exc
@@ -928,7 +1005,20 @@ class HostCpuGuard:
                 pass
 
     def _run(self) -> None:
-        while not self.stop_event.wait(self.sample_seconds):
+        # Stacks of every thread land beside the guard log if a tick is late.
+        self.stall_tracer = StallStackTracer(
+            self.log_path.parent / "guard-stall-stacks.txt",
+            stall_seconds=self.sample_seconds + 1.5)
+        try:
+            self._run_loop()
+        finally:
+            self.stall_tracer.close()
+
+    def _run_loop(self) -> None:
+        while True:
+            self.stall_tracer.arm()
+            if self.stop_event.wait(self.sample_seconds):
+                return
             try:
                 self.sample_once()
             except Exception as exc:  # noqa: BLE001 - every required sampler failure stops work
@@ -965,6 +1055,8 @@ class HostCpuGuard:
         self.stop_event.set()
         if self.thread is not None and self.thread is not threading.current_thread():
             self.thread.join(timeout=max(1.0, self.sample_seconds + 1.0))
+        if self.thread is None or not self.thread.is_alive():
+            self._write_summary()
 
 
 def collection_limit(
@@ -986,7 +1078,7 @@ def collection_limit(
                 and 0 <= now - memory_sample[0] <= 1.5 * memory.sample_seconds):
             return 2
         for slots, reserve, margin in CRE_EXTRA_SLOT_RESERVES:
-            if memory_sample[1] >= reserve and cpu_sample[1] < cpu.max_percent - margin:
+            if memory_sample[1] >= reserve and cpu_sample[1] < min(cpu.max_percent, EXTRA_SLOT_CPU_REFERENCE_PERCENT) - margin:
                 return min(workers, slots)
         return 2
 

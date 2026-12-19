@@ -1196,8 +1196,8 @@ try {
                 'python3', "$collector/cre_checkpoint_series.py",
                 '--sources', $selectedSourceArgument, '--concurrency', [string]$Concurrency, '--nice', '15',
                 '--page-cap', [string]$PageCap, '--attempts-per-source', [string][int]$AttemptsPerSource, '--max-resource-recoveries-per-source', '0',
-                '--max-host-cpu-percent', '90', '--cpu-sustain-seconds', '30', '--cpu-sample-seconds', '2',
-                '--memory-sustain-seconds', '20', '--memory-sample-seconds', '2',
+                '--max-host-cpu-percent', '95', '--cpu-sustain-seconds', '60', '--cpu-sample-seconds', '2',
+                '--memory-sustain-seconds', '30', '--memory-sample-seconds', '2',
                 '--expected-sha', $ExpectedSha, '--windows-admission-unix-ms', "$admissionUnixMs",
                 '--work-deadline-seconds', "$WorkDeadlineSeconds", '--env-file', $LinuxEnvFile)
             if ($Pipeline) { $arguments += @('--pipeline', '--source-workers', "$resolvedSourceWorkers") }

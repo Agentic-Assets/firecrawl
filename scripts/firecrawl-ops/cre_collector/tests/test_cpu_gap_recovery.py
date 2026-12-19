@@ -67,7 +67,7 @@ def test_gap_after_a_high_sample_is_tolerated_and_counts_toward_sustain(setup_gu
     now[0] = 10.0
     guard.sample_once()  # still high, 10 s into the window: no trip yet
     assert refresh._peek_cpu_guard_trip() is None
-    now[0] = 40.0  # a 30 s stall while the host stayed saturated
+    now[0] = 70.0  # a 60 s stall while the host stayed saturated
     guard.sample_once()
     trip = refresh._peek_cpu_guard_trip()
     assert trip is not None and "remained at or above" in trip
@@ -192,7 +192,7 @@ def test_stalls_do_not_trip_but_sustained_saturation_does(setup_guard, monkeypat
     guard.sample_once()
     assert refresh._peek_cpu_guard_trip() is None
     guard.value[0] = 95.0
-    for _ in range(20):
+    for _ in range(40):
         now[0] += 2.0
         guard.sample_once()
         if refresh._peek_cpu_guard_trip() is not None:
@@ -227,3 +227,97 @@ def test_real_watchdog_thread_rides_out_slow_reads_without_tripping(tmp_path, mo
     assert clear_trip == []
     states = {json.loads(line)["state"] for line in guard.log_path.read_text().splitlines()}
     assert "gap_tolerated" in states and "tripped" not in states
+
+
+def _records(guard):
+    return [json.loads(line) for line in guard.log_path.read_text().splitlines()]
+
+
+def test_spike_that_clears_inside_the_window_is_logged_for_look_back(setup_guard):
+    guard, now, _ = setup_guard
+    guard.sample_once()
+    guard.value[0] = 97.0
+    for t in (2.0, 4.0, 6.0):
+        now[0] = t
+        guard.sample_once()
+    guard.value[0] = 30.0
+    now[0] = 8.0
+    guard.sample_once()
+    assert refresh._peek_cpu_guard_trip() is None
+    cleared = [r for r in _records(guard) if r["state"] == "high_cleared"]
+    assert len(cleared) == 1
+    assert "high for 6.0s, peak 97.0%" in cleared[0]["reason"]
+
+
+def test_stop_writes_one_run_summary(setup_guard):
+    guard, now, _ = setup_guard
+    guard.sample_once()
+    guard.value[0] = 97.0
+    now[0] = 2.0
+    guard.sample_once()
+    guard.value[0] = 20.0
+    now[0] = 14.0  # tolerated gap, and the spike clears
+    guard.sample_once()
+    guard.stop()
+    guard.stop()
+    summaries = [r for r in _records(guard) if r["state"] == "summary"]
+    assert len(summaries) == 1
+    summary = summaries[0]
+    assert summary["samples"] == 3
+    assert summary["peak_host_cpu_percent"] == 97.0
+    assert summary["high_episodes"] == 1
+    assert summary["longest_high_seconds"] == 12.0
+    assert summary["gap_tolerated_count"] == 1
+    assert summary["max_gap_seconds"] == 12.0
+
+
+def test_summary_failure_never_breaks_shutdown(setup_guard, monkeypatch):
+    guard, _, _ = setup_guard
+    guard.sample_once()
+    monkeypatch.setattr(guard, "_write_record", lambda **_: (_ for _ in ()).throw(refresh.CpuEvidenceError("unavailable")))
+    guard.stop()
+
+
+def test_production_ceiling_is_95_percent_for_a_minute():
+    assert refresh.DEFAULT_MAX_HOST_CPU_PERCENT == 95.0
+    assert refresh.DEFAULT_CPU_SUSTAIN_SECONDS == 60.0
+
+
+def test_a_ninety_four_percent_minute_does_not_stop_the_run(setup_guard):
+    guard, now, _ = setup_guard
+    guard.sample_once()
+    guard.value[0] = 94.0
+    for _ in range(40):
+        now[0] += 2.0
+        guard.sample_once()
+    assert refresh._peek_cpu_guard_trip() is None
+
+
+def test_ninety_five_percent_for_a_minute_still_stops_the_run(setup_guard):
+    guard, now, _ = setup_guard
+    guard.sample_once()
+    guard.value[0] = 95.0
+    for _ in range(40):
+        now[0] += 2.0
+        guard.sample_once()
+        if refresh._peek_cpu_guard_trip() is not None:
+            break
+    assert now[0] <= 2.0 + 62.0
+    assert "remained at or above 95.0% for 60.0 seconds" in refresh._peek_cpu_guard_trip()
+
+
+def test_raising_the_stop_ceiling_does_not_loosen_extra_slot_admission(tmp_path, monkeypatch):
+    monkeypatch.setattr(refresh.sys, "platform", "linux")
+    monkeypatch.setattr(refresh, "windows_wsl", lambda: False)
+    clock = [1.0]
+    monkeypatch.setattr(refresh.time, "monotonic", lambda: clock[0])
+    cpu = refresh.HostCpuGuard(tmp_path / "cpu", sampler=lambda: 74.0)
+    cpu.dispatch_cpu = (1.0, 74.0)
+
+    class Memory:
+        sample_seconds = 2.0
+        dispatch_memory = (1.0, 8 * 1024**3)
+
+    assert cpu.max_percent == 95.0
+    # 74% is under 95 - 20 but above the fixed 90 - 20 reference: not four slots.
+    assert refresh.collection_limit(4, cpu, Memory())() == 3

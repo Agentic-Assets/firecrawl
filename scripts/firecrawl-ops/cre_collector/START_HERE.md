@@ -264,7 +264,7 @@ Colliers Main is exclusive; the JLL, CBRE, and Buildout source families each
 share a provider lane. The worker count is a ceiling. On native Linux, the
 runner uses fresh watchdog readings before admitting a third or fourth source
 attempt. CPU is measured across the VM and cannot show throttling inside a
-CPU-limited service. With the usual 90% CPU guard, four slots require CPU below
+CPU-limited service. Slot admission uses a fixed 90% reference whatever the stop ceiling: four slots require CPU below
 70% and at least 6 GiB available. Three require CPU below 80% and at least
 5 GiB. Availability is the smaller of host available memory and unused space
 under every visible finite cgroup limit. The optional resource report shows
@@ -286,7 +286,7 @@ pressure stops, and write/ownership safeguards remain required. Windows CPU
 telemetry does not guarantee responsiveness under sustained VM saturation.
 On macOS and native Linux each checkpoint has a fail-closed CPU watchdog: Darwin
 Mach counters on macOS and aggregate `/proc/stat` counters on Linux. The code
-defaults are 90% for 30 seconds, sampled every 2 seconds. It rejects a start
+defaults are 95% for 60 seconds, sampled every 2 seconds. It rejects a start
 already at the ceiling and, on sustained pressure or telemetry failure,
 terminates its owned collector process group, releases the canonical lock,
 writes `resource_guard_interrupted`, and exits `75`. On Linux a late or slow
@@ -296,13 +296,21 @@ as `gap_tolerated` in `logs/host-cpu-guard.jsonl`, and judged by the normal
 sustained-threshold rule. Only a gap over 120 seconds, an unreadable or
 out-of-range sample, or a non-Linux sampler stops the run as telemetry failure.
 `cre-ops series` prints the guard state counts, recent gaps and the records
-before any trip.
+before any trip. For look-back, `logs/host-cpu-guard.jsonl` also records a
+`high_cleared` line (duration and peak) for every spike that ended inside the
+sustain window, and one `summary` line at stop (samples, peak, high episodes,
+longest high, tolerated gaps). `logs/cpu-incidents.jsonl` keeps the process
+snapshot taken when each spike began.
+When a guard tick runs late, `logs/guard-stall-stacks.txt` records every
+thread's Python stack from `faulthandler`, which dumps from its own C thread
+without the GIL, so it names what the coordinator's main thread was doing even
+during a long C call. `cre-ops series` prints it with the guard summaries.
 
 Every checkpoint monitors memory pressure. macOS continues to
 use the Darwin userspace dispatch pressure level. Linux requires kernel memory
 PSI, `MemAvailable`, swap totals, and unified cgroup v2 memory-controller
 evidence. A start
-requires normal pressure. Warning pressure sustained for 20 seconds or any
+requires normal pressure. Warning pressure sustained for 20 seconds (the Linux series launcher uses 30) or any
 critical sample stops the checkpoint through the same owned-process cleanup
 path. A combined journal and scheduling interval longer than the greater of one second
 or 1.5 sample intervals resets the warning window; the one-second floor permits
@@ -314,7 +322,7 @@ are reported as degraded monitoring and do not stop the run; warning continuity
 resets on a telemetry gap. A persistent journal failure resets the warning window
 once, while valid later readings still trigger a sustained-pressure stop. This
 can leave memory pressure unobserved during a telemetry outage. Other platforms
-continue to stop on these failures. A sampler that cannot settle at shutdown still blocks terminal publication. Exceptional sample gaps are recorded when
+continue to stop on these failures, with one exception: on native Linux a memory read slower than 1 second (up to 10 seconds) or a tick gap of up to 120 seconds is accepted and logged (`sample_read_seconds`, `sample_gap_seconds`), because procfs and cgroup values are current at read time and a late tick means the coordinator was briefly blocked; critical pressure still stops at once. A sampler that cannot settle at shutdown still blocks terminal publication. Exceptional sample gaps are recorded when
 the guard log is available. `--memory-sustain-seconds` (maximum 30) and
 `--memory-sample-seconds` (default 2, maximum 5) are recorded and passed from
 series to children. `logs/host-memory-guard.jsonl` stores compact bounded samples;
@@ -449,8 +457,8 @@ python3 cre_checkpoint_series.py \
   --sources all \
   --concurrency 1 \
   --nice 15 \
-  --max-host-cpu-percent 90 \
-  --cpu-sustain-seconds 30 \
+  --max-host-cpu-percent 95 \
+  --cpu-sustain-seconds 60 \
   --cpu-sample-seconds 2 \
   --env-file "$HOME/.config/cre/equire.env"
 ```
@@ -575,8 +583,8 @@ python3 cre_checkpoint_series.py \
   --sources all \
   --concurrency 2 \
   --nice 15 \
-  --max-host-cpu-percent 90 \
-  --cpu-sustain-seconds 30 \
+  --max-host-cpu-percent 95 \
+  --cpu-sustain-seconds 60 \
   --cpu-sample-seconds 2 \
   --env-file "$HOME/.config/cre/equire.env"
 ```
@@ -778,8 +786,8 @@ python3 cre_checkpoint_series.py \
   --sources all \
   --concurrency 1 \
   --nice 15 \
-  --max-host-cpu-percent 90 \
-  --cpu-sustain-seconds 30 \
+  --max-host-cpu-percent 95 \
+  --cpu-sustain-seconds 60 \
   --cpu-sample-seconds 2 \
   --env-file "$HOME/.config/cre/equire.env"
 ```

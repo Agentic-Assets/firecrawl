@@ -148,6 +148,10 @@ for run in sorted((d / "runs").glob("*")):
     rep = run / "report.md"
     if rep.exists():
         print(f"\n== run {run.name}"); print(rep.read_text()[:6000])
+    stacks = run / "logs" / "guard-stall-stacks.txt"
+    if stacks.exists() and stacks.stat().st_size:
+        print(f"guard-stall-stacks.txt ({stacks.stat().st_size} bytes, what every thread was doing when a guard tick ran late):")
+        print("\n".join(stacks.read_text(errors="replace").splitlines()[:60]))
     for g in ("host-cpu-guard.jsonl", "host-memory-guard.jsonl"):
         f = run / "logs" / g
         if f.exists():
@@ -163,6 +167,9 @@ for run in sorted((d / "runs").glob("*")):
                 if r.get("state") == "gap_tolerated":
                     gaps.append(str(r.get("reason", ""))[:60])
             print(f"{g}: {len(lines)} records, states={dict(states)}")
+            for l in lines:
+                if '"summary"' in l: print(f"{g} SUMMARY: {l[:500]}")
+            for l in [l for l in lines if '"high_cleared"' in l][-5:]: print(f"{g} spike: {l[:300]}")
             for gtxt in gaps[-5:]: print(f"{g} gap: {gtxt}")
             trips = [i for i, l in enumerate(lines) if '"tripped"' in l]
             for i in trips[-3:]:
