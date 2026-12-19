@@ -72,7 +72,7 @@ def test_cli_records_codex_operator(setup, tmp_path, capsys):
     assert not lock.exists()
 
 
-@pytest.mark.parametrize('operator', ['cayman', 'stace', 'codex'])
+@pytest.mark.parametrize('operator', ['cayman', 'stace', 'codex', 'claude'])
 def test_exact_recovery_preserves_inodes_forensics_and_allows_normal_owner(setup, operator):
     subject, lock, authority, expected, _ = setup
     inode = authority.stat().st_ino
