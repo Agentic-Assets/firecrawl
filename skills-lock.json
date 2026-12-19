@@ -73,6 +73,12 @@
       "skillPath": "skills/slack-docs/SKILL.md",
       "computedHash": "d8b24498b80969f2a0473078e0b89ae493f3f6073697ab9670b1e1987777611b"
     },
+    "test-audit": {
+      "source": "openclaw/openclaw",
+      "sourceType": "github",
+      "skillPath": ".agents/skills/test-audit/SKILL.md",
+      "computedHash": "5e0817abc0e7c58bd17fe3cbc2af5eae20b6dce1f5628418bd8726b8975a6042"
+    },
     "thermo-nuclear-code-quality-review": {
       "source": "cursor/plugins",
       "sourceType": "github",

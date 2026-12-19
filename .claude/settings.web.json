@@ -70,7 +70,7 @@
     ],
     "deny": [
       "Bash(rm -rf /:*)",
-      "Bash(rm -rf /*:*)",
+      "Bash(rm -rf /*)",
       "Bash(Remove-Item -Force -Recurse C:\\:*)",
       "Bash(Remove-Item -Force -Recurse C:\\Windows:*)",
       "Bash(Remove-Item -Force -Recurse C:\\Program Files:*)",

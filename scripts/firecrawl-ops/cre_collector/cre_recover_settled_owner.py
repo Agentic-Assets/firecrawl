@@ -19,7 +19,7 @@ from cre_posix import fcntl
 
 EVIDENCE_ROLES = {"known_outcome", "remote_settlement", "descendant_settlement"}
 ARCHIVE_ROOT = ".cre-owner-recovery-forensics"
-RECOVERY_OPERATORS = ("cayman", "stace", "codex")
+RECOVERY_OPERATORS = ("cayman", "stace", "codex", "claude")
 
 
 class RecoveryAmbiguous(RuntimeError):

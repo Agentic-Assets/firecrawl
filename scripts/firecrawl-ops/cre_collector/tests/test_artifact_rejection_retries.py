@@ -345,11 +345,13 @@ def test_unsafe_rejected_output_refusal_propagates_from_collection_path(
 
         monkeypatch.setattr(refresh, "settle_owned_groups", record_settlement)
 
-    if route == "cohort":
-        with pytest.raises(
-            refresh.RefreshError,
-            match="cleanup completed with failed process or log evidence",
-        ) as captured:
+    # Cleanup after finalization closed the log is not a cleanup failure, so
+    # the refusal itself must surface on both routes.
+    with pytest.raises(
+        refresh.ArtifactValidationError,
+        match="artifact private publication refused",
+    ):
+        if route == "cohort":
             refresh.prepare_sources_cohort(
                 root,
                 manifest,
@@ -360,24 +362,7 @@ def test_unsafe_rejected_output_refusal_propagates_from_collection_path(
                 env_file=None,
                 source_workers=2,
             )
-        pending = [captured.value]
-        seen = set()
-        causal_validation_refusal = False
-        while pending:
-            current = pending.pop()
-            if current is None or id(current) in seen:
-                continue
-            seen.add(id(current))
-            causal_validation_refusal |= isinstance(
-                current, refresh.ArtifactValidationError
-            )
-            pending.extend((current.__cause__, current.__context__))
-        assert causal_validation_refusal
-    else:
-        with pytest.raises(
-            refresh.ArtifactValidationError,
-            match="artifact private publication refused",
-        ):
+        else:
             refresh.collect_source(
                 root,
                 manifest,
