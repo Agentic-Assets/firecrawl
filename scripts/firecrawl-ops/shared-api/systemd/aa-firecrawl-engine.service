@@ -1,0 +1,32 @@
+[Unit]
+Description=Restricted Firecrawl Local engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+WorkingDirectory=/opt/aa-firecrawl/current
+EnvironmentFile=/etc/aa-firecrawl/hosts
+LoadCredential=engine:/etc/aa-firecrawl/engine
+ExecStart=/opt/aa-firecrawl/current/start.sh
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+UMask=0077
+MemoryMax=2G
+TasksMax=128
+LimitCORE=0
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target

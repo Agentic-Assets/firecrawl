@@ -18,30 +18,36 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
+import cre_geo
+from checkpoint.artifact_io import atomic_write_json
+from cre_document_boilerplate import document_boilerplate_sql
 from cre_ingest import (
     FOLDED_SOURCE_PREFIXES,
     INVENTORY_ONLY_SOURCE_DEFINITIONS,
     MAX_NORMALIZED_SALE_PRICE_USD,
     MIN_PLAUSIBLE_CAP_RATE,
+    SOURCE_KEYS_BY_SLUG,
     SOURCE_TO_BROKERAGE,
     assert_expected_database_target,
     find_psql,
-    load_db_url,
     lifecycle_transaction_lock_sql,
+    load_db_url,
     psql_connection_args,
     psql_connection_env,
     source_key_sql,
 )
-from cre_document_boilerplate import document_boilerplate_sql
 from cre_source_policy import load_source_policy
-import cre_geo
 
 FULL_VALIDATION_PROFILE = "full"
 CHECKPOINT_PREFLIGHT_PROFILE = "checkpoint-preflight"
+# Checks attributable to the brokerage a batch is loading, plus the schema contract.
+BROKERAGE_PROFILE = "brokerage"
 VALIDATION_AUDIT_SCOPES = {
     FULL_VALIDATION_PROFILE: "full_standalone_post_ingest_or_recovery",
     CHECKPOINT_PREFLIGHT_PROFILE: "checkpoint_before_collection_only",
+    BROKERAGE_PROFILE: "one_brokerage_around_one_batch_load_only",
 }
 CHECKPOINT_PREFLIGHT_QUERY_NAMES = (
     "lifecycle_schema_contract",
@@ -55,6 +61,12 @@ CHECKPOINT_PREFLIGHT_QUERY_NAMES = (
 )
 
 SOURCE_KEY_SQL = source_key_sql()
+
+LISTINGS_WITH_BROKERAGE_SQL = """FROM credeals.cre_listings l
+  JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id"""
+INDENTED_LISTINGS_WITH_BROKERAGE_SQL = LISTINGS_WITH_BROKERAGE_SQL.replace("\n", "\n  ")
+QUALITY_MISSING_RAW_SQL = "raw_data IS NULL OR raw_data = '{}'::jsonb"
+CLOSED_PRICE_TEXT_SQL = "lower(btrim(raw_data->>'salePriceText')) = 'closed'"
 
 # Report-only listing-basis diagnostics over active rows: the single source for
 # the validator query and the data-quality audit. The legacy rows these flag are
@@ -133,7 +145,7 @@ LISTING_BASIS_CHECKS: tuple[tuple[str, str], ...] = (
     ),
     (
         "closed_price_text_active",
-        "lower(btrim(raw_data->>'salePriceText')) = 'closed'",
+        CLOSED_PRICE_TEXT_SQL,
     ),
 )
 
@@ -168,8 +180,7 @@ WITH active AS (
   SELECT
     {source_key_sql_text} AS source_key,
     l.*
-  FROM credeals.cre_listings l
-  JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
+  {LISTINGS_WITH_BROKERAGE_SQL}
   WHERE l.deleted_at IS NULL AND l.status = 'active'
 )
 SELECT
@@ -216,8 +227,7 @@ listing AS (
     CASE WHEN length(regexp_replace(coalesce(l.zip, ''), '[^0-9]', '', 'g')) >= 5
          THEN left(regexp_replace(l.zip, '[^0-9]', '', 'g'), 5) END AS zip5,
     ({placeholders}) AS placeholder
-  FROM credeals.cre_listings l
-  JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
+  {LISTINGS_WITH_BROKERAGE_SQL}
   WHERE l.deleted_at IS NULL AND l.status = 'active'
     AND l.lat IS NOT NULL AND l.lng IS NOT NULL
 ),
@@ -447,16 +457,72 @@ def _freshness_payload_sql(alias, *, source_key_expr=None):
     for path in FRESHNESS_PAYLOAD_PATHS:
         payload = _raw_json_object(alias, path)
         branches.append(
-            "WHEN jsonb_typeof({payload}) = 'object' AND (\n"
-            "          {payload} ? 'inventoryObservedAt' OR\n"
-            "          {payload} ? 'detailObservedAt' OR\n"
-            "          jsonb_typeof({payload}->'freshnessProvenance') = 'object'\n"
-            "        ) THEN {payload}".format(payload=payload)
+            f"WHEN jsonb_typeof({payload}) = 'object' AND (\n"
+            f"          {payload} ? 'inventoryObservedAt' OR\n"
+            f"          {payload} ? 'detailObservedAt' OR\n"
+            f"          jsonb_typeof({payload}->'freshnessProvenance') = 'object'\n"
+            f"        ) THEN {payload}"
         )
     return "CASE\n      " + "\n      ".join(branches) + "\n      ELSE NULL::jsonb\n    END"
 
 
 FRESHNESS_PAYLOAD_SQL = _freshness_payload_sql("decoded", source_key_expr="b.slug")
+
+
+DECODED_SOURCE_KEY_SQL = source_key_sql("decoded", raw_data_decoded=True)
+DECODED_LISTING_SQL = """CROSS JOIN LATERAL (
+    SELECT l.external_id, l.raw_data #> '{}'::text[] AS raw_data
+    OFFSET 0
+  ) AS decoded"""
+SOURCE_COUNTS_FIELDS_SQL = f"""    {DECODED_SOURCE_KEY_SQL} AS source_key,
+    b.slug AS brokerage_slug,
+    l.transaction_type,
+    l.scraped_at,
+    NULLIF(decoded.raw_data->>'inventoryObservedAt', '')::timestamptz
+      AS inventory_observed_at,
+    jsonb_path_exists(decoded.raw_data, '$.**.detailUnavailable') AS detail_unavailable,
+    l.deleted_at"""
+SOURCE_COUNTS_BASE_SQL = f"""  SELECT
+{SOURCE_COUNTS_FIELDS_SQL}
+  {LISTINGS_WITH_BROKERAGE_SQL}
+  {DECODED_LISTING_SQL}"""
+OBSERVED_FRESHNESS_SQL = """CROSS JOIN LATERAL jsonb_to_record(
+    coalesce(persisted.payload, '{}'::jsonb)
+  ) AS observed(
+    "inventoryObservedAt" text,
+    "detailObservedAt" text,
+    "freshnessProvenance" jsonb
+  )"""
+FRESHNESS_GENERATION_FIELDS_SQL = """    NULLIF(provenance."generationId", '') AS generation_id,
+    NULLIF(provenance."detailScope", '') AS detail_scope,
+    NULLIF(provenance."cacheDisposition", '') AS cache_disposition,
+    NULLIF(observed."inventoryObservedAt", '')::timestamptz
+      AS inventory_observed_at,
+    NULLIF(observed."detailObservedAt", '')::timestamptz
+      AS detail_observed_at"""
+PROVENANCE_FRESHNESS_SQL = """CROSS JOIN LATERAL jsonb_to_record(
+    coalesce(observed."freshnessProvenance", '{}'::jsonb)
+  ) AS provenance(
+    "generationId" text,
+    "detailScope" text,
+    "cacheDisposition" text
+  )"""
+FRESHNESS_GENERATIONS_RAW_SQL = f"""  SELECT
+    {DECODED_SOURCE_KEY_SQL} AS source_key,
+{FRESHNESS_GENERATION_FIELDS_SQL}
+  {LISTINGS_WITH_BROKERAGE_SQL}
+  -- Empty-path extraction preserves every JSON type while detoasting the root
+  -- once. Keep this per-row fence: repeated CASE path/presence checks otherwise
+  -- decompress a wide raw_data value independently. Do not materialize the full
+  -- raw JSON relation; only the small final provenance projection is retained.
+  {DECODED_LISTING_SQL}
+  CROSS JOIN LATERAL (
+    SELECT {FRESHNESS_PAYLOAD_SQL} AS payload
+    OFFSET 0
+  ) AS persisted
+  {OBSERVED_FRESHNESS_SQL}
+  {PROVENANCE_FRESHNESS_SQL}
+  WHERE l.deleted_at IS NULL"""
 
 
 SOURCE_POLICY = load_source_policy()
@@ -500,6 +566,136 @@ LIFECYCLE_SCHEMA_CONTRACT_ITEMS = (
     "cre_listing_price_history_reconciliation_job_fk",
     "cre_listing_price_history_reconciliation_job_uidx",
 )
+
+
+# The cloud role has no access to downstream market classification data.
+# Probe the effective role in the same snapshot, outside the timed frame.
+_MARKET_COUNT = "SELECT 'v_cre_market_summary', count(*)::text FROM credeals.v_cre_market_summary"
+_RESTRICTED_MARKET = "SELECT 'v_cre_market_summary', 'not granted'::text"
+# The market summary view has no brokerage column.
+_UNSCOPED_MARKET = "SELECT 'v_cre_market_summary', 'not scoped'::text"
+
+# Group before fetching parents. Only conflicting listing IDs need a lookup.
+PRIMARY_CONFLICTS_SQL = """
+SELECT c.child_type, l.deleted_at IS NULL AS active, count(*)::text AS listings
+FROM (
+  SELECT 'contacts' AS child_type, listing_id
+  FROM credeals.cre_listing_contacts
+  WHERE is_primary GROUP BY listing_id HAVING count(*) > 1
+  UNION ALL
+  SELECT 'images', listing_id
+  FROM credeals.cre_listing_images
+  WHERE is_primary GROUP BY listing_id HAVING count(*) > 1
+) c
+JOIN credeals.cre_listings l ON l.id = c.listing_id
+GROUP BY c.child_type, l.deleted_at IS NULL
+"""
+
+
+def _primary_conflicts(*, active, rows=PRIMARY_CONFLICTS_SQL):
+    predicate = "active" if active else "NOT active"
+    return f"WITH conflicts AS ({rows}) SELECT child_type, listings FROM conflicts WHERE {predicate} ORDER BY child_type;"
+
+
+ENRICHMENT_QUEUE_COUNT_FIELDS = (
+    "backlog_count",
+    "retry_count",
+    "dead_letter_count",
+    "deterministic_failure_count",
+    "transient_failure_count",
+    "unclassified_failure_count",
+)
+
+
+def _enrichment_queue_health_sql(brokerage=None):
+    """Count work by claimed feed; surface conflicting ownership separately."""
+    backlog = "count(*)"
+    matching = ""
+    conflicts = ""
+    queue = "FROM credeals.cre_enrichment_queue\nWHERE done_at IS NULL"
+    if brokerage is not None:
+        slug = _sql_literal(brokerage)
+        keys = ", ".join(map(_sql_literal, sorted(SOURCE_KEYS_BY_SLUG[brokerage])))
+        owns = "q.brokerage_id = b.id"
+        claims = f"q.source_key IN ({keys})"
+        queue = f"""FROM (
+  SELECT q.source_key, q.attempts, q.last_error,
+         ({owns} AND {claims}) IS TRUE AS ownership_matches
+  FROM credeals.cre_enrichment_queue q
+  LEFT JOIN credeals.cre_brokerages b ON b.slug = {slug}
+  WHERE q.done_at IS NULL AND ({owns} OR {claims})
+) relevant_queue"""
+        backlog = "count(*) FILTER (WHERE ownership_matches)"
+        matching = "ownership_matches AND "
+        conflicts = ",\n  count(*) FILTER (WHERE NOT ownership_matches)::text AS ownership_conflict_count"
+    return f"""
+SELECT
+  source_key,
+  {backlog}::text AS backlog_count,
+  count(*) FILTER (WHERE {matching}attempts < 5)::text AS retry_count,
+  count(*) FILTER (WHERE {matching}attempts >= 5)::text AS dead_letter_count,
+  count(*) FILTER (
+    WHERE {matching}attempts >= 5
+      AND last_error = 'claimed but absent from enriched artifact'
+  )::text AS deterministic_failure_count,
+  count(*) FILTER (
+    WHERE {matching}attempts BETWEEN 1 AND 4
+      AND last_error = 'claimed but absent from enriched artifact'
+  )::text AS transient_failure_count,
+  count(*) FILTER (
+    WHERE {matching}attempts > 0
+      AND last_error IS DISTINCT FROM 'claimed but absent from enriched artifact'
+  )::text AS unclassified_failure_count{conflicts}
+{queue}
+GROUP BY source_key
+ORDER BY source_key;
+"""
+
+
+def _bad_child_urls_sql(owned=None):
+    # A plain join can regex-scan every child before filtering parents. In a
+    # brokerage audit, collect active IDs once and probe the listing_id indexes.
+    ids = "" if owned is None else f"""active_ids AS MATERIALIZED (
+  SELECT id FROM credeals.cre_listings WHERE deleted_at IS NULL AND {owned}
+), """
+
+    def active(alias):
+        if owned is not None:
+            return f"WHERE {alias}.listing_id = ANY(ARRAY(SELECT id FROM active_ids))"
+        return f"JOIN credeals.cre_listings l ON l.id = {alias}.listing_id\nWHERE l.deleted_at IS NULL"
+
+    return f"""
+WITH {ids}contact_urls AS (
+  SELECT count(*) FILTER (WHERE c.profile_url !~* '^https?://') AS profile,
+         count(*) FILTER (WHERE c.avatar_url !~* '^https?://') AS avatar,
+         count(*) FILTER (WHERE c.vcard_url !~* '^https?://') AS vcard
+  FROM credeals.cre_listing_contacts c
+  {active('c')}
+)
+SELECT 'document_bad_url' AS check_name, count(*)::text AS count
+FROM credeals.cre_listing_documents d
+{active('d')} AND d.url !~* '^https?://'
+UNION ALL
+SELECT 'image_bad_url', count(*)::text
+FROM credeals.cre_listing_images i
+{active('i')} AND i.url !~* '^https?://'
+UNION ALL
+SELECT 'media_bad_url', count(*)::text
+FROM credeals.cre_listing_media m
+{active('m')}
+  AND (m.url !~* '^https?://' OR (m.embed_url IS NOT NULL AND m.embed_url !~* '^https?://'))
+UNION ALL
+SELECT 'link_bad_url', count(*)::text
+FROM credeals.cre_listing_links k
+{active('k')} AND k.url !~* '^https?://'
+UNION ALL
+SELECT 'contact_bad_profile_url', profile::text FROM contact_urls
+UNION ALL
+SELECT 'contact_bad_avatar_url', avatar::text FROM contact_urls
+UNION ALL
+SELECT 'contact_bad_vcard_url', vcard::text FROM contact_urls
+ORDER BY check_name;
+"""
 
 
 QUERIES = {
@@ -680,7 +876,7 @@ SELECT contract_item, CASE WHEN ok THEN 'ok' ELSE 'missing' END AS status
 FROM contract
 ORDER BY contract_item;
 """,
-    "totals": """
+    "totals": f"""
 SELECT 'cre_listings_active' AS metric, count(*)::text AS value
 FROM credeals.cre_listings WHERE deleted_at IS NULL
 UNION ALL
@@ -690,28 +886,14 @@ SELECT 'v_cre_active_for_sale', count(*)::text FROM credeals.v_cre_active_for_sa
 UNION ALL
 SELECT 'v_cre_active_for_lease', count(*)::text FROM credeals.v_cre_active_for_lease
 UNION ALL
-SELECT 'v_cre_market_summary', count(*)::text FROM credeals.v_cre_market_summary
+{_MARKET_COUNT}
 ORDER BY metric;
 """,
     # Share the decoded root across observation/recursive-flag reads without
     # retaining the full raw payload in the materialized aggregate relation.
     "source_counts": f"""
 WITH base AS (
-  SELECT
-    {source_key_sql("decoded", raw_data_decoded=True)} AS source_key,
-    b.slug AS brokerage_slug,
-    l.transaction_type,
-    l.scraped_at,
-    NULLIF(decoded.raw_data->>'inventoryObservedAt', '')::timestamptz
-      AS inventory_observed_at,
-    jsonb_path_exists(decoded.raw_data, '$.**.detailUnavailable') AS detail_unavailable,
-    l.deleted_at
-  FROM credeals.cre_listings l
-  JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
-  CROSS JOIN LATERAL (
-    SELECT l.external_id, l.raw_data #> '{{}}'::text[] AS raw_data
-    OFFSET 0
-  ) AS decoded
+{SOURCE_COUNTS_BASE_SQL}
 ),
 active AS (
   SELECT * FROM base WHERE deleted_at IS NULL
@@ -765,7 +947,7 @@ live_inventory AS (
   SELECT
     canonical.source_id,
     canonical.row_updated_at,
-    coalesce(source_identity.last_enumerated_at, canonical.last_seen_at)
+    coalesce(si.last_enumerated_at, canonical.last_seen_at)
       AS observation_at
   FROM (
     SELECT
@@ -774,61 +956,48 @@ live_inventory AS (
       l.updated_at AS row_updated_at,
       l.last_seen_at,
       {SOURCE_KEY_SQL} AS source_id
-    FROM credeals.cre_listings l
-    JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
+    {INDENTED_LISTINGS_WITH_BROKERAGE_SQL}
     WHERE l.deleted_at IS NULL
+    -- Resolve each source once before matching the enumeration clocks.
+    OFFSET 0
   ) canonical
-  LEFT JOIN LATERAL (
-    SELECT si.last_enumerated_at
-    FROM credeals.cre_source_index si
-    WHERE si.brokerage_id = canonical.brokerage_id
+  -- Only the latest non-null clock matters. Preserve one match even on
+  -- older databases with duplicate identities or stale source assignments.
+  LEFT JOIN (
+    SELECT brokerage_id, external_id, source_key,
+           max(last_enumerated_at) AS last_enumerated_at
+    FROM credeals.cre_source_index
+    GROUP BY brokerage_id, external_id, source_key
+  ) si ON si.brokerage_id = canonical.brokerage_id
       AND si.external_id = canonical.external_id
       AND si.source_key = canonical.source_id
-    ORDER BY si.last_enumerated_at DESC NULLS LAST, si.id DESC
-    LIMIT 1
-  ) source_identity ON true
+),
+-- Roll up once before checking registry membership. Include unclassified
+-- listings in coverage even though they have no per-source output row.
+by_source AS (
+  SELECT source_id, count(*) AS row_count,
+         max(row_updated_at) AS updated_at, max(observation_at) AS observed_at
+  FROM live_inventory
+  GROUP BY source_id
 ),
 inventory_coverage AS (
   SELECT
-    count(*) AS active_row_count,
-    count(*) FILTER (
-      WHERE EXISTS (
-        SELECT 1
-        FROM required_sources
-        WHERE required_sources.source_id = live_inventory.source_id
-      )
-    ) AS classified_row_count,
-    count(*) FILTER (
-      WHERE NOT EXISTS (
-        SELECT 1
-        FROM required_sources
-        WHERE required_sources.source_id = live_inventory.source_id
-      )
-    ) AS unclassified_row_count
-  FROM live_inventory
+    coalesce(sum(row_count), 0) AS active_row_count,
+    coalesce(sum(row_count) FILTER (WHERE r.source_id IS NOT NULL), 0) AS classified_row_count,
+    coalesce(sum(row_count) FILTER (WHERE r.source_id IS NULL), 0) AS unclassified_row_count
+  FROM by_source LEFT JOIN required_sources r USING (source_id)
 )
 SELECT
   required_sources.source_id AS source_key,
-  count(live_inventory.source_id)::text AS row_count,
+  coalesce(by_source.row_count, 0)::text AS row_count,
   inventory_coverage.active_row_count::text AS active_row_count,
   inventory_coverage.classified_row_count::text AS classified_row_count,
   inventory_coverage.unclassified_row_count::text AS unclassified_row_count,
-  to_char(
-    max(live_inventory.row_updated_at) AT TIME ZONE 'UTC',
-    'YYYY-MM-DD HH24:MI:SS"Z"'
-  ) AS max_row_updated_at,
-  to_char(
-    max(live_inventory.observation_at) AT TIME ZONE 'UTC',
-    'YYYY-MM-DD HH24:MI:SS"Z"'
-  ) AS max_observation_at
+  to_char(by_source.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS"Z"') AS max_row_updated_at,
+  to_char(by_source.observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS"Z"') AS max_observation_at
 FROM required_sources
-LEFT JOIN live_inventory USING (source_id)
+LEFT JOIN by_source USING (source_id)
 CROSS JOIN inventory_coverage
-GROUP BY
-  required_sources.source_id,
-  inventory_coverage.active_row_count,
-  inventory_coverage.classified_row_count,
-  inventory_coverage.unclassified_row_count
 ORDER BY required_sources.source_id;
 """,
     "freshness_generations": f"""
@@ -841,44 +1010,7 @@ WITH source_policy (source_key, evidence_class, detail_claim) AS (
 -- presentation sort, multiplying JSON extraction work enough to hit the
 -- production statement timeout.
 raw AS MATERIALIZED (
-  SELECT
-    {source_key_sql("decoded", raw_data_decoded=True)} AS source_key,
-    NULLIF(provenance."generationId", '') AS generation_id,
-    NULLIF(provenance."detailScope", '') AS detail_scope,
-    NULLIF(provenance."cacheDisposition", '') AS cache_disposition,
-    NULLIF(observed."inventoryObservedAt", '')::timestamptz
-      AS inventory_observed_at,
-    NULLIF(observed."detailObservedAt", '')::timestamptz
-      AS detail_observed_at
-  FROM credeals.cre_listings l
-  JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
-  -- Empty-path extraction preserves every JSON type while detoasting the root
-  -- once. Keep this per-row fence: repeated CASE path/presence checks otherwise
-  -- decompress a wide raw_data value independently. Do not materialize the full
-  -- raw JSON relation; only the small final provenance projection is retained.
-  CROSS JOIN LATERAL (
-    SELECT l.external_id, l.raw_data #> '{{}}'::text[] AS raw_data
-    OFFSET 0
-  ) AS decoded
-  CROSS JOIN LATERAL (
-    SELECT {FRESHNESS_PAYLOAD_SQL} AS payload
-    OFFSET 0
-  ) AS persisted
-  CROSS JOIN LATERAL jsonb_to_record(
-    coalesce(persisted.payload, '{{}}'::jsonb)
-  ) AS observed(
-    "inventoryObservedAt" text,
-    "detailObservedAt" text,
-    "freshnessProvenance" jsonb
-  )
-  CROSS JOIN LATERAL jsonb_to_record(
-    coalesce(observed."freshnessProvenance", '{{}}'::jsonb)
-  ) AS provenance(
-    "generationId" text,
-    "detailScope" text,
-    "cacheDisposition" text
-  )
-  WHERE l.deleted_at IS NULL
+{FRESHNESS_GENERATIONS_RAW_SQL}
 ),
 active AS (
   SELECT * FROM raw
@@ -1004,36 +1136,13 @@ LEFT JOIN summary ON summary.source_key = definitions.source_key
 LEFT JOIN watermark ON watermark.source_key = definitions.source_key
 ORDER BY definitions.source_key;
 """,
-    "enrichment_queue_health": """
-SELECT
-  source_key,
-  count(*)::text AS backlog_count,
-  count(*) FILTER (WHERE attempts < 5)::text AS retry_count,
-  count(*) FILTER (WHERE attempts >= 5)::text AS dead_letter_count,
-  count(*) FILTER (
-    WHERE attempts >= 5
-      AND last_error = 'claimed but absent from enriched artifact'
-  )::text AS deterministic_failure_count,
-  count(*) FILTER (
-    WHERE attempts BETWEEN 1 AND 4
-      AND last_error = 'claimed but absent from enriched artifact'
-  )::text AS transient_failure_count,
-  count(*) FILTER (
-    WHERE attempts > 0
-      AND last_error IS DISTINCT FROM 'claimed but absent from enriched artifact'
-  )::text AS unclassified_failure_count
-FROM credeals.cre_enrichment_queue
-WHERE done_at IS NULL
-GROUP BY source_key
-ORDER BY source_key;
-""",
+    "enrichment_queue_health": _enrichment_queue_health_sql(),
     "quality_by_source": f"""
 WITH active AS (
   SELECT
     {SOURCE_KEY_SQL} AS source_key,
     l.*
-  FROM credeals.cre_listings l
-  JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
+  {LISTINGS_WITH_BROKERAGE_SQL}
   WHERE l.deleted_at IS NULL
 )
 SELECT
@@ -1048,7 +1157,7 @@ SELECT
       AND canonical_url !~* '^https?://'
   )::text AS bad_canonical_url,
   count(*) FILTER (WHERE title IS NULL OR btrim(title) = '')::text AS missing_title,
-  count(*) FILTER (WHERE raw_data IS NULL OR raw_data = '{{}}'::jsonb)::text AS missing_raw_data,
+  count(*) FILTER (WHERE {QUALITY_MISSING_RAW_SQL})::text AS missing_raw_data,
   count(*) FILTER (WHERE state IS NULL OR btrim(state::text) = '')::text AS missing_state,
   count(*) FILTER (WHERE state IS NOT NULL AND state::text !~ '^[A-Z]{{2}}$')::text AS invalid_state,
   count(*) FILTER (WHERE lat IS NULL OR lng IS NULL)::text AS missing_coords,
@@ -1086,9 +1195,8 @@ ORDER BY source_key;
 WITH active AS (
   SELECT
     {SOURCE_KEY_SQL} AS source_key,
-    l.*
-  FROM credeals.cre_listings l
-  JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
+    l.brokerage_id, l.external_id, l.source_url
+  {LISTINGS_WITH_BROKERAGE_SQL}
   WHERE l.deleted_at IS NULL
 ),
 dup_external AS (
@@ -1123,94 +1231,43 @@ WITH active AS (
   SELECT
     l.id,
     {SOURCE_KEY_SQL} AS source_key
-  FROM credeals.cre_listings l
-  JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
+  {LISTINGS_WITH_BROKERAGE_SQL}
   WHERE l.deleted_at IS NULL
 ),
 child_rows AS (
-  SELECT a.source_key, 'contacts' AS child_type, count(c.id) AS count
+  -- Count the matched join key so the existing listing_id indexes cover
+  -- these totals. Documents also need the boilerplate URL predicate.
+  SELECT a.source_key, 'contacts' AS child_type, count(c.listing_id) AS count
   FROM active a LEFT JOIN credeals.cre_listing_contacts c ON c.listing_id = a.id
   GROUP BY a.source_key
   UNION ALL
-  SELECT a.source_key, 'documents', count(d.id)
+  SELECT a.source_key, 'documents', count(d.listing_id)
   FROM active a LEFT JOIN credeals.cre_listing_documents d ON d.listing_id = a.id
     AND NOT {document_boilerplate_sql("d.url")}
   GROUP BY a.source_key
   UNION ALL
-  SELECT a.source_key, 'images', count(i.id)
+  SELECT a.source_key, 'images', count(i.listing_id)
   FROM active a LEFT JOIN credeals.cre_listing_images i ON i.listing_id = a.id
   GROUP BY a.source_key
   UNION ALL
-  SELECT a.source_key, 'media', count(m.id)
+  SELECT a.source_key, 'media', count(m.listing_id)
   FROM active a LEFT JOIN credeals.cre_listing_media m ON m.listing_id = a.id
   GROUP BY a.source_key
   UNION ALL
-  SELECT a.source_key, 'links', count(k.id)
+  SELECT a.source_key, 'links', count(k.listing_id)
   FROM active a LEFT JOIN credeals.cre_listing_links k ON k.listing_id = a.id
   GROUP BY a.source_key
 )
 SELECT source_key, child_type, count::text
 FROM child_rows
+UNION ALL
+-- Without an active parent the grouped count has no row for the first-load receipt.
+SELECT 'transwestern', 'images', '0'
+WHERE NOT EXISTS (SELECT 1 FROM active WHERE source_key = 'transwestern')
 ORDER BY source_key, child_type;
 """,
-    "bad_child_urls": """
-SELECT 'document_bad_url' AS check_name, count(*)::text AS count
-FROM credeals.cre_listing_documents d
-JOIN credeals.cre_listings l ON l.id = d.listing_id
-WHERE l.deleted_at IS NULL AND d.url !~* '^https?://'
-UNION ALL
-SELECT 'image_bad_url', count(*)::text
-FROM credeals.cre_listing_images i
-JOIN credeals.cre_listings l ON l.id = i.listing_id
-WHERE l.deleted_at IS NULL AND i.url !~* '^https?://'
-UNION ALL
-SELECT 'media_bad_url', count(*)::text
-FROM credeals.cre_listing_media m
-JOIN credeals.cre_listings l ON l.id = m.listing_id
-WHERE l.deleted_at IS NULL
-  AND (m.url !~* '^https?://' OR (m.embed_url IS NOT NULL AND m.embed_url !~* '^https?://'))
-UNION ALL
-SELECT 'link_bad_url', count(*)::text
-FROM credeals.cre_listing_links k
-JOIN credeals.cre_listings l ON l.id = k.listing_id
-WHERE l.deleted_at IS NULL AND k.url !~* '^https?://'
-UNION ALL
-SELECT 'contact_bad_profile_url', count(*)::text
-FROM credeals.cre_listing_contacts c
-JOIN credeals.cre_listings l ON l.id = c.listing_id
-WHERE l.deleted_at IS NULL AND c.profile_url IS NOT NULL AND c.profile_url !~* '^https?://'
-UNION ALL
-SELECT 'contact_bad_avatar_url', count(*)::text
-FROM credeals.cre_listing_contacts c
-JOIN credeals.cre_listings l ON l.id = c.listing_id
-WHERE l.deleted_at IS NULL AND c.avatar_url IS NOT NULL AND c.avatar_url !~* '^https?://'
-UNION ALL
-SELECT 'contact_bad_vcard_url', count(*)::text
-FROM credeals.cre_listing_contacts c
-JOIN credeals.cre_listings l ON l.id = c.listing_id
-WHERE l.deleted_at IS NULL AND c.vcard_url IS NOT NULL AND c.vcard_url !~* '^https?://'
-ORDER BY check_name;
-""",
-    "primary_child_conflicts": """
-SELECT child_type, count(*)::text AS listings
-FROM (
-  SELECT 'contacts' AS child_type, c.listing_id
-  FROM credeals.cre_listing_contacts c
-  JOIN credeals.cre_listings l ON l.id = c.listing_id
-  WHERE c.is_primary AND l.deleted_at IS NULL
-  GROUP BY c.listing_id
-  HAVING count(*) > 1
-  UNION ALL
-  SELECT 'images' AS child_type, c.listing_id
-  FROM credeals.cre_listing_images c
-  JOIN credeals.cre_listings l ON l.id = c.listing_id
-  WHERE c.is_primary AND l.deleted_at IS NULL
-  GROUP BY c.listing_id
-  HAVING count(*) > 1
-) conflicts
-GROUP BY child_type
-ORDER BY child_type;
-""",
+    "bad_child_urls": _bad_child_urls_sql(),
+    "primary_child_conflicts": _primary_conflicts(active=True),
     "orphans": """
 SELECT 'contacts' AS child_type, count(*)::text AS orphan_rows
 FROM credeals.cre_listing_contacts c
@@ -1257,9 +1314,88 @@ ORDER BY smoke;
 
 # Historical child conflicts remain visible but do not describe active inventory.
 # Keep this diagnostic outside QUERIES, whose rows feed operational quality gates.
-HISTORICAL_PRIMARY_CHILD_CONFLICTS_QUERY = QUERIES["primary_child_conflicts"].replace(
-    "l.deleted_at IS NULL", "l.deleted_at IS NOT NULL"
-)
+HISTORICAL_PRIMARY_CHILD_CONFLICTS_QUERY = _primary_conflicts(active=False)
+
+
+# Orphans have no surviving parent to attribute, and search smoke measures the
+# global search surface. Neither belongs in a brokerage report.
+GLOBAL_ONLY_QUERY_NAMES = frozenset(("orphans", "search_smoke"))
+BROKERAGE_QUERY_NAMES = tuple(name for name in QUERIES if name not in GLOBAL_ONLY_QUERY_NAMES)
+
+# The catalog is a cheap shared precondition. The optional probes already
+# carry their own exact artifact or source binding.
+_FAMILIES_WITHOUT_BROKERAGE = frozenset((
+    "lifecycle_schema_contract",
+    "artifact_run_jobs",
+    "transwestern_image_state",
+))
+
+
+def _scope_to_brokerage(name, sql, brokerage, *, projected=False):
+    """Add one brokerage's predicates to a family's own SQL.
+
+    Check each anchor's count, including the repeated joins in UNION branches.
+    A projected variant can omit a listings predicate only at a verified read of
+    the scoped temporary relation.
+    """
+    if name in _FAMILIES_WITHOUT_BROKERAGE:
+        return sql
+    failure = f"validation family cannot be limited to one brokerage: {name}"
+    if name in GLOBAL_ONLY_QUERY_NAMES:
+        raise ValueError(failure)
+    if name == "enrichment_queue_health":
+        if sql != QUERIES[name]:
+            raise ValueError(failure)
+        return _enrichment_queue_health_sql(brokerage)
+
+    slug = _sql_literal(brokerage)
+    owned = f"brokerage_id = (SELECT id FROM credeals.cre_brokerages WHERE slug = {slug})"
+    if name == "bad_child_urls":
+        if sql != QUERIES[name]:
+            raise ValueError(failure)
+        return _bad_child_urls_sql(owned)
+    listings = (("ON b.id = l.brokerage_id", 1, f" AND b.slug = {slug}"),)
+    primary = (("WHERE is_primary", 2,
+                f" AND listing_id IN (SELECT id FROM credeals.cre_listings WHERE {owned})"),)
+    if projected and name in (*_SHARED_ATTRIBUTION_QUERIES, "freshness_generations"):
+        projection_anchor = {
+            "child_counts": f"FROM {VALIDATION_PROJECTION} l",
+            "freshness_generations": f"FROM {VALIDATION_PROJECTION} observed",
+        }.get(name, f"JOIN {VALIDATION_PROJECTION} p ON p.id = l.id")
+        listings = ((listings[0][0], 0, ""), (projection_anchor, 1, ""))
+    if projected and name == "historical_primary_child_conflicts":
+        primary = (("WHERE is_primary", 0, ""), (f"TABLE {PRIMARY_SUMMARY}", 1, ""))
+
+    predicates = {
+        "totals": (
+            ("FROM credeals.cre_listings WHERE deleted_at IS NULL", 1, f" AND {owned}"),
+            *((f"FROM credeals.{view}", 1, f" WHERE {owned}") for view in (
+                "v_cre_listings_full", "v_cre_active_for_sale", "v_cre_active_for_lease")),
+        ),
+        "source_counts": listings,
+        "inventory_generation_fingerprints": (
+            *listings, ("FROM credeals.cre_source_index", 1, f" WHERE {owned}")),
+        "freshness_generations": listings,
+        "inventory_only_index": (
+            ("ON b.slug = definitions.brokerage_slug", 2, f" AND b.slug = {slug}"),),
+        "quality_by_source": listings,
+        "listing_basis_quality": listings,
+        "coordinate_conflicts": listings,
+        "duplicates": listings,
+        "child_counts": (*listings, (
+            "WHERE NOT EXISTS (SELECT 1 FROM active WHERE source_key = 'transwestern')",
+            1, f" AND {slug} = 'transwestern'",
+        )),
+        "primary_child_conflicts": primary,
+        "historical_primary_child_conflicts": primary,
+    }[name]
+    if name == "totals" and sql.count(_MARKET_COUNT) != 1:
+        raise ValueError(failure)
+    for anchor, count, predicate in predicates:
+        if sql.count(anchor) != count:
+            raise ValueError(failure)
+        sql = sql.replace(anchor, anchor + predicate)
+    return sql.replace(_MARKET_COUNT, _UNSCOPED_MARKET)
 
 
 def parse_tsv(output):
@@ -1281,7 +1417,10 @@ def parse_tsv(output):
 def queries_for_profile(
     profile=FULL_VALIDATION_PROFILE, *, expected_artifact_run_key=None
 ):
-    """Select unchanged SQL; reduced preflight never substitutes for readback."""
+    """Select unchanged SQL; reduced preflight never substitutes for readback.
+
+    A brokerage audit omits global-only families. The runner adds its predicates.
+    """
     if not isinstance(profile, str) or profile not in VALIDATION_AUDIT_SCOPES:
         raise ValueError("unknown validation profile")
     if profile == CHECKPOINT_PREFLIGHT_PROFILE:
@@ -1294,7 +1433,8 @@ def queries_for_profile(
             for name, sql in QUERIES.items()
             if name in CHECKPOINT_PREFLIGHT_QUERY_NAMES
         }
-    queries = dict(QUERIES)
+    names = BROKERAGE_QUERY_NAMES if profile == BROKERAGE_PROFILE else QUERIES
+    queries = {name: QUERIES[name] for name in names}
     queries["historical_primary_child_conflicts"] = (
         HISTORICAL_PRIMARY_CHILD_CONFLICTS_QUERY
     )
@@ -1329,14 +1469,19 @@ def _report_profile(report):
         "audit_scope"
     ) != VALIDATION_AUDIT_SCOPES[profile]:
         raise ValueError("validation report audit scope does not match its profile")
+    if ("audit_brokerage" in report) != (profile == BROKERAGE_PROFILE):
+        raise ValueError("validation report brokerage does not match its profile")
     return profile
 
 
-def require_checkpoint_preflight_report(report, *, expected_profile=None):
+def require_checkpoint_preflight_report(report, *, expected_profile=None, brokerage=None):
     """Fail closed on every before-report family consumed by checkpoints."""
     profile = _report_profile(report)
     if expected_profile is not None and profile != expected_profile:
         raise ValueError("validation report does not match the requested profile")
+    if brokerage is not None or profile == BROKERAGE_PROFILE:
+        require_brokerage_validation_report(report, brokerage)
+        return profile
     queries = report.get("queries")
     if report.get("ok") is not True or not isinstance(queries, dict):
         raise ValueError("checkpoint preflight report is unavailable")
@@ -1358,18 +1503,49 @@ def require_full_validation_report(report):
     if _report_profile(report) != FULL_VALIDATION_PROFILE:
         raise ValueError("a full validation report is required")
     if "validation_profile" in report or "audit_scope" in report:
-        queries = report.get("queries")
-        expected = set(QUERIES)
-        if isinstance(queries, dict) and "artifact_run_jobs" in queries:
-            expected.add("artifact_run_jobs")
-        if isinstance(queries, dict) and "atomic_settlement" in queries:
-            expected.add("atomic_settlement")
-        _require_query_families(queries, expected)
-        historical = report.get("historical_primary_child_conflicts")
-        if not isinstance(historical, list) or any(
-            not isinstance(row, dict) for row in historical
+        _require_audit_families(report, QUERIES, ("artifact_run_jobs", "atomic_settlement"))
+
+
+def require_brokerage_validation_report(report, brokerage):
+    """Accept the complete scoped audit for exactly the brokerage named."""
+    if (
+        _report_profile(report) != BROKERAGE_PROFILE
+        or brokerage not in SOURCE_KEYS_BY_SLUG
+        or report["audit_brokerage"] != brokerage
+        or report.get("ok") is not True
+    ):
+        raise ValueError("a validation report for the loaded brokerage is required")
+    optional = ("artifact_run_jobs",) if brokerage == "transwestern" else ()
+    _require_audit_families(report, BROKERAGE_QUERY_NAMES, optional)
+    fields = (*ENRICHMENT_QUEUE_COUNT_FIELDS, "ownership_conflict_count")
+    for row in report["queries"]["enrichment_queue_health"]:
+        counts = (row.get(field) for field in fields)
+        if any(
+            not isinstance(count, str) or not re.fullmatch(r"[0-9]+", count)
+            for count in counts
         ):
-            raise ValueError("full validation historical diagnostic is incomplete")
+            raise ValueError("brokerage enrichment queue counts are incomplete or malformed")
+
+
+def require_audit_report(report, brokerage=None):
+    """Require a full audit unless the caller names the brokerage it expects."""
+    if brokerage is None:
+        require_full_validation_report(report)
+    else:
+        require_brokerage_validation_report(report, brokerage)
+
+
+def _require_audit_families(report, required, optional):
+    queries = report.get("queries")
+    expected = set(required)
+    if isinstance(queries, dict):
+        expected.update(name for name in optional if name in queries)
+    _require_query_families(queries, expected)
+    historical = report.get("historical_primary_child_conflicts")
+    if not isinstance(historical, list) or any(
+        not isinstance(row, dict) for row in historical
+    ):
+        raise ValueError("validation historical diagnostic is incomplete")
 
 
 def _run_psql_script(psql, db_url, script, *, variables=None, timeout=None):
@@ -1435,6 +1611,121 @@ def _run_psql_script(psql, db_url, script, *, variables=None, timeout=None):
 # Backslashes in string literals (the document boilerplate regexes in child_counts) are literal
 # only with standard_conforming_strings on, so every read-only validation transaction pins it.
 PIN_STRING_LITERALS = "SET LOCAL standard_conforming_strings = on;"
+
+# Report profiles start with source_counts before these consumers. Keep
+# standalone and caller-supplied SQL runnable without a session relation.
+VALIDATION_PROJECTION = "pg_temp.cre_validate_listings"
+PRIMARY_SUMMARY = "pg_temp.cre_validate_primary"
+_SHARED_ATTRIBUTION_QUERIES = (
+    "inventory_generation_fingerprints",
+    "quality_by_source",
+    "listing_basis_quality",
+    "coordinate_conflicts",
+    "duplicates",
+    "child_counts",
+)
+
+
+def _shared_validation_queries(queries):
+    """Return the narrow once-per-snapshot projection and its query variants."""
+    canonical_batch = {"source_counts", "duplicates", "quality_by_source", "child_counts"}
+    if any(queries.get(name) != QUERIES[name] for name in canonical_batch):
+        return "", {}
+    ordered_names = tuple(queries)
+    shareable = set(ordered_names[ordered_names.index("source_counts") + 1 :])
+    if "atomic_settlement" in queries:
+        # The settlement lock requires a new snapshot so it cannot share.
+        shareable.difference_update(ordered_names[ordered_names.index("atomic_settlement") :])
+        if "source_counts" not in ordered_names[: ordered_names.index("atomic_settlement")]:
+            return "", {}
+    if canonical_batch - {"source_counts"} - shareable:
+        return "", {}
+
+    def uses_projection(name):
+        return name in shareable and queries[name] == QUERIES[name]
+
+    fields = [
+        "l.id",
+        SOURCE_COUNTS_FIELDS_SQL,
+        f"({QUALITY_MISSING_RAW_SQL.replace('raw_data', 'decoded.raw_data')}) AS missing_raw_data",
+    ]
+    if uses_projection("listing_basis_quality"):
+        fields.append(
+            f"({CLOSED_PRICE_TEXT_SQL.replace('raw_data', 'decoded.raw_data')}) AS closed_price_text"
+        )
+    joins = f"  {LISTINGS_WITH_BROKERAGE_SQL}\n  {DECODED_LISTING_SQL}"
+    if uses_projection("freshness_generations"):
+        # Keep freshness casts and nested provenance validation in their own
+        # query frame. Retain only the selected fields of the admitted payload.
+        fields.extend(
+            (
+                'observed."inventoryObservedAt"',
+                'observed."detailObservedAt"',
+                'observed."freshnessProvenance"',
+            )
+        )
+        joins += f"""
+  CROSS JOIN LATERAL (
+    SELECT CASE WHEN l.deleted_at IS NULL THEN {FRESHNESS_PAYLOAD_SQL} END AS payload
+    OFFSET 0
+  ) AS persisted
+  {OBSERVED_FRESHNESS_SQL}"""
+    columns = ",\n    ".join(fields)
+    projection = f"SELECT\n    {columns}\n{joins}"
+
+    variants = {
+        "source_counts": QUERIES["source_counts"].replace(
+            SOURCE_COUNTS_BASE_SQL,
+            f"  INSERT INTO {VALIDATION_PROJECTION}\n  {projection}\n  RETURNING *",
+        )
+    }
+    projection_join = f"""FROM credeals.cre_listings l
+  JOIN {VALIDATION_PROJECTION} p ON p.id = l.id"""
+    for name in _SHARED_ATTRIBUTION_QUERIES:
+        if not uses_projection(name):
+            continue
+        if name == "child_counts":
+            variants[name] = QUERIES[name].replace(SOURCE_KEY_SQL, "l.source_key").replace(
+                LISTINGS_WITH_BROKERAGE_SQL, f"FROM {VALIDATION_PROJECTION} l"
+            )
+            continue
+        sql = QUERIES[name].replace(SOURCE_KEY_SQL, "p.source_key")
+        sql = sql.replace(LISTINGS_WITH_BROKERAGE_SQL, projection_join).replace(
+            INDENTED_LISTINGS_WITH_BROKERAGE_SQL,
+            projection_join.replace("\n", "\n  "),
+        )
+        if name == "quality_by_source":
+            sql = sql.replace("l.*", "l.*, p.missing_raw_data").replace(
+                QUALITY_MISSING_RAW_SQL, "missing_raw_data"
+            )
+        if name == "listing_basis_quality":
+            sql = sql.replace("l.*", "l.*, p.closed_price_text").replace(
+                CLOSED_PRICE_TEXT_SQL, "closed_price_text"
+            )
+        variants[name] = sql
+
+    if uses_projection("freshness_generations"):
+        # The same provenance expansion, casts and grouping as the direct query.
+        raw = f"""  SELECT
+    observed.source_key,
+{FRESHNESS_GENERATION_FIELDS_SQL}
+  FROM {VALIDATION_PROJECTION} observed
+  {PROVENANCE_FRESHNESS_SQL}
+  WHERE observed.deleted_at IS NULL"""
+        variants["freshness_generations"] = QUERIES["freshness_generations"].replace(
+            FRESHNESS_GENERATIONS_RAW_SQL, raw
+        )
+    # Keep historical conflicts out of the active gate. Reuse only when both
+    # canonical frames see the same snapshot and the producer precedes its reader.
+    active, historical = "primary_child_conflicts", "historical_primary_child_conflicts"
+    if (uses_projection(active) and historical in shareable
+            and queries[historical] == HISTORICAL_PRIMARY_CHILD_CONFLICTS_QUERY
+            and ordered_names.index(active) < ordered_names.index(historical)):
+        variants[active] = _primary_conflicts(
+            active=True, rows=f"INSERT INTO {PRIMARY_SUMMARY} {PRIMARY_CONFLICTS_SQL} RETURNING *"
+        )
+        variants[historical] = _primary_conflicts(active=False, rows=f"TABLE {PRIMARY_SUMMARY}")
+    return projection, variants
 
 
 def run_query(psql, db_url, sql):
@@ -1675,13 +1966,56 @@ def parse_query_timings(output, query_names):
     return timings
 
 
-def _build_query_batch_script(queries):
-    statements = [
-        r"\o :CRE_VALIDATION_RESULTS",
+def _supports_shared_validation_projection(db_url):
+    """Use session state only on supported direct or session-pooler URLs."""
+    if not db_url:
+        return False
+    try:
+        target = urlsplit(db_url)
+        host = target.hostname or ""
+        return target.port in (None, 5432) and (
+            re.fullmatch(r"db\.[a-z0-9]{20}\.supabase\.co", host) is not None
+            or host.endswith(".pooler.supabase.com")
+        )
+    except ValueError:
+        return False
+
+
+def _build_query_batch_script(queries, *, share_projection=False, brokerage=None):
+    projection, variants = _shared_validation_queries(queries) if share_projection else ("", {})
+    if brokerage is not None:
+        queries = {name: _scope_to_brokerage(name, sql, brokerage) for name, sql in queries.items()}
+        # source_counts fills the projection the other variants read.
+        variants = {name: _scope_to_brokerage(name, sql, brokerage, projected=name != "source_counts")
+                    for name, sql in variants.items()}
+    shared_primary = "historical_primary_child_conflicts" in variants
+    statements = [r"\o :CRE_VALIDATION_RESULTS"]
+    if variants:
+        # CREATE is outside the read-only snapshot; the empty relation contains
+        # no data until source_counts fills it inside the snapshot. PostgreSQL
+        # allows INSERT on an existing temporary relation in READ ONLY mode.
+        statements.extend((
+            (
+                "SELECT NOT pg_is_in_recovery() "
+                "AND NOT current_setting('default_transaction_read_only')::boolean "
+                "AND has_database_privilege(current_database(), 'TEMP') "
+                r"AS share_validation_projection \gset"
+            ),
+            r"\if :share_validation_projection",
+            f"CREATE TEMP TABLE {VALIDATION_PROJECTION} AS\n{projection}\nWITH NO DATA;",
+        ))
+        if shared_primary:
+            statements.append(f"CREATE TEMP TABLE {PRIMARY_SUMMARY} (child_type text, active boolean, listings text);")
+        statements.append(r"\endif")
+    statements.extend((
         "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;",
         PIN_STRING_LITERALS,
-    ]
+    ))
     for ordinal, (name, sql) in enumerate(queries.items()):
+        if name == "totals" and sql == QUERIES["totals"]:
+            statements.append(r"SELECT current_user='cre_cloud_collector' AS cloud_role \gset")
+            restricted = sql.replace(_MARKET_COUNT, _RESTRICTED_MARKET)
+            sql = f"\\if :cloud_role\n{restricted}\n\\else\n{sql}\n\\endif"
         if name == "atomic_settlement":
             # Finish the ordinary consistent snapshot. A new READ COMMITTED
             # transaction takes a fresh statement snapshot *after* the lock.
@@ -1689,6 +2023,10 @@ def _build_query_batch_script(queries):
                                PIN_STRING_LITERALS, "SET LOCAL lock_timeout = '30s';",
                                lifecycle_transaction_lock_sql().removesuffix(";")
                                + rf" \g {os.devnull}"))
+        if name in variants:
+            sql = "\n".join((
+                r"\if :share_validation_projection", variants[name], r"\else", sql, r"\endif"
+            ))
         frame_id = _query_frame_id(ordinal, name)
         statements.extend(
             (
@@ -1701,19 +2039,39 @@ def _build_query_batch_script(queries):
                 f"\\echo {QUERY_TIMING_END_PREFIX}{frame_id}",
             )
         )
-    statements.extend(("ROLLBACK;", r"\o"))
+        if name == "source_counts" and variants:
+            # Autovacuum cannot see session-local tables. Without statistics
+            # the planner estimates very few active rows and probes each
+            # child index once per listing. Keep setup outside result frames.
+            statements.extend((
+                r"\if :share_validation_projection",
+                f"ANALYZE {VALIDATION_PROJECTION} (id, deleted_at, source_key);",
+                r"\endif",
+            ))
+    statements.append("ROLLBACK;")
+    if variants:
+        statements.append(r"\if :share_validation_projection")
+        if shared_primary:
+            statements.append(f"DROP TABLE {PRIMARY_SUMMARY};")
+        statements.extend((f"DROP TABLE {VALIDATION_PROJECTION};", r"\endif"))
+    statements.append(r"\o")
     return "\n".join(statements) + "\n"
 
 
-def run_queries_with_timings(psql, db_url, queries):
+def run_queries_with_timings(psql, db_url, queries, *, brokerage=None):
     """Run one read-only snapshot with isolated result and timing channels."""
+    script = _build_query_batch_script(
+        queries,
+        share_projection=_supports_shared_validation_projection(db_url),
+        brokerage=brokerage,
+    )
     with tempfile.TemporaryDirectory(prefix="cre-validate-results-") as temp_dir:
         result_path = Path(temp_dir) / "query-results.tsv"
         result_path.touch(mode=0o600)
         proc = _run_psql_script(
             psql,
             db_url,
-            _build_query_batch_script(queries),
+            script,
             variables={"CRE_VALIDATION_RESULTS": str(result_path)},
         )
         if proc.returncode != 0:
@@ -1778,6 +2136,13 @@ def render_markdown(report):
         parts.extend(
             [
                 "Reduced checkpoint before-collection audit only. This is not full validation or freshness proof.",
+                "",
+            ]
+        )
+    if report.get("validation_profile") == BROKERAGE_PROFILE:
+        parts.extend(
+            [
+                f"Audit of brokerage `{report['audit_brokerage']}` only. This is not a full audit.",
                 "",
             ]
         )
@@ -1874,9 +2239,14 @@ def main():
         "--profile",
         choices=tuple(VALIDATION_AUDIT_SCOPES),
         default=FULL_VALIDATION_PROFILE,
-        help="full by default; checkpoint-preflight is a reduced before-collection audit only",
+        help="full by default; checkpoint-preflight is a reduced before-collection audit only; "
+             "brokerage checks one brokerage around one batch load",
     )
+    parser.add_argument("--brokerage", choices=tuple(sorted(SOURCE_KEYS_BY_SLUG)), default=None,
+                        help="the one brokerage slug a brokerage profile audits")
     args = parser.parse_args()
+    if (args.brokerage is not None) != (args.profile == BROKERAGE_PROFILE):
+        parser.error("the brokerage profile and --brokerage must be supplied together")
     if args.expected_ingest_attempt is not None and (
         not re.fullmatch(r"[a-f0-9]{32}", args.expected_ingest_attempt)
         or not args.expected_artifact_run_key or not args.expected_db_target_sha256
@@ -1888,10 +2258,12 @@ def main():
     if args.expected_settlement_source is not None and args.expected_ingest_attempt is None:
         parser.error("atomic settlement requires a bound ingest attempt")
     if args.transwestern_image_state and (
-        args.profile != FULL_VALIDATION_PROFILE or not args.expected_artifact_run_key
-        or not args.expected_db_target_sha256
+        args.profile == CHECKPOINT_PREFLIGHT_PROFILE or args.brokerage not in (None, "transwestern")
+        or not args.expected_artifact_run_key or not args.expected_db_target_sha256
     ):
-        parser.error("Transwestern image state requires bound full validation")
+        parser.error("Transwestern image state requires bound full or Transwestern validation")
+    if args.brokerage and args.expected_artifact_run_key and not args.transwestern_image_state:
+        parser.error("a brokerage audit accepts an artifact probe only for Transwestern image state")
     try:
         queries = queries_for_profile(
             args.profile, expected_artifact_run_key=args.expected_artifact_run_key
@@ -1919,6 +2291,8 @@ def main():
         "query_timings": {},
         "psql_warnings": [],
     }
+    if args.brokerage is not None:
+        report["audit_brokerage"] = args.brokerage
     if args.expected_ingest_attempt is not None:
         report["artifact_run_probe"] = {
             "database_target_sha256": args.expected_db_target_sha256,
@@ -1931,12 +2305,12 @@ def main():
             "generation_id": args.expected_settlement_generation,
         }
     report["queries"], report["query_timings"], stderr = run_queries_with_timings(
-        psql, db_url, queries
+        psql, db_url, queries, brokerage=args.brokerage
     )
     _require_query_families(report["queries"], queries)
     if args.transwestern_image_state:
         report["transwestern_image_state"] = report["queries"].pop("transwestern_image_state")
-    if args.profile == FULL_VALIDATION_PROFILE:
+    if args.profile != CHECKPOINT_PREFLIGHT_PROFILE:
         report["historical_primary_child_conflicts"] = report["queries"].pop(
             "historical_primary_child_conflicts"
         )
@@ -1944,18 +2318,19 @@ def main():
     if warning:
         report["psql_warnings"].append(warning)
 
-    if args.format == "json":
-        rendered = json.dumps(report, indent=2, sort_keys=True) + "\n"
-    else:
-        rendered = render_markdown(report)
-
     if args.out:
         path = Path(args.out)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(rendered)
+        if args.format == "json":
+            # Persist the evidence before the checkpoint owner can clear audit debt.
+            atomic_write_json(path, report)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(render_markdown(report))
         print(f"wrote validation report: {path}", file=sys.stderr)
+    elif args.format == "json":
+        print(json.dumps(report, indent=2, sort_keys=True) + "\n")
     else:
-        print(rendered)
+        print(render_markdown(report))
 
 
 if __name__ == "__main__":

@@ -5,9 +5,9 @@ import json
 from datetime import UTC, datetime
 
 import pytest
-
 from avison.partition import SOURCE, project, stage
 from avison.settled_rate_limit import RATE_LIMIT_DETAIL_ERROR
+from avison.sql import _payload
 
 
 def spool_from_fixture(data, generation, attempt):
@@ -90,6 +90,37 @@ def test_rate_limit_preserves_verified_peers_without_claiming_coverage(capture, 
     assert proof["sourceSpoolSha256"] == attempt["avison-young_partial"]["sha256"]
     assert {row["external_id"] for row in stage(proof)} == {"9101", "9201"}
     assert all(entry["truncated"] for entry in proof["sources"])
+
+
+@pytest.mark.parametrize(("source_units", "staged_units"), [(9, 9), (9.0, 9), (9.5, None)])
+def test_positive_sql_stages_integer_units_and_preserves_source_evidence(
+    capture, source_units, staged_units
+):
+    rejected, records, manifest, attempt = capture
+    detail = next(
+        item["documents"][0]
+        for item in records
+        if item.get("kind") == "validated_detail" and item["transaction"] == "sale"
+    )
+    detail.update(units=source_units, parkingRatio=1.25)
+    raw, spool = bind_capture(rejected, records, attempt)
+    proof = project(raw, manifest, attempt, now=NOW, spool=spool)
+
+    staged = {row["external_id"]: row for row in stage(proof)}
+    payload = {
+        item["row"]["external_id"]: item
+        for item in _payload(proof, manifest["run_id"], "a" * 64, "1" * 32)
+    }
+
+    assert staged.keys() == payload.keys() == {"9101", "9201"}
+    assert staged["9101"]["units"] == staged_units
+    assert type(staged["9101"]["units"]) is type(staged_units)
+    assert payload["9101"]["row"]["units"] == staged_units
+    assert type(payload["9101"]["row"]["units"]) is type(staged_units)
+    assert payload["9101"]["row"]["parking_ratio"] == 1.25
+    recorded_units = payload["9101"]["evidence"]["listings"][0]["units"]
+    assert recorded_units == source_units
+    assert type(recorded_units) is type(source_units)
 
 
 def test_same_position_tenure_hold_excludes_only_its_identity(capture):

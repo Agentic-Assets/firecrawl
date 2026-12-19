@@ -20,7 +20,8 @@ VERDICT = "ok_additive_current_inventory"
 SCOPE = "additive_current_inventory"
 DAUM_SUBSET_SCOPE = "daum_verified_subset_v1"
 DAUM_SUBSET_SCOPE_V2 = "daum_verified_subset_v2"
-DAUM_SUBSET_POLICIES = ("tenure-only-v1", "tenure-and-empty-title-v2")
+DAUM_STABLE_POLICY = "stable-cards-v3"
+DAUM_SUBSET_POLICIES = ("tenure-only-v1", "tenure-and-empty-title-v2", DAUM_STABLE_POLICY)
 DAUM_SUBSET_STATUS = "qualified_partial_subset"
 DAUM_SUBSET_VERDICT = "ok_additive_verified_subset"
 
@@ -57,7 +58,7 @@ def subset_configuration(policy="tenure-only-v1") -> dict:
     """The separately approved DAUM-only partial scope; complete is unchanged."""
     require(policy in DAUM_SUBSET_POLICIES)
     result = {**configuration("daum-commercial"), "admission_scope": DAUM_SUBSET_SCOPE}
-    if policy == "tenure-and-empty-title-v2":
+    if policy in {"tenure-and-empty-title-v2", DAUM_STABLE_POLICY}:
         result.update(admission_scope=DAUM_SUBSET_SCOPE_V2, subset_policy=policy)
     return result
 
@@ -432,21 +433,7 @@ def interra_artifact_binding(
     }
 
 
-def _admit_interra(
-    artifact_path: Path,
-    manifest: dict,
-    report: dict,
-    *,
-    current_code_sha: str,
-    current_git_dirty: bool,
-    phase: str,
-) -> dict:
-    """Require the exact live first-seen gate in addition to provider evidence."""
-    require(phase in {"source", "aggregate"})
-    binding = interra_artifact_binding(
-        artifact_path, manifest, current_code_sha=current_code_sha,
-        current_git_dirty=current_git_dirty,
-    )
+def _validate_interra_gate(artifact_path, manifest, report, binding, *, phase):
     validate_report_scope(report, manifest, SOURCE, artifact_path)
     summary = report["summary"]
     require(
@@ -485,6 +472,36 @@ def _admit_interra(
             and gate.get("reason")
             == "complete current inventory admitted additively; historical baseline remains absent"
         )
+    return gate
+
+
+def verify_interra_singleton_gate(artifact_path, manifest, report, binding):
+    """Recheck an already-admitted gate for only the sealed Interra artifact."""
+    require(set(report["per_source"]) == {SOURCE})
+    gate = _validate_interra_gate(artifact_path, manifest, report, binding, phase="aggregate")
+    require(gate.get("verdict") == VERDICT)
+    require(report.get("scope") == {
+        "kind": SCOPE, "transactions": ["sale", "lease"], "whole_source_coverage": False,
+    })
+    return gate
+
+
+def _admit_interra(
+    artifact_path: Path,
+    manifest: dict,
+    report: dict,
+    *,
+    current_code_sha: str,
+    current_git_dirty: bool,
+    phase: str,
+) -> dict:
+    """Require the exact live first-seen gate in addition to provider evidence."""
+    require(phase in {"source", "aggregate"})
+    binding = interra_artifact_binding(
+        artifact_path, manifest, current_code_sha=current_code_sha,
+        current_git_dirty=current_git_dirty,
+    )
+    gate = _validate_interra_gate(artifact_path, manifest, report, binding, phase=phase)
     gate.update(
         raw_verdict="first_seen",
         raw_reason="no baseline row; cannot gate (first sight)",
@@ -499,7 +516,7 @@ def _admit_interra(
         "transactions": ["sale", "lease"],
         "whole_source_coverage": False,
     }
-    summary.update(mark_missing_safe_sources=[], mark_missing_safe_brokerages=[])
+    report["summary"].update(mark_missing_safe_sources=[], mark_missing_safe_brokerages=[])
     manifest["scope"].update(
         kind="collector_registry_additive_current_inventory",
         whole_source_coverage=False,

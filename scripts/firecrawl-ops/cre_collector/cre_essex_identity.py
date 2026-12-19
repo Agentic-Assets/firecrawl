@@ -628,7 +628,7 @@ WITH _stage AS (
 ), _src AS (
   SELECT b.id AS brokerage_id, s.* FROM _stage s JOIN credeals.cre_brokerages b ON b.slug = s.slug
 ), _essex_identity_claims AS ({incoming_claims_sql()}),
-_essex_historical_identity_claims AS ({historical_claims_sql()}),
+_essex_historical_identity_claims AS MATERIALIZED ({historical_claims_sql()}),
 _essex_conflicts AS ({historical_conflicts_sql(include_partner_rows=include_partner_rows)}){witness_cte}
 SELECT (SELECT count(*) FROM credeals.cre_brokerages WHERE slug = 'essex-realty') AS brokerages,
        (SELECT count(*) FROM _stage) AS staged, (SELECT count(*) FROM _src) AS joined,

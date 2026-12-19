@@ -5,9 +5,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-import cre_performance_report as report
 import pytest
-
 from test_cre_performance_report import (
     COMMAND,
     METRICS,
@@ -18,6 +16,7 @@ from test_cre_performance_report import (
     snapshot,
 )
 
+import cre_performance_report as report
 
 TWO_SOURCE_COVERAGE = "essex_pyramid_only_other_direct_sources_unknown"
 LEGACY_COVERAGE = "essex_only_other_direct_sources_unknown"
@@ -94,7 +93,7 @@ def test_malformed_direct_group_key_is_ignored_without_crashing(field, value):
     assert decoded([record]) == []
 
 
-def test_direct_cardinality_allows_exact_finite_eighteen_rows():
+def test_direct_cardinality_allows_exact_finite_role_matrix():
     records = [
         direct(source, transaction, role)
         for source, roles in (
@@ -103,11 +102,18 @@ def test_direct_cardinality_allows_exact_finite_eighteen_rows():
                 ["current_archive", "closed_archive", "sitemap", "detail"],
             ),
             ("pyramid-brokerage", ["current_archive", "detail"]),
+            ("matthews", ["sitemap", "detail"]),
         )
         for transaction in ("sale", "lease", "unknown")
         for role in roles
     ]
-    assert len(decoded(records)) == 18
+    records.extend(
+        direct("foundry-commercial", transaction, role)
+        for transaction in ("sale", "lease", "both", "unknown")
+        for role in ("sitemap", "facet", "detail")
+    )
+    assert len(decoded(records)) == 36
+    assert decoded([direct(transaction="both")]) == []
     assert decoded([*records, direct()]) == []
 
 
@@ -192,6 +198,8 @@ def test_real_mixed_typescript_producer_is_consumed_and_rendered(tmp_path):
           recordDirectProviderAttemptCompleted(token, {outcome:'succeeded',status:200});
         });
       }
+      const token = recordDirectProviderAttemptStarted('detail', 'foundry-commercial', true);
+      recordDirectProviderAttemptCompleted(token, {outcome:'succeeded',status:200,payloadBytes:234});
       recorder.flush(true);
     """
     completed = subprocess.run(
@@ -215,7 +223,9 @@ def test_real_mixed_typescript_producer_is_consumed_and_rendered(tmp_path):
     assert completed.returncode == 0, completed.stderr
     result = report.build_report(run, now=NOW)
     scrape = result["sources"][0]["commands"][0]["scrape"]
-    assert scrape["coverage"]["direct_provider_requests"] == TWO_SOURCE_COVERAGE
+    assert scrape["coverage"]["direct_provider_requests"] == (
+        "essex_pyramid_foundry_matthews_only_other_direct_sources_unknown"
+    )
     assert {
         (row["source"], row["transaction"]): row["attempts_completed"]
         for row in scrape["direct_provider_requests"]
@@ -223,7 +233,24 @@ def test_real_mixed_typescript_producer_is_consumed_and_rendered(tmp_path):
         ("essex-realty", "sale"): 1,
         ("pyramid-brokerage", "sale"): 1,
         ("pyramid-brokerage", "lease"): 1,
+        ("foundry-commercial", "both"): 1,
     }
     text = report.render(result)
     assert "Pyramid direct sale/current_archive" in text
     assert "Pyramid direct lease/current_archive" in text
+    assert "Foundry direct both/detail" in text
+    assert "decoded bytes 234.0 · bodies measured 1.0" in text
+
+
+def test_foundry_counters_and_payload_method_are_bounded(tmp_path):
+    record = direct("foundry-commercial", "both", "facet")
+    record.update(
+        payload_method="private-sentinel",
+        payload_bytes=1000,
+        refusals={"delay": 1, "private": "private-sentinel"},
+    )
+    result = saved_report(tmp_path, [record])
+    row = result["sources"][0]["commands"][0]["scrape"]["direct_provider_requests"][0]
+    assert row["refusals"]["delay"] == 1
+    assert row["retries"] is None and row.get("payload_bytes") is None
+    assert "sentinel" not in json.dumps(result)

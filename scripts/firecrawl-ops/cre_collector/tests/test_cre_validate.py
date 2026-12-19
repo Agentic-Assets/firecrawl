@@ -18,10 +18,9 @@ import json
 import sys
 from pathlib import Path
 
-import pytest
-
 # conftest.py already puts cre_collector/ on sys.path.
 import cre_validate
+import pytest
 from cre_ingest import source_key_from_values, source_key_sql
 from cre_validate import (
     LIFECYCLE_SCHEMA_CONTRACT_ITEMS,
@@ -361,19 +360,24 @@ def test_source_counts_frozen_query_changes_only_decoded_alias_and_mcgraw():
 
 def test_inventory_generation_fingerprint_matches_consumer_readback_tuple():
     sql = QUERIES["inventory_generation_fingerprints"]
-    assert "count(live_inventory.source_id)" in sql
+    assert "count(*) AS row_count" in sql
+    assert "coalesce(by_source.row_count, 0)::text" in sql
+    assert "LEFT JOIN by_source USING (source_id)" in sql
     assert "inventory_coverage.active_row_count" in sql
     assert "inventory_coverage.classified_row_count" in sql
     assert "inventory_coverage.unclassified_row_count" in sql
-    assert "max(live_inventory.row_updated_at)" in sql
-    assert "max(live_inventory.observation_at)" in sql
+    assert "max(row_updated_at)" in sql
+    assert "max(observation_at)" in sql
     assert SOURCE_KEY_SQL in sql
     assert "JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id" in sql
     assert (
-        "coalesce(source_identity.last_enumerated_at, canonical.last_seen_at)" in sql
+        "coalesce(si.last_enumerated_at, canonical.last_seen_at)" in sql
     )
     assert "si.source_key = canonical.source_id" in sql
-    assert "ORDER BY si.last_enumerated_at DESC NULLS LAST, si.id DESC" in sql
+    assert "max(last_enumerated_at) AS last_enumerated_at" in sql
+    assert "GROUP BY brokerage_id, external_id, source_key" in sql
+    assert "si.brokerage_id = canonical.brokerage_id" in sql
+    assert "si.external_id = canonical.external_id" in sql
     assert "WHERE l.deleted_at IS NULL" in sql
     assert "l.brokerage_id::text" not in sql
     assert "source_identity.source_key" not in sql
@@ -1110,6 +1114,115 @@ def test_run_queries_preserves_every_query_sql_byte_for_byte(monkeypatch):
     assert captured["script"].count("ROLLBACK;") == 1
 
 
+def test_brokerage_report_requires_its_own_query_families_and_queue_counts():
+    queries = {name: [] for name in cre_validate.BROKERAGE_QUERY_NAMES}
+    report = {
+        "ok": True,
+        "validation_profile": cre_validate.BROKERAGE_PROFILE,
+        "audit_scope": cre_validate.VALIDATION_AUDIT_SCOPES[cre_validate.BROKERAGE_PROFILE],
+        "audit_brokerage": "jll",
+        "queries": queries,
+        "historical_primary_child_conflicts": [],
+    }
+    assert cre_validate.require_checkpoint_preflight_report(report, brokerage="jll") == "brokerage"
+    with pytest.raises(ValueError, match="loaded brokerage"):
+        cre_validate.require_brokerage_validation_report(report, "svn")
+    with pytest.raises(ValueError, match="full validation report"):
+        cre_validate.require_full_validation_report(report)
+    for name in ("orphans", "search_smoke", "atomic_settlement"):
+        with pytest.raises(ValueError, match="query families"):
+            cre_validate.require_brokerage_validation_report({
+                **report, "queries": {**queries, name: []},
+            }, "jll")
+
+    queue = {field: "0" for field in cre_validate.ENRICHMENT_QUEUE_COUNT_FIELDS}
+    queue.update(source_key="jll-investor", ownership_conflict_count="1")
+    queries["enrichment_queue_health"] = [queue]
+    cre_validate.require_brokerage_validation_report(report, "jll")
+    for field, malformed in (("backlog_count", "-1"), ("ownership_conflict_count", None)):
+        queries["enrichment_queue_health"] = [{**queue, field: malformed}]
+        with pytest.raises(ValueError, match="queue counts"):
+            cre_validate.require_brokerage_validation_report(report, "jll")
+
+
+@pytest.mark.parametrize("share_projection", [False, True])
+def test_brokerage_sql_leaves_global_inventory_checks_to_other_profiles(share_projection):
+    queries = cre_validate.queries_for_profile(cre_validate.BROKERAGE_PROFILE)
+    assert not cre_validate.GLOBAL_ONLY_QUERY_NAMES.intersection(queries)
+    assert "orphans" in cre_validate.queries_for_profile(cre_validate.CHECKPOINT_PREFLIGHT_PROFILE)
+    assert cre_validate.GLOBAL_ONLY_QUERY_NAMES.issubset(cre_validate.queries_for_profile())
+    script = cre_validate._build_query_batch_script(queries, share_projection=share_projection, brokerage="jll")
+    assert "credeals.search_cre_listings(" not in script
+    assert "AS orphan_rows" not in script
+
+
+def test_brokerage_sql_refuses_one_unscoped_union_branch():
+    sql = QUERIES["bad_child_urls"].replace("WHERE l.deleted_at IS NULL", "WHERE (l.deleted_at IS NULL)", 1)
+    with pytest.raises(ValueError, match="cannot be limited to one brokerage: bad_child_urls"):
+        cre_validate._scope_to_brokerage("bad_child_urls", sql, "jll")
+
+
+@pytest.mark.parametrize(
+    "profile",
+    [cre_validate.FULL_VALIDATION_PROFILE, cre_validate.CHECKPOINT_PREFLIGHT_PROFILE],
+)
+def test_validation_profiles_share_one_narrow_projection_in_source_counts(profile):
+    queries = cre_validate.queries_for_profile(profile)
+    projection, variants = cre_validate._shared_validation_queries(queries)
+    decode = "l.raw_data #> '{}'::text[]"
+    assert projection.count(decode) == 1
+    script = cre_validate._build_query_batch_script(queries, share_projection=True)
+    analyze = "ANALYZE pg_temp.cre_validate_listings (id, deleted_at, source_key);"
+    assert script.count(analyze) == 1
+    assert script.index("INSERT INTO pg_temp.cre_validate_listings") < script.index(analyze)
+    assert script.index(analyze) < script.index(variants["child_counts"])
+    assert analyze not in cre_validate._build_query_batch_script(queries)
+    assert "count(i.listing_id)" in variants["child_counts"]
+    if profile == cre_validate.FULL_VALIDATION_PROFILE:
+        primary = variants["primary_child_conflicts"]
+        history = variants["historical_primary_child_conflicts"]
+        assert primary.count("credeals.cre_listing_images") == 1
+        assert "credeals." not in history
+        assert "WHERE NOT active" in history
+    else:
+        assert cre_validate.PRIMARY_SUMMARY not in script
+    assert variants["source_counts"].count(decode) == 1
+    assert all(decode not in sql for name, sql in variants.items() if name != "source_counts")
+    assert " AS raw_data" not in projection.split("FROM credeals.cre_listings", 1)[0]
+    assert ('observed."freshnessProvenance"' in projection) == (
+        profile == cre_validate.FULL_VALIDATION_PROFILE
+    )
+    for name, sql in queries.items():
+        if "raw_data" in sql:
+            assert name in variants
+
+
+@pytest.mark.parametrize(
+    ("host", "shared"),
+    [
+        ("db.abcdefghijklmnopqrst.supabase.co:5432", True),
+        ("aws-0-us-east-1.pooler.supabase.com", True),
+        ("aws-0-us-east-1.pooler.supabase.com:6543", False),
+        ("database.example.test:5432", False),
+        ("%2Ftmp%2Fpgbouncer:5432", False),
+        ("aws-0-us-east-1.pooler.supabase.com.example.test:5432", False),
+    ],
+)
+def test_validation_projection_requires_a_supported_session_endpoint(host, shared):
+    assert cre_validate._supports_shared_validation_projection(f"postgresql://user@{host}/postgres") == shared
+
+
+def test_cloud_totals_keep_listing_checks_without_classification_access():
+    script = cre_validate._build_query_batch_script({"totals": QUERIES["totals"]})
+    probe, choices = script.split(r"\if :cloud_role")
+    limited, ordinary = choices.split(r"\else")
+    assert probe.index("current_user='cre_cloud_collector'") < probe.index(r"\timing on")
+    assert "FROM credeals.v_cre_market_summary" not in limited
+    assert "'not granted'" in limited
+    assert QUERIES["totals"] in ordinary
+    assert limited.count("FROM credeals.") == 4
+
+
 def test_run_queries_failed_psql_cleans_script_and_result_tempfiles(monkeypatch):
     captured = {}
 
@@ -1146,7 +1259,7 @@ def _patch_main(monkeypatch):
     monkeypatch.setattr(
         cre_validate,
         "run_queries_with_timings",
-        lambda psql, url, queries: (
+        lambda psql, url, queries, **_kwargs: (
             {name: _DUMMY_ROWS for name in queries},
             {
                 name: {
@@ -1278,7 +1391,7 @@ def test_main_collects_warnings(monkeypatch, capsys):
     monkeypatch.setattr(
         cre_validate,
         "run_queries_with_timings",
-        lambda psql, url, queries: (
+        lambda psql, url, queries, **_kwargs: (
             {name: _DUMMY_ROWS for name in queries},
             {
                 name: {
@@ -1305,7 +1418,7 @@ def test_main_warnings_deduped(monkeypatch, capsys):
     monkeypatch.setattr(
         cre_validate,
         "run_queries_with_timings",
-        lambda psql, url, queries: (
+        lambda psql, url, queries, **_kwargs: (
             {name: _DUMMY_ROWS for name in queries},
             {
                 name: {
@@ -1357,7 +1470,7 @@ def test_main_terminates_transwestern_fragment_in_timed_batch(monkeypatch, capsy
     )
     monkeypatch.setattr(cre_validate, "find_psql", lambda: "psql")
 
-    def fake_run(_psql, _url, queries):
+    def fake_run(_psql, _url, queries, **_kwargs):
         captured["queries"] = dict(queries)
         return (
             {name: [{"value": "1"}] for name in queries},

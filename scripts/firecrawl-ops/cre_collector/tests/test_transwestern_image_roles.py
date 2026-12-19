@@ -112,6 +112,57 @@ def test_actual_two_and_three_pass_wrappers_are_fully_read():
         assert result["primary"] == ({"url": PHOTO, "basis": "provider_feed"} if len(passes) == 3 or passes[1] is b else None)
 
 
+def shared_detail_passes():
+    sale = listing(primary={"url": PHOTO, "basis": "provider_feed"}, exclusions=[template()])
+    sale.update(
+        transactionType="Sale/Lease", transwesternBucket="Sale or Lease", salePriceUsd=2500000,
+        transwesternBuildingFacts={"sourceUrl": URL, "bodySha256": "a" * 64, "observedAt": STAMP},
+    )
+    sale["rawTranswesternFeed"].update(
+        PageUrl="sample-property", BuildingName="Sample Property", FullAddress="100 Main Street",
+        City="Dallas", State="TX", ZipCode="75201",
+    )
+    sale["freshnessProvenance"].update(generationId="tw-generation", detailScope="detail_page")
+    lease = copy.deepcopy(sale)
+    lease.pop("salePriceUsd")
+    lease.update(transactionMode="lease", inventoryObservedAt="2026-10-19T20:10:00Z", leaseRateText="$17/SF")
+    lease["freshnessProvenance"]["cacheDisposition"] = "generation_cache"
+    return sale, lease
+
+
+def test_reused_detail_requires_both_staged_tenures_and_keeps_terms_and_role_proof():
+    sale, lease = shared_detail_passes()
+    row = staged(sale, lease)
+    assert row["transaction_type"] == "sale_or_lease"
+    assert row["sale_price_usd"] == 2500000
+    assert row["lease_rate_min"] == 17
+    assert role_proof(row) == {
+        "excluded": [template()], "primary": {"url": PHOTO, "basis": "provider_feed"},
+    }
+    with pytest.raises(ValueError, match="exact live sale observation"):
+        role_proof(staged(lease))
+
+
+@pytest.mark.parametrize("path,value", [
+    (("transactionMode",), "sale"),
+    (("transwesternBucket",), "Lease"),
+    (("freshnessProvenance", "generationId"), "different-generation"),
+    (("freshnessProvenance", "detailScope"), "inventory_feed"),
+    (("rawTranswesternFeed", "FullAddress"), "200 Main Street"),
+    (("rawTranswesternFeed", "PageUrl"), "different-slug"),
+    (("transwesternBuildingFacts", "bodySha256"), "b" * 64),
+    (("transwesternBuildingFacts", "observedAt"), "2026-10-19T20:30:00Z"),
+])
+def test_shared_detail_cannot_borrow_a_different_live_witness(path, value):
+    row = staged(*shared_detail_passes())
+    leaf = row["raw_data"]["secondary_pass"]
+    parent = leaf if len(path) == 1 else leaf[path[0]]
+    assert parent[path[-1]] != value
+    parent[path[-1]] = value
+    with pytest.raises(ValueError, match="Transwestern shared detail"):
+        role_proof(row)
+
+
 def test_retained_sale_gallery_cannot_be_deleted_using_lease_portrait_role():
     sale = listing(photos=[AVATAR], primary={"url": AVATAR, "basis": "property_gallery"})
     lease = listing(photos=[PHOTO], exclusions=[portrait()], transaction="lease")

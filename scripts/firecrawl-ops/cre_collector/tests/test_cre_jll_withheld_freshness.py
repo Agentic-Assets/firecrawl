@@ -189,3 +189,20 @@ def test_missing_freshness_is_not_filled_from_ingest_time():
     raw = row(payload)["raw_data"]
     assert "inventoryObservedAt" not in raw
     assert "generationId" not in raw["freshnessProvenance"]
+
+
+@pytest.mark.parametrize(
+    "marker, value", [("detailError", "hidden $3.25M"), ("preserveChildCollections", "true")]
+)
+def test_sparse_marker_survives_redaction_without_price_or_false_detail_proof(marker, value):
+    sparse = row({**listing(), marker: value})
+    merged = ingest.merge_rows(
+        copy.deepcopy(sparse), row({**listing(False), "transactionMode": "lease"})
+    )
+    for raw in (sparse["raw_data"], merged["raw_data"]["primary"]):
+        assert raw["jllPriceWithheld"] is True
+        assert raw[marker] is True
+        assert raw["inventoryObservedAt"] == INVENTORY
+        assert "detailObservedAt" not in raw
+        assert raw["freshnessProvenance"] == {"generationId": GENERATION}
+        assert "$3.25M" not in json.dumps(raw)

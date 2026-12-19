@@ -8,9 +8,14 @@ import math
 import os
 import re
 import stat
+import sys
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from limits_and_budgets import CRE_INDEPENDENT_FRESHNESS_CLOCK_RECHECK_MAX_SECONDS
 
 DAY = 86400
 TOKEN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,127}$")
@@ -47,6 +52,13 @@ def stamp(value):
 
 def count(value):
     return value if type(value) is int and value >= 0 else None
+
+
+def _target_id(config):
+    target = config.get("targetId")
+    if not isinstance(target, str) or not TOKEN.fullmatch(target):
+        raise ValueError("targetId must be a safe identifier")
+    return target
 
 
 def load_incidents(previous, target, scope, conditions, now):
@@ -102,12 +114,16 @@ def _feed_status(source, policy, raw, record, now, valid, condition):
         written = None
     complete = valid(record.get("lastCompleteObservationAt"))
     complete_id = record.get("completeEvidenceId")
+    # A qualified inventory-only job can have zero positive listing writes.
+    completed = (
+        valid(record.get("completeJobAt")) if "completeJobAt" in record else written
+    )
     if (
         not isinstance(complete_id, str)
         or not TOKEN.fullmatch(complete_id)
-        or written is None
+        or completed is None
         or complete is None
-        or complete > written
+        or complete > completed
     ):
         complete = None
     attempt, anchor = (
@@ -124,12 +140,29 @@ def _feed_status(source, policy, raw, record, now, valid, condition):
         if anchor
         else None
     )
+    # During initial commissioning, distinguish feeds still waiting for a
+    # worker from a missed launch. Existing stale observations always alert.
+    queued = (
+        policy.get("queueGrace") is True
+        and due is not None
+        and (attempt is None or (raw.get("inProgress") is True and attempt >= due))
+        and written is None
+        and complete is None
+        and now < due + timedelta(seconds=grace)
+    )
     started = due is not None and attempt is not None and attempt >= due
+    # The host only extends grace for saved feeds with a live batch owner.
+    awaiting_audit = (
+        raw.get("awaitingAudit") is True
+        and raw.get("inProgress") is True
+        and started
+        and now < due + timedelta(seconds=grace)
+    )
     condition(
         f"{source}:unknown_attempt",
         source,
         "unknown_attempt",
-        failing=due is None or attempt is None,
+        failing=(due is None or attempt is None) and not queued,
         recovered=started,
     )
     condition(
@@ -150,7 +183,7 @@ def _feed_status(source, policy, raw, record, now, valid, condition):
         f"{source}:coverage",
         source,
         f"{coverage}_complete_coverage",
-        failing=coverage != "fresh",
+        failing=coverage != "fresh" and not queued and not awaiting_audit,
         recovered=coverage == "fresh",
     )
     return written, {
@@ -158,8 +191,13 @@ def _feed_status(source, policy, raw, record, now, valid, condition):
         "lastAttemptAt": stamp(attempt),
         "lastVerifiedWriteAt": stamp(written),
         "lastCompleteObservationAt": stamp(complete),
+        "completeJobAt": stamp(completed)
+        if complete and "completeJobAt" in record
+        else None,
         "coverage": coverage,
         "heldCount": count(raw.get("heldCount")),
+        **({"inventoryExcludedCount": excluded}
+           if (excluded := count(raw.get("inventoryExcludedCount"))) else {}),
         "savedCount": count(raw.get("savedCount")),
         "unverifiedCount": count(raw.get("unverifiedCount")),
     }
@@ -207,7 +245,7 @@ def _reconcile(previous, target, scope, conditions, proofs, now):
     for key, current in conditions.items():
         prior = old.get(key)
         owner = current["scope"]
-        proof = proofs.get(owner)
+        proof = proofs.get(key, proofs.get(owner))
         if current["failing"]:
             active[key] = prior or {
                 "openedAt": stamp(now),
@@ -260,9 +298,7 @@ def evaluate(config, evidence, previous=None, *, now):
         for key in expected
     ):
         raise ValueError("invalid source key")
-    target = config.get("targetId")
-    if not isinstance(target, str) or not TOKEN.fullmatch(target):
-        raise ValueError("targetId must be a safe identifier")
+    target = _target_id(config)
     db = evidence.get("database") or {}
     captured = clock(db.get("checkedAt"))
     trusted = (
@@ -272,8 +308,15 @@ def evaluate(config, evidence, previous=None, *, now):
     )
     db_sources, attempts = db.get("sources") or {}, evidence.get("sources") or {}
     conditions, rows, proofs = {}, {}, {}
+    host_missing = (
+        "dailyStartAt" in config and evidence.get("hostAvailable") is not True
+    )
 
     def condition(key, owner, reason, *, failing, recovered):
+        # One SSH outage leaves every feed unknown. Keep prior incidents open
+        # without inventing a missed start for each unobservable worker.
+        if host_missing and owner in expected:
+            failing = recovered = False
         conditions[key] = {
             "scope": owner,
             "reason": reason,
@@ -305,17 +348,64 @@ def evaluate(config, evidence, previous=None, *, now):
         recovered=positive_fresh,
     )
 
+    full_save = None
     for source, policy in expected.items():
+        record = db_sources.get(source) or {}
         proofs[source], rows[source] = _feed_status(
             source,
             policy,
             attempts.get(source) or {},
-            db_sources.get(source) or {},
+            record,
             now,
             valid,
             condition,
         )
+        # A newer partial write cannot recover an old coverage incident.
+        proofs[f"{source}:coverage"] = clock(
+            rows[source]["completeJobAt"] or rows[source]["lastCompleteObservationAt"]
+        )
+        # A later standalone retry can advance feed freshness independently.
+        saved = valid(record.get("fullSeriesWriteAt"))
+        identity = record.get("fullSeriesEvidenceId")
+        if (
+            saved
+            and proofs[source]
+            and saved <= proofs[source]
+            and isinstance(identity, str)
+            and TOKEN.fullmatch(identity)
+            and (full_save is None or saved > full_save)
+        ):
+            full_save = saved
     if scope == "feeds":
+        if "dailyStartAt" in config:
+            # Aggregate saves can come from other collectors. Require a
+            # verified job from this cloud roster before declaring recovery.
+            cloud_save = max(
+                (proofs[key] for key in expected if proofs[key]), default=None
+            )
+            for key in ("host", "disk_unknown", "disk_exhaustion"):
+                proofs[f"pipeline:{key}"] = cloud_save
+            due = clock(config["dailyStartAt"])
+            start = clock(evidence.get("latestFullStartAt"))
+            alive = not host_missing
+            proofs["pipeline:launch"] = (
+                full_save if start and full_save and full_save >= start else None
+            )
+            condition(
+                "pipeline:host",
+                "pipeline",
+                "host_telemetry_unavailable",
+                failing=not alive,
+                recovered=alive,
+            )
+            started = alive and due and start and due <= start <= now
+            condition(
+                "pipeline:launch",
+                "pipeline",
+                "missed_daily_launch",
+                failing=alive and not started,
+                recovered=bool(started),
+            )
         _disk_conditions(evidence.get("disk") or {}, now, condition)
     active, events = _reconcile(previous, target, scope, conditions, proofs, now)
     report = {
@@ -377,6 +467,21 @@ def check(config, evidence, previous, *, now, sink):
     return report, state
 
 
+def _live_now(config, evidence):
+    target = _target_id(config)
+    database = evidence.get("database") or {}
+    captured = (
+        clock(database.get("checkedAt")) if database.get("targetId") == target else None
+    )
+    now = datetime.now(timezone.utc)
+    if captured is not None:
+        lead = (captured - now).total_seconds()
+        if 0 < lead <= CRE_INDEPENDENT_FRESHNESS_CLOCK_RECHECK_MAX_SECONDS:
+            time.sleep(lead)
+            now = datetime.now(timezone.utc)
+    return now
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -397,17 +502,22 @@ def main():
         return 0
     if not all((args.config, args.input, args.state)):
         parser.error("--config, --input and --state are required")
-    now = clock(args.now) if args.now else datetime.now(timezone.utc)
-    if now is None:
-        parser.error("--now requires an ISO timestamp with timezone")
+    now = None
+    if args.now is not None:
+        now = clock(args.now)
+        if now is None:
+            parser.error("--now requires an ISO timestamp with timezone")
     try:
         previous = read_cache(args.state)
         config = json.loads(args.config.read_text())
         if args.pipeline_only:
             config["scope"] = "pipeline"
+        evidence = json.loads(args.input.read_text())
+        if now is None:
+            now = _live_now(config, evidence)
         report, state = check(
             config,
-            json.loads(args.input.read_text()),
+            evidence,
             previous,
             now=now,
             sink=lambda event: None,

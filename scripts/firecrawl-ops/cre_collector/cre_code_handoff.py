@@ -650,7 +650,7 @@ def apply(args, release_raw, release, evidence, git, modules):
     baseline = preserved(release)
     classification = "precommit-failure"
     try:
-        with checkpoint.SharedLock(lock, recovery_required=True) as lease:
+        with checkpoint.SharedLock(lock, recovery_required=True, allow_pending_batch_audit=True) as lease:
             runner = Foreground(release, checkpoint, output, lock)
             admitted()
             runner.native("Hold", args.release, sha(release_raw), args.observation, args.authorization)
@@ -836,7 +836,7 @@ def apply_restoration(args, packet_raw, packet, evidence, git, modules, *, finit
     classification = "precommit-failure"
     failure_recorded = False
     try:
-        with checkpoint.SharedLock(lock, recovery_required=True) as lease:
+        with checkpoint.SharedLock(lock, recovery_required=True, allow_pending_batch_audit=True) as lease:
             try:
                 admitted()
                 readiness(packet, *modules, git, owned=True, evidence=evidence)

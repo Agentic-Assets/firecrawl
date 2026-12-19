@@ -96,6 +96,28 @@ def test_zero_unitless_floor_and_missing_address_keep_source_context():
     assert fields["elevator_count"]["body_sha256"] == "b" * 64
 
 
+def test_reused_lease_detail_preserves_the_live_sale_building_fields_after_merge():
+    data = artifact()
+    sale = data["listings"][0]
+    sale["transactionType"] = "Sale/Lease"
+    lease = copy.deepcopy(sale)
+    lease["transactionMode"] = "lease"
+    lease["inventoryObservedAt"] = data["runMeta"]["finishedAt"]
+    lease["freshnessProvenance"]["cacheDisposition"] = "generation_cache"
+    data["listings"].append(lease)
+
+    candidates = qualify(data)
+    assert set(candidates) == {id(sale)}
+    sale_row, lease_row = [
+        ingest.to_row(item, {}, data["runMeta"]["finishedAt"], building_candidates=candidates)
+        for item in (sale, lease)
+    ]
+    ingest.validate_duplicate_identity_before_merge(sale_row, lease_row)
+    canonical = ingest.merge_rows(sale_row, lease_row)
+    assert canonical["source_field_building"] == candidates[id(sale)]["values"]
+    assert canonical["transaction_type"] == "sale_or_lease"
+
+
 def test_mutated_source_identity_clock_and_scope_are_not_candidates():
     for key, value in (
         ("sourceUrl", "https://transwestern.com/property/other"),

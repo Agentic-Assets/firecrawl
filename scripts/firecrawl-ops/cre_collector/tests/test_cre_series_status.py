@@ -8,8 +8,9 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-import cre_series_status as status
 import pytest
+
+import cre_series_status as status
 
 
 def _manifest(series_dir: Path, *, updated: str = "2026-09-13T12:00:00+00:00") -> Path:
@@ -455,12 +456,11 @@ def test_child_progress_rejects_symlinked_manifest(tmp_path):
     assert status.child_progress(manifest, path, "jll") is None
 
 
-@pytest.mark.parametrize("payload", [b"{", b"x" * (4 * 1024 * 1024 + 1)])
-def test_child_progress_ignores_partial_or_oversized_manifest(tmp_path, payload):
+def test_child_progress_ignores_partial_manifest(tmp_path):
     path = _manifest(tmp_path / "series")
     manifest = status.load_manifest(path)
     run_dir, _ = _child_fixture(path, manifest)
-    (run_dir / "manifest.json").write_bytes(payload)
+    (run_dir / "manifest.json").write_bytes(b"{")
     assert status.child_progress(manifest, path, "jll") is None
 
 
@@ -556,7 +556,10 @@ def test_child_progress_reads_exact_source_detail_counter(
     manifest["sources"] = {source: {"state": "running"}}
     path.write_text(json.dumps(manifest), encoding="utf-8")
     manifest = status.load_manifest(path)
-    run_dir, _ = _child_fixture(path, manifest, source=source)
+    run_dir, child = _child_fixture(path, manifest, source=source)
+    # Historical, settled counters remain readable for legacy manifests.
+    child["sources"][source]["state"] = "collected"
+    (run_dir / "manifest.json").write_text(json.dumps(child), encoding="utf-8")
     (run_dir / "logs" / "collect.log").write_text(
         f"{source}/{transaction}: detail enriched {completed}/{total}\n",
         encoding="utf-8",
@@ -565,7 +568,7 @@ def test_child_progress_reads_exact_source_detail_counter(
     progress = status.child_progress(manifest, path, source)
 
     assert progress == {
-        "state": "collecting",
+        "state": "collected",
         "detail_pass": {
             "transaction": transaction,
             "completed": completed,
@@ -725,10 +728,15 @@ def test_fifo_child_log_cannot_hang_dashboard(tmp_path):
 
 
 def _running_pipeline_snapshot(tmp_path, *, peer="fetching", drift=None):
-    import cre_checkpoint_series as series
     from test_pipeline_configuration import (
-        PARENT_ATTEMPTS, PARENT_START, RUN_ID, config, qualified_child,
+        PARENT_ATTEMPTS,
+        PARENT_START,
+        RUN_ID,
+        config,
+        qualified_child,
     )
+
+    import cre_checkpoint_series as series
 
     directory = tmp_path / "series"
     run = directory / "runs" / RUN_ID
@@ -782,6 +790,19 @@ def test_pipeline_render_foregrounds_qualified_child_preserves_parent_json(tmp_p
     assert json.dumps(snapshot, sort_keys=True) == before
 
 
+def test_large_pipeline_manifest_stays_visible_and_bounded(tmp_path):
+    _running_pipeline_snapshot(tmp_path)
+    path = tmp_path / "series" / "manifest.json"
+    parent = status.load_manifest(path)
+    child = path.parent / parent["sources"]["cbre"]["checkpoint_run"] / "manifest.json"
+    # A single retained identity probe exceeded 6 MiB during a broad run.
+    raw = child.read_bytes()
+    child.write_bytes(raw.ljust(6_572_037))
+    assert status.pipeline_progress(parent, path)["verified"] == 1
+    child.write_bytes(raw.ljust(status.CHILD_MANIFEST_LIMIT + 1))
+    assert status.pipeline_progress(parent, path) is None
+
+
 def test_pipeline_all_children_verified_does_not_render_parent_complete(tmp_path):
     snapshot = _running_pipeline_snapshot(tmp_path, peer="all_verified")
     rendered = status.render(snapshot, color=False)
@@ -798,6 +819,40 @@ def test_pipeline_render_retains_failed_peer_without_whole_run_success(tmp_path)
     assert "1/2 qualified by audit/readback (50.0%)" in rendered
     assert "failed 1" in rendered
     assert "Parent recorded status running" in rendered
+
+
+@pytest.mark.parametrize(
+    ("audit", "interrupted", "missing", "expected", "row_phase"),
+    [
+        ("pending", False, False, "pending", "validating"),
+        ("pending", True, False, "owed_after_stop", "failed"),
+        ("failed", False, False, "failed", "failed"),
+        ("passed", False, True, "unverifiable", "failed"),
+        ("passed", False, False, "passed", "verified"),
+    ],
+)
+def test_batch_audit_visibility(tmp_path, audit, interrupted, missing, expected, row_phase):
+    from test_pipeline_configuration import PARENT_END, as_batch_load
+
+    _running_pipeline_snapshot(tmp_path)
+    path = tmp_path / "series" / "manifest.json"
+    parent = status.load_manifest(path)
+    run = path.parent / parent["sources"]["cbre"]["checkpoint_run"]
+    child_path = run / "manifest.json"
+    child = as_batch_load(run, json.loads(child_path.read_text()), audit)
+    child["sources"]["cbre"].update(state="ingested", pipeline_stage="verified")
+    if interrupted:
+        for manifest in (parent, child):
+            manifest.update(status="interrupted", finished_at=PARENT_END)
+    if missing:
+        (run / "batch-audit.json").unlink()
+    child_path.write_text(json.dumps(child), encoding="utf-8")
+
+    snapshot = status.build_snapshot(parent, path)
+    progress = snapshot["pipeline_progress"]
+    assert progress["batch_audit"] == expected
+    assert progress["rows"]["cbre"]["phase"] == row_phase
+    assert f"Batch full audit       {expected.replace('_', ' ')}" in status.render(snapshot, color=False)
 
 
 @pytest.mark.parametrize("drift", ["generation", "readback", "path"])
@@ -823,3 +878,97 @@ def test_partial_subset_counts_are_visible_and_malformed_counts_are_ignored(tmp_
     assert "100 refreshed, 2 held (inventory 102)" in status.render(snapshot, color=False)
     manifest["sources"]["jll"]["subset_counts"]["held"] = -1
     assert status.build_snapshot(manifest, path)["partial_subset_counts"] == []
+
+
+def test_board_follows_new_series_after_unreadable_snapshot(tmp_path, monkeypatch):
+    from reporting import series_board
+
+    first = _manifest(tmp_path / "first")
+
+    def check_frames(draw, read_page, interval):
+        assert interval == 5000
+        assert "first" in read_page(90, 16, 0)[0][0][0]
+        first.write_text("{", encoding="utf-8")
+        assert read_page(90, 16, 0)[0][0][1] == "Check"
+        _manifest(tmp_path / "second")
+        assert "second" in read_page(90, 16, 1)[0][0][0]
+
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setattr(status.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(status.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(series_board, "curses", type("Screen", (), {"wrapper": check_frames}))
+    assert status.main(["--board", "--board-root", str(tmp_path)]) == 0
+
+
+def test_board_colors_verified_and_failed_rows_and_pages(tmp_path):
+    from reporting.series_board import render
+
+    data = _running_pipeline_snapshot(tmp_path, peer="failed")
+    lines, page, pages = render(data, 80, 7, 0)
+    assert (page, pages) == (0, 2)
+    assert "JLL Main" in lines[5][0] and lines[5][1] == "Check"
+    lines, page, _ = render(data, 80, 7, 1)
+    assert page == 1
+    assert "CBRE" in lines[5][0] and lines[5][1] == "Sample"
+    assert "1/2 verified" in lines[1][0]
+
+
+@pytest.mark.parametrize("emitted, expected", [(307, 307), (0, 0), (True, None), (-1, None), (None, None)])
+def test_partial_counts_exclude_database_holds_and_preserve_verified_zero(emitted, expected):
+    checkpoint = {"artifact": {"staged_unique": 585}, "readback": {"whole_source_coverage": False}}
+    result = {"partial": True, "emitted_count": emitted, "database_held_count": 278}
+    assert status.verified_pipeline_counts("foundry-commercial", checkpoint, result) == (expected, True)
+    checkpoint["readback"]["expected_staged_unique"] = 585
+    assert status.verified_pipeline_counts("daum-commercial", checkpoint, result) == (None, True)
+
+
+def test_colliers_board_counts_verified_windows_without_claiming_distinct_ids():
+    checkpoint = {"partial_windows": [
+        {"state": "verified", "result": {"emitted_count": 15}},
+        {"state": "verified", "result": {"emitted_count": 8}},
+        {"state": "settled_no_write"},
+    ]}
+    assert status._board_row("verified", checkpoint, {}, source="colliers") == {
+        "phase": "verified", "partial": True, "count": 23,
+    }
+    assert status.verified_pipeline_counts("colliers", checkpoint, {}, unique=True) == (None, True)
+
+
+def test_board_keeps_verified_subset_distinct_and_ignores_bad_recovery():
+    from reporting.series_board import render
+
+    summary = {"partial": True, "emitted_count": 17}
+    subset = status._board_row("verified", {}, summary)
+    assert subset == {"phase": "verified", "count": 17, "partial": True}
+    assert status._board_row("failed", {"ingest_recovery": "bad"}, summary) == {"phase": "failed"}
+    data = {
+        "series_id": "test", "status": "running", "elapsed_seconds": 1, "total": 1,
+        "pipeline_progress": {
+            "source_workers": 4, "verified": 1, "failed": 0, "fetching": 0, "rows": {"matthews": subset},
+        },
+    }
+    text, role = render(data, 80, 10, 0)[0][5]
+    assert "Partial" in text and "17" in text and role == "Review"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell launcher")
+def test_cloud_launcher_reconnects_only_on_ssh_failure(tmp_path):
+    import subprocess
+
+    launcher = Path(__file__).resolve().parents[2] / "cre-watch.command"
+    for command, body in {
+        "ssh": 'echo "$@" >> calls; if [ ! -f retried ]; then touch retried; exit 255; fi; exit 2',
+        "sleep": "exit 0",
+    }.items():
+        script = tmp_path / command
+        script.write_text(f"#!/bin/sh\n{body}\n")
+        script.chmod(0o700)
+    result = subprocess.run(
+        [str(launcher), "--cloud"], cwd=tmp_path, check=False,
+        env={**os.environ, "PATH": f"{tmp_path}:/usr/bin:/bin"}, timeout=5,
+        capture_output=True,
+    )
+    calls = (tmp_path / "calls").read_text()
+    assert result.returncode == 2
+    assert calls.count("cre-ovh") == calls.count("--board-root") == 2
+    assert "cre-series-daily.service" in calls

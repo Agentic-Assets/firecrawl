@@ -10,7 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from matthews_partial.checkpoint import _read_private, admit_gate, recheck_candidate
+from matthews_partial.checkpoint import _read_private, recheck_gates
 from matthews_partial.fill import fill_sql, readback_sql
 
 
@@ -30,21 +30,28 @@ def context(artifact_path, envelope, *, code_sha, dirty, target_sha256, attempt_
     attempts = checkpoint.get("attempts") or []
     if not attempts or dirty or code_sha != manifest.get("collector_git_sha"):
         raise ValueError("Matthews partial code or attempt differs")
-    attempt = attempts[-1]
+    reports = (("source", copy.deepcopy(envelope["source_report"])), ("aggregate", copy.deepcopy(envelope["aggregate_report"])))
     binding = envelope["binding"]
-    for phase, name in (("source", "source_report"), ("aggregate", "aggregate_report")):
-        report = copy.deepcopy(envelope[name])
-        if (report.get("per_source", {}).get("matthews", {}).get("current_inventory_proof") != binding
-                or admit_gate(artifact, root, manifest, report, git_identity=lambda: (code_sha, dirty),
-                              target_sha256=target_sha256, phase=phase,
-                              settled_rcs=(0, 1, COHORT_SETTLED_FAILURE_EXIT)) != binding):
-            raise ValueError("Matthews partial gate claim changed")
-    candidate = recheck_candidate(root, manifest, attempt, git_identity=lambda: (code_sha, dirty),
-                                  target_sha256=target_sha256, settled_rcs=(0, 1, COHORT_SETTLED_FAILURE_EXIT))
+    if any(report.get("per_source", {}).get("matthews", {}).get("current_inventory_proof") != binding
+           for _, report in reports):
+        raise ValueError("Matthews partial gate claim changed")
+    candidate, checked = recheck_gates(
+        artifact, root, manifest, reports, git_identity=lambda: (code_sha, dirty),
+        target_sha256=target_sha256, settled_rcs=(0, 1, COHORT_SETTLED_FAILURE_EXIT),
+    )
+    if checked != binding:
+        raise ValueError("Matthews partial gate claim changed")
     sql_binding = {"artifact_sha256": binding["artifact_sha256"], "database_target_sha256": target_sha256,
                    "producer_sha": code_sha, "generation_id": manifest["run_id"], "attempt_id": attempt_id,
                    "started_at": candidate["started_at"], "finished_at": candidate["finished_at"]}
-    return {"binding": binding, "sql_binding": sql_binding, "rows": candidate["rows"]}
+    # derive() appends one verified observation per accepted row in this order.
+    # Keep transaction modes out of the SQL inputs and existing receipt digest.
+    rows = candidate["rows"]
+    transactions = {
+        row["external_id"]: ref["transaction"]
+        for row, ref in zip(rows, candidate["accepted_observations"], strict=True)
+    }
+    return {"binding": binding, "sql_binding": sql_binding, "rows": rows, "transactions": transactions}
 
 
 def run_ingest(args):
@@ -181,7 +188,8 @@ def run_readback(artifact_path, envelope, *, target_sha256, attempt_id, env_file
             or held != sorted(set(held)) or updated != sorted(set(updated))
             or not set(held) <= identities or not set(updated) <= identities - set(held)
             or not isinstance(reasons, dict) or set(reasons) != set(held)
-            or any(reason not in {"identity_conflict_or_unknown", "record_write_rejected"} for reason in reasons.values())
+            or any(reason not in {"identity_conflict_or_unknown", "no_existing_parent", "record_write_rejected"}
+                   for reason in reasons.values())
             or (verified == 0 and (held or updated or reasons))):
         raise ValueError("Matthews readback partition invalid")
     current_url, _ = load_db_url(env_file)
@@ -190,4 +198,10 @@ def run_readback(artifact_path, envelope, *, target_sha256, attempt_id, env_file
                     target_sha256=target_sha256, attempt_id=attempt_id)
     if database_target_fingerprint_from_url(current_url).get("value") != target_sha256 or again != bound:
         raise ValueError("Matthews readback inputs or target changed")
+    if verified == 1:
+        # Only the updated partition was saved. Held and unchanged peers do not count.
+        counts = {"sale": 0, "lease": 0}
+        for identity in updated:
+            counts[bound["transactions"][identity]] += 1
+        value["updated_transactions"] = counts
     return value

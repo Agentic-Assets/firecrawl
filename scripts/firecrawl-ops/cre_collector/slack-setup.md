@@ -29,11 +29,113 @@ The sender checks the workspace, pins the channel and uses the parent
 timestamp returned by [chat.postMessage](https://docs.slack.dev/reference/methods/chat.postMessage/)
 for each reply. Never use a personal Slack token.
 
+### Live progress on Linux
+
+The Linux launcher's bot start service uses `--starting --follow`. It posts
+once, keeps the acknowledged Slack timestamp in memory and edits that message
+with [chat.update](https://docs.slack.dev/reference/methods/chat.update/).
+The bot uses the same `chat:write` scope. There is no progress timer to install.
+
+```text
+☁️ CRE listings | Running 🔄
+██████████████░░░░░░░░░░   58%
+28 of 48 selected feeds finished
+24 complete  ·  3 partial  ·  1 failed
+Last verified  ·  SVN (partial)
+Collecting  ·  Cushman & Wakefield
+Checking  ·  Lee & Associates
+30 min elapsed  ·  Checked 15:51 UTC
+```
+
+The percentage rounds down and reaches 100% only when every selected feed
+has an outcome. Partial and failed outcomes advance the bar. It measures
+feed outcomes, not listing totals or time remaining.
+The observer checks local run records once a minute and combines changes
+into one edit. It refreshes the check time after 15 quiet minutes. The time
+shows when the observer checked, not when the last listing was saved.
+The last verified feed is the latest successful readback, including labeled
+partial results. A failure advances the counts without replacing that name.
+Missing or tied completion times hide the name. Up to two feeds appear on
+separate lines with their current stages, plus a count of any others.
+Missing evidence is reported as unavailable. On exit, look for the separate
+chart or warning and the verified breakdown in its thread.
+
+Use the matching Linux launcher and rendered start service in
+[PR #579](https://github.com/Agentic-Assets/firecrawl/pull/579). The start
+service runs alongside collection, pins the producer with a Linux process
+descriptor and uses the invocation ID, private receipt and lock to check
+ownership. No database, listing artifacts or external feed requests are needed.
+If the run ends before binding, only the result is expected. If the observer
+fails, check its journal and the independent result. A stale edit is never
+a reason to replay a write. For an immediate manual restart, let the prior
+observer exit first if you need a new progress post.
+
+To roll back, omit `--follow` from the start service for future runs.
+Plain `--starting` and webhook-only delivery retain one start post.
+Verify an authorized run by checking that the start timestamp stays the same
+through edits and that the final result has its own thread. Preview offline
+from the collector directory with synthetic counts.
+
+```sh
+PYTHONPATH=linux:.. python3 -c 'from cre_run_progress import card; from cre_progress_evidence import Progress; print(card(Progress(48,24,3,1,("svn",True),(("cushman-wakefield","Collecting"),("lee-associates","Checking"))), 1800)["text"])'
+```
+
+### Delivery fallbacks
+
 For legacy single-message delivery, use a different file containing only
 `SLACK_WEBHOOK_URL=<incoming webhook for the intended channel>`. The bot
 takes priority when configured. A bot error never triggers a webhook repost.
 Check the target channel and replies for partial delivery before retrying.
 Keep the Windows and Mac URL-only setup below separate.
+
+For the Linux chart, give the notifier's bot `files:write` and retain
+`chat:write`. Install `rsvg-convert` and DejaVu Sans on the notifier host
+(`librsvg2-bin` and `fonts-dejavu-core` on Ubuntu). Put only trusted
+directories on the notifier's `PATH`. The collector does not need these
+dependencies. The regular channel post shows the chart below the result
+summary and any warning. Replies carry the complete feed names, per-feed
+counts and coverage, and run diagnostics. Every chart uses two balanced rows
+with a common scale and one legend. An odd roster puts its extra feed in the
+first row. A single-feed roster leaves the second row empty.
+
+The bot [uploads privately](https://docs.slack.dev/reference/methods/files.completeUploadExternal/)
+and adds the Slack file ID to the regular message. Keep Slack credentials in
+the notifier's private `EnvironmentFile`. A renderer or private upload
+failure leaves text delivery available. If Slack explicitly rejects the chart
+parent with `invalid_blocks`, the notifier reuses the private file after waits
+of two and then four seconds when the delivery budget permits. Continued
+rejection leaves one text-only parent attempt. An unconfirmed parent or reply
+requires channel reconciliation before any manual retry. To roll back chart
+delivery, remove the renderer from the notifier's `PATH` or restore the
+previous reviewed notifier revision. Neither step requires a collector run.
+
+For a local image preview, run this from the collector directory. Use
+synthetic counts in shared previews.
+
+```bash
+PYTHONPATH=.:.. python3 - <<'PYTHON'
+from pathlib import Path
+from linux.cre_run_chart import build_chart_rows, render_png
+
+rows = build_chart_rows(
+    ["cbre", "cbre-dealflow", "jll", "jll-investor"],
+    {"cbre": (18, 21, 2, 1), "jll-investor": (0, 0, 0, 0)},
+    partial={"cbre"}, pending={"cbre-dealflow"}, held={"jll"},
+)
+Path("/tmp/cre-chart-preview.png").write_bytes(
+    render_png(rows, caption="Synthetic preview")
+)
+PYTHON
+```
+
+For a managed one-time result, supply the current registry's keys and a mapping
+from feed key to the four disjoint verified counts in the same order as
+above. Use `linux.cre_run_result.verified_chart_counts(result)` from the
+normal notifier import path when the exact receipt verifier supplied the
+result. Keys in `pending`, `failed`, `unverified`, and `held` have no counts.
+Pass the resulting PNG bytes to `linux.cre_slack_bot.send_thread(token, cards, chart_png=png)`.
+Put the accessible summary and major warnings in the first card. Keep the
+original audit and delivery pins for a supervised invocation.
 
 The summary counts verified brokerage listings. A property represented
 by multiple firms may occur more than once. Sale only, lease only, both
@@ -273,6 +375,6 @@ guaranteed outage-paging service.
 
 ## Pipeline terminal counts
 
-Opt-in pipeline invocations emit one terminal summary listing only brokerages whose sealed database unit passed the full audit and exact member readback. A settled failed pipeline, including a controlled deadline (124) or operator interruption (130), can retain independently verified brokerage totals and sale/lease breakdowns while its overall status remains **Needs attention**. Controlled startup publishes a plain series-directory locator alongside its JSON handshake; this only selects the bounded reader and supplies no success authority. Interrupted parent attempts bind the exact child/control; the verified child unit remains the count authority. Failed and pending brokerages are named with verified counts unavailable; collected counts are never substituted. Unknown commit outcomes, unfinished units or unconfirmed cleanup keep the summary unavailable. Partial results never claim all-source completion or sum brokerage counts into a global unique-property total. See [Start Here](START_HERE.md#opt-in-stage-overlap).
+Opt-in pipeline invocations emit one terminal summary listing only brokerages whose sealed database unit passed its audit and exact member readback. In a batch of several sources the batch's one full audit must also have passed. A settled failed pipeline, including a controlled deadline (124) or operator interruption (130), can retain independently verified brokerage totals and sale/lease breakdowns while its overall status remains **Needs attention**. Controlled startup publishes a plain series-directory locator alongside its JSON handshake; this only selects the bounded reader and supplies no success authority. Interrupted parent attempts bind the exact child/control; the verified child unit remains the count authority. Failed and pending brokerages are named with verified counts unavailable; collected counts are never substituted. Unknown commit outcomes, unfinished units or unconfirmed cleanup keep the summary unavailable. Partial results never claim all-source completion or sum brokerage counts into a global unique-property total. See [Start Here](START_HERE.md#opt-in-stage-overlap).
 
 Policy-supported inventory-only index entries are verified separately by their exact generation-bound readback. Canonical property totals and sale/lease counts exclude those entries; index entries make no parent-detail refresh claim. Missing or failed index evidence keeps the summary unavailable.

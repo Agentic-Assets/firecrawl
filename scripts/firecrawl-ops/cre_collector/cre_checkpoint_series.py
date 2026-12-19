@@ -58,6 +58,8 @@ from cre_owned_processes import (
     settle_owned_groups,
 )
 from cre_performance_report import save_report
+from cre_platform import default_pipeline_workers
+from cre_refresh_pipeline import resolve_source_workers
 from scheduling.source_holds import REFUSAL_ERRORS, settled_dependency_hold, verified_serial_refusal
 from cre_resource_recovery import (
     DEFAULT_LOW_CPU_PERCENT,
@@ -89,7 +91,9 @@ from reporting.partial_qualification import (
     colliers_main_held_summary,
     colliers_partial_child,
     franklin_partial_child,
+    interra_ingest_settled,
     interra_partial_child,
+    interra_readback_matches,
     lyon_partial_child,
     matthews_partial_child,
     partial_member_report_matches,
@@ -198,8 +202,8 @@ def series_config(
     current_inventory.validate_options(admissions, sources, ("sale", "lease"), pipeline=pipeline, daum_verified_subset=admit_daum_verified_subset, daum_subset_policy=daum_subset_policy)
     if admit_baseline_hold_additively and (list(sources) != ["savills"] or pipeline or admissions):
         raise ValueError("baseline-hold admission requires a Savills-only serial series without other admissions")
-    workers = (2 if pipeline else 1) if source_workers is None else source_workers
-    if type(workers) is not int or not 1 <= workers <= 4 or (not pipeline and workers != 1):
+    workers = resolve_source_workers(pipeline, source_workers)
+    if not pipeline and workers != 1:
         raise ValueError("source-workers must be 1–4 in pipeline mode; serial series requires 1")
 
     recovery_config = recovery or RecoveryConfig()
@@ -669,6 +673,7 @@ def load_resume_manifest(
     git_sha: str,
     config: Mapping[str, Any],
     database_target: Mapping[str, str] | None = None,
+    reuse_pipeline_width: bool = False,
 ) -> dict[str, Any]:
     try:
         value = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -682,6 +687,13 @@ def load_resume_manifest(
         raise SeriesError("unsupported checkpoint-series manifest")
     if value.get("collector_git_sha") != git_sha:
         raise SeriesError("cannot resume series with a different collector Git SHA")
+    if reuse_pipeline_width and config.get("pipeline") is True:
+        # Fresh-run defaults must not change the width of a settled series.
+        recorded = value.get("config")
+        width = recorded.get("source_workers") if isinstance(recorded, dict) else None
+        if type(width) is not int or not 1 <= width <= 4:
+            raise SeriesError("invalid recorded pipeline worker count")
+        config = {**config, "source_workers": width}
     if not _exact_json_equal(value.get("config"), dict(config)):
         raise SeriesError("resume configuration differs from the series manifest")
     if database_target is not None and not _exact_json_equal(
@@ -2020,6 +2032,7 @@ def _verified_pipeline_source_state(child, source, config):
         or (source == "pyramid-brokerage" and pyramid_partial_child(child))
         or (source == "jll-investor" and jll_partial_child(child))
         or (source == "essex-realty" and essex_positive_child(child))
+        or (source == "interra-realty" and interra_partial_child(child))
         or (source == "franklin-street" and franklin_partial_child(child))
         or (source == "matthews" and matthews_partial_child(child))
         or colliers_subset
@@ -2037,7 +2050,22 @@ def _verified_pipeline_source_state(child, source, config):
     return "qualified_partial_subset" if partial else "complete"
 
 
-def reconcile_pipeline_series(series_dir: Path, manifest: dict, *, publish: bool = True) -> None:
+def _record_qualified_pipeline_result(row, child, source):
+    result = child["pipeline"]["source_results"][source]
+    row["pipeline_result"] = result
+    if source == "pyramid-brokerage" and pyramid_partial_child(child):
+        row["subset_counts"] = pyramid_subset_counts(child)
+    elif source == "interra-realty" and interra_partial_child(child, result=result):
+        proof = child["sources"][source]["readback"]["interra_identity_proof"]
+        row["subset_counts"] = {
+            "inventory": proof["staged_count"],
+            "emitted": proof["emitted_count"],
+            "held": len(proof["held_external_ids"]),
+        }
+
+
+def reconcile_pipeline_series(series_dir: Path, manifest: dict, *, publish: bool = True,
+                              require_batch_audit: bool = True) -> None:
     """Recover observations from the same exact terminal owner, never replay."""
     sources = manifest["config"]["sources"]
     refs = {manifest["sources"][key].get("checkpoint_run") for key in sources}
@@ -2102,6 +2130,7 @@ def reconcile_pipeline_series(series_dir: Path, manifest: dict, *, publish: bool
                 parent_finished_at=utc_now(),
                 unit_cache=unit_cache,
                 parent_attempts=row["attempts"],
+                require_batch_audit=require_batch_audit,
             )
             else ("failed_source" if ((child.get("sources", {}).get(key, {}).get("state") in {
                 "collect_failed", "artifact_rejected", "gate_failed", "gate_blocked",
@@ -2117,9 +2146,7 @@ def reconcile_pipeline_series(series_dir: Path, manifest: dict, *, publish: bool
         )
         if row["state"] in {"complete", "qualified_partial_subset"}:
             row["error"] = None
-            row["pipeline_result"] = child["pipeline"]["source_results"][key]
-            if key == "pyramid-brokerage" and pyramid_partial_child(child):
-                row["subset_counts"] = pyramid_subset_counts(child)
+            _record_qualified_pipeline_result(row, child, key)
         row["attempts"][-1]["finished_at"] = child["finished_at"]
     if publish:
         save_manifest(series_dir, manifest)
@@ -2146,7 +2173,8 @@ def reconcile_settled_interruption(series_dir: Path, manifest: dict, control) ->
     manifest["sources"] = candidate["sources"]
 
 
-def scheduled_deadline_priority(out_root: Path, current_dir: Path, manifest: dict) -> dict | None:
+def scheduled_deadline_priority(out_root: Path, current_dir: Path, manifest: dict,
+                                *, duration_priority: bool = False) -> dict | None:
     """Derive an order from the latest matching locally settled deadline.
 
     This changes scheduling order only. Every selected source is still run in
@@ -2154,7 +2182,15 @@ def scheduled_deadline_priority(out_root: Path, current_dir: Path, manifest: dic
     """
     from cre_series_control import read_receipt
     from cre_series_status import _read_regular_file
-    from scheduling.priority import after_deadline
+    from scheduling.priority import after_deadline, collection_times, mixed_order
+    from cre_checkpoint_refresh import COHORT_EXCLUSIVE_SOURCE_KEYS
+    from limits_and_budgets import (
+        CRE_DISPATCH_HISTORY_DAYS, CRE_DISPATCH_HISTORY_RUNS,
+        CRE_NOTIFICATION_PIPELINE_CHILD_MANIFEST_MAX_BYTES as child_limit,
+    )
+
+    history = []
+    provenance = []
 
     try:
         if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z", current_dir.name):
@@ -2189,12 +2225,22 @@ def scheduled_deadline_priority(out_root: Path, current_dir: Path, manifest: dic
                 continue
             # Never fall back to an older matching run if the latest cannot be
             # qualified: the full default scope remains eligible as usual.
-            if prior.get("status") != "interrupted":
-                return None
+            deadline = prior.get("status") == "interrupted"
+            if history and deadline:
+                break
+            if not deadline:
+                if (not duration_priority or prior.get("status") not in {"complete", "qualified_partial_subset", "failed"}
+                        or not _exact_json_equal(prior_config, manifest["config"])
+                        or prior_config.get("page_cap") != 0):
+                    break
+                age = (_parse_utc_timestamp(manifest["started_at"], field="start")
+                       - _parse_utc_timestamp(prior["finished_at"], field="finish"))
+                if not timedelta(0) <= age <= timedelta(days=CRE_DISPATCH_HISTORY_DAYS):
+                    break
             invocation = (prior.get("latest_invocation_control") or {}).get("invocation_id")
             receipt = read_receipt(prior_dir, invocation)
             last = receipt.get("last_checkpoint") or {}
-            if (receipt.get("status") != "deadline_interrupted"
+            if (receipt.get("status") != ("deadline_interrupted" if deadline else prior["status"])
                     or receipt.get("local_settlement") != "confirmed"):
                 return None
             refs = {row.get("checkpoint_run") for row in prior["sources"].values()}
@@ -2213,22 +2259,40 @@ def scheduled_deadline_priority(out_root: Path, current_dir: Path, manifest: dic
                     or (source_dir / "manifest.json").is_symlink()):
                 return None
             sources = prior["config"]["sources"]
+            child_raw = _read_regular_file(source_dir / "manifest.json", limit=child_limit)
             child_path, child = _load_child_manifest(
                 prior_dir / "runs", before=set(), source=",".join(sources),
                 git_sha=prior["collector_git_sha"], expected_path=prior_dir / ref / "manifest.json",
                 expected_config=_expected_child_config(",".join(sources), prior["config"]),
             )
-            child_raw = _read_regular_file(child_path, limit=4 * 1024 * 1024)
             if not _exact_json_equal(json.loads(child_raw), child):
                 return None
             pipeline = child.get("pipeline") or {}
-            if (pipeline.get("commit_outcome_unknown") is not False
+            if (pipeline.get("commit_outcome_unknown", deadline) is not False
                     or _pipeline_has_unresolved(child, prior["config"])
                     or any(row.get("state") in {"ingesting", "ingest_recovery_required"}
                            for row in child["sources"].values())):
                 return None
+            if not deadline:
+                # Performance hints have no admission authority. Reuse the local
+                # owner binding, never reparse listing artifacts to estimate time.
+                if (pipeline.get("status") not in {"complete", "partial"}
+                        or pipeline.get("active_unit") is not None
+                        or child["preflight"]["database_target"] != manifest["database_target"]
+                        or child.get("collector_git_dirty") is not False):
+                    break
+                times = collection_times(child, COHORT_EXCLUSIVE_SOURCE_KEYS)
+                if not times:
+                    break
+                history.append(times)
+                provenance.append({"series": prior_dir.name,
+                                   "child_sha256": hashlib.sha256(child_raw).hexdigest()})
+                if len(history) == CRE_DISPATCH_HISTORY_RUNS:
+                    break
+                continue
             reconciled = copy.deepcopy(prior)
-            reconcile_pipeline_series(prior_dir, reconciled, publish=False)
+            # A deadline stop owes its full audit; this only orders the next dispatch.
+            reconcile_pipeline_series(prior_dir, reconciled, publish=False, require_batch_audit=False)
             if any(
                 (row.get("state") == "ingested" or row.get("ingest") is not None)
                 and reconciled["sources"][source].get("state") not in {"complete", "qualified_partial_subset"}
@@ -2237,14 +2301,19 @@ def scheduled_deadline_priority(out_root: Path, current_dir: Path, manifest: dic
                 return None
             order = after_deadline(current_sources, reconciled, child)
             if (_read_regular_file(prior_dir / "manifest.json", limit=4 * 1024 * 1024) != raw
-                    or _read_regular_file(child_path, limit=4 * 1024 * 1024) != child_raw
+                    or _read_regular_file(child_path, limit=child_limit) != child_raw
                     or read_receipt(prior_dir, invocation) != receipt):
                 return None
             return {"order": order, "previous_series": prior_dir.name,
                     "previous_manifest_sha256": hashlib.sha256(raw).hexdigest()}
+        if history:
+            sources = manifest["config"]["sources"]
+            order = mixed_order(sources, history)
+            if order != sources:
+                return {"order": order, "duration_history": provenance}
     except ProcessCleanupUnknown:
         raise
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, OverflowError):
         return None
     return None
 
@@ -2363,6 +2432,34 @@ def _pipeline_member_report_matches(
                 and binding.get("whole_source_coverage") is False)
     staged = artifact["staged_unique"]
     ingest = checkpoint.get("ingest") or {}
+    interra_partial = False
+    if source == "interra-realty" and (
+        "interra_identity_binding" in ingest
+        or "interra_identity_proof" in readback
+        or "interra_identity_readback" in report
+        or readback.get("kind") == "interra_identity_partial"
+    ):
+        observed = report.get("interra_identity_readback")
+        if (
+            not isinstance(observed, dict)
+            or not _exact_json_equal(observed, readback.get("interra_identity_proof"))
+            or observed.get("outcome") != "exact_commit"
+            or observed.get("generation_id") != run_id
+            or observed.get("artifact_sha256") != artifact.get("sha256")
+            or type(staged) is not int
+            or not _exact_json_equal(observed.get("staged_count"), staged)
+            or type(observed.get("emitted_count")) is not int
+            or not isinstance(observed.get("held_external_ids"), list)
+            or not 0 < observed["emitted_count"] == staged - len(observed["held_external_ids"])
+            or any(not _exact_json_equal(readback.get(field), observed["emitted_count"])
+                   for field in ("expected_staged_unique", "latest_inventory_batch_active"))
+        ):
+            return False
+        interra_partial = bool(observed["held_external_ids"])
+        if (interra_partial != (readback.get("kind") == "interra_identity_partial")
+                or interra_partial != (readback.get("whole_source_coverage") is False)):
+            return False
+        staged = observed["emitted_count"]
     partition = ingest.get("buildout_partial_readback")
     if ingest.get("buildout_partial_attempt"):
         held_count = buildout_observation_held_count(checkpoint, source, run_id)
@@ -2484,7 +2581,10 @@ def _pipeline_member_report_matches(
     if (
         len(fingerprint_rows) != 1
         or fingerprint["sourceId"] != source
-        or fingerprint["publicationStatus"] != ("partial" if partition is not None or colliers_main_partial or cushman_partial else "complete")
+        or fingerprint["publicationStatus"] != (
+            "partial" if partition is not None or colliers_main_partial or cushman_partial or interra_partial
+            else "complete"
+        )
         or type(fingerprint["rowCount"]) is not int
         or int(fingerprint_rows[0]["row_count"]) != fingerprint["rowCount"]
     ):
@@ -2499,12 +2599,37 @@ def _pipeline_member_report_matches(
     )
 
 
+def _interra_unit_gates_match(run_dir, unit, checkpoint):
+    """Re-read the bound singleton gates before publishing Interra's result."""
+    from reporting.series_activity import read_local_file
+
+    source_gate = checkpoint["gate"]
+    for gate in (source_gate, unit["aggregate_gate"]):
+        raw = read_local_file(run_dir, Path(gate["path"]), limit=32 * 1024 * 1024)
+        if hashlib.sha256(raw).hexdigest() != gate["sha256"]:
+            return False
+        sources = json.loads(raw)["per_source"]
+        if set(sources) != {"interra-realty"}:
+            return False
+        proof = sources["interra-realty"]
+        if (proof.get("verdict") != source_gate["verdict"]
+                or proof.get("mark_missing_safe") is not False
+                or not _exact_json_equal(proof.get("current_inventory_proof"), source_gate["current_inventory_proof"])):
+            return False
+    return True
+
+
 def _colliers_windows_qualified(child, *, run_dir, parent_started_at, parent_finished_at,
-                                unit_cache, allow_running, parent_attempts):
+                                unit_cache, allow_running, parent_attempts, require_batch_audit=True):
     """Requalify each original partial unit without trusting the latest pointer."""
     import copy
 
-    from cre_colliers_partial_checkpoint import _read_private_file, _window_base, verify_worker_artifact
+    from cre_colliers_partial_checkpoint import (
+        _read_private_file,
+        _window_base,
+        verify_worker_artifact,
+    )
+    from recovery.batch_audit import passed_audit
 
     try:
         checkpoint = child["sources"]["colliers"]
@@ -2516,6 +2641,9 @@ def _colliers_windows_qualified(child, *, run_dir, parent_started_at, parent_fin
                 or (checkpoint.get("colliers_partial_worker") or {}).get("state") in
                     {"cursor_publishing", "cursor_recovery_required", "settlement_unknown"}):
             return False
+        if require_batch_audit and "batch_audit" in pipeline:
+            # Window projection must not hide a sibling load after the full audit.
+            passed_audit(run_dir, child)
         anchor = windows[0]["first_position"]
         if type(anchor) is not int or anchor < 1:
             return False
@@ -2582,7 +2710,8 @@ def _colliers_windows_qualified(child, *, run_dir, parent_started_at, parent_fin
                     "source_results": {**pipeline["source_results"], "colliers": entry["result"]}}
                 if not pipeline_source_qualified(projected, "colliers", run_dir=run_dir,
                         parent_started_at=parent_started_at, parent_finished_at=parent_finished_at,
-                        unit_cache={}, allow_running=allow_running, parent_attempts=parent_attempts):
+                        unit_cache={}, allow_running=allow_running, parent_attempts=parent_attempts,
+                        require_batch_audit=require_batch_audit):
                     return False
                 verified_units.add(unit_id)
                 verified_count += 1
@@ -2616,11 +2745,16 @@ def pipeline_source_qualified(
     unit_cache: dict | None = None,
     allow_running: bool = False,
     parent_attempts: Sequence[Mapping[str, Any]] | None = None,
+    require_batch_audit: bool = True,
 ) -> bool:
     """Qualify original bound audit bytes; matching manifest strings are insufficient.
 
     A caller owns one cache for a single qualification pass. It never persists
     cache entries across reads or generations, and each sealed report is read once.
+
+    A batch load's own report covers one brokerage, so it qualifies only with the
+    batch's passed full audit. Cursor recovery and dispatch order need only the
+    loaded brokerage's evidence and may waive that; reports never do.
     """
     from cre_series_status import _contained_path, _read_regular_file
     from cre_validate import (
@@ -2628,6 +2762,7 @@ def pipeline_source_qualified(
         VALIDATION_AUDIT_SCOPES,
         require_full_validation_report,
     )
+    from recovery.batch_audit import batch_load_report, passed_audit
 
     if run_dir is None or parent_started_at is None or not parent_attempts:
         return False
@@ -2635,7 +2770,7 @@ def pipeline_source_qualified(
     if source == "colliers" and (child.get("sources", {}).get(source, {}).get("partial_windows")):
         return _colliers_windows_qualified(child, run_dir=run_dir, parent_started_at=parent_started_at,
             parent_finished_at=parent_finished_at, unit_cache=cache, allow_running=allow_running,
-            parent_attempts=parent_attempts)
+            parent_attempts=parent_attempts, require_batch_audit=require_batch_audit)
     try:
         run_id = child["run_id"]
         if not isinstance(run_id, str) or validate_run_id(run_id) != run_dir.name:
@@ -2744,14 +2879,19 @@ def pipeline_source_qualified(
             if hashlib.sha256(raw).hexdigest() != digest:
                 return False
             report = json.loads(raw)
-            if (
+            if batch_load_report(report, members):
+                if require_batch_audit:
+                    passed_audit(run_dir, child)
+            elif (
                 report.get("validation_profile") != FULL_VALIDATION_PROFILE
                 or report.get("audit_scope")
                 != VALIDATION_AUDIT_SCOPES[FULL_VALIDATION_PROFILE]
-                or report.get("ok") is not True
             ):
                 return False
-            require_full_validation_report(report)
+            else:
+                require_full_validation_report(report)
+            if report.get("ok") is not True:
+                return False
             report_time = _parse_utc_timestamp(
                 report["generated_at"], field="validation generated_at"
             )
@@ -2765,6 +2905,30 @@ def pipeline_source_qualified(
             checkpoint = child["sources"][key]
             proof = results[key]
             binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
+            interra_partial = False
+            if key == "interra-realty":
+                config = child["config"]
+                ingest = checkpoint.get("ingest") or {}
+                readback = checkpoint["readback"]
+                if ("interra-realty" in (config.get("current_inventory_admissions") or {})
+                        or "interra_identity_binding" in ingest or "interra_pipeline_unit_id" in ingest
+                        or "interra_identity_proof" in readback or "interra_identity_readback" in report
+                        or readback.get("kind") == "interra_identity_partial"
+                        or (checkpoint.get("gate") or {}).get("verdict") == "ok_additive_current_inventory"):
+                    observed = report.get("interra_identity_readback")
+                    if (members != [key] or ingest.get("interra_pipeline_unit_id") != unit_id
+                            or not interra_ingest_settled(checkpoint)
+                            or not interra_readback_matches(child, observed)
+                            or not _interra_unit_gates_match(run_dir, unit, checkpoint)):
+                        return False
+                    interra_partial = bool(observed["held_external_ids"])
+                    if interra_partial:
+                        if not interra_partial_child(child, result=proof):
+                            return False
+                    elif (proof.get("qualification") == "qualified_partial_subset"
+                            or proof.get("whole_source_coverage") is False
+                            or ("held_count" in proof and not _exact_json_equal(proof["held_count"], 0))):
+                        return False
             from cushman.partial import SCHEMA as CUSHMAN_SCHEMA, SOURCE as CUSHMAN, qualified_summary as cushman_summary
             cushman_partial = key == CUSHMAN and (
                 (checkpoint.get("artifact") or {}).get("cushman_partial") is True
@@ -2839,7 +3003,8 @@ def pipeline_source_qualified(
             if ((key == "daum-commercial" and current_subset(child.get("config") or {}))
                     or any((pyramid_partial, jll_partial, franklin_partial, colliers_partial,
                             lyon_partial, nai_partial, buildout_partial, colliers_main_partial,
-                            cushman_partial, dealflow_partial, avison_partial, foundry_partial, essex_partial, matthews_partial))):
+                            cushman_partial, dealflow_partial, avison_partial, foundry_partial, essex_partial,
+                            matthews_partial, interra_partial))):
                 if (proof.get("qualification") != "qualified_partial_subset"
                     or proof.get("partial") is not True
                     or proof.get("whole_source_coverage") is not False
@@ -3124,9 +3289,7 @@ def run_pipeline_series(
                 parent_attempts=row["attempts"]):
             qualified.add(key)
             row.update(state=_verified_pipeline_source_state(child, key, config), error=None)
-            row["pipeline_result"] = child["pipeline"]["source_results"][key]
-            if key == "pyramid-brokerage" and pyramid_partial_child(child):
-                row["subset_counts"] = pyramid_subset_counts(child)
+            _record_qualified_pipeline_result(row, child, key)
         else:
             state = child.get("sources", {}).get(key, {}).get("state")
             if (key, state) in {("pyramid-brokerage", "pyramid_historical_guard_refused"), ("transwestern", "transwestern_image_guard_refused"), ("jll", "jll_image_guard_refused")}:
@@ -3734,7 +3897,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--admit-baseline-hold-additively", action="store_true",
         help="Savills-only serial additive refresh retaining its historical coverage hold")
     parser.add_argument("--pipeline", action="store_true")
-    parser.add_argument("--source-workers", type=int, default=None)
+    parser.add_argument("--duration-priority", action="store_true",
+                        help="Compare mixed ordering on a fresh two-worker uncapped series using local history")
+    parser.add_argument("--source-workers", type=int, default=None,
+                        help="collection ceiling (pipeline default 4 on native Linux, 2 on macOS/WSL or with --duration-priority)")
     parser.add_argument("--page-cap", type=int, default=0)
     parser.add_argument("--concurrency", type=int, default=3)
     parser.add_argument("--attempts-per-source", type=int, default=3)
@@ -3804,10 +3970,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
     )
     parser.add_argument("--admit-daum-verified-subset", action="store_true")
-    parser.add_argument("--daum-subset-policy", choices=("tenure-only-v1", "tenure-and-empty-title-v2"), default=None)
+    import cre_current_inventory_admission as current_inventory
+    parser.add_argument("--daum-subset-policy", choices=current_inventory.DAUM_SUBSET_POLICIES, default=None)
     parser.add_argument("--nice", type=int, default=10)
     args = parser.parse_args(argv)
-    import cre_current_inventory_admission as current_inventory
     try:
         args.daum_subset_policy = current_inventory.invocation_subset_policy(
             args.daum_subset_policy, args.admit_daum_verified_subset, args.resume)
@@ -3835,6 +4001,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if args.admit_baseline_hold_additively and (sources != ("savills",) or args.pipeline or args.admit_current_inventory_source):
             raise ValueError("baseline-hold admission requires a Savills-only serial series without other admissions")
+        if args.duration_priority and args.source_workers is None:
+            args.source_workers = default_pipeline_workers(duration_priority=True)
+        if args.duration_priority and (args.resume or not args.pipeline or args.page_cap
+                                       or args.source_workers != 2):
+            raise ValueError("duration-priority requires a fresh uncapped two-worker pipeline")
         if args.source_workers is not None and (not 1 <= args.source_workers <= 4 or
                 (not args.pipeline and args.source_workers != 1)):
             raise ValueError("source-workers must be 1–4 in pipeline mode; serial series requires 1")
@@ -3956,6 +4127,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     git_sha=git_sha,
                     config=config,
                     database_target=database_target,
+                    reuse_pipeline_width=args.pipeline and args.source_workers is None,
                 )
                 if args.reconcile_stale_series:
                     reconcile_stale_running_sources(series_dir, manifest)
@@ -3979,7 +4151,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     database_target=database_target,
                 )
             if not args.resume and config.get("pipeline"):
-                priority = scheduled_deadline_priority(series_dir.parent, series_dir, manifest)
+                priority = scheduled_deadline_priority(
+                    series_dir.parent, series_dir, manifest, duration_priority=args.duration_priority
+                )
                 if priority is not None:
                     manifest["pipeline_dispatch"] = priority
             # This is a replaceable latest-invocation observation, never config/history.

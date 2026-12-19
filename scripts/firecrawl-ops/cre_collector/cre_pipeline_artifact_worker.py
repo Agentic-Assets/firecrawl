@@ -13,7 +13,12 @@ import os
 from datetime import datetime
 from pathlib import Path
 
-import cre_checkpoint_refresh as refresh
+from checkpoint.artifact_io import atomic_write_json, file_digest
+from checkpoint.errors import (
+    ArtifactValidationError,
+    DaumAllTargetHeld,
+    GlobalStageError,
+)
 
 
 def file_identity(path: Path) -> list[int]:
@@ -28,18 +33,21 @@ def file_identity(path: Path) -> list[int]:
 
 
 def compute(action: str, arguments: dict, response: Path) -> dict:
+    # Hash-only requests need no broker, database, or scheduling modules.
     path = Path(arguments["path"])
     if path.is_symlink() or not path.is_file():
-        raise refresh.ArtifactValidationError(
+        raise ArtifactValidationError(
             "artifact must be a regular immutable file"
         )
     before = file_identity(path)
     expected_identity = arguments.get("file_identity")
     if expected_identity is not None and before != expected_identity:
-        raise refresh.GlobalStageError("published candidate identity changed")
+        raise GlobalStageError("published candidate identity changed")
     if action == "hash":
-        result = {"sha256": refresh.sha256_file(path), "bytes": before[2]}
+        result = {"sha256": file_digest(path), "bytes": before[2]}
     elif action == "validate":
+        import cre_checkpoint_refresh as refresh
+
         kwargs = dict(arguments["kwargs"])
         if kwargs.get("now") is not None:
             kwargs["now"] = datetime.fromisoformat(kwargs["now"])
@@ -57,6 +65,8 @@ def compute(action: str, arguments: dict, response: Path) -> dict:
         settle(Path(arguments["run_dir"]), attempt, path, source)
         result = {f"{source}_partial": attempt[f"{source}_partial"]}
     elif action == "admit":
+        import cre_checkpoint_refresh as refresh
+
         report = arguments["report"]
         binding = refresh._admit_current_inventory(
             Path(arguments["run_dir"]),
@@ -82,7 +92,7 @@ def compute(action: str, arguments: dict, response: Path) -> dict:
                 os.fsync(handle.fileno())
             claims_metadata = {"path": str(claims_path), "sha256": refresh.sha256_file(claims_path), "attempt_id": attempt_id}
         evidence = response.with_suffix(".admission.json")
-        refresh.atomic_write_json(evidence, report)
+        atomic_write_json(evidence, report)
         result = {
             "report_path": str(evidence),
             "sha256": refresh.sha256_file(evidence),
@@ -92,12 +102,12 @@ def compute(action: str, arguments: dict, response: Path) -> dict:
     else:
         raise ValueError("unknown artifact computation")
     if file_identity(path) != before:
-        raise refresh.GlobalStageError("artifact changed during inspection")
+        raise GlobalStageError("artifact changed during inspection")
     if (
         arguments.get("sha256") not in (None, result.get("sha256"))
         and action != "admit"
     ):
-        raise refresh.ArtifactValidationError("artifact hash changed")
+        raise ArtifactValidationError("artifact hash changed")
     return result
 
 
@@ -115,21 +125,21 @@ def main() -> int:
             request["action"], request["arguments"], args.response
         )
         result["ok"] = True
-    except refresh.DaumAllTargetHeld:
+    except DaumAllTargetHeld:
         arguments = request.get("arguments") or {}
         if (request.get("action") == "admit" and arguments.get("source") == "daum-commercial"
                 and arguments.get("phase") == "source"):
             result["daum_all_identities_held"] = True
         else:
             result["error"] = "artifact computation failed"
-    except refresh.ArtifactValidationError as exc:
+    except ArtifactValidationError as exc:
         result.update(artifact_rejected=True, error=str(exc))
     except Exception:
         result["error"] = "artifact computation failed"
     encoded = json.dumps(result)
     if len(encoded.encode()) > 64 * 1024:
         raise ValueError("compute response exceeds metadata bound")
-    refresh.atomic_write_json(args.response, result)
+    atomic_write_json(args.response, result)
     return 0
 
 

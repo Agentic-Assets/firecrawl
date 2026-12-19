@@ -146,6 +146,54 @@ def _normalize_source_filter(source):
     return source
 
 
+def _matthews_claim_sql(batch, reclaim_interval):
+    """Rank eligible packets without making any source freshness assertion."""
+    pending = f"""q.source_key='matthews' AND q.done_at IS NULL AND q.attempts < {MAX_ATTEMPTS}
+    AND (q.claimed_at IS NULL OR q.claimed_at < now() - interval {sql_lit(reclaim_interval)})"""
+    fields = "q.id, q.source_key, q.external_id, q.url, q.reason, q.attempts, q.claimed_at"
+    # Keep explicit priority first. Bounded time credits let older work outrank
+    # new arrivals in the same priority tier without a separate reservation.
+    return f"""WITH ranked AS (
+  SELECT DISTINCT ON (q.external_id) q.id, q.external_id, q.url, q.priority, q.enqueued_at,
+    COALESCE(q.enqueued_at, l.created_at, '-infinity'::timestamptz) - CASE
+      WHEN q.reason='new' OR event.rank=2 THEN interval '24 hours'
+      WHEN event.rank=1 THEN interval '18 hours'
+      WHEN q.attempts>0 OR q.last_error IS NOT NULL OR q.claimed_at IS NOT NULL THEN interval '12 hours'
+      WHEN l.title IS NULL OR (l.address IS NULL AND l.city IS NULL) OR l.transaction_type IS NULL
+        OR l.scraped_at IS NULL OR l.scraped_at < now() - interval '168 hours' THEN interval '6 hours'
+      ELSE interval '0 hours' END AS due_at
+  FROM credeals.cre_enrichment_queue q
+  JOIN credeals.cre_listings l ON l.brokerage_id=q.brokerage_id AND l.external_id=q.external_id
+    AND l.source_url=q.url AND l.status='active' AND l.deleted_at IS NULL
+  JOIN credeals.cre_source_index si ON si.brokerage_id=q.brokerage_id AND si.external_id=q.external_id
+    AND si.source_key='matthews' AND si.url=q.url AND si.observation_present IS TRUE AND si.soft_deleted IS FALSE
+  LEFT JOIN LATERAL (
+    SELECT max(CASE WHEN e.event_type='reappeared' THEN 2 ELSE 1 END) AS rank
+    FROM credeals.cre_listing_events e
+    WHERE e.listing_id=l.id AND e.source_url=q.url
+      AND e.event_type IN ('reappeared', 'price_change', 'status_change')
+      AND (e.event_type<>'reappeared' OR e.presence_generation=si.presence_generation)
+      AND e.detected_at > COALESCE(l.scraped_at, q.enqueued_at, '-infinity'::timestamptz)
+      AND e.detected_at <= now()
+  ) event ON TRUE
+  WHERE {pending}
+  ORDER BY q.external_id, q.priority, due_at, q.enqueued_at, q.id
+), claimed AS (
+  SELECT r.id, r.priority, r.due_at, r.enqueued_at FROM ranked r
+  JOIN credeals.cre_enrichment_queue q ON q.id=r.id AND q.external_id=r.external_id AND q.url=r.url
+  WHERE {pending}
+  ORDER BY r.priority, r.due_at, r.enqueued_at, r.id
+  LIMIT {batch}
+  FOR UPDATE OF q SKIP LOCKED
+), updated AS (
+  UPDATE credeals.cre_enrichment_queue q SET claimed_at=now()
+  FROM claimed c WHERE q.id=c.id
+  RETURNING {fields}
+)
+SELECT {fields} FROM updated q JOIN claimed c ON c.id=q.id
+ORDER BY c.priority, c.due_at, c.enqueued_at, c.id;"""
+
+
 def build_claim_sql(batch, *, source=None, reclaim_interval=RECLAIM_INTERVAL, targeted=False, source_detail_witness=False, source_page_witness=False):
     """Atomically claim up to `batch` pending rows and return their fields.
 
@@ -169,27 +217,23 @@ def build_claim_sql(batch, *, source=None, reclaim_interval=RECLAIM_INTERVAL, ta
         raise ValueError("source detail witness requires mixed or Newmark-only non-targeted claims")
     if source_page_witness and (source != "newmark" or batch != 1 or targeted or source_detail_witness):
         raise ValueError("Newmark page witness requires a Newmark-only one-item claim")
+    begin = [
+        "\\set ON_ERROR_STOP on",
+        "BEGIN;",
+        "SET LOCAL standard_conforming_strings = on;",
+        f"SELECT pg_advisory_xact_lock({QUEUE_MUTATION_ADVISORY_LOCK});",
+    ]
+    if targeted:
+        if source != "matthews":
+            raise ValueError("targeted claims require the exact Matthews source")
+        return "\n".join([*begin, _matthews_claim_sql(batch, reclaim_interval), "COMMIT;"])
     where_source = []
     if source is not None:
         # This predicate lives inside the locked claim CTE. Consequently a
         # --source run cannot touch unrelated rows, including their attempts.
         where_source.append("    AND source_key = " + sql_lit(source))
-    if targeted:
-        where_source.append("""    AND EXISTS (
-      SELECT 1 FROM credeals.cre_listings l JOIN credeals.cre_source_index si
-        ON si.brokerage_id=l.brokerage_id AND si.external_id=l.external_id
-      WHERE l.brokerage_id=cre_enrichment_queue.brokerage_id
-        AND l.external_id=cre_enrichment_queue.external_id
-        AND l.source_url=cre_enrichment_queue.url AND l.status='active' AND l.deleted_at IS NULL
-        AND si.source_key='matthews' AND si.url=cre_enrichment_queue.url
-        AND si.observation_present IS TRUE AND si.soft_deleted IS FALSE)""")
     return "\n".join([
-        "\\set ON_ERROR_STOP on",
-        "BEGIN;",
-        "SET LOCAL standard_conforming_strings = on;",
-        "SELECT pg_advisory_xact_lock({});".format(
-            QUEUE_MUTATION_ADVISORY_LOCK
-        ),
+        *begin,
         "WITH claimed AS (",
         "  SELECT id FROM credeals.cre_enrichment_queue",
         "  WHERE done_at IS NULL AND attempts < {}".format(MAX_ATTEMPTS),
@@ -205,7 +249,6 @@ def build_claim_sql(batch, *, source=None, reclaim_interval=RECLAIM_INTERVAL, ta
         "   SET claimed_at = now()",
         "  FROM claimed WHERE q.id = claimed.id",
         "RETURNING q.id, q.source_key, q.external_id, q.url, q.reason, q.attempts"
-        + (", q.claimed_at" if targeted else "")
         + ((", NULL::text, CASE WHEN q.source_key = 'newmark' THEN " + newmark_claim_witness.returning_sql() + " ELSE NULL END") if source_detail_witness else "")
         + ((", q.claimed_at, " + newmark_claim_witness.page_returning_sql() + ", q.brokerage_id") if source_page_witness else "") + ";",
         "COMMIT;",

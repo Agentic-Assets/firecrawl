@@ -59,7 +59,7 @@ SELECT id, x, 'https://www.matthews.com/properties/'||x,'https://www.matthews.co
         code, dirty=refresh.git_identity()
         assert not dirty, "test must run on a clean committed tree"
         with tempfile.TemporaryDirectory(prefix="matthews-owned-fixture-") as scratch:
-            work=Path(scratch); root=work/"fixture-generation"; (root/"rejected").mkdir(parents=True)
+            work=Path(scratch).resolve(); root=work/"fixture-generation"; (root/"rejected").mkdir(parents=True)
             original=root/"rejected"/"matthews.json"; original.write_bytes(raw); os.chmod(original,0o600)
             attempt={"number":1,"rc":1,"started_at":started,"finished_at":finished,
                 "rejected_artifact":"rejected/matthews.json","rejected_artifact_sha256":hashlib.sha256(raw).hexdigest()}
@@ -126,6 +126,7 @@ SELECT id, x, 'https://www.matthews.com/properties/'||x,'https://www.matthews.co
                 if old_psql is None: os.environ.pop("PSQL_BIN",None)
                 else: os.environ["PSQL_BIN"]=old_psql
             assert proof_read["verified_jobs"]==1 and proof_read["held"]==[] and proof_read["updated"]==["good-sale","leasing-good"], proof_read
+            assert proof_read["updated_transactions"] == {"sale": 1, "lease": 1}
             assert sql("SELECT count(*) FROM credeals.cre_listings WHERE title='Good peer' AND raw_data='{\"prior\":true}'::jsonb AND status='active';")=="2"
             assert len(candidate["held"])==1 and candidate["mark_missing_safe"] is False
         print("offline collector artifact to isolated PostgreSQL passed")

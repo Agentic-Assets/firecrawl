@@ -42,6 +42,15 @@ from typing import Any, NoReturn, Self
 if __name__ == "__main__":
     sys.modules["cre_checkpoint_refresh"] = sys.modules[__name__]
 
+from checkpoint.artifact_io import atomic_write_json, file_digest
+from checkpoint.errors import (
+    ArtifactValidationError,
+    DaumAllTargetHeld,
+    DaumPartialProbeHold,
+    GlobalStageError,
+    RefreshError,
+    SourceGuardRefusal,
+)
 import cre_recovery_guard_journal as recovery_guard_journal
 from cre_partial_page_custody import PARTIAL_PAGE_SOURCES, partial_env_name
 import cre_current_inventory_admission as current_inventory
@@ -71,6 +80,7 @@ from cre_memory_guard import (
 )
 from cre_linux_telemetry import LinuxTelemetryError, cpu_percent as linux_cpu_percent
 from cre_linux_telemetry import read_cpu_ticks as read_linux_cpu_ticks
+from cre_platform import windows_wsl
 from cre_owned_processes import (
     OwnedProcessGroup,
     _defer_cleanup_signals,
@@ -90,10 +100,12 @@ from cre_resource_usage import observe_resource_usage
 from cre_runtime_observability import append_incident
 from cre_source_policy import load_source_policy
 from cre_validate import (
+    BROKERAGE_PROFILE,
     CHECKPOINT_PREFLIGHT_PROFILE,
     FULL_VALIDATION_PROFILE,
     LIFECYCLE_SCHEMA_CONTRACT_ITEMS,
     VALIDATION_AUDIT_SCOPES,
+    require_audit_report,
     require_checkpoint_preflight_report,
     require_full_validation_report,
 )
@@ -143,10 +155,6 @@ FORBIDDEN_INGEST_FLAGS = {
     "--no-mark-missing",
     "--update-baseline",
 }
-
-
-class RefreshError(RuntimeError):
-    """Base runner error."""
 
 
 class ProcessCleanupUnknown(RefreshError):
@@ -204,8 +212,15 @@ def _supports_provider_pacing_exit(source: str) -> bool:
     # Every caller of the shared transport can emit these signals, including
     # the three custom Buildout dispatch paths outside current-inventory admission.
     return source in BUILDOUT_SOURCE_KEYS or source in {
-        "foundry-commercial", "essex-realty", "daum-commercial", "colliers-main",
+        "foundry-commercial", "essex-realty", "daum-commercial", "colliers-main", "matthews",
     }
+
+
+def _provider_cleanup_unknown(source: str, rc: int | None) -> bool:
+    # NAI may lose cleanup confirmation but has no settled pacing stop.
+    return rc == PROVIDER_CLEANUP_UNKNOWN_EXIT and (
+        source == "nai-global" or _supports_provider_pacing_exit(source)
+    )
 
 
 def cohort_exit_proves_settlement(source: str, rc: int | None) -> bool:
@@ -289,10 +304,6 @@ def _raise_unsettled_dispatch(error: BaseException) -> None:
     raise unknown from error
 
 
-class ArtifactValidationError(RefreshError):
-    """Collector artifact violated the full-source contract."""
-
-
 class LockHeldError(RefreshError):
     """Shared lock acquisition or authority verification refused."""
 
@@ -305,28 +316,12 @@ class LockFlockBusyError(LockHeldError):
         self.lock_object = lock_object
 
 
-class GlobalStageError(RefreshError):
-    """A shared infrastructure or live-write stage failed."""
-
-
 class ClockOrderingPending(RefreshError):
     """A real wall timestamp is temporarily earlier than its prior event."""
 
 
-class SourceGuardRefusal(RefreshError):
-    """A typed source guard refusal with verified rollback."""
-
-
 class SettledIngestFailure(SourceGuardRefusal):
     """An ordinary ingest failed but its exact transaction fully rolled back."""
-
-
-class DaumPartialProbeHold(SourceGuardRefusal):
-    """Settled DAUM source identity output cannot be qualified."""
-
-
-class DaumAllTargetHeld(DaumPartialProbeHold):
-    """Every emitted DAUM observation was held by validated target checks."""
 
 
 class LyonPartialProbeHold(SourceGuardRefusal):
@@ -335,6 +330,10 @@ class LyonPartialProbeHold(SourceGuardRefusal):
 
 class NaiPartialProbeHold(SourceGuardRefusal):
     """Settled NAI source identity output cannot be qualified."""
+
+
+class NaiProbeTooLarge(NaiPartialProbeHold):
+    """Verified probe retained separately because it exceeds the worker budget."""
 
 
 class PyramidHistoricalGuardRefusal(SourceGuardRefusal):
@@ -643,11 +642,6 @@ def read_host_cpu_percent() -> float:
     return host_cpu_sampler()()
 
 
-def windows_wsl() -> bool:
-    """WSL uses the Windows host resource policy, not the shared-host veto."""
-    return sys.platform.startswith("linux") and "microsoft" in os.uname().release.lower()
-
-
 def cpu_guard_actions() -> dict[str, str]:
     action = "diagnostic_only" if windows_wsl() else "interrupt_and_checkpoint"
     return {"action": action, "telemetry_failure_action": action}
@@ -680,6 +674,7 @@ class HostCpuGuard:
     last_incident_snapshot: dict[str, Any] | None = field(default=None, init=False)
     gap_resampled: bool = field(default=False, init=False)
     gap_low_since: float | None = field(default=None, init=False)
+    dispatch_cpu: tuple[float, float] | None = field(default=None, init=False)
     stop_event: threading.Event = field(default_factory=threading.Event, init=False)
     thread: threading.Thread | None = field(default=None, init=False)
 
@@ -835,6 +830,8 @@ class HostCpuGuard:
             self._write_record(state="gap_recovered", percent=percent,
                                reason="fresh below-threshold sample after bounded gap")
         reason = self.observe(percent, observed_monotonic=observed)
+        if self.high_since is not None or self.gap_resampled:
+            self.dispatch_cpu = None
         if (
             not was_high
             and self.high_since is not None
@@ -872,6 +869,8 @@ class HostCpuGuard:
                 self.gap_low_since = None
         if reason is not None:
             self._trip(reason, percent=percent)
+        elif self.high_since is None and not self.gap_resampled:
+            self.dispatch_cpu = observed, percent
         return percent
 
     def _trip(
@@ -884,6 +883,7 @@ class HostCpuGuard:
         evidence_valid: bool = True,
         signal_coordinator: bool = True,
     ) -> None:
+        self.dispatch_cpu = None
         should_signal = signal_coordinator and _claim_resource_guard_signal()
         _set_cpu_guard_trip(
             reason,
@@ -956,6 +956,32 @@ class HostCpuGuard:
         self.stop_event.set()
         if self.thread is not None and self.thread is not threading.current_thread():
             self.thread.join(timeout=max(1.0, self.sample_seconds + 1.0))
+
+
+def collection_limit(
+    workers: int, cpu: HostCpuGuard, memory: HostMemoryGuard,
+) -> Callable[[], int] | None:
+    """Use completed guard observations for extra slots, never poll the host here."""
+    if workers <= 2 or not sys.platform.startswith("linux") or windows_wsl():
+        return None
+    if str(COLLECTOR_DIR.parent) not in sys.path:
+        sys.path.insert(0, str(COLLECTOR_DIR.parent))
+    from limits_and_budgets import CRE_EXTRA_SLOT_RESERVES
+
+    def available_slots() -> int:
+        cpu_sample, memory_sample = cpu.dispatch_cpu, memory.dispatch_memory
+        if cpu_sample is None or memory_sample is None:
+            return 2
+        now = time.monotonic()
+        if not (0 <= now - cpu_sample[0] <= 1.5 * cpu.sample_seconds
+                and 0 <= now - memory_sample[0] <= 1.5 * memory.sample_seconds):
+            return 2
+        for slots, reserve, margin in CRE_EXTRA_SLOT_RESERVES:
+            if memory_sample[1] >= reserve and cpu_sample[1] < cpu.max_percent - margin:
+                return min(workers, slots)
+        return 2
+
+    return available_slots
 
 
 def run_cpu_guard_preflight(cpu_guard: HostCpuGuard) -> float:
@@ -1101,36 +1127,7 @@ def parse_iso8601(value: Any, *, field: str) -> datetime:
 def sha256_file(path: Path) -> str:
     if poll_hook() is not None:
         return run_artifact_compute(compute_root(path), "hash", {"path": str(path)})["sha256"]
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def atomic_write_json(path: Path, value: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, raw_tmp = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
-    )
-    tmp = Path(raw_tmp)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(value, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-        try:
-            dir_fd = os.open(path.parent, os.O_RDONLY)
-        except OSError:
-            return
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    finally:
-        tmp.unlink(missing_ok=True)
+    return file_digest(path)
 
 
 def atomic_write_text(path: Path, text: str) -> None:
@@ -1190,6 +1187,8 @@ LOCK_AUTHORITY_SUFFIX = ".authority"
 # Its mere presence blocks every normal acquire/reclaim path until the same
 # protocol has durably finished or safely resumed the paired archive.
 QUARANTINE_RECOVERY_GUARD = ".cre-quarantine-recovery.json"
+# Kept beside the lock while a batch owes its one full audit (recovery/batch_audit.py).
+PENDING_BATCH_AUDIT = ".batch-audit-pending.json"
 # Unlike the authority record, this synchronizer is never archived, renamed,
 # or replaced.  Every normal acquisition and the explicit quarantine recovery
 # transaction holds its flock while it reasons about the canonical authority
@@ -1359,6 +1358,9 @@ class SharedLock:
     recovery_required: bool = False
     preserve_recovery_on_acquire_failure: bool = False
     held: bool = False
+    # Only a collection run, which audits first, or a holder that writes no
+    # listing data may take the lock while a stopped batch owes its full audit.
+    allow_pending_batch_audit: bool = False
     lease_token: str | None = field(default=None, init=False)
     directory_identity: tuple[int, int] | None = field(default=None, init=False)
     benchmark_marker_identity: tuple[int, int] | None = field(default=None, init=False)
@@ -2107,6 +2109,15 @@ class SharedLock:
                 raise LockHeldError(
                     "CRE quarantine recovery requires operator completion"
                 )
+        if not self.allow_pending_batch_audit and os.path.lexists(
+            self.path.with_name(PENDING_BATCH_AUDIT)
+        ):
+            release_quarantine_recovery_sync(self.recovery_sync_fd)
+            self.recovery_sync_fd = -1
+            raise LockHeldError(
+                "a stopped batch still owes its full database audit; "
+                "the next collection run settles it before any other write"
+            )
         lease_token = secrets.token_urlsafe(32)
         if self.recovery_required:
             lease_token = f"{OPERATOR_RECOVERY_LEASE_PREFIX}{lease_token}"
@@ -2718,17 +2729,22 @@ def build_validate_argv(
     expected_settlement_source: str | None = None,
     expected_settlement_generation: str | None = None,
     profile: str = FULL_VALIDATION_PROFILE,
+    brokerage: str | None = None,
     transwestern_image_state: bool = False,
 ) -> list[str]:
     if not isinstance(profile, str) or profile not in VALIDATION_AUDIT_SCOPES:
         raise ValueError("unknown validation profile")
-    if profile != FULL_VALIDATION_PROFILE and expected_artifact_run_key is not None:
+    if (brokerage is not None) != (profile == BROKERAGE_PROFILE):
+        raise ValueError("a brokerage audit must name its brokerage")
+    if expected_artifact_run_key is not None and profile != FULL_VALIDATION_PROFILE and not (
+        brokerage == "transwestern" and transwestern_image_state
+    ):
         raise ValueError("artifact recovery requires full validation")
     if transwestern_image_state and (
-        profile != FULL_VALIDATION_PROFILE or not expected_artifact_run_key
+        brokerage not in (None, "transwestern") or not expected_artifact_run_key
         or not expected_db_target_sha256
     ):
-        raise ValueError("Transwestern image state requires bound full validation")
+        raise ValueError("Transwestern image state requires bound full or Transwestern validation")
     argv = [
         sys.executable,
         "cre_validate.py",
@@ -2756,6 +2772,8 @@ def build_validate_argv(
                      "--expected-settlement-generation", expected_settlement_generation])
     if profile != FULL_VALIDATION_PROFILE:
         argv.extend(["--profile", profile])
+    if brokerage is not None:
+        argv.extend(["--brokerage", brokerage])
     if transwestern_image_state:
         argv.append("--transwestern-image-state")
     return argv
@@ -3682,6 +3700,13 @@ def _validate_source_artifact_local(
     artifact_listings = data.get("listings")
     if not isinstance(artifact_listings, list):
         artifact_listings = []
+    if expected_source == "newmark":
+        from source_fields.newmark_mirrors import validate_mirrors
+
+        try:
+            validate_mirrors(data)
+        except ValueError as exc:
+            raise ArtifactValidationError("Newmark mirror evidence is not bound") from exc
 
     def canonical_count_for_transaction(transaction: str, total: int) -> int:
         if expected_source not in INVENTORY_ONLY_SOURCE_DEFINITIONS:
@@ -4662,7 +4687,7 @@ def _finalize_cohort_collection(
     if not getattr(item.owned_group, "gone", False):
         _require_completed_group_settlement(item.owned_group)
     provider_cleanup_unknown = (
-        (rc == PROVIDER_CLEANUP_UNKNOWN_EXIT and _supports_provider_pacing_exit(item.source))
+        _provider_cleanup_unknown(item.source, rc)
         or (item.source == "kidder-mathews" and rc == COHORT_KIDDER_CLEANUP_UNKNOWN_EXIT)
     )
     if not provider_cleanup_unknown and not cohort_exit_proves_settlement(item.source, rc):
@@ -5995,7 +6020,7 @@ def collect_source(
         attempt["rc"] = rc
         attempt["finished_at"] = utc_now()
         if (
-            (rc == PROVIDER_CLEANUP_UNKNOWN_EXIT and _supports_provider_pacing_exit(source))
+            _provider_cleanup_unknown(source, rc)
             or (source == "kidder-mathews" and rc == KIDDER_CLEANUP_UNKNOWN_EXIT)
         ):
             _refuse_unsettled_provider_collection(run_dir, manifest, source, attempt, tmp_artifact)
@@ -6402,11 +6427,20 @@ def gate_source(
             if nai_post_partial_candidate(manifest, source):
                 from nai_partial.admission import NaiSourceProbeRefusal, run_identity_probe
                 try:
-                    checkpoint["nai_post_identity_probe"] = run_identity_probe(artifact, manifest, env_file)
+                    probe = run_identity_probe(artifact, manifest, env_file)
                 except NaiSourceProbeRefusal as exc:
                     raise NaiPartialProbeHold("NAI source identity could not be qualified") from exc
                 except (OSError, RuntimeError, ValueError, TypeError, KeyError, SystemExit) as exc:
                     raise GlobalStageError("NAI partial identity classification failed") from exc
+                from limits_and_budgets import CRE_NAI_PROBE_MAX_BYTES
+
+                # Keep oversized evidence out of every peer's admission request.
+                if len(json.dumps(probe, indent=2)) > CRE_NAI_PROBE_MAX_BYTES:
+                    evidence = run_dir / f"nai-probe-{secrets.token_hex(16)}.json"
+                    atomic_write_json(evidence, probe)
+                    checkpoint["oversized_probe"] = {"path": evidence.name, "sha256": sha256_file(evidence)}
+                    raise NaiProbeTooLarge("NAI identity evidence exceeds admission budget")
+                checkpoint["nai_post_identity_probe"] = probe
             if lyon_partial_candidate(manifest, source):
                 from cre_lyon_partial_checkpoint import LyonSourceProbeRefusal, run_identity_probe
                 try:
@@ -6837,6 +6871,8 @@ def ingest_source(
            ({"buildout_observation_unavailable": True} if source in observation_sources() else {})),
         **({"attempt_id": attempt_id} if source in {"colliers-main", "transwestern", "pyramid-brokerage", "jll"} or subset or atomic_recovery else {}),
         **({"interra_identity_binding": interra_binding} if interra_binding is not None else {}),
+        **({"interra_pipeline_unit_id": manifest["pipeline"]["active_unit"]}
+           if interra_binding is not None and manifest["config"].get("pipeline") else {}),
         **({"buildout_partial_attempt": buildout_partial_attempt,
             "buildout_partial_job_id": buildout_partial_job_id} if buildout_partial_attempt else {}),
         "started_at": started,
@@ -6895,13 +6931,20 @@ def ingest_source(
             "readback_ok": False,
         }
         save_manifest(run_dir, manifest)
-        if dealflow_shortfall_candidate(manifest, source):
-            from source_fields.cbre_dealflow_checkpoint import run_readback, verify_rollback
+        if dealflow_shortfall_candidate(manifest, source) or avison_positive_candidate(manifest, source):
+            from recovery.atomic_ingest_rollback import verified_rollback
+            from source_fields.cbre_dealflow_checkpoint import (
+                run_readback as dealflow_readback,
+            )
+
+            is_avison = avison_positive_candidate(manifest, source)
+            run_readback = avison_positive_readback if is_avison else dealflow_readback
 
             checkpoint["state"] = "ingest_recovery_required"
             save_manifest(run_dir, manifest)
             observed = run_readback(run_dir, manifest, env_file, allow_exact_rollback=True)
-            relative = f"recovery/{source}-shortfall-settlement.json"
+            relative = (f"recovery/{source}-positive-settlement.json" if is_avison
+                        else f"recovery/{source}-shortfall-settlement.json")
             outcome_path = run_dir / relative
             outcome_path.parent.mkdir(exist_ok=True)
             atomic_write_json(outcome_path, observed)
@@ -6917,15 +6960,15 @@ def ingest_source(
                 save_manifest(run_dir, manifest)
                 return
             checkpoint["state"] = "settled_ingest_failed"
-            if not verify_rollback(run_dir, manifest):
+            if not verified_rollback(run_dir, manifest, source):
                 checkpoint["state"] = "ingest_recovery_required"
                 save_manifest(run_dir, manifest)
-                raise GlobalStageError("Deal Flow rollback evidence is not bound")
+                raise GlobalStageError(f"{source} rollback evidence is not bound")
             save_manifest(run_dir, manifest)
             trip = _peek_cpu_guard_trip()
             if trip is not None:
                 raise CpuGuardTrip(trip)
-            raise SettledIngestFailure("Deal Flow shortfall ingest failed; exact rollback verified")
+            raise SettledIngestFailure(f"{source} ingest failed; exact rollback verified")
         if atomic_recovery:
             if git_identity() != (code_sha, False):
                 checkpoint["state"] = "ingest_recovery_required"
@@ -7485,6 +7528,8 @@ def run_aggregate_gate(
             else {}
         ),
     }
+    if selected == ("interra-realty",) and manifest["config"].get("pipeline"):
+        manifest["aggregate_gate"]["sha256"] = sha256_file(output)
     save_manifest(run_dir, manifest)
     if non_ok_sources:
         raise RefreshError(
@@ -7562,12 +7607,10 @@ def ingest_admitted_sources(
                 raise GlobalStageError("serial rollback requires owner verification") from exc
             if (manifest["config"]["sources"] != [source]
                     and (source != "jll" or not isinstance(exc, JllImageGuardRefusal))
-                    and (source != "matthews" or not isinstance(exc, SettledIngestFailure))):
+                    and (source not in {"matthews", "avison-young"} or not isinstance(exc, SettledIngestFailure))):
                 raise GlobalStageError("multi-source serial rollback requires reconciliation") from exc
             owner_check()
-            if isinstance(exc, SettledIngestFailure) and source == "matthews":
-                rollback_verified = verified_matthews_partial_rollback(run_dir, manifest)
-            elif isinstance(exc, SettledIngestFailure):
+            if isinstance(exc, SettledIngestFailure):
                 from recovery.atomic_ingest_rollback import verified_rollback as verified_atomic_rollback
                 rollback_verified = verified_atomic_rollback(run_dir, manifest, source)
             else:
@@ -7875,11 +7918,14 @@ def recover_interrupted_ingest(
                 validation["buildout_partition_readbacks"] = {source: proof}
                 atomic_write_json(run_dir / recovery["validation_path"], validation)
             probe_manifest = {**manifest, "sources": {source: dict(checkpoint)}}
+        # Preserve the full admission map for proof, but reconcile only this
+        # attempted transaction. Peers may still be collecting.
         readback = verify_validation_readback(
             run_dir,
             probe_manifest,
             validation,
             persist_manifest=False,
+            sources=(source,),
         )
         if fresh_commit_lease is not None:
             require_pipeline_owner(manifest, fresh_commit_lease)
@@ -8083,7 +8129,7 @@ def foundry_active_peers_readback(run_dir, manifest, env_file):
     return result
 
 
-def avison_positive_readback(run_dir, manifest, env_file):
+def avison_positive_readback(run_dir, manifest, env_file, *, allow_exact_rollback=False):
     from avison.admission import run_readback
 
     source = "avison-young"
@@ -8093,7 +8139,8 @@ def avison_positive_readback(run_dir, manifest, env_file):
         raise GlobalStageError("Avison positive readback lacks sealed claims")
     result = run_readback(run_dir / checkpoint["artifact"]["path"], _load_json(Path(arguments[1])),
                           target=manifest_database_target_sha256(manifest),
-                          attempt_id=checkpoint["subset_ingest_attempt_id"], env_file=env_file)
+                          attempt_id=checkpoint["subset_ingest_attempt_id"], env_file=env_file,
+                          allow_exact_rollback=allow_exact_rollback)
     subset_ingest_arguments(run_dir, manifest, source)
     return result
 
@@ -8140,27 +8187,31 @@ def verified_matthews_partial_rollback(run_dir, manifest):
     """Recheck the settled-owner exact-rollback evidence before peers continue."""
     checkpoint = manifest["sources"]["matthews"]
     recovery, ingest = checkpoint.get("ingest_recovery") or {}, checkpoint.get("ingest") or {}
-    relative = recovery.get("validation_path")
-    if (recovery.get("outcome") != "exact_rollback" or recovery.get("readback_ok") is not True
+    relative = "recovery/matthews-partial-validation.json"
+    if (checkpoint.get("state") != "settled_ingest_failed"
+            or recovery.get("reason") != "settled_matthews_partial_ingest"
+            or recovery.get("outcome") != "exact_rollback" or recovery.get("readback_ok") is not True
             or type(ingest.get("rc")) is not int or ingest["rc"] == 0 or not ingest.get("finished_at")
-            or not isinstance(relative, str)):
-        return False
-    path = Path(relative)
-    if path.is_absolute() or ".." in path.parts or not path.parts or path.parts[0] != "recovery":
+            or type(recovery.get("subprocess_rc")) is not int or recovery["subprocess_rc"] != ingest["rc"]
+            or recovery.get("validation_path") != relative):
         return False
     try:
-        evidence_path = run_dir / path
-        if evidence_path.is_symlink() or sha256_file(evidence_path) != recovery.get("validation_sha256"):
-            return False
-        evidence = _load_json(evidence_path)
         from matthews_partial.checkpoint import _read_private
         from matthews_partial.worker import context
+        raw = _read_private(run_dir / relative)
+        if hashlib.sha256(raw).hexdigest() != recovery.get("validation_sha256"):
+            return False
+        evidence = json.loads(raw)
+        if not isinstance(evidence, dict):
+            return False
         arguments = subset_ingest_arguments(run_dir, manifest, "matthews")
-        envelope = json.loads(_read_private(Path(arguments[1])))
+        claims = _read_private(Path(arguments[1]))
+        if hashlib.sha256(claims).hexdigest() != checkpoint["matthews_partial_claims"]["sha256"]:
+            return False
+        envelope = json.loads(claims)
         code, dirty = git_identity()
         context(run_dir / checkpoint["artifact"]["path"], envelope, code_sha=code, dirty=dirty,
                 target_sha256=manifest_database_target_sha256(manifest), attempt_id=checkpoint["subset_ingest_attempt_id"])
-        subset_ingest_arguments(run_dir, manifest, "matthews")
         return (all(type(evidence.get(key)) is int and evidence[key] == 0
                     for key in ("occupied_jobs", "matching_jobs", "verified_jobs"))
                 and evidence.get("artifact_sha256") == checkpoint["artifact"]["sha256"]
@@ -8266,6 +8317,34 @@ def lyon_partial_readback(run_dir, manifest, env_file):
     return result
 
 
+def inventory_coverage_error(rows: list[Any]) -> str | None:
+    """Refuse unless every active listing the report covers has a known source."""
+    try:
+        if len(rows) != len(SOURCE_KEYS) or {row["source_key"] for row in rows} != set(SOURCE_KEYS):
+            raise ValueError("fingerprint source coverage is incomplete")
+        coverage = {
+            (
+                int(row["active_row_count"]),
+                int(row["classified_row_count"]),
+                int(row["unclassified_row_count"]),
+            )
+            for row in rows
+        }
+        if len(coverage) != 1:
+            raise ValueError("fingerprint coverage totals disagree")
+        active_rows, classified_rows, unclassified_rows = coverage.pop()
+        if (
+            min(active_rows, classified_rows, unclassified_rows) < 0
+            or active_rows != classified_rows + unclassified_rows
+            or unclassified_rows != 0
+            or sum(int(row["row_count"]) for row in rows) != classified_rows
+        ):
+            raise ValueError("active inventory is not fully classified")
+    except (KeyError, TypeError, ValueError):
+        return "inventory generation does not cover every active listing"
+    return None
+
+
 def verify_validation_readback(
     run_dir: Path,
     manifest: dict[str, Any],
@@ -8340,38 +8419,9 @@ def verify_validation_readback(
         for row in (raw_fingerprint_rows or [])
         if isinstance(row, dict) and isinstance(row.get("source_key"), str)
     }
-    inventory_coverage_error = None
-    if fingerprint_rows_available:
-        try:
-            if len(raw_fingerprint_rows) != len(SOURCE_KEYS) or set(
-                fingerprint_by_source
-            ) != set(SOURCE_KEYS):
-                raise ValueError("fingerprint source coverage is incomplete")
-            coverage = {
-                (
-                    int(row["active_row_count"]),
-                    int(row["classified_row_count"]),
-                    int(row["unclassified_row_count"]),
-                )
-                for row in raw_fingerprint_rows
-            }
-            if len(coverage) != 1:
-                raise ValueError("fingerprint coverage totals disagree")
-            active_rows, classified_rows, unclassified_rows = coverage.pop()
-            fingerprint_rows = sum(
-                int(row["row_count"]) for row in raw_fingerprint_rows
-            )
-            if (
-                min(active_rows, classified_rows, unclassified_rows) < 0
-                or active_rows != classified_rows + unclassified_rows
-                or unclassified_rows != 0
-                or fingerprint_rows != classified_rows
-            ):
-                raise ValueError("active inventory is not fully classified")
-        except (KeyError, TypeError, ValueError):
-            inventory_coverage_error = (
-                "inventory generation does not cover every active listing"
-            )
+    coverage_error = (
+        inventory_coverage_error(raw_fingerprint_rows) if fingerprint_rows_available else None
+    )
     failures: list[str] = []
     for source in selected:
         checkpoint = manifest["sources"][source]
@@ -8404,9 +8454,12 @@ def verify_validation_readback(
                 failures.append(source)
             continue
         if avison_positive_candidate(manifest, source):
+            from avison.reporting import confirmed_ingest
+
             observed = validation.get("avison_positive_readback") or {}
             binding = (checkpoint.get("gate") or {}).get("current_inventory_proof") or {}
-            ok = (observed.get("ok") is True and observed.get("whole_source_coverage") is False
+            ok = (isinstance(observed, dict) and confirmed_ingest(checkpoint, observed)
+                  and observed.get("ok") is True and observed.get("whole_source_coverage") is False
                   and observed.get("artifact_sha256") == artifact.get("sha256") == binding.get("artifact_sha256")
                   and observed.get("generation_id") == binding.get("generation_id")
                   and observed.get("attempt_id") == checkpoint.get("subset_ingest_attempt_id")
@@ -8956,8 +9009,8 @@ def verify_validation_readback(
         if fingerprint_rows_available:
             fingerprint_row = fingerprint_by_source.get(source)
             try:
-                if inventory_coverage_error is not None:
-                    raise ValueError(inventory_coverage_error)
+                if coverage_error is not None:
+                    raise ValueError(coverage_error)
                 if fingerprint_row is None:
                     raise ValueError("missing fingerprint row")
                 fingerprint_count = int(fingerprint_row["row_count"])
@@ -8978,7 +9031,7 @@ def verify_validation_readback(
                 ok = False
                 if reason is None:
                     reason = (
-                        inventory_coverage_error
+                        coverage_error
                         or "inventory generation fingerprint is invalid"
                     )
             else:
@@ -8987,7 +9040,7 @@ def verify_validation_readback(
                     "rowCount": fingerprint_count,
                     "maxRowUpdatedAt": fingerprint_updated.isoformat(),
                     "maxObservationAt": fingerprint_observed.isoformat(),
-                    "publicationStatus": ("partial" if buildout_proof or colliers_main_held
+                    "publicationStatus": ("partial" if interra_partial or buildout_proof or colliers_main_held
                                           or cushman_partial_candidate(manifest, source) else "complete"),
                 }
         checkpoint["readback"] = {
@@ -9080,7 +9133,9 @@ def run_final_validation(
     before_path: Path | None = None,
     historical_colliers_producer_sha: str | None = None,
     persist_manifest: bool = True,
+    brokerage: str | None = None,
 ) -> dict[str, Any]:
+    """Audit the whole database, or only the brokerage one batch load changed."""
     if ((historical_colliers_producer_sha is not None and (sources != ["colliers"] or persist_manifest))
             or (not persist_manifest and historical_colliers_producer_sha is None)):
         raise ValueError("historical Colliers validation must be read-only and source-scoped")
@@ -9103,6 +9158,7 @@ def run_final_validation(
             output,
             env_file,
             expected_db_target_sha256=manifest_database_target_sha256(manifest),
+            **({"profile": BROKERAGE_PROFILE, "brokerage": brokerage} if brokerage else {}),
             **({"expected_artifact_run_key": tw_transition["binding"]["artifact_run_key"],
                 "transwestern_image_state": True} if tw_required else {}),
         ),
@@ -9113,27 +9169,29 @@ def run_final_validation(
         raise GlobalStageError(f"final validation failed (rc={rc})")
     make_private_artifact(output)
     result = _load_json(output)
-    if sources is not None or manifest["config"].get("pipeline") is True:
+    if brokerage is None and (sources is not None or manifest["config"].get("pipeline") is True):
         from cre_refresh_pipeline import require_pipeline_full_report
         require_pipeline_full_report(result)
     try:
-        require_full_validation_report(result)
+        require_audit_report(result, brokerage)
     except (TypeError, ValueError) as exc:
-        raise GlobalStageError("final validation requires a full report") from exc
+        raise GlobalStageError("final validation requires a complete report of its own scope") from exc
     before_rel = (manifest.get("preflight") or {}).get("validation_path")
     if before_path is None and not isinstance(before_rel, str):
         raise GlobalStageError("pre-refresh validation snapshot is missing")
     before = _load_json(before_path if before_path is not None else run_dir / before_rel)
     if "validation_profile" in before or "audit_scope" in before:
         try:
-            require_checkpoint_preflight_report(before)
+            require_checkpoint_preflight_report(
+                before, brokerage=brokerage if historical_colliers_producer_sha is None
+                else colliers_recovery_scope(before))
         except (TypeError, ValueError) as exc:
             raise GlobalStageError(
                 "pre-refresh validation profile is incomplete"
             ) from exc
     from cre_colliers_image_transition import verified_checkpoint
     transition = verified_checkpoint(run_dir, manifest)
-    absolute_quality = verify_absolute_validation_quality(result)
+    absolute_quality = verify_absolute_validation_quality(result, brokerage=brokerage)
     if (sources is None or "essex-realty" in sources) and essex_positive_candidate(manifest, "essex-realty"):
         result["essex_positive_readback"] = essex_positive_readback(run_dir, manifest, env_file)
         atomic_write_json(output, result)
@@ -9205,6 +9263,7 @@ def run_final_validation(
         transwestern_image_transition=tw_transition if tw_required else None,
         lyon_new_missing_canonical=lyon_allowance,
         nai_new_missing_canonical=nai_allowance,
+        brokerage=brokerage,
     )
     if historical_colliers_producer_sha is not None:
         # The historical baseline predates independent source writes. Preserve
@@ -9216,7 +9275,9 @@ def run_final_validation(
         atomic_write_json(output, result)
     manifest["validation"] = {
         "path": _relative_to_run(output, run_dir),
+        "sha256": sha256_file(output),
         "log": _relative_to_run(log, run_dir),
+        **({"audit_brokerage": brokerage} if brokerage else {}),
         "rc": rc,
         "query_execution_ok": result.get("ok") is True,
         "quality_no_regression": quality["ok"],
@@ -9264,19 +9325,51 @@ def _rows_by(
     }
 
 
+# Counts that may not rise between two reports: (family, row identity, counts).
+REGRESSION_COUNTS = (
+    ("duplicates", ("check_name", "source_key"), ("groups", "rows")),
+    ("bad_child_urls", ("check_name",), ("count",)),
+    ("primary_child_conflicts", ("child_type",), ("listings",)),
+    ("orphans", ("child_type",), ("orphan_rows",)),
+    (
+        "quality_by_source",
+        ("source_key",),
+        (
+            "bad_source_url",
+            "missing_canonical_url",
+            "bad_canonical_url",
+            "invalid_state",
+            "impossible_lat",
+            "impossible_lng",
+            "sale_price_flags",
+            "sale_psf_flags",
+            "lease_rate_min_flags",
+            "lease_rate_max_flags",
+            "cap_rate_flags",
+        ),
+    ),
+)
+# Child totals may rise, or fall by at most 30%.
+CHILD_COUNTS = ("child_counts", ("source_key", "child_type"), ("count",))
+
+
 def compare_validation_quality(
     before: Mapping[str, Any], after: Mapping[str, Any], *, image_transition=None,
     transwestern_image_transition=None, lyon_new_missing_canonical=0, nai_new_missing_canonical=0,
+    brokerage: str | None = None,
 ) -> dict[str, Any]:
-    """Reject hard regressions, accounting only for verified new Lyon partial parents."""
+    """Reject hard regressions, accounting only for verified new Lyon partial parents.
+
+    Naming a brokerage requires both reports to be that brokerage's own audit.
+    """
     if type(lyon_new_missing_canonical) is not int or lyon_new_missing_canonical < 0:
         raise ValueError("invalid Lyon new-parent quality allowance")
     if type(nai_new_missing_canonical) is not int or nai_new_missing_canonical < 0:
         raise ValueError("invalid NAI new-parent quality allowance")
     try:
         if "validation_profile" in before or "audit_scope" in before:
-            require_checkpoint_preflight_report(before)
-        require_full_validation_report(after)
+            require_checkpoint_preflight_report(before, brokerage=brokerage)
+        require_audit_report(after, brokerage)
     except (TypeError, ValueError):
         return {
             "ok": False,
@@ -9301,30 +9394,7 @@ def compare_validation_quality(
         if not tw_qualified:
             failures.append("Transwestern image transition count or image-state readback mismatch")
 
-    count_specs = (
-        ("duplicates", ("check_name", "source_key"), ("groups", "rows")),
-        ("bad_child_urls", ("check_name",), ("count",)),
-        ("primary_child_conflicts", ("child_type",), ("listings",)),
-        ("orphans", ("child_type",), ("orphan_rows",)),
-        (
-            "quality_by_source",
-            ("source_key",),
-            (
-                "bad_source_url",
-                "missing_canonical_url",
-                "bad_canonical_url",
-                "invalid_state",
-                "impossible_lat",
-                "impossible_lng",
-                "sale_price_flags",
-                "sale_psf_flags",
-                "lease_rate_min_flags",
-                "lease_rate_max_flags",
-                "cap_rate_flags",
-            ),
-        ),
-    )
-    for query, keys, fields in count_specs:
+    for query, keys, fields in REGRESSION_COUNTS:
         old = _rows_by(before_queries.get(query), keys)
         new = _rows_by(after_queries.get(query), keys)
         for identity, row in new.items():
@@ -9351,11 +9421,8 @@ def compare_validation_quality(
                         f"{query}/{identity}/{metric_field} increased {old_value}->{new_value}"
                     )
 
-    old_children = _rows_by(
-        before_queries.get("child_counts"), ("source_key", "child_type")
-    )
-    new_children = _rows_by(
-        after_queries.get("child_counts"), ("source_key", "child_type")
+    old_children, new_children = (
+        _rows_by(side.get(CHILD_COUNTS[0]), CHILD_COUNTS[1]) for side in (before_queries, after_queries)
     )
     for identity, prior in old_children.items():
         old_count = _int_value(prior.get("count"))
@@ -9384,6 +9451,11 @@ def compare_validation_quality(
                            _int_value(new_children.get(key, {}).get("count"))):
             outcome["image_transition"] = image_transition
     return outcome
+
+
+def colliers_recovery_scope(before: Mapping[str, Any]) -> str | None:
+    """A batch load's before-report holds only Colliers; an older one holds everything."""
+    return "colliers" if before.get("validation_profile") == BROKERAGE_PROFILE else None
 
 
 def compare_colliers_recovery_quality(before: Mapping[str, Any], after: Mapping[str, Any]) -> dict[str, Any]:
@@ -9430,7 +9502,10 @@ def compare_colliers_recovery_quality(before: Mapping[str, Any], after: Mapping[
         return {**report, "queries": filtered}
 
     try:
-        return compare_validation_quality(scoped(before), scoped(after))
+        if "validation_profile" in before or "audit_scope" in before:
+            require_checkpoint_preflight_report(before, brokerage=colliers_recovery_scope(before))
+        # Only Colliers rows remain, so either verified scope compares with the full audit.
+        return compare_validation_quality({"queries": scoped(before)["queries"]}, scoped(after))
     except (AttributeError, TypeError, ValueError):
         return {"ok": False, "failures": ["Colliers recovery quality rows are incomplete or malformed"]}
 
@@ -9505,7 +9580,9 @@ def _absolute_rows(
     return [row for row in rows if isinstance(row, dict)]
 
 
-def verify_absolute_validation_quality(after: Mapping[str, Any]) -> dict[str, Any]:
+def verify_absolute_validation_quality(
+    after: Mapping[str, Any], *, brokerage: str | None = None
+) -> dict[str, Any]:
     """Reject any known hard CRE data defect in the final validation snapshot.
 
     This is deliberately absolute rather than a before/after regression check:
@@ -9515,7 +9592,7 @@ def verify_absolute_validation_quality(after: Mapping[str, Any]) -> dict[str, An
     sparse fields are informational and intentionally do not appear here.
     """
     try:
-        require_full_validation_report(after)
+        require_audit_report(after, brokerage)
     except (TypeError, ValueError):
         return {
             "ok": False,
@@ -9581,21 +9658,23 @@ def verify_absolute_validation_quality(after: Mapping[str, Any]) -> dict[str, An
         if count:
             failures.append(f"{context}/listings is nonzero: {count}")
 
-    orphan_rows = _absolute_rows(queries, "orphans", failures)
-    orphan_child_types = {
-        row.get("child_type") for row in orphan_rows if isinstance(row, dict)
-    }
-    missing_orphan_types = ABSOLUTE_ORPHAN_CHILD_TYPES - orphan_child_types
-    if missing_orphan_types:
-        failures.append(
-            "orphans is missing child types: " + ", ".join(sorted(missing_orphan_types))
-        )
-    for row in orphan_rows:
-        identity = row.get("child_type") or "unknown"
-        context = f"orphans/{identity}"
-        count = _absolute_count(row, "orphan_rows", context, failures)
-        if count:
-            failures.append(f"{context}/orphan_rows is nonzero: {count}")
+    # Orphans have no brokerage. Only the full audit can prove their absence.
+    if brokerage is None:
+        orphan_rows = _absolute_rows(queries, "orphans", failures)
+        orphan_child_types = {
+            row.get("child_type") for row in orphan_rows if isinstance(row, dict)
+        }
+        missing_orphan_types = ABSOLUTE_ORPHAN_CHILD_TYPES - orphan_child_types
+        if missing_orphan_types:
+            failures.append(
+                "orphans is missing child types: " + ", ".join(sorted(missing_orphan_types))
+            )
+        for row in orphan_rows:
+            identity = row.get("child_type") or "unknown"
+            context = f"orphans/{identity}"
+            count = _absolute_count(row, "orphan_rows", context, failures)
+            if count:
+                failures.append(f"{context}/orphan_rows is nonzero: {count}")
 
     for row in _absolute_rows(queries, "quality_by_source", failures):
         source_key = row.get("source_key")
@@ -9896,7 +9975,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=int,
         default=None,
         help=(
-            "bounded source collection workers (default: 2 with --pipeline, 1 otherwise; maximum: 4). "
+            "collection slots (1 serial, up to 4 native Linux pipeline, 2 macOS/WSL by default). "
             "Provider lanes and coordinator-only checkpoint finalization apply."
         ),
     )
@@ -10049,8 +10128,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 daum_verified_subset=args.admit_daum_verified_subset,
                 daum_subset_policy=args.daum_subset_policy,
             )
-            if (worker_rc in (SETTLED_PROVIDER_STOP_EXIT, PROVIDER_CLEANUP_UNKNOWN_EXIT)
-                    and _supports_provider_pacing_exit(args._cohort_collect_source)):
+            if (_provider_cleanup_unknown(args._cohort_collect_source, worker_rc)
+                    or (worker_rc == SETTLED_PROVIDER_STOP_EXIT
+                        and _supports_provider_pacing_exit(args._cohort_collect_source))):
                 return worker_rc
             if (args._cohort_collect_source == "matthews"
                     and worker_rc == COHORT_MATTHEWS_REDIRECT_CLEANUP_UNKNOWN_EXIT):
@@ -10244,7 +10324,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Publish the existing durable recovery barrier before any native child can
     # escape an uncatchable coordinator exit. Only this exact held owner may
     # clear it after local settlement, guard quiescence and terminal evidence.
-    lock = SharedLock(lock_dir, recovery_required=True)
+    lock = SharedLock(lock_dir, recovery_required=True, allow_pending_batch_audit=True)
     ownership = ExitStack()
     terminal_evidence_saved = False
     terminal_publication_failed = False
@@ -10408,6 +10488,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 phase="pre_validation",
                 active_operation="pre_validation",
             )
+            from recovery.batch_audit import settle_stopped_batch
+            settle_stopped_batch(run_dir, manifest, args.env_file, lock._require_authority)
             pre_validation = run_dir / "pre-validation.json"
             pre_validation_log = run_dir / "logs" / "pre-validation.log"
             recorded_pre_hash = manifest["preflight"].get("validation_sha256")
@@ -10509,6 +10591,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     page_cap=args.page_cap, concurrency=args.concurrency,
                     attempts_this_run=args.attempts_per_source, env_file=args.env_file,
                     source_workers=args.source_workers,
+                    collection_limit=collection_limit(args.source_workers, cpu_guard, memory_guard),
                     owner_check=lock._require_authority,
                     **({"work_deadline_ns": args.series_control_work_deadline_ns}
                        if args.series_control_work_deadline_ns is not None else {}),

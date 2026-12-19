@@ -9,14 +9,10 @@ with the user. Keep reruns on the same board so the viewer stays useful.
 
 ## Operating priority
 
-Keep the Windows CRE pipeline running when its current target is healthy and no
-local writer or unresolved write outcome makes dispatch unsafe. A failed or
-unavailable source should be held or skipped while eligible sources continue on
-a supported runner; report a partial result honestly. Acceptance of all 51
-sources is a separate goal, not a prerequisite for normal operation. Windows
-resume does not require a Mac readback or a change to the Mac setup. Use saved
-incident packets only when needed to resolve that incident, not as a standing
-requirement for an otherwise settled current-state resume.
+Check the [cloud handoff](https://linear.app/agenticassets/issue/AGENTIC-6915)
+and [Linux controls](cre_collector/linux/AGENTS.md) before resuming collection.
+Keep the sole production writer running when healthy. Reconcile unresolved
+writes before retrying. Hold failed sources while eligible peers continue.
 
 Agent routing for this folder. This file stays compact; use `README.md` for
 the longer human guide and runbook.
@@ -39,7 +35,7 @@ Parent context: repo `AGENTS.md`, root `CLAUDE.md`, and
 > current supervised refresh procedures, use the
 > [strict listing refresh](cre_collector/START_HERE.md#strict-listing-refresh)
 > and applicable recovery/resource sections. [AGENTIC-3752](https://linear.app/agenticassets/issue/AGENTIC-3752)
-> owns current runtime, task and operation settlement evidence;
+> records earlier scheduler work.
 > [AGENTIC-2902](https://linear.app/agenticassets/issue/AGENTIC-2902) owns
 > source blockers and remaining-source acceptance.
 > Windows task installation and activation follow the
@@ -86,7 +82,7 @@ or provider smoke.
    [completion playbook](../../docs/firecrawl-ops/references/cre-brokerage-completion-playbook.md)
    and its current-blocker path. [AGENTIC-2902](https://linear.app/agenticassets/issue/AGENTIC-2902)
    owns source blockers and remaining-source acceptance;
-   [AGENTIC-3752](https://linear.app/agenticassets/issue/AGENTIC-3752) owns
+   [AGENTIC-6915](https://linear.app/agenticassets/issue/AGENTIC-6915) owns
    current runtime/task pins and operation settlement. Use
    [AGENTIC-2895](https://linear.app/agenticassets/issue/AGENTIC-2895) for
    measurements and the learning log.
@@ -223,7 +219,7 @@ or images into Supabase storage for the bulk collector.
 
 ## Monitor, enrichment, and automation
 
-The collector registers **51 source keys** in `types.ts` / `collect.ts`. Live
+Check registered source keys in `types.ts` / `collect.ts`. Live
 counts, per-source status, and run-health require fresh validation/checkpoint
 readback; Markdown snapshots are history. Use `cre_collector/START_HERE.md`
 for procedure and AGENTIC-2902 for execution evidence. Run `bash cre_status.sh`

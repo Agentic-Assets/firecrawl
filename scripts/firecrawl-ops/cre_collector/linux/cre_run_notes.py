@@ -9,7 +9,13 @@ def broker_note(row: dict) -> str:
     """Describe explicit holds and limitations without relaying provider text."""
     notes = []
     if row.get("measurement") == "existing_parents_fields_filled":
-        notes.append("existing listings updated only")
+        candidates, held, updated = (row.get(k) for k in ("candidate_count", "held_count", "verified_listings"))
+        if (row.get("source_key") == "matthews"
+                and all(type(n) is int and n >= 0 for n in (candidates, held, updated))
+                and candidates >= held + updated):
+            notes.append(f"{updated:,} updated, {candidates - held - updated:,} unchanged")
+        else:
+            notes.append("existing listings updated only")
     if row.get("baseline_hold_retained") is True:
         notes.append("baseline still on hold")
     if row.get("terminal_stop") == "worker_failed":
@@ -31,6 +37,10 @@ def broker_note(row: dict) -> str:
             ("identity_conflict_count", "held for conflicting property paths"),
             ("unconfirmed_count", "awaiting confirmation"),
         ]
+    elif row.get("source_key") == "daum-commercial":
+        fields.append(("inventory_excluded_count", "unstable inventory URLs excluded"))
+    elif row.get("source_key") == "matthews":
+        fields.append(("source_held_count", "source observations held before staging"))
     elif row.get("source_key") == "avison-young":
         fields[0] = ("held_count", "source observations held")
     for field, description in fields:

@@ -1,15 +1,17 @@
 import { observationNow } from "../lib/observation-clock.js";
 import { publishTranswesternParsedPage } from "../lib/source-evidence/transwestern-page.js";
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { NativeEvidenceTerminalError } from "../lib/source-evidence/terminal-error.js";
 // sources/transwestern.ts - extracted verbatim from collect.ts (see tasks/tmp backup)
 import * as cheerio from "cheerio";
 import { brokerRef } from "../lib/broker.js";
-import { CONCURRENCY } from "../lib/config.js";
+import { CONCURRENCY, TRANSWESTERN_DETAIL_REUSE_MAX_BYTES } from "../lib/config.js";
 import { decodeHtmlEntities, dedupeStrings, titleFromFilename } from "../lib/html.js";
-import { scrapeDoc, scrapeJson } from "../lib/scrape.js";
+import { scrapeDoc, scrapeJson, scrapeRawWithObservation } from "../lib/scrape.js";
 import { harvestDetail } from "../lib/harvest.js";
-import { detailObservation, refreshGenerationId } from "../lib/freshness.js";
-import { ScrapedDoc, SourceResult, Tx } from "../types.js";
+import { detailObservation, refreshGenerationId, refreshStartedAt, requireFreshDetails } from "../lib/freshness.js";
+import { DetailObservation, ScrapedDoc, SourceResult, Tx } from "../types.js";
 import { clean, num, pmap, prune } from "../lib/util.js";
 import { parseLeaseRate, normBuildingClass, acresToSf } from "../lib/parse.js";
 import { canonicalTranswesternUrl, TRANSWESTERN_HOST, transwesternDetailUrl } from "./pure/transwestern-identity.js";
@@ -31,6 +33,20 @@ export const TRANSWESTERN_BUCKETS: Record<Tx, string[]> = {
   lease: ["Lease", "Sublease", "Sale or Lease"],
 };
 
+type TranswesternDetailReuse = {
+  responses: Map<string, { doc: ScrapedDoc; observed: DetailObservation }>;
+  generation: string;
+  started: string;
+  availableBytes: number;
+  skippedByBudget: number;
+  hits: number;
+};
+
+function sharedDetailKey(row: any, bucket: string, url: string): string | null {
+  if (bucket !== "Sale or Lease" || typeof row.PageUrl !== "string" || row.PageUrl !== clean(row.PageUrl) || row.PageUrl === "-") return null;
+  try { transwesternIdentityTuple(row); } catch { return null; }
+  return JSON.stringify([url, row.PageUrl, row.BuildingName, row.FullAddress, row.City, row.State, row.ZipCode]);
+}
 
 export function transwesternFeedUrl(bucket: string): string {
   const params = new URLSearchParams({
@@ -544,14 +560,14 @@ export function transwesternDescription($: cheerio.CheerioAPI, doc: ScrapedDoc, 
   return candidate;
 }
 
-export function transwesternDetailPageIsUsable(doc: ScrapedDoc, row: any): boolean {
+function usableTranswesternPage(doc: ScrapedDoc, row: any): cheerio.CheerioAPI | null {
   if (
     !doc?.rawHtml?.trim() ||
     /captcha|access denied|verify you are human|cf-chl-|page not found|404 error/i.test(
       `${doc.rawHtml}\n${doc.markdown ?? ""}`
     )
   ) {
-    return false;
+    return null;
   }
   const $ = cheerio.load(doc.rawHtml);
   // Public property pages without availability use this template instead of
@@ -575,12 +591,16 @@ export function transwesternDetailPageIsUsable(doc: ScrapedDoc, row: any): boole
     .map((value) => clean(decodeHtmlEntities(value)))
     .filter((value): value is string => !!value)
     .map((value) => value.toLowerCase());
-  return Boolean(
+  const matches =
     structure &&
     heading &&
     identities.length > 0 &&
-    identities.some((identity) => heading.includes(identity) || identity.includes(heading))
-  );
+    identities.some((identity) => heading.includes(identity) || identity.includes(heading));
+  return matches ? $ : null;
+}
+
+export function transwesternDetailPageIsUsable(doc: ScrapedDoc, row: any): boolean {
+  return usableTranswesternPage(doc, row) !== null;
 }
 
 export async function enrichTranswesternListing(
@@ -589,7 +609,8 @@ export async function enrichTranswesternListing(
   tx: Tx,
   monitor: boolean,
   inventoryObservedAt = observationNow(),
-  publishedProof?: TranswesternPublishedIdentityProof
+  publishedProof?: TranswesternPublishedIdentityProof,
+  reuse?: TranswesternDetailReuse,
 ): Promise<any> {
   if (publishedProof) requireCurrentTranswesternPublishedProof(publishedProof, row, inventoryObservedAt);
   const detailUrl = publishedProof?.url ?? transwesternDetailUrl(row.PageUrl);
@@ -630,13 +651,28 @@ export async function enrichTranswesternListing(
   if (monitor) return prune(base);
   if (!detailUrl) return prune({ ...base, detailError: "missing or invalid PageUrl" });
   try {
-    const doc = await scrapeDoc(detailUrl, { waitFor: 1500, timeout: 60000, maxAge: 0 });
-    if (!transwesternDetailPageIsUsable(doc, row) ||
+    const useSharedDetail = reuse && reuse.generation === refreshGenerationId() && reuse.started === refreshStartedAt();
+    const key = useSharedDetail ? sharedDetailKey(row, bucket, detailUrl) : null;
+    const candidate = tx === "lease" && key ? reuse?.responses.get(key) : undefined;
+    if (candidate && key) reuse?.responses.delete(key);
+    const cachedPage = candidate ? usableTranswesternPage(candidate.doc, row) : null;
+    const cached = cachedPage ? candidate : undefined;
+    const doc = cached?.doc ?? await scrapeDoc(detailUrl, { waitFor: 1500, timeout: 60000, maxAge: 0 });
+    if (!publishedProof && doc.metadata?.statusCode === 404 && doc.metadata.sourceURL === detailUrl &&
+        doc.metadata.url === `${TRANSWESTERN_HOST}/404` &&
+        clean(cheerio.load(doc.rawHtml)("title").text()) === "Page Not Found") {
+      return prune({ ...base, detailError: "Transwestern property page returned 404",
+        transwesternNotFound: { statusCode: 404, url: doc.metadata.url, sourceURL: detailUrl,
+          title: "Page Not Found", observedAt: observationNow() } });
+    }
+    const $ = cachedPage ?? usableTranswesternPage(doc, row);
+    if (!$ ||
       (publishedProof && !transwesternPrimaryIdentityMatches(doc.rawHtml, row))) {
       throw new Error("detail response did not contain the expected Transwestern property identity");
     }
-    const observed = detailObservation("transwestern_detail_page", "live");
-    const $ = cheerio.load(doc.rawHtml);
+    const observed: DetailObservation = cached
+      ? { ...cached.observed, cacheDisposition: "generation_cache" }
+      : detailObservation("transwestern_detail_page", "live");
     const facts = parseTranswesternFacts($);
     const availability = parseTranswesternAvailability($);
     const contactsDetailed = extractTranswesternContacts($);
@@ -768,17 +804,33 @@ export async function enrichTranswesternListing(
         cacheDisposition: observed.cacheDisposition,
       },
     });
+    const bodySha256 = createHash("sha256").update(doc.rawHtml, "utf8").digest("hex");
     output.transwesternDocumentMediaObservations = transwesternDocumentMediaObservations(
       $, harvested.documents, harvested.media, harvested.links, detailUrl,
-      createHash("sha256").update(doc.rawHtml, "utf8").digest("hex"), observed.observedAt,
+      bodySha256, observed.observedAt,
     );
     // The explicit count preserves an inspected empty observation set through outer pruning.
     output.transwesternBuildingFacts = {
       ...transwesternBuildingFacts($),
       sourceUrl: detailUrl,
-      bodySha256: createHash("sha256").update(doc.rawHtml, "utf8").digest("hex"),
+      bodySha256,
       observedAt: observed.observedAt,
     };
+    if (tx === "sale" && key && reuse && observed.generationId === reuse.generation &&
+        Date.parse(observed.observedAt) >= Date.parse(reuse.started)) {
+      // Keep only the raw channels consumed during enrichment. A response that
+      // would exceed the budget can still be fetched normally during lease.
+      const { rawHtml, markdown, links, images, attributes } = doc;
+      const bytes = Buffer.byteLength(rawHtml) + Buffer.byteLength(markdown) +
+        Buffer.byteLength(JSON.stringify([links, images, attributes]));
+      if (bytes <= reuse.availableBytes) {
+        reuse.responses.set(key, { doc: { rawHtml, markdown, links, images, attributes }, observed });
+        reuse.availableBytes -= bytes;
+      } else {
+        reuse.skippedByBudget++;
+      }
+    }
+    if (cached && reuse) reuse.hits++;
     return output;
   } catch (err) {
     console.error(`  transwestern/${tx}: detail failed for ${detailUrl}: ${err}`);
@@ -789,8 +841,18 @@ export async function enrichTranswesternListing(
   }
 }
 
-export async function srcTranswestern(tx: Tx, max: number, monitor: boolean,
-  fetchFeed: typeof scrapeJson = scrapeJson): Promise<SourceResult> {
+// A recheck can replace the inventory, so require the complete JSON response
+// from the requested bucket. Never accept a repaired fragment as absence proof.
+async function recheckBucket(url: string) {
+  const { rawHtml, metadata } = await scrapeRawWithObservation(url, { timeout: 60000, maxAge: 0 });
+  if (!metadata || typeof metadata !== "object" || !("statusCode" in metadata) || metadata.statusCode !== 200 ||
+      !("url" in metadata) || metadata.url !== url || !("sourceURL" in metadata) || metadata.sourceURL !== url) {
+    throw new Error("Unconfirmed Transwestern inventory response");
+  }
+  return JSON.parse(rawHtml.trimStart().startsWith("<") ? cheerio.load(rawHtml)("body").text() : rawHtml);
+}
+
+async function inventory(tx: Tx, monitor: boolean, fetchFeed: typeof scrapeJson) {
   const buckets = TRANSWESTERN_BUCKETS[tx];
   const rowsBySlug = new Map<string, { row: any; bucket: string; observedAt: string }>();
   const acquired: Array<{ row: any; bucket: string; observedAt: string }> = [];
@@ -831,33 +893,106 @@ export async function srcTranswestern(tx: Tx, max: number, monitor: boolean,
   }
   for (const entry of acquired) {
     const slug = clean(String(entry.row.PageUrl))!;
-    if (!rowsBySlug.has(slug)) rowsBySlug.set(slug, entry);
+    const existing = rowsBySlug.get(slug);
+    if (fetchFeed === recheckBucket && existing && !isDeepStrictEqual(existing.row, entry.row)) {
+      throw new Error("Conflicting Transwestern inventory recheck rows");
+    }
+    if (!existing) rowsBySlug.set(slug, entry);
   }
-  const selected = [...rowsBySlug.values()].slice(0, Math.min(max, Number.MAX_SAFE_INTEGER));
+  return { rowsBySlug, bucketCounts, publishedProof };
+}
+
+export async function srcTranswestern(tx: Tx, max: number, monitor: boolean,
+  fetchFeed: typeof scrapeJson = scrapeJson, reuse?: TranswesternDetailReuse, allowRecheck = false): Promise<SourceResult> {
+  const first = await inventory(tx, monitor, fetchFeed);
+  let { rowsBySlug, bucketCounts } = first;
+  const selected = [...rowsBySlug.values()].slice(0, max);
   let done = 0;
   // In monitor mode enrichTranswesternListing returns feed-only fields and never
   // scrapes detail pages, so the progress verb must reflect enumeration, not the
   // detail enrichment that only the full path performs.
   const progressVerb = monitor ? "enumerated" : "detail enriched";
-  const listings = await pmap(selected, CONCURRENCY, async ({ row, bucket, observedAt }) => {
+  let listings = await pmap(selected, CONCURRENCY, async ({ row, bucket, observedAt }) => {
     const listing = await enrichTranswesternListing(row, bucket, tx, monitor, observedAt,
-      clean(String(row.PageUrl ?? "")) === "-" ? publishedProof : undefined);
+      clean(String(row.PageUrl ?? "")) === "-" ? first.publishedProof : undefined, reuse);
     done++;
     if (done % 25 === 0 || done === selected.length) {
       console.error(`  transwestern/${tx}: ${progressVerb} ${done}/${selected.length}`);
     }
     return listing;
   });
-  const total = [...new Set([...rowsBySlug.keys()])].length;
+  const failed = listings.filter(row => row.detailError);
+  let retainedObservations: SourceResult["retainedObservations"];
+  if (allowRecheck && max === Infinity && !monitor && failed.length && failed.length < listings.length &&
+      failed.every(row => row.transwesternNotFound)) {
+    // A long detail pass can outlast an offer. Require every other slug to
+    // survive a fresh enumeration. Keep the first evidence on any uncertainty.
+    const next = await inventory(tx, false, recheckBucket).catch(error => {
+      if (error instanceof NativeEvidenceTerminalError) throw error;
+      console.error(`  transwestern/${tx}: inventory recheck unavailable, retaining original failure`);
+    });
+    if (next && listings.every(item => next.rowsBySlug.has(item.id) === !item.detailError)) {
+      const recheckedAt = observationNow();
+      const prior = new Map(listings.map(item => [item.id, item]));
+      listings = await pmap([...next.rowsBySlug], CONCURRENCY, async ([slug, entry]) => {
+        const before = rowsBySlug.get(slug);
+        if (slug !== "-" && before?.bucket === entry.bucket && isDeepStrictEqual(before.row, entry.row)) {
+          return prior.get(slug);
+        }
+        return enrichTranswesternListing(entry.row, entry.bucket, tx, false, entry.observedAt,
+          slug === "-" ? next.publishedProof : undefined);
+      });
+      ({ rowsBySlug, bucketCounts } = next);
+      retainedObservations = failed.map(row => ({
+        schema: "transwestern-detail-404-before-inventory-recheck-v1", transaction: tx,
+        sourceObservation: row, recheckedAt, bucketCounts,
+      }));
+      console.error(`  transwestern/${tx}: ${failed.length} missing detail pages absent on inventory recheck`);
+    }
+  }
+  const total = rowsBySlug.size;
   return {
     company: "Transwestern",
     sourceUrl: "https://transwestern.com/properties",
     method: "Public /properties?call=ajax GET feed by DealsType plus detail-page raw HTML enrichment",
     totalAvailable: total,
     listings,
+    ...(retainedObservations ? { retainedObservations } : {}),
     truncated: transwesternCapTruncated(max, listings.length, total),
-    note: `Bucket counts before slug de-dupe: ${Object.entries(bucketCounts)
+    note: (retainedObservations ? `Retained ${failed.length} earlier 404 observations outside the rechecked inventory. ` : "") +
+      `Bucket counts before slug de-dupe: ${Object.entries(bucketCounts)
       .map(([bucket, count]) => `${bucket}=${count}`)
       .join(", ")}. Invalid PageUrl rows reject the source unless a unique provider-published URL and complete current identity are verified.`,
+  };
+}
+
+/** One collector invocation owns the successful sale responses used by its lease pass. */
+export function transwesternRun(max: number, monitor: boolean, bothUncapped: boolean) {
+  const generation = refreshGenerationId();
+  const started = refreshStartedAt();
+  // Keep production cold until paired live parity is measured (AGENTIC-4613).
+  const eligible = bothUncapped && max === Infinity && !monitor && requireFreshDetails();
+  const share = process.env.CRE_TRANSWESTERN_DETAIL_REUSE === "1";
+  let sale: TranswesternDetailReuse | undefined;
+  return async (tx: Tx): Promise<SourceResult> => {
+    const priorSale = sale;
+    sale = undefined;
+    if (!eligible || !generation || !started || generation !== refreshGenerationId() ||
+        started !== refreshStartedAt() || !requireFreshDetails()) {
+      return srcTranswestern(tx, max, monitor);
+    }
+    if (!share || tx === "lease") {
+      const result = await srcTranswestern(tx, max, monitor, scrapeJson, priorSale, !share);
+      if (priorSale) {
+        console.error(`  transwestern: ${priorSale.hits} shared detail responses reused, ${priorSale.skippedByBudget} exceeded the cache budget`);
+      }
+      return result;
+    }
+    const reuse: TranswesternDetailReuse = {
+      responses: new Map(), generation, started, availableBytes: TRANSWESTERN_DETAIL_REUSE_MAX_BYTES, skippedByBudget: 0, hits: 0,
+    };
+    const result = await srcTranswestern(tx, max, monitor, scrapeJson, reuse);
+    sale = reuse;
+    return result;
   };
 }

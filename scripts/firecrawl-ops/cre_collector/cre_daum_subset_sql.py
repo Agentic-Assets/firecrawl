@@ -5,7 +5,7 @@ import re
 
 
 def guard_sql(claims):
-    from cre_current_inventory_admission import require
+    from cre_current_inventory_admission import DAUM_STABLE_POLICY, require
     from cre_daum_current_inventory import (
         SUBSET_SCHEMA, SUBSET_SCOPE, SUBSET_SCHEMA_V2, SUBSET_SCOPE_V2,
         SUBSET_POLICY_V2, _path_key, _post, _sha,
@@ -41,8 +41,16 @@ def guard_sql(claims):
         keys.add(member["external_id"])
         urls.append(member["source_url"])
     emitted = sum(member["emitted"] for member in members)
+    if "inventory_excluded_count" in binding or "reported_slots" in binding:
+        require(v2 and binding.get("subset_policy") == DAUM_STABLE_POLICY
+                and type(binding.get("inventory_excluded_count")) is int
+                and binding["inventory_excluded_count"] > 0
+                and type(binding.get("reported_slots")) is int
+                and binding["reported_slots"] > len(members)
+                and binding.get("whole_lease_coverage") == "unknown" and emitted >= 100)
     if v2:
-        require(claims.get("subset_policy") == binding.get("subset_policy") == SUBSET_POLICY_V2)
+        require(claims.get("subset_policy") == binding.get("subset_policy")
+                and binding.get("subset_policy") in (SUBSET_POLICY_V2, DAUM_STABLE_POLICY))
         observations = claims.get("titleObservations")
         require(isinstance(observations, list) and _sha(observations) == binding.get("title_observations_sha256"))
         by_id = {member["native_id"]: member for member in members}

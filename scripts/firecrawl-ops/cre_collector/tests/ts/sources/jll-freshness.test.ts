@@ -13,6 +13,13 @@ import { firecrawl } from "../../../lib/scrape.js";
 const boundary = "2020-01-01T00:00:00.000Z";
 const observedAt = "2020-01-01T00:00:01.123+00:00";
 
+function assertHiddenPrices(row: Awaited<ReturnType<typeof enrichJllListing>>) {
+  // A valid ISO timestamp can include the rent fixture's "32.5" in its seconds.
+  const { detailObservedAt, ...payload } = row;
+  if (detailObservedAt !== undefined) assert.equal(new Date(detailObservedAt).toISOString(), detailObservedAt);
+  assert.doesNotMatch(JSON.stringify(payload), /3250000|3,250,000|32\.5/);
+}
+
 function sourceFixture(t: TestContext) {
   const directory = mkdtempSync(join(tmpdir(), "jll-freshness-"));
   const values: Record<string, string> = {
@@ -97,7 +104,7 @@ for (const transaction of ["Sale", "Lease"] as const) {
       for (const key of ["salePriceUsd", "salePriceText", "leaseRateText", "financials", "markdown", "description"]) {
         assert.equal(row[key], undefined);
       }
-      assert.doesNotMatch(JSON.stringify(row), /3250000|3,250,000|32\.5/);
+      assertHiddenPrices(row);
     });
   }
 
@@ -132,7 +139,7 @@ for (const transaction of ["Sale", "Lease"] as const) {
       assert.equal(summary.detailErrors, 1);
       assert.equal(summary.staleDetailObservations, 1);
       assert.equal(summary.staleInventoryObservations, 0);
-      assert.doesNotMatch(JSON.stringify(row), /3250000|3,250,000|32\.5/);
+      assertHiddenPrices(row);
     });
   }
 }

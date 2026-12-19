@@ -421,7 +421,7 @@ def test_actual_apply_frontdoor_supported_case_and_own_marker_failure_hold(resto
     released_receipt = object()
 
     class Lease:
-        def __init__(self, path, *, recovery_required):
+        def __init__(self, path, *, recovery_required, allow_pending_batch_audit):
             assert path == lock_path and recovery_required is True
         def __enter__(self):
             assert not state["owned"]

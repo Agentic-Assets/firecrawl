@@ -10,22 +10,33 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const sourceModule = new URL("../../../sources/nai-global.ts", import.meta.url).href;
 
-function collect(t: TestContext, outcome: "connection" | "http" | "complete" | "oversized", options: {
-  output?: boolean; both?: boolean; parallel?: boolean; mixed?: boolean; capped?: boolean;
+function collect(t: TestContext, outcome: "connection" | "http" | "complete" | "oversized"
+  | "timeout-once" | "timeout-exhausted" | "timeout-exhausted-body" | "timeout-body"
+  | "timeout-late" | "timeout-closed" | "timeout-body-reject" | "timeout-peer" | "timeout-large"
+  | "timeout-unsettled" | "timeout-body-unsettled" | "timeout-slowdown", options: {
+  output?: boolean; both?: boolean; parallel?: boolean; mixed?: boolean; capped?: boolean; monitor?: boolean;
 } = {}) {
-  const { output = true, both = false, parallel = false, mixed = false, capped = false } = options;
+  const { output = true, both = false, parallel = false, mixed = false, capped = false, monitor = false } = options;
   const fixture = mkdtempSync(join(tmpdir(), "nai-rejected-office-"));
   t.after(() => rmSync(fixture, { recursive: true, force: true }));
   const loader = join(fixture, "fixture.mjs");
   const attempted = join(fixture, "attempted.json");
+  const lifecycle = join(fixture, "lifecycle.json");
   const artifact = join(fixture, "output.json");
   writeFileSync(loader, `
 import { writeFileSync } from "node:fs";
 import { NAI_WIDGET_URL, NAI_SOURCE_IDS, NAI_PUBLIC_POST_URL } from ${JSON.stringify(sourceModule)};
 const config = new URL("/_next/static/chunks/synthetic.js", NAI_WIDGET_URL).href;
 const attempts = [];
-process.on("exit", () => writeFileSync(${JSON.stringify(attempted)}, JSON.stringify(attempts)));
+const lifecycle = [];
+process.on("exit", () => {
+  writeFileSync(${JSON.stringify(attempted)}, JSON.stringify(attempts));
+  writeFileSync(${JSON.stringify(lifecycle)}, JSON.stringify(lifecycle));
+});
 const mode = ${JSON.stringify(outcome)};
+// Exercise the production deadline without a five-second delay per fixture.
+const originalTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (fn, ms, ...args) => originalTimeout(fn, ms === 5000 ? 20 : ms, ...args);
 const parallel = ${JSON.stringify(parallel)};
 const mixed = ${JSON.stringify(mixed)};
 let finishFirstBatch;
@@ -92,12 +103,49 @@ globalThis.fetch = async (input, init) => {
   }
   if (batch === 1 && offset === 0) {
     const reply = () => Response.json({ data: { publicPosts: [sale("Synthetic first source witness"), lease] } });
-    if (parallel) return new Promise(resolve => { finishFirstBatch = () => resolve(reply()); });
+    if (parallel) return new Promise(resolve => { finishFirstBatch = () => resolve(mode === "timeout-peer" ? Response.json({}, {status: 503}) : reply()); });
     return reply();
   }
   if (batch === 2 && offset === 0) return Response.json({ data: { publicPosts: completePage } });
   if (batch === 2 && offset === 100) {
     const current = attempts.filter(([b,o]) => b === 2 && o === 100).length;
+    lifecycle.push({ event: "start", at: performance.now(), body: init.body });
+    if (mode.startsWith("timeout-") && current <= (mode.startsWith("timeout-exhausted") ? 2 : 1)) {
+      if (parallel) setImmediate(finishFirstBatch);
+      if (mode === "timeout-unsettled" || mode === "timeout-peer") return new Promise(() => {});
+      if (mode === "timeout-large") return new Response(new Uint8Array(16 * 1024 ** 2 + 1));
+      if (mode === "timeout-late") {
+        return new Promise(resolve => init.signal.addEventListener("abort", () => {
+          setImmediate(() => resolve(new Response(new ReadableStream({
+            cancel() { lifecycle.push({event: "settled", at: performance.now()}); }
+          }))));
+        }, { once: true }));
+      }
+      if (mode === "timeout-closed") {
+        return new Response(new ReadableStream({
+          start(controller) {
+            init.signal.addEventListener("abort", () => {
+              lifecycle.push({event: "settled", at: performance.now()});
+              controller.error(init.signal.reason);
+            }, { once: true });
+          }
+        }));
+      }
+      if (mode.includes("body") || mode === "timeout-slowdown") {
+        return new Response(new ReadableStream({
+          cancel() {
+            if (mode === "timeout-body-reject") throw new Error("cancel refused");
+            if (mode === "timeout-body-unsettled") return new Promise(() => {});
+            lifecycle.push({ event: "settled", at: performance.now() });
+          }
+        }), { status: mode === "timeout-slowdown" ? 429 : 200 });
+      }
+      return new Promise((_, reject) => init.signal.addEventListener("abort", () => {
+        lifecycle.push({ event: "settled", at: performance.now() });
+        reject(init.signal.reason);
+      }, { once: true }));
+    }
+    if (mode.startsWith("timeout-")) return Response.json({ data: { publicPosts: [] } });
     if (current === 1 && mode === "connection") {
       if (parallel) setImmediate(finishFirstBatch);
       throw new TypeError("fetch failed", { cause: Object.assign(new Error("SYNTHETIC_PRIVATE_TRANSPORT_MESSAGE"), { code: "ECONNRESET" }) });
@@ -112,6 +160,7 @@ globalThis.fetch = async (input, init) => {
   const argv = ["--import", "tsx", "--import", pathToFileURL(loader).href, "collect.ts", "--source",
     mixed ? "nai-global,savills" : "nai-global", "--transaction", both ? "both" : "sale", "--max-items", capped ? "1" : "0"];
   if (mixed) writeFileSync(artifact, "existing caller output");
+  if (monitor) argv.push("--monitor");
   if (output) argv.push("--out", artifact);
   const child = spawnSync(process.execPath, argv, {
     cwd: root, timeout: 15_000, encoding: "utf8",
@@ -119,13 +168,87 @@ globalThis.fetch = async (input, init) => {
       ...process.env, CRE_REFRESH_GENERATION: "nai-interruption-fixture", CRE_REQUIRE_FRESH_DETAILS: "1",
       CRE_REFRESH_STARTED_AT: new Date().toISOString(), NAI_ENUMERATION_CONCURRENCY: parallel ? "2" : "1",
       NAI_PAGE_SIZE: "100", NAI_SOURCE_BATCH_SIZE: "40", CRE_NAI_NATIVE_CAPTURE_DIR: "",
+      NAI_GRAPHQL_TIMEOUT_MS: "5000",
     },
   });
   assert.ifError(child.error);
   assert.equal(child.stdout, "");
   assert.doesNotMatch(child.stderr, /Synthetic (?:first|second) source witness|SYNTHETIC_PRIVATE_TRANSPORT_MESSAGE/);
-  return { child, artifact, operations: JSON.parse(readFileSync(attempted, "utf8")) };
+  return { child, artifact, operations: JSON.parse(readFileSync(attempted, "utf8")),
+    lifecycle: JSON.parse(readFileSync(lifecycle, "utf8")) };
 }
+
+for (const mode of ["timeout-once", "timeout-body", "timeout-late", "timeout-closed"] as const) {
+  test(`NAI retries one settled ${mode} page after a delay with the identical read-only request`, t => {
+    const { child, artifact, operations, lifecycle } = collect(t, mode);
+    assert.equal(child.status, 0, child.stderr);
+    assert.deepEqual(operations, [[1, 0], [2, 0], [2, 100], [2, 100], [3, 0]]);
+    assert.deepEqual(lifecycle.map(({ event }: any) => event), ["start", "settled", "start"]);
+    assert.ok(lifecycle[2].at - lifecycle[1].at >= 950, "retry waits after actual response settlement");
+    assert.equal(lifecycle[0].body, lifecycle[2].body);
+    const output = JSON.parse(readFileSync(artifact, "utf8"));
+    assert.equal(output.sources[0].error, undefined);
+    assert.deepEqual(output.listings.map(({ id }: any) => id), ["infabode:8001"]);
+  });
+}
+
+for (const mode of ["timeout-exhausted", "timeout-exhausted-body"] as const) {
+  test(`NAI ${mode} drains in-flight peers and retains truthful incomplete office evidence`, t => {
+    const { child, artifact, operations } = collect(t, mode, { parallel: true });
+    assert.equal(child.status, 1, child.stderr);
+    assert.deepEqual(operations, [[1, 0], [2, 0], [2, 100], [3, 0], [2, 100]]);
+    const output = JSON.parse(readFileSync(artifact, "utf8"));
+    assert.deepEqual(output.listings, []);
+    const [source] = output.sources;
+    assert.match(source.error, /office page timed out after settled cleanup in office batch 2 at offset 100/);
+    const [receipt] = source.retainedObservations;
+    assert.equal(receipt.failures.length, 1);
+    assert.deepEqual(receipt.failures[0], {
+      officeBatch: 2, offset: 100, observedAt: receipt.failures[0].observedAt,
+      causeCode: "ETIMEDOUT", httpStatus: mode === "timeout-exhausted-body" ? 200 : null,
+      failureKind: "settled_timeout", attempts: 2,
+    });
+    assert.deepEqual(receipt.batches.slice(0, 2).map(({ officeBatch, completed, posts }: any) =>
+      [officeBatch, completed, posts.map(({ publicPost }: any) => publicPost.id)]),
+    [[1, true, [8001]], [2, false, [8001]]]);
+  });
+}
+
+test("NAI never retries a timed-out slowdown response and unknown fetch cleanup stops both transactions", t => {
+  const large = collect(t, "timeout-large");
+  assert.equal(large.child.status, 1, large.child.stderr);
+  assert.deepEqual(large.operations, [[1, 0], [2, 0], [2, 100]]);
+  assert.throws(() => statSync(large.artifact), { code: "ENOENT" });
+  const denied = collect(t, "timeout-slowdown");
+  assert.equal(denied.child.status, 1, denied.child.stderr);
+  assert.deepEqual(denied.operations, [[1, 0], [2, 0], [2, 100]]);
+  assert.throws(() => statSync(denied.artifact), { code: "ENOENT" });
+  for (const mode of ["timeout-unsettled", "timeout-body-unsettled", "timeout-body-reject", "timeout-peer"] as const) {
+    const unknown = collect(t, mode, { both: true, parallel: mode === "timeout-peer" });
+    assert.equal(unknown.child.status, 105, unknown.child.stderr);
+    assert.deepEqual(unknown.operations, [[1, 0], [2, 0], [2, 100]]);
+    assert.deepEqual(unknown.lifecycle.map(({ event }: any) => event), ["start"]);
+  }
+  const monitor = collect(t, "timeout-once", { monitor: true });
+  assert.equal(monitor.child.status, 0, monitor.child.stderr);
+  assert.deepEqual(monitor.operations, [[1, 0], [2, 0], [2, 100]]);
+  const monitored = JSON.parse(readFileSync(monitor.artifact, "utf8"));
+  assert.equal(monitored.runMeta.mode, "monitor");
+  assert.deepEqual(monitored.listings, []);
+  assert.match(monitored.sources[0].error, /timed out/);
+  assert.equal(monitored.sources[0].retainedObservations, undefined);
+});
+
+test("NAI settled timeout exhaustion preserves the other tenure without admitting the failed pass", t => {
+  const { child, artifact, operations } = collect(t, "timeout-exhausted", { both: true });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(operations, [[1, 0], [2, 0], [2, 100], [2, 100], [2, 100], [3, 0]]);
+  const output = JSON.parse(readFileSync(artifact, "utf8"));
+  assert.ok(output.sources[0].error);
+  assert.equal(output.sources[0].retainedObservations[0].failures[0].attempts, 2);
+  assert.equal(output.sources[1].error, undefined);
+  assert.deepEqual(output.listings.map(({ transactionMode }: any) => transactionMode), ["lease"]);
+});
 
 test("NAI retains both repeated post occurrences from successful office pages in private rejected output", t => {
   const { child, artifact, operations } = collect(t, "connection");

@@ -433,6 +433,79 @@ def pipeline_evidence(evidence, primary_source=SOURCE, second_source="cbre"):
     return {"source": primary_source, "source2": source2, "parent": parent, "child": child}
 
 
+def bind_interra_pipeline_proof(child, *, held=("101",)):
+    from cre_current_inventory_admission import SCHEMA, SCOPE, configuration
+
+    source = "interra-realty"
+    admission = configuration(source)
+    child["config"].update(
+        additive=True, mark_missing=False, status_activation=False, max_items=0,
+        current_inventory_admissions={source: admission},
+    )
+    checkpoint = child["sources"][source]
+    artifact = checkpoint["artifact"]
+    target = child["preflight"]["database_target"]["value"]
+    unit = child["pipeline"]["units"][0]
+    unit_id = unit["unit_id"]
+    unit.update(candidate_sources=[source], state="verified")
+    unit["aggregate_gate"] = {
+        "path": f"pipeline/{unit_id}/aggregate-gate.json",
+        "sha256": "e" * 64, "rc": 0, "non_ok_sources": [],
+    }
+    checkpoint["gate"] = {
+        "path": "gates/interra-realty.json", "sha256": "f" * 64,
+        "verdict": "ok_additive_current_inventory", "mark_missing_safe": False,
+        "current_inventory_proof": {
+            "schema": SCHEMA,
+            "scope": SCOPE,
+            "artifact_sha256": artifact["sha256"],
+            "collector_git_sha": child["collector_git_sha"],
+            "database_target_sha256": target,
+            "source_policy_sha256": admission["source_policy_sha256"],
+            "generation_id": child["run_id"],
+            "generation_started_at": child["started_at"],
+            "emitted_count": artifact["staged_unique"],
+        },
+    }
+    binding = {
+        "schema": "interra-identity-partial-v1",
+        "generation_id": child["run_id"],
+        "artifact_sha256": artifact["sha256"],
+        "database_target_sha256": target,
+        "attempt_id": "d" * 32,
+        "producer_sha": child["collector_git_sha"],
+    }
+    checkpoint["ingest"].update(
+        attempt_id=binding["attempt_id"], interra_identity_binding=binding,
+        interra_pipeline_unit_id=unit_id,
+    )
+    count = artifact["staged_unique"] - len(held)
+    proof = {**binding, "outcome": "exact_commit", "staged_count": artifact["staged_unique"],
+             "emitted_count": count, "held_external_ids": list(held)}
+    checkpoint["readback"].update(
+        expected_staged_unique=count, latest_inventory_batch_active=count,
+        interra_identity_proof=proof,
+    )
+    if held:
+        checkpoint["readback"].update(kind="interra_identity_partial", whole_source_coverage=False)
+        child["pipeline"]["source_results"][source].update(
+            qualification="qualified_partial_subset", partial=True, whole_source_coverage=False,
+            emitted_count=count, held_count=len(held),
+        )
+    return proof
+
+
+def bind_interra_commit_recovery(checkpoint, *, proved=True):
+    checkpoint["ingest"].update(rc=9, recovered_from_exact_readback=True)
+    checkpoint["ingest_recovery"] = {
+        "reason": "settled_ingest_failure",
+        "subprocess_rc": 9,
+        "rc": 0,
+        "artifact_run_job_match_ok": proved,
+        "readback_ok": True,
+    }
+
+
 def qualify_pipeline_second_source(evidence, setup):
     """Turn the second fixture source into a peer verified by the same unit."""
     source = setup["source2"]
@@ -526,6 +599,8 @@ def test_real_private_receipts_prove_only_exact_current_inventory(
         raise AssertionError("summary must not execute a provider/database command")
 
     monkeypatch.setattr(subprocess, "run", forbidden)
+    manifest = evidence["files"]["child"]
+    manifest.write_bytes(manifest.read_bytes().ljust(6_572_037))
     result = read(evidence)
     assert result["verified"] is True
     assert result["verified_listings"] == 3
@@ -653,7 +728,7 @@ def test_pipeline_reports_only_qualified_source_from_one_shared_child(evidence):
 
 @pytest.mark.parametrize(
     ("manifest_bytes", "accepted"),
-    [(1_322_627, True), (summary.CRE_NOTIFICATION_PIPELINE_CHILD_MANIFEST_MAX_BYTES + 1, False)],
+    [(6_572_037, True), (summary.CRE_NOTIFICATION_PIPELINE_CHILD_MANIFEST_MAX_BYTES + 1, False)],
     ids=["observed-broad-run-size", "over-child-manifest-budget"],
 )
 def test_pipeline_child_manifest_has_its_own_bounded_budget(evidence, manifest_bytes, accepted):
@@ -838,6 +913,28 @@ def test_pipeline_requires_explicit_complete_full_audit_report(evidence, field):
     rewrite_pipeline_validation(evidence, setup, lambda report: report.pop(field))
     with pytest.raises(REFUSED):
         read_pipeline(evidence)
+
+
+@pytest.mark.parametrize("status", ["passed", "failed", "pending", "absent"])
+def test_batch_load_is_reported_only_with_the_batch_full_audit(evidence, status):
+    from test_pipeline_configuration import as_batch_load
+
+    setup = pipeline_evidence(evidence)
+    rewrite_pipeline_validation(
+        evidence, setup, lambda report: report.update(generated_at=setup["child"]["finished_at"])
+    )
+    as_batch_load(evidence["series"] / "runs" / RUN, setup["child"], status)
+    setup["parent"]["sources"][SOURCE]["pipeline_result"] = setup["child"]["pipeline"]["source_results"][SOURCE]
+    evidence["save"]()
+    if status == "absent":
+        # One brokerage's report alone can never stand in for a full audit.
+        with pytest.raises(REFUSED):
+            read_pipeline(evidence)
+        return
+    result = read_pipeline(evidence)
+    reported = [row["source_key"] for row in result["per_source_summaries"]]
+    assert reported == ([SOURCE] if status == "passed" else [])
+    assert (SOURCE in result["failed_source_keys"]) is (status != "passed")
 
 
 @pytest.mark.parametrize("missing_side", ["artifact", "source_result", "both"])
@@ -1062,6 +1159,78 @@ def test_explicit_interra_additive_scope_is_qualified_without_whole_source_claim
     assert "whole_source_coverage" not in result
 
 
+@pytest.mark.parametrize("fault", [None, "recovered", "unproved_recovery", "readback", "counts", "gate", "parent_coverage"])
+def test_pipeline_interra_reports_only_the_verified_partition(evidence, fault):
+    source = "interra-realty"
+    setup = pipeline_evidence(evidence, primary_source=source)
+    parent, child = setup["parent"], setup["child"]
+    peer = setup["source2"]
+    qualify_pipeline_second_source(evidence, setup)
+    target = {"algorithm": "sha256", "value": "d" * 64}
+    parent["database_target"] = child["preflight"]["database_target"] = target
+    child["status"] = parent["status"] = evidence["values"]["control"]["status"] = "qualified_partial_subset"
+    child["pipeline"]["status"] = "partial"
+    for checkpoint in parent["sources"].values():
+        checkpoint["checkpoint_status"] = child["status"]
+    unit = child["pipeline"]["units"][0]
+    unit["sources"] = [source]
+    run = evidence["files"]["child"].parent
+    second_path = "pipeline/unit-0002/validation.json"
+    peer_report = run / second_path
+    peer_report.parent.mkdir()
+    peer_report.write_bytes((run / unit["validation_path"]).read_bytes())
+    peer_report.chmod(0o600)
+    child["pipeline"]["units"].append({
+        **unit, "sources": [peer], "unit_id": "unit-0002", "validation_path": second_path,
+    })
+    child["pipeline"]["source_results"][peer].update(unit_id="unit-0002", validation_path=second_path)
+    proof = bind_interra_pipeline_proof(child)
+    if fault in {"recovered", "unproved_recovery"}:
+        bind_interra_commit_recovery(child["sources"][source], proved=fault == "recovered")
+    parent["config"]["current_inventory_admissions"] = child["config"]["current_inventory_admissions"]
+    parent["sources"][source]["state"] = "qualified_partial_subset" if fault != "parent_coverage" else "complete"
+    source_gate = child["sources"][source]["gate"]
+    gate_raw = json.dumps({"per_source": {source: source_gate}}).encode()
+    for gate in (source_gate, unit["aggregate_gate"]):
+        gate_path = run / gate["path"]
+        gate_path.parent.mkdir(exist_ok=True)
+        gate_path.write_bytes(gate_raw)
+        gate_path.chmod(0o600)
+        gate["sha256"] = hashlib.sha256(gate_raw).hexdigest()
+    if fault == "gate":
+        (run / unit["aggregate_gate"]["path"]).write_bytes(gate_raw + b"\n")
+    path = run / unit["validation_path"]
+    report = json.loads(path.read_bytes())
+    report["interra_identity_readback"] = dict(proof)
+    if fault == "readback":
+        report["interra_identity_readback"]["held_external_ids"] = ["102"]
+    if fault == "counts":
+        child["pipeline"]["source_results"][source]["held_count"] = 2
+    raw = json.dumps(report).encode()
+    path.write_bytes(raw)
+    unit["validation_sha256"] = hashlib.sha256(raw).hexdigest()
+    child["pipeline"]["source_results"][source]["validation_sha256"] = unit["validation_sha256"]
+    evidence["save"]()
+
+    result = read_pipeline(evidence, [source, setup["source2"]])
+    assert result["complete"] is False
+    rows = {row["source_key"]: row for row in result["per_source_summaries"]}
+    assert rows[peer]["verified_listings"] == 3
+    if fault not in {None, "recovered"}:
+        assert result["unverifiable_source_keys"] == [source]
+        assert source not in rows
+        return
+    assert result["qualified_subset_source_keys"] == [source]
+    row = rows[source]
+    assert row["source_key"] == source and row["partial"] is True
+    assert row["whole_source_coverage"] is False
+    assert (row["verified_listings"], row["held_count"], row["inventory_count"]) == (2, 1, 3)
+    assert row["transaction_breakdown"] == {
+        "sale": 2, "lease": 0, "both": 0,
+        "measurement": "current_staged_inventory_transaction_types",
+    }
+
+
 @pytest.mark.parametrize(
     ("document", "path", "value"),
     [
@@ -1282,7 +1451,7 @@ def test_real_main_terminal_metadata_keeps_verified_partial_summary(
     class OwnedLock:
         held = False
 
-        def __init__(self, path, *, recovery_required):
+        def __init__(self, path, *, recovery_required, allow_pending_batch_audit):
             assert recovery_required
 
         def __enter__(self):
@@ -2375,7 +2544,7 @@ def test_pipeline_essex_hold_keeps_exact_peer_count(evidence, tamper):
         assert source not in peers and source in notification["unverifiable_source_keys"]
 
 
-@pytest.mark.parametrize("tamper", [None, "attempt", "target", "count", "readback"])
+@pytest.mark.parametrize("tamper", [None, "attempt", "target", "count", "readback", "legacy", "types", "bool", "overlap", "stale"])
 def test_pipeline_matthews_partial_summary_preserves_verified_peer(evidence, tamper):
     setup = pipeline_evidence(evidence, primary_source="matthews")
     parent, child = setup["parent"], setup["child"]
@@ -2397,6 +2566,17 @@ def test_pipeline_matthews_partial_summary_preserves_verified_peer(evidence, tam
         "held_reasons":{"held":"identity_conflict_or_unknown"},"artifact_sha256":artifact["sha256"],
         "generation_id":RUN,"attempt_id":"f"*32,"database_target_sha256":"d"*64,
         "candidate_count":3,"source_held_count":1,"whole_source_coverage":False}
+    artifact["finished_at"] = child["finished_at"]
+    if tamper != "legacy":
+        observed["updated_transactions"] = {"sale": 0, "lease": 1}
+    if tamper == "types":
+        observed["updated_transactions"]["sale"] = 2
+    elif tamper == "bool":
+        observed["updated_transactions"]["lease"] = True
+    elif tamper == "overlap":
+        observed["updated"] = ["held"]
+    elif tamper == "stale":
+        artifact["finished_at"] = "2020-01-01T00:00:00Z"
     checkpoint.update(gate={"verdict":"ok_additive_verified_subset","mark_missing_safe":False,
         "admission_scope":"matthews_existing_parent_partial_v1","current_inventory_proof":binding},
         attempts=[{"rejected_artifact_sha256":"1"*64,"matthews_partial_candidate":{"gate_sha256":artifact["sha256"],
@@ -2422,7 +2602,15 @@ def test_pipeline_matthews_partial_summary_preserves_verified_peer(evidence, tam
     summary=read_pipeline(evidence,source_keys=[source,setup["source2"]])
     rows={row["source_key"]:row for row in summary["per_source_summaries"]}
     assert setup["source2"] in rows and summary["complete"] is False
-    if tamper is None:
+    if tamper in ("legacy", "types", "bool", "overlap", "stale"):
+        assert rows[source]["verified_listings"] == 1
+        assert rows[source]["transaction_breakdown_status"]["status"] == "unavailable"
+        assert "transaction_breakdown" not in rows[source]
+    elif tamper is None:
+        assert rows[source]["transaction_breakdown_status"]["status"] == "verified"
+        assert rows[source]["transaction_breakdown"] == {
+            "sale": 0, "lease": 1, "both": 0, "measurement": "current_staged_inventory_transaction_types",
+        }
         assert rows[source]["partial"] is True and rows[source]["whole_source_coverage"] is False
         assert rows[source]["verified_listings"]==1
         assert rows[source]["receipt_warnings"] == warning
@@ -2460,6 +2648,8 @@ def test_serial_matthews_notification_requires_bound_receipt_and_discloses_scope
         "artifact_sha256": artifact["sha256"], "generation_id": RUN, "attempt_id": "f" * 32,
         "database_target_sha256": "d" * 64, "candidate_count": 3, "source_held_count": 1,
         "whole_source_coverage": False}
+    artifact["finished_at"] = child["finished_at"]
+    observed["updated_transactions"] = {"sale": 1, "lease": 0}
     checkpoint.update(gate={"verdict": "ok_additive_verified_subset", "mark_missing_safe": False,
         "admission_scope": "matthews_existing_parent_partial_v1", "current_inventory_proof": binding},
         attempts=[{"rejected_artifact_sha256": "1" * 64, "matthews_partial_candidate": {
@@ -2489,5 +2679,158 @@ def test_serial_matthews_notification_requires_bound_receipt_and_discloses_scope
         assert result["partial"] is True and result["whole_source_coverage"] is False
         assert result["verified_listings"] == 1 and result["held_count"] == 1
         assert result["receipt_warnings"] == warning
+        assert result["transaction_breakdown_status"]["status"] == "verified"
+        assert result["transaction_breakdown"]["sale"] == 1
+        assert result["transaction_breakdown"]["lease"] == 0
         limitation = result["visibility_limitation"]
         assert all(term in limitation for term in ("12 fields", "pricing", "new children", "unsupported fields", "new listing IDs", "not a durable history"))
+
+
+@pytest.mark.parametrize("fault", [None, "uncertain", "unit", "failed_command", "recovery"])
+def test_failed_post_write_check_does_not_erase_independent_units(evidence, fault):
+    setup = pipeline_evidence(evidence, second_source="matthews")
+    pipeline = setup["child"]["pipeline"]
+    pipeline.update(status="reconciliation_required", commit_outcome_unknown=fault == "uncertain")
+    pipeline["units"].append({"unit_id": "unit-0002", "state": "failed",
+                              "sources": [] if fault == "unit" else ["matthews"]})
+    pipeline["source_results"]["matthews"]["reason"] = "global pipeline stop"
+    setup["parent"]["sources"]["matthews"]["state"] = "failed_global"
+    checkpoint = setup["child"]["sources"]["matthews"]
+    checkpoint.update(state="ingested", pipeline_stage="failed", ingest={"rc": int(fault == "failed_command")})
+    if fault == "recovery":
+        checkpoint["ingest_recovery"] = {"outcome": "unknown"}
+    evidence["save"]()
+    if fault:
+        with pytest.raises(summary.SummaryUnavailable):
+            read_pipeline(evidence, [SOURCE, "matthews"])
+        return
+    result = read_pipeline(evidence, [SOURCE, "matthews"])
+    assert not result["complete"]
+    assert result["failed_source_keys"] == result["unverifiable_source_keys"] == ["matthews"]
+    assert [(r["source_key"], r["verified_listings"]) for r in result["per_source_summaries"]] == [(SOURCE, 3)]
+def test_settled_atomic_ingest_failure_notifies_only_verified_peer(evidence):
+    setup = pipeline_evidence(evidence, second_source="daum-commercial")
+    child = setup["child"]
+    child["sources"]["daum-commercial"]["state"] = "settled_ingest_failed"
+    child["pipeline"]["source_results"]["daum-commercial"] = {
+        "state": "failed", "reason": "settled_ingest_failure", "unit_id": "unit-0002"}
+    child["pipeline"]["units"].append({"unit_id": "unit-0002", "sources": ["daum-commercial"], "state": "source_held"})
+    evidence["save"]()
+    result = read_pipeline(evidence, source_keys=[SOURCE, "daum-commercial"])
+    assert result["verified"] is True and result["complete"] is False
+    assert result["failed_source_keys"] == ["daum-commercial"]
+    assert [row["source_key"] for row in result["per_source_summaries"]] == [SOURCE]
+    assert "verified_listings" not in result
+
+
+@pytest.mark.parametrize("case", ["valid", "tampered", "oversized", "first_recheck", "final_recheck"])
+def test_pipeline_many_singleton_validation_reports_are_bounded_and_verified(evidence, monkeypatch, case):
+    setup = pipeline_evidence(evidence)
+    qualify_pipeline_second_source(evidence, setup)
+    parent, child = setup["parent"], setup["child"]
+    sources = [SOURCE, "cbre"] + [f"peer-{index:02d}" for index in range(50)]
+    for source in sources[2:]:
+        setup["source2"] = source
+        qualify_pipeline_second_source(evidence, setup)
+    parent["config"]["sources"] = sources
+    child["config"]["sources"] = sources
+    pipeline = child["pipeline"]
+    template = pipeline["units"][0]
+    report_path = evidence["series"] / "runs" / RUN / template["validation_path"]
+    report = json.loads(report_path.read_bytes())
+    # Model a report near the observed 538–797 kB range using synthetic
+    # historical diagnostic rows, rather than an opaque padding field.
+    report["historical_primary_child_conflicts"] = [
+        {"source_key": f"peer-{index % 50:02d}", "external_id": f"listing-{index:06d}",
+         "child_type": "images", "primary_count": "2", "listing_status": "inactive"}
+        for index in range(5400)
+    ]
+    raw = json.dumps(report, separators=(",", ":")).encode()
+    assert 538398 <= len(raw) <= 797116
+    assert len(raw) * len(sources) > 32 * 1024 * 1024
+    digest = hashlib.sha256(raw).hexdigest()
+    pipeline["units"] = []
+    for index, source in enumerate(sources, 1):
+        unit_id = f"unit-{index:04d}"
+        relative = f"pipeline/{unit_id}/validation.json"
+        unit = copy.deepcopy(template)
+        unit.update(unit_id=unit_id, sources=[source], validation_path=relative, validation_sha256=digest)
+        pipeline["units"].append(unit)
+        path = evidence["series"] / "runs" / RUN / relative
+        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        result = pipeline["source_results"][source]
+        result.update(unit_id=unit_id, validation_path=relative, validation_sha256=digest)
+        parent["sources"][source]["pipeline_result"] = copy.deepcopy(result)
+    last_path = evidence["series"] / "runs" / RUN / pipeline["units"][-1]["validation_path"]
+    if case == "tampered":
+        last_path.write_bytes(raw + b" ")
+    elif case == "oversized":
+        last_path.write_bytes(raw + b" " * summary.MAX_VALIDATION_REPORT_BYTES)
+    evidence["save"]()
+    if case in {"first_recheck", "final_recheck"}:
+        original_read = summary.safe._read_at
+        validation_reads = 0
+        first_path = evidence["series"] / "runs" / RUN / pipeline["units"][0]["validation_path"]
+
+        def change_after_validation(descriptor, name, limit=16384):
+            nonlocal validation_reads
+            value = original_read(descriptor, name, limit)
+            if name == "validation.json":
+                validation_reads += 1
+                boundary = len(sources) * (2 if case == "final_recheck" else 1)
+                if validation_reads == boundary:
+                    first_path.write_bytes(raw + b" ")
+            return value
+
+        monkeypatch.setattr(summary.safe, "_read_at", change_after_validation)
+    if case != "valid":
+        with pytest.raises(REFUSED):
+            read_pipeline(evidence, source_keys=sources)
+        if case in {"first_recheck", "final_recheck"}:
+            assert validation_reads >= len(sources) * (2 if case == "final_recheck" else 1)
+            assert first_path.read_bytes() == raw + b" "
+        return
+    import tracemalloc
+
+    tracemalloc.start()
+    try:
+        result = read_pipeline(evidence, source_keys=sources)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert result["verified"] is True
+    assert {row["source_key"] for row in result["per_source_summaries"]} == set(sources)
+    # The existing child-manifest reader temporarily reserves its 32 MiB cap.
+    # Completed validation reports must not accumulate beyond that fixed cost.
+    assert peak < 48 * 1024 * 1024
+
+
+def test_pipeline_interleaved_grouped_reports_remain_supported(evidence):
+    setup = pipeline_evidence(evidence)
+    qualify_pipeline_second_source(evidence, setup)
+    setup["source2"] = "hanley"
+    qualify_pipeline_second_source(evidence, setup)
+    parent, child = setup["parent"], setup["child"]
+    sources = [SOURCE, "cbre", "hanley"]
+    parent["config"]["sources"] = child["config"]["sources"] = sources
+    pipeline = child["pipeline"]
+    grouped = pipeline["units"][0]
+    grouped["sources"].remove("cbre")
+    singleton = copy.deepcopy(grouped)
+    singleton.update(unit_id="unit-0002", sources=["cbre"],
+                     validation_path="pipeline/unit-0002/validation.json")
+    pipeline["units"].append(singleton)
+    root = evidence["series"] / "runs" / RUN
+    path = root / singleton["validation_path"]
+    path.parent.mkdir(mode=0o700)
+    path.write_bytes((root / grouped["validation_path"]).read_bytes())
+    path.chmod(0o600)
+    result = pipeline["source_results"]["cbre"]
+    result.update(unit_id=singleton["unit_id"], validation_path=singleton["validation_path"])
+    parent["sources"]["cbre"]["pipeline_result"] = copy.deepcopy(result)
+    evidence["save"]()
+    result = read_pipeline(evidence, source_keys=sources)
+    assert result["complete"] is True
+    assert {row["source_key"] for row in result["per_source_summaries"]} == set(sources)

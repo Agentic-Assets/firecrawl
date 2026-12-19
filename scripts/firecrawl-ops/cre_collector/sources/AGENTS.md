@@ -24,6 +24,12 @@ in-flight requests settle and the checkpoint coordinator enters recovery.
 Never turn uncertain cleanup into a routine retry. Cover every shared
 transport caller in both CLI and checkpoint tests.
 
+Foundry shares one request clock across both tenures, sitemap checks, filters,
+details, redirects and retries. See `FOUNDRY_REQUEST_INTERVAL_MS` in
+`lib/config.ts`. A single worker can still burst when details respond quickly.
+Check the private performance receipt for status counts, latency and pacing
+waits before tuning. Waits include intentional spacing as well as backoff.
+
 Source adapters should isolate a settled record-local failure, retain its
 available observations and continue eligible peers through an implemented,
 tested partial path. Investigate redirects and changed URLs with source evidence;
@@ -44,6 +50,14 @@ valid. Current raw listing data is not an append-only observation history.
 Transwestern's contact, document and photo extractors share the enrichment
 call's listing-local Cheerio instance and must remain read-only. Preserve the
 original document's links and harvest inputs; do not share a DOM across listings.
+
+On an uncapped, strict, two-pass Transwestern collection with private output,
+an official property 404 can trigger one fresh enumeration of that transaction.
+Every healthy slug must remain and every failed slug must be absent. Keep the
+failed rows in `retainedObservations`, retain original detail times on identical
+rows, and fetch new or changed rows. The sitemap can lag the listing feed.
+This recheck does not prove withdrawal or authorize changing missing listings.
+Keep experimental cross-transaction response reuse off for this path.
 
 Transwestern building-field observations are scoped to the unique Details tab
 at the witnessed property description hierarchy and its positional panel within
@@ -561,8 +575,18 @@ The distinct `tenure-and-empty-title-v2` policy additionally holds an exactly
 one-container empty visible title after canonical/native identity and tenure
 conflict checks. It preserves resolved tenure and excludes that held ID from
 both transaction sets. Empty-only typed observations bind to complete detail
-receipts; this empty-title policy does not apply to V1. No title fallback or placeholder
-listing is permitted. Policy joins scope, generation and start in cache identity.
+receipts. V2 can use the card title only when the unique document title
+corroborates it with the exact publisher suffix and identity checks pass.
+Preserve the fallback evidence. V1 excludes this fallback.
+The separate shared-runner policy `stable-cards-v3` retains V2 detail rules.
+Only a private singleton capture with three complete sets of pages rejected for
+cross-page duplicates may fall back to exact unchanged cards unique on all three
+passes. Recompute this set at admission. Keep both transaction passes truncated,
+all excluded inventory private, and existing child data additive on that path.
+The [subset contract](../../../../docs/firecrawl-ops/references/daum-verified-subset.md)
+defines the distinction between excluded URLs and held native identities.
+Never invent a
+placeholder. Policy joins scope, generation and start in cache identity.
 Conflicts, malformed details, ownership or identity uncertainty fail the attempt.
 All-member historical compatibility and emitted lifecycle preconditions run
 before upserts. Empty-title held parents/children/index remain untouched.
@@ -670,10 +694,26 @@ URLs, headers, response bodies and exception text are never included in these
 lines. The source-owned transport bounds actual decoded HTTP body bytes at
 32 MiB, independently of Content-Length. Oversized bodies fail without returning
 a truncated prefix and emit one terminal body diagnostic with zero cooldown.
-The existing 30-second per-phase deadlines, six ordinary transient attempts,
-provider pacing and their cooldowns remain unchanged. A final cooldown is labeled
+The existing 30-second per-phase deadlines, six ordinary transient attempts
+and retry cooldowns remain unchanged. A final cooldown is labeled
 before failure, not as a seventh retry: it may protect the next transaction or
 outer acquisition. The byte ceiling does not prove complete source inventory.
+
+After 60 nonempty, fully read first-attempt HTTP 200 details without a provider hint,
+Matthews reduces one transient pacing step (700 ms), down to its original
+1,800 ms minimum. Any unclean response resets that streak. In-flight successes
+started before a failure do not advance it. HTTP 403/429/503 and retryable
+responses carrying any `Retry-After` header raise a separate process-local
+floor that clean details never reduce. Redirects, sitemap responses, retried
+successes and responses with `Retry-After` earn no recovery credit.
+Existing cooldowns and already reserved start slots are not shortened.
+In a strict refresh generation, all workers recheck the shared request clock
+and await provider response cleanup. The shared delay parser permits a bounded
+retry on 429 or 503 on the first two attempts. Respect the longer of the
+provider delay and the retrying worker's own cooldown. An invalid delay, a
+wait of 120 seconds or longer, an explicit denial or exhausted provider
+retries defer Matthews for this generation (104). Preserve private evidence.
+Unconfirmed cleanup keeps the existing Matthews cleanup fence (71).
 
 Pyramid's WordPress inventory requests only `_embed=wp:term`: the mapper needs
 those taxonomy labels for state, city, county and property type. Numeric term IDs
@@ -823,6 +863,16 @@ The same `urlOriginal` can carry different content or images, so do not collapse
 posts by URL. Preserve exact `propertyId` routing parameters on NAI Global
 `/listings/?propertyId=...` links; a generic shell's canonical URL dropping the
 query does not establish property identity.
+
+The strict unlimited private-output office path retries an exact read-only
+`publicPosts` page timeout once, after acknowledged fetch/body settlement and a
+one-second delay. Each attempt keeps the existing GraphQL deadline and uses the
+native page byte limit. Oversize pages are refused without truncation. An observed
+non-success HTTP response never earns this retry. Exhausted settled timeouts
+retain earlier office observations as rejected incomplete evidence, including
+attempt count and the known HTTP status; they emit no canonical listings.
+Unknown cleanup takes exit 105 and blocks later NAI requests. Native capture,
+monitor, alias/identity checks and source admission are unchanged.
 
 Keep publication identity, a timestamped observation of that publication,
 physical-property identity and sale/lease offering identity distinct. Even an
@@ -1407,7 +1457,13 @@ records every held provider ID and keeps parsed snapshots within 1 MB per row
 and 8 MB total per pass. A missing raw snapshot signals a size or format hold.
 The artifact is evidence only and remains outside canonical ingest and whole-source
 acceptance. Both owners of a duplicate canonical ID are held before
-the sample cap. Invalid US website identities retain a provider reference
+the sample cap unless an exact legacy Buildout mirror is proved. For the
+single-property sale migration, require the identical publisher URL and
+Buildout document reference, creation time, geography, measurements and
+terms. Keep the older record privately, bind both provider IDs to the
+selected record, preserve both photos and recheck the evidence in Python.
+Never use the document reference to fetch files or grant absence authority.
+Invalid US website identities retain a provider reference
 and source position without the unsafe URL. Strict provider-page shape,
 global provider reconciliation and admission checks remain in force.
 

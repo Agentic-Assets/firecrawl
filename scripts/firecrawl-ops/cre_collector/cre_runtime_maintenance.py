@@ -331,7 +331,7 @@ def recheck_continuation_stack(packet, evidence, git, *, raw=None):
 
     if "continuation" not in packet or runtime_before(packet) == packet["old"]:
         return
-    with tempfile.TemporaryDirectory(prefix="cre-current-stack-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="cre-current-stack-", dir=Path("/tmp").resolve(strict=True)) as directory:
         from cre_maintenance_validation_context import LoadedMaintenance
 
         loaded = getattr(evidence, "_loaded_maintenance", None)
@@ -553,7 +553,7 @@ def apply_maintenance(args, raw, packet, evidence, git, modules, *, finite=None)
     classification = "precommit-failure"
     failure_recorded = False
     try:
-        with checkpoint.SharedLock(lock, recovery_required=True) as lease:
+        with checkpoint.SharedLock(lock, recovery_required=True, allow_pending_batch_audit=True) as lease:
             try:
                 admitted()
                 def boundary_check(mode):

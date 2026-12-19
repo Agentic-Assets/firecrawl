@@ -40,7 +40,7 @@ import { srcDaumCommercial } from "./sources/daum-commercial.js";
 import { srcEssexRealty } from "./sources/essex-realty.js";
 import { providerOutcome, ProviderCleanupUnknown, ProviderDeferred,
   SETTLED_PROVIDER_STOP_EXIT, PROVIDER_CLEANUP_UNKNOWN_EXIT } from "./lib/provider-outcome.js";
-import { foundryRunFacets, srcFoundryCommercial } from "./sources/foundry-commercial.js";
+import { foundryRun } from "./sources/foundry-commercial.js";
 import { srcFranklinStreet } from "./sources/franklin-street.js";
 import { srcHanley } from "./sources/hanley.js";
 import { srcInterraRealty } from "./sources/interra-realty.js";
@@ -68,7 +68,7 @@ import { preserveSrsRaw } from "./sources/pure/srs-raw-retention.js";
 import { preserveBuildoutRaw } from "./sources/pure/buildout-raw-retention.js";
 import { preserveKidderRaw } from "./sources/pure/kidder-raw-retention.js";
 import { preserveNewmarkNimRaw } from "./sources/pure/newmark-nim-raw-retention.js";
-import { srcTranswestern } from "./sources/transwestern.js";
+import { transwesternRun } from "./sources/transwestern.js";
 import { SOURCE_KEYS, SourceKey, SourceResult, Tx } from "./types.js";
 import { prune } from "./lib/util.js";
 import { RetainedSourceError } from "./lib/source-observations.js";
@@ -127,7 +127,9 @@ const UNSUPPORTED: Record<string, string> = {};
 
 // ---------- main ----------
 
-const foundryFacets = foundryRunFacets();
+const runFoundry = foundryRun(MAX_ITEMS, MONITOR, txArg === "both" && PAGE_CAP === 0);
+// A recovered pass includes private evidence of the superseded observations.
+const runTranswestern = transwesternRun(MAX_ITEMS, MONITOR, txArg === "both" && PAGE_CAP === 0 && !!OUT_PATH);
 let providerExit: number | undefined;
 
 async function runSource(key: SourceKey, tx: Tx, max: number, monitor: boolean,
@@ -209,7 +211,7 @@ async function runSource(key: SourceKey, tx: Tx, max: number, monitor: boolean,
     case "nai-global":
       return srcNaiGlobal(tx, max, monitor, Boolean(OUT_PATH) && requestedSources.length === 1);
     case "transwestern":
-      return srcTranswestern(tx, max, monitor);
+      return runTranswestern(tx);
     case "matthews":
       return srcMatthews(tx, max, monitor, spools.matthews);
     case "franklin-street":
@@ -229,7 +231,7 @@ async function runSource(key: SourceKey, tx: Tx, max: number, monitor: boolean,
     case "daum-commercial":
       return srcDaumCommercial(tx, max, monitor, Boolean(OUT_PATH) && requestedSources.length === 1);
     case "foundry-commercial":
-      return srcFoundryCommercial(tx, max, monitor, foundryFacets);
+      return runFoundry(tx);
     case "lyon-stahl":
       if (!monitor && tx === "sale" && spools["lyon-stahl"]) return srcLyonSearchPartial(spools["lyon-stahl"]);
       return srcLyonStahl(tx, max, monitor);
@@ -626,7 +628,9 @@ async function main() {
     Object.assign(out.runMeta, { evidenceOnly: true, evidencePurpose: "local_feed_sample" });
   }
   const json = JSON.stringify(out);
-  const privateEvidence = localSample || providerExit !== undefined || avisonPrivateEvidence || partialCaptureAttached || sources.some((source) => Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0) ||
+  const privateEvidence = localSample || providerExit !== undefined || avisonPrivateEvidence || partialCaptureAttached || sources.some(source =>
+    source.currentInventoryProof?.schema === "daum-verified-subset-v2" && source.currentInventoryProof.stableInventory) ||
+    sources.some((source) => Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0) ||
     listings.some((listing) => listing.srsRawRetention || listing.buildoutRawRetention || listing.kidderRawRetention || listing.newmarkNimRawRetention);
   const franklinFallback = !partialCaptureAttached && sources.some(source => source.sourceKey === "franklin-street" &&
       Array.isArray(source.retainedObservations) && source.retainedObservations.length > 0) &&

@@ -13,8 +13,6 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path[:0] = [str(ROOT), str(HERE)]
 
-from run_franklin_partial_e2e_postgres import disposable_cluster
-
 import cre_checkpoint_refresh as refresh
 import cre_refresh_pipeline as pipeline
 from cre_ingest import database_target_fingerprint_from_url, sql_lit
@@ -27,6 +25,7 @@ from foundry.partition import (
     stage,
 )
 from foundry.reporting import foundry_active_peers_summary
+from run_franklin_partial_e2e_postgres import disposable_cluster
 
 
 def psql(socket, sql):
@@ -129,6 +128,18 @@ INSERT INTO credeals.cre_listing_documents (listing_id,url,title)
 SELECT id,'https://example.test/prior.pdf','Prior PDF' FROM credeals.cre_listings WHERE external_id='property/active';
 INSERT INTO credeals.cre_source_index (brokerage_id,external_id,source_key,url,soft_deleted)
 SELECT brokerage_id,'retired-other','{SOURCE}',source_url,true FROM credeals.cre_listings WHERE external_id='property/alias';
+-- One retired, unidentified owner claims two offers. Its legacy URLs spell
+-- the same alias twice, and a different offer matches only historical native ID.
+INSERT INTO credeals.cre_listings (brokerage_id,source_url,canonical_url,status,raw_data)
+SELECT brokerage_id,replace(source_url,'https:','http:') || '?ref=old',source_url || '#other','inactive',
+       '{{"foundryActivePeerObservations":[{{"foundryPostId":"2"}}]}}'
+FROM credeals.cre_listings WHERE external_id='property/alias';
+-- Its brokerage must also match. A URL and native ID registered by a
+-- different brokerage cannot block the healthy active Foundry peer.
+INSERT INTO credeals.cre_listings (brokerage_id,source_url,status,raw_data)
+SELECT other.id, l.source_url, 'inactive', '{{"foundryPostId":"1"}}'
+FROM credeals.cre_listings l JOIN credeals.cre_brokerages other ON other.slug='hanley'
+WHERE l.external_id='property/active';
 """)
 
 
@@ -223,7 +234,7 @@ def run_case(socket, *, pipelined):
         observed = refresh.foundry_active_peers_readback(run, manifest, str(env_file))
         assert (observed["active_count"], observed["sale_count"], observed["lease_count"], observed["both_count"]) == (1, 1, 1, 1), observed
         assert observed["database_hold_reasons"] == {
-            "first_seen": 2, "competing_owner": 1, "not_currently_active": 1, "insufficient_corroboration": 1,
+            "first_seen": 1, "competing_owner": 2, "not_currently_active": 1, "insufficient_corroboration": 1,
         }, observed
         assert observed["whole_source_coverage"] is False
         assert checkpoint["gate"]["mark_missing_safe"] is False
@@ -233,7 +244,7 @@ def run_case(socket, *, pipelined):
                   "foundry_active_peers_readback": observed}
         assert refresh.verify_validation_readback(run, manifest, report, sources=(SOURCE,), persist_manifest=False)["ok"]
         assert foundry_active_peers_summary(checkpoint, run.name)["emitted_count"] == 1
-        assert psql(socket, "SELECT count(*) FROM credeals.cre_listings") == ["4"]
+        assert psql(socket, "SELECT count(*) FROM credeals.cre_listings") == ["6"]
         assert psql(socket, "SELECT title FROM credeals.cre_listing_documents WHERE url='https://example.test/prior.pdf'") == ["Prior PDF"]
         assert psql(socket, """
 SELECT canonical_url=source_url,description,raw_data->>'priorFact',

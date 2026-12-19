@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import * as cheerio from "cheerio";
 import { readFileSync } from "node:fs";
@@ -16,9 +16,11 @@ import {
   liftTranswesternScalars,
   transwesternCapTruncated,
   transwesternDetailPageIsUsable,
+  transwesternRun,
   srcTranswestern,
 } from "../../../sources/transwestern.js";
 import { firecrawl } from "../../../lib/scrape.js";
+import { TRANSWESTERN_DETAIL_REUSE_MAX_BYTES } from "../../../lib/config.js";
 
 // ---------------------------------------------------------------------------
 // Fixture loader (tests/fixtures/raw_data/transwestern.json)
@@ -80,6 +82,250 @@ test("Transwestern full refresh bypasses Firecrawl cache while monitor keeps def
     assert.ok(calls.every((call) => !("maxAge" in call.options)));
   } finally {
     (firecrawl as any).scrape = original;
+  }
+});
+
+const sharedProperty = {
+  PageUrl: "shared-property", BuildingName: "Shared Property", PropertyTypeName: "Office",
+  FullAddress: "100 Main Street", City: "Dallas", State: "TX", ZipCode: "75201",
+  PropertySize: 10000, Price: 2500000, PropertyImage: "https://transwestern.com/sale.jpg",
+};
+const sharedDetail = {
+  rawHtml: `<h1>Shared Property</h1><div class="property-description">Current property overview</div>
+    <ul class="property-facts"><li><b>Year Built:</b> 1987</li></ul>
+    <table id="tblAvailability"><tr><td>101</td><td>2000 SF</td><td>$17/SF</td><td>Lease</td></tr></table>
+    <div class="PropertyVcard"><div class="v-card"><h3>Shared Broker</h3>
+    <a href="/people/shared-broker">Shared Broker</a><a href="mailto:shared@example.test">Email</a></div></div>`,
+  markdown: "# Shared Property\n\nCurrent property overview",
+  links: ["https://transwestern.com/shared-flyer.pdf"],
+  images: ["https://transwestern.com/shared-gallery.jpg"],
+  attributes: [{ selector: "iframe", values: ["https://player.vimeo.com/video/824804225"] }],
+};
+
+function strictTranswesternEnv(t: TestContext) {
+  const environment = {
+    CRE_TRANSWESTERN_DETAIL_REUSE: "1",
+    CRE_REFRESH_GENERATION: "tw-generation-a",
+    CRE_REFRESH_STARTED_AT: "2026-01-01T00:00:00Z",
+    CRE_REQUIRE_FRESH_DETAILS: "1",
+  };
+  const previous = Object.fromEntries(Object.keys(environment).map(key => [key, process.env[key]]));
+  Object.assign(process.env, environment);
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+}
+
+test("Transwestern reuses only the detail response for an exact shared property and retains both live feeds", async t => {
+  strictTranswesternEnv(t);
+  const leaseFeed = { ...sharedProperty, Price: 17, PropertyImage: "https://transwestern.com/lease.jpg" };
+  const calls: Array<{ bucket: string | null; maxAge: number; waitFor?: number }> = [];
+  let sharedFeedCalls = 0;
+  t.mock.method(firecrawl, "scrape", async (url: string, options: { maxAge: number; waitFor?: number }) => {
+    const bucket = new URL(url).searchParams.get("DealsType");
+    calls.push({ bucket, maxAge: options.maxAge, waitFor: options.waitFor });
+    if (bucket === "Sale or Lease") {
+      const row = sharedFeedCalls++ % 2 === 0 ? sharedProperty : leaseFeed;
+      return { rawHtml: JSON.stringify([row]) };
+    }
+    return bucket ? { rawHtml: "[]" } : sharedDetail;
+  });
+  const run = transwesternRun(Infinity, false, true);
+  const sale = (await run("sale")).listings[0]!;
+  const lease = (await run("lease")).listings[0]!;
+  assert.deepEqual(calls.map(call => call.bucket), ["Sale", "Sale or Lease", null, "Lease", "Sublease", "Sale or Lease"]);
+  assert.ok(calls.every(call => call.maxAge === 0));
+  assert.equal(sale.freshnessProvenance.cacheDisposition, "live");
+  assert.equal(lease.freshnessProvenance.cacheDisposition, "generation_cache");
+  assert.equal(sale.detailObservedAt, lease.detailObservedAt);
+  assert.ok(lease.inventoryObservedAt >= lease.detailObservedAt);
+  assert.deepEqual(sale.rawTranswesternFeed, sharedProperty);
+  assert.deepEqual(lease.rawTranswesternFeed, leaseFeed);
+  assert.equal(sale.salePriceUsd, 2500000);
+  assert.equal(lease.salePriceUsd, undefined);
+  assert.equal(lease.leaseRateText, "$17/SF");
+  assert.equal(lease.photos[0], leaseFeed.PropertyImage);
+  assert.deepEqual(lease.transwesternBuildingFacts, sale.transwesternBuildingFacts);
+  assert.deepEqual(lease.transwesternDocumentMediaObservations, sale.transwesternDocumentMediaObservations);
+
+  const capture = (row: any) => ({
+    ...row, inventoryObservedAt: undefined, detailObservedAt: undefined,
+    freshnessProvenance: undefined,
+    transwesternBuildingFacts: { ...row.transwesternBuildingFacts, observedAt: undefined },
+    transwesternDocumentMediaObservations: { ...row.transwesternDocumentMediaObservations, observedAt: undefined },
+  });
+  const other = transwesternRun(Infinity, false, false);
+  assert.deepEqual(capture((await other("sale")).listings[0]), capture(sale));
+  assert.deepEqual(capture((await other("lease")).listings[0]), capture(lease));
+  assert.equal(calls.length, 13);
+  const waits = calls.filter(call => call.bucket === null).map(call => call.waitFor);
+  assert.ok(waits[0]);
+  assert.deepEqual(waits, [waits[0], waits[0], waits[0]]);
+});
+
+test("Transwestern fetches live after a changed identity, a failed observation, a full cache or a new attempt", async t => {
+  for (const scenario of ["default", "changed address", "different slug", "lease-only bucket", "failed sale", "budget", "new attempt", "changed generation", "changed start", "capped", "non-strict", "monitor"]) {
+    await t.test(scenario, async t => {
+      strictTranswesternEnv(t);
+      if (scenario === "default") delete process.env.CRE_TRANSWESTERN_DETAIL_REUSE;
+      if (scenario === "non-strict") delete process.env.CRE_REQUIRE_FRESH_DETAILS;
+      const leaseFeed = { ...sharedProperty };
+      if (scenario === "changed address") leaseFeed.FullAddress = "200 Main Street";
+      if (scenario === "different slug") leaseFeed.PageUrl = "another-shared-property";
+      if (scenario === "budget") {
+        const byteLength = Buffer.byteLength;
+        t.mock.method(Buffer, "byteLength", (value: string, encoding?: BufferEncoding) =>
+          value === sharedDetail.markdown ? TRANSWESTERN_DETAIL_REUSE_MAX_BYTES + 1 : byteLength(value, encoding));
+      }
+      let sharedFeedCalls = 0;
+      const detailUrls: string[] = [];
+      t.mock.method(firecrawl, "scrape", async (url: string) => {
+        const bucket = new URL(url).searchParams.get("DealsType");
+        if (bucket === "Sale or Lease") {
+          const rows = sharedFeedCalls++ === 0 ? [sharedProperty] : scenario === "lease-only bucket" ? [] : [leaseFeed];
+          return { rawHtml: JSON.stringify(rows) };
+        }
+        if (bucket === "Lease" && scenario === "lease-only bucket") return { rawHtml: JSON.stringify([leaseFeed]) };
+        if (bucket) return { rawHtml: "[]" };
+        detailUrls.push(url);
+        if (scenario === "failed sale" && detailUrls.length === 1) return { ...sharedDetail, rawHtml: "<h1>Page not found</h1>" };
+        return sharedDetail;
+      });
+      const max = scenario === "capped" ? 1 : Infinity;
+      const monitor = scenario === "monitor";
+      const run = transwesternRun(max, monitor, true);
+      const sale = (await run("sale")).listings[0]!;
+      if (scenario === "changed generation") process.env.CRE_REFRESH_GENERATION = "tw-generation-b";
+      if (scenario === "changed start") process.env.CRE_REFRESH_STARTED_AT = "2026-01-02T00:00:00Z";
+      const leaseRun = scenario === "new attempt" ? transwesternRun(max, monitor, true) : run;
+      const lease = (await leaseRun("lease")).listings[0]!;
+      assert.equal(Boolean(sale.detailError), scenario === "failed sale");
+      assert.equal(lease.detailError, undefined);
+      assert.equal(lease.freshnessProvenance.cacheDisposition, "live");
+      assert.equal(detailUrls.length, monitor ? 0 : 2);
+      assert.equal(lease.id, leaseFeed.PageUrl);
+      assert.equal(lease.street, leaseFeed.FullAddress);
+    });
+  }
+});
+
+test("Transwestern rechecks a disappeared lease detail once and enriches only new or changed feed rows", async t => {
+  strictTranswesternEnv(t);
+  delete process.env.CRE_TRANSWESTERN_DETAIL_REUSE;
+  const gone = { ...sharedProperty, PageUrl: "disappeared-property", BuildingName: "Disappeared Property" };
+  const changed = { ...sharedProperty, PageUrl: "changed-property", BuildingName: "Changed Property" };
+  const updated = { ...changed, Price: 19 };
+  const fresh = { ...sharedProperty, PageUrl: "new-property", BuildingName: "New Property" };
+  const added = { ...sharedProperty, PageUrl: "added-property", BuildingName: "Added Property" };
+  const initial = [gone, sharedProperty, changed];
+  const current = [sharedProperty, updated, fresh, added];
+  const calls: Array<{ bucket: string | null; maxAge?: number }> = [];
+  const details: string[] = [];
+  let leasePass = 0;
+  t.mock.method(firecrawl, "scrape", async (url: string, options: { maxAge?: number }) => {
+    const bucket = new URL(url).searchParams.get("DealsType");
+    calls.push({ bucket, maxAge: options.maxAge });
+    if (bucket) return {
+      rawHtml: JSON.stringify(bucket === "Lease" ? (leasePass++ === 0 ? initial : current) : []),
+      metadata: { statusCode: 200, url, sourceURL: url },
+    };
+    const slug = new URL(url).pathname.split("/").pop()!;
+    details.push(slug);
+    if (slug === gone.PageUrl) return {
+      rawHtml: "<html><title>Page Not Found</title><h1>Page Not Found</h1></html>",
+      markdown: "Page Not Found", links: [],
+      metadata: { statusCode: 404, url: "https://transwestern.com/404", sourceURL: url, title: "Page Not Found" },
+    };
+    const row = [...current, changed].find(row => row.PageUrl === slug)!;
+    assert.ok(row, `unexpected detail request: ${url}`);
+    return {
+      ...sharedDetail,
+      rawHtml: sharedDetail.rawHtml.replaceAll("Shared Property", row.BuildingName),
+      markdown: sharedDetail.markdown.replaceAll("Shared Property", row.BuildingName),
+    };
+  });
+  const result = await transwesternRun(Infinity, false, true)("lease");
+  assert.deepEqual(result.listings.map(row => row.id), current.map(row => row.PageUrl));
+  assert.equal(result.totalAvailable, current.length);
+  assert.equal(result.truncated, false);
+  assert.deepEqual(calls.filter(call => call.bucket).map(call => call.bucket),
+    ["Lease", "Sublease", "Sale or Lease", "Lease", "Sublease", "Sale or Lease"]);
+  assert.ok(calls.every(call => call.maxAge === 0));
+  assert.equal(details.filter(slug => slug === sharedProperty.PageUrl).length, 1);
+  assert.equal(details.filter(slug => slug === changed.PageUrl).length, 2);
+  assert.equal(details.filter(slug => slug === gone.PageUrl).length, 1);
+  for (const row of current) {
+    const listing = result.listings.find(listing => listing.id === row.PageUrl)!;
+    assert.equal(listing.detailError, undefined);
+    assert.equal(listing.freshnessProvenance.cacheDisposition, "live");
+    assert.equal(listing.freshnessProvenance.generationId, process.env.CRE_REFRESH_GENERATION);
+    assert.equal(listing.yearBuilt, 1987);
+    assert.deepEqual(listing.rawTranswesternFeed, row);
+    assert.ok(listing.detailObservedAt);
+  }
+  const retained = JSON.stringify(result.retainedObservations ?? []);
+  const evidence = JSON.parse(retained)[0];
+  const healthy = result.listings.find(row => row.id === sharedProperty.PageUrl);
+  assert.equal(healthy.inventoryObservedAt, evidence.sourceObservation.inventoryObservedAt);
+  assert.ok(Date.parse(healthy.detailObservedAt) <= Date.parse(evidence.recheckedAt));
+  assert.ok(Date.parse(evidence.sourceObservation.transwesternNotFound.observedAt) <= Date.parse(evidence.recheckedAt));
+  assert.ok(retained.includes(gone.PageUrl));
+  assert.ok(retained.includes(transwesternDetailUrl(gone.PageUrl)!));
+  assert.ok(retained.includes("Page Not Found"));
+  assert.ok(retained.includes("404"));
+});
+
+test("Transwestern never clears failed detail proof with contradictory inventory or an unsupported cap", async t => {
+  for (const scenario of ["healthy peer disappears", "404 still listed", "generic mismatch", "capped",
+    "bad metadata", "broken JSON", "conflicting slug", "new peer fails"]) {
+    await t.test(scenario, async t => {
+      strictTranswesternEnv(t);
+      delete process.env.CRE_TRANSWESTERN_DETAIL_REUSE;
+      const gone = { ...sharedProperty, PageUrl: "disappeared-property", BuildingName: "Disappeared Property" };
+      const initial = [gone, sharedProperty];
+      const buckets: string[] = [];
+      const details: string[] = [];
+      let leasePass = 0;
+      t.mock.method(firecrawl, "scrape", async (url: string, options: { maxAge?: number }) => {
+        assert.equal(options.maxAge, 0);
+        const bucket = new URL(url).searchParams.get("DealsType");
+        if (bucket) {
+          buckets.push(bucket);
+          const current = scenario === "healthy peer disappears" ? [] : scenario === "404 still listed" ? initial : [sharedProperty];
+          if (scenario === "new peer fails") current.push({ ...sharedProperty, PageUrl: "new-property" });
+          if (scenario === "conflicting slug") current.push({ ...sharedProperty, FullAddress: "200 Elsewhere" });
+          if (buckets.length > 3 && scenario === "broken JSON") {
+            return { rawHtml: '{"incomplete":' + JSON.stringify(current), metadata: { statusCode: 200, url, sourceURL: url } };
+          }
+          return {
+            rawHtml: JSON.stringify(bucket === "Lease" ? (leasePass++ === 0 ? initial : current) : []),
+            metadata: { statusCode: buckets.length > 3 && scenario === "bad metadata" ? 503 : 200, url, sourceURL: url },
+          };
+        }
+        details.push(url);
+        if (url === transwesternDetailUrl(gone.PageUrl)) return scenario === "generic mismatch"
+          ? { ...sharedDetail, rawHtml: sharedDetail.rawHtml.replaceAll("Shared Property", "Wrong Property"), markdown: "Wrong Property" }
+          : {
+            rawHtml: "<html><title>Page Not Found</title><h1>Page Not Found</h1></html>",
+            markdown: "Page Not Found", links: [],
+            metadata: { statusCode: 404, url: "https://transwestern.com/404", sourceURL: url, title: "Page Not Found" },
+          };
+        if (url.endsWith("/new-property")) return { rawHtml: "<h1>Wrong Property</h1>" };
+        assert.equal(url, transwesternDetailUrl(sharedProperty.PageUrl));
+        return sharedDetail;
+      });
+      const result = await transwesternRun(scenario === "capped" ? 1 : Infinity, false, true)("lease");
+      const failed = scenario === "new peer fails" ? "new-property" : gone.PageUrl;
+      assert.ok(result.listings.some(row => row.id === failed && row.detailError), "the rejected detail must remain unqualified");
+      const originalBuckets = ["Lease", "Sublease", "Sale or Lease"];
+      if (scenario === "broken JSON" || scenario === "bad metadata") assert.equal(buckets.length, 4);
+      else assert.deepEqual(buckets, scenario === "generic mismatch" || scenario === "capped"
+        ? originalBuckets : [...originalBuckets, ...originalBuckets]);
+      assert.equal(details.filter(url => url === transwesternDetailUrl(gone.PageUrl)).length, 1);
+    });
   }
 });
 

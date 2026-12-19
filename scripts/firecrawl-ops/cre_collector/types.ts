@@ -384,6 +384,14 @@ export type DaumInventoryPass = {
     members: Array<[string, DaumTenureProof, string | null]>;
   }>;
 };
+export type DaumStableInventoryPass = Omit<DaumInventoryPass, "pages"> & {
+  pages: Array<DaumInventoryPass["pages"][number] & { page: number; inventory: DaumInventoryRow[] }>;
+};
+export type DaumStableInventory = {
+  schema: "daum-stable-cards-v1";
+  wholeSourceCoverage: false;
+  excludedUrls: string[];
+};
 export type DaumCurrentInventoryProof = {
   schema: "daum-strict-detail-v1"; sourceKey: "daum-commercial"; transaction: Tx;
   kind: "complete_current_inventory"; generationId: string; generationStartedAt: string;
@@ -409,6 +417,7 @@ export type DaumVerifiedSubsetInventoryProof = Omit<DaumCurrentInventoryProof, "
 export type DaumEmptyTitleSubsetProof = Omit<DaumVerifiedSubsetInventoryProof, "schema" | "held"> & {
   schema: "daum-verified-subset-v2";
   subsetPolicy: "tenure-and-empty-title-v2";
+  stableInventory?: DaumStableInventory;
   titleObservations: Array<[string, 1, "empty"]>;
   titleFallbackObservations?: Array<{ postId: string; cardTitle: string; documentTitle: string }>;
   held: Array<[string, "unknown_inventory_and_detail_tenure" | "empty_required_property_title"]>;

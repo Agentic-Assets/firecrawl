@@ -53,6 +53,12 @@ def _timestamp(value):
     return parsed
 
 
+def _first_location_parts(locations):
+    first = locations[0] if isinstance(locations, list) and locations else None
+    value = (first.get("path") or first.get("name")) if isinstance(first, dict) else None
+    return [part.strip() for part in value.split(",") if part.strip()] if isinstance(value, str) else []
+
+
 def stage_post(listing, generation, *, exact_observation=None):
     """Validate exact source-post identity; retain the complete input record."""
     if not isinstance(listing, dict) or listing.get("sourceKey") != SOURCE:
@@ -149,9 +155,7 @@ def stage_post(listing, generation, *, exact_observation=None):
     location_records = title_record.get("locations") if isinstance(title_record, dict) else None
     if not isinstance(location_records, list) or not location_records:
         location_records = listing["feedRow"].get("locations")
-    first = location_records[0] if isinstance(location_records, list) and location_records else None
-    location_value = (first.get("path") or first.get("name")) if isinstance(first, dict) else None
-    parts = [part.strip() for part in location_value.split(",") if part.strip()] if isinstance(location_value, str) else []
+    parts = _first_location_parts(location_records)
     if not parts or projected["city"] != parts[0]:
         projected["city"] = None
     states = [part for part in parts if re.fullmatch(r"[A-Z]{2}", part)]
@@ -169,11 +173,7 @@ def stage_post(listing, generation, *, exact_observation=None):
             classes.add(match.group(1).upper())
     if len(classes) != 1 or projected["building_class"] not in classes:
         projected["building_class"] = None
-    locations = price_source.get("locations")
-    first_location = locations[0] if isinstance(locations, list) and locations else None
-    location_path = (first_location.get("path") or first_location.get("name")) if isinstance(first_location, dict) else None
-    explicit_us = (isinstance(location_path, str)
-                   and any(part.strip().lower() == "united states" for part in location_path.split(",")))
+    explicit_us = any(part.lower() == "united states" for part in _first_location_parts(price_source.get("locations")))
     projected["country"] = "US" if explicit_us else None
     def native_amount(value):
         if type(value) not in {int, float, str}:
@@ -357,7 +357,8 @@ def _encode_json(value):
 
 def _payload(value):
     from cre_ingest import sql_lit
-    return sql_lit(_encode_json(value))
+    # SQL dollar-quoted blocks can contain arbitrary JSON strings.
+    return sql_lit(_encode_json(value).replace("$", r"\u0024"))
 
 
 def _url_key(expression):
@@ -365,6 +366,29 @@ def _url_key(expression):
     # and path stay part of the key; it makes no property-equivalence claim.
     return ("regexp_replace(regexp_replace(lower(" + expression
             + "), ':443(?=[/?#]|$)', '', 'g'), '/+(?=\\?|$)', '', 'g')")
+
+
+def _digest_sql(value):
+    return f"encode(sha256(convert_to(({value})::text,'UTF8')),'hex')"
+
+
+def _parent_proof():
+    """Keep history in Postgres. Bind both the original and the exact expected append."""
+    entry = """jsonb_build_object('schema','nai-public-post-entry/v1',
+      'observedAt',s.r->>'observed_at','recordBase64',s.r->>'observation_base64',
+      'aliasKey',s.r->'alias_key')"""
+    after = f"""CASE
+      WHEN jsonb_typeof(own.raw_data#>'{{naiPublicPostHistory,entries}}')='array'
+        THEN jsonb_insert(own.raw_data,'{{naiPublicPostHistory,entries,-1}}',{entry},true)
+      WHEN jsonb_typeof(own.raw_data)='object' AND NOT own.raw_data ? 'naiPublicPostHistory'
+        THEN own.raw_data || jsonb_build_object('naiPublicPostHistory',
+          jsonb_build_object('schema','nai-public-post-history/v1','identityScope','infabode_public_post',
+            'externalId',s.r->>'external_id','entries',jsonb_build_array({entry})))
+      END"""
+    return f"""CASE WHEN own.id IS NOT NULL THEN
+      (to_jsonb(own) - 'raw_data') || jsonb_build_object(
+        '__nai_before_sha256', {_digest_sql("own.raw_data")}, '__nai_after_sha256', {_digest_sql(after)})
+      END"""
 
 
 def identity_probe_sql(staged):
@@ -375,31 +399,42 @@ def identity_probe_sql(staged):
     """
     _validated(staged)
     payload = _payload(staged)
-    alias = _url_key("s.r->>'alias_key'")
-    source = _url_key("s.r->>'source_url'")
-    other_source = _url_key("other.source_url")
-    other_canonical = _url_key("other.canonical_url")
     own_canonical = _url_key("own.canonical_url")
-    index_url = _url_key("other.url")
-    peer_alias = _url_key("peer.r->>'alias_key'")
-    peer_source = _url_key("peer.r->>'source_url'")
-    history_alias = _url_key("entry.value->>'aliasKey'")
     return f"""
 WITH candidate AS (SELECT value AS r FROM jsonb_array_elements({payload}::jsonb)),
-scoped AS (
- SELECT b.id brokerage_id, c.r FROM candidate c
- JOIN credeals.cre_brokerages b ON b.slug='nai-global'
+scoped AS MATERIALIZED (
+ SELECT b.id brokerage_id, c.r, {_url_key("c.r->>'source_url'")} src, {_url_key("c.r->>'alias_key'")} alias
+ FROM candidate c JOIN credeals.cre_brokerages b ON b.slug='nai-global'
+),
+nai_index AS MATERIALIZED (
+ SELECT * FROM credeals.cre_source_index
+ WHERE brokerage_id=(SELECT id FROM credeals.cre_brokerages WHERE slug='nai-global')
+),
+owned_urls AS MATERIALIZED (
+ SELECT l.id, {_url_key("u.url")} url
+ FROM credeals.cre_listings l
+ CROSS JOIN LATERAL (
+   VALUES (l.source_url), (l.canonical_url)
+   UNION ALL
+   SELECT e.value->>'aliasKey' FROM jsonb_array_elements(
+     CASE WHEN jsonb_typeof(l.raw_data#>'{{naiPublicPostHistory,entries}}')='array'
+          THEN l.raw_data#>'{{naiPublicPostHistory,entries}}' ELSE '[]'::jsonb END) e(value)
+ ) u(url)
+ WHERE l.brokerage_id=(SELECT id FROM credeals.cre_brokerages WHERE slug='nai-global')
+),
+index_urls AS MATERIALIZED (
+ SELECT external_id, {_url_key("url")} url FROM nai_index
 ),
 conflicts AS (
  SELECT s.r->>'external_id' external_id FROM scoped s
  LEFT JOIN credeals.cre_listings own
    ON own.brokerage_id=s.brokerage_id AND own.external_id=s.r->>'external_id'
- LEFT JOIN credeals.cre_source_index si
+ LEFT JOIN nai_index si
    ON si.brokerage_id=s.brokerage_id AND si.external_id=s.r->>'external_id'
  WHERE (own.id IS NOT NULL AND (
    own.deleted_at IS NOT NULL OR (own.status IS NOT NULL AND own.status <> 'active')
    OR own.source_url IS DISTINCT FROM s.r->>'source_url'
-   OR (own.canonical_url IS NOT NULL AND NOT COALESCE(({own_canonical}) IN ({source},{alias}), false))
+   OR (own.canonical_url IS NOT NULL AND NOT COALESCE(({own_canonical}) IN (s.src,s.alias), false))
    OR (own.scraped_at IS NOT NULL AND own.scraped_at > (s.r->>'observed_at')::timestamptz)
    OR jsonb_typeof(own.raw_data) IS DISTINCT FROM 'object'
    OR NOT COALESCE((own.raw_data->>'sourceKey'='nai-global'
@@ -431,24 +466,16 @@ conflicts AS (
    OR (si.last_enumerated_at IS NOT NULL AND si.last_enumerated_at > (s.r->>'observed_at')::timestamptz)))
  OR EXISTS (SELECT 1 FROM scoped peer
    WHERE peer.r->>'external_id'<>s.r->>'external_id'
-   AND (({peer_source}) IN ({source},{alias}) OR ({peer_alias}) IN ({source},{alias})))
- OR EXISTS (SELECT 1 FROM credeals.cre_listings other
-   WHERE other.brokerage_id=s.brokerage_id AND (own.id IS NULL OR other.id<>own.id)
-   AND (({other_source}) IN ({source},{alias}) OR ({other_canonical}) IN ({source},{alias})))
- OR EXISTS (SELECT 1 FROM credeals.cre_source_index other
-   WHERE other.brokerage_id=s.brokerage_id AND other.external_id IS DISTINCT FROM s.r->>'external_id'
-   AND ({index_url}) IN ({source},{alias}))
- OR EXISTS (SELECT 1 FROM credeals.cre_listings other
-   CROSS JOIN LATERAL jsonb_array_elements(
-     CASE WHEN jsonb_typeof(other.raw_data#>'{{naiPublicPostHistory,entries}}')='array'
-          THEN other.raw_data#>'{{naiPublicPostHistory,entries}}' ELSE '[]'::jsonb END) entry(value)
-   WHERE other.brokerage_id=s.brokerage_id AND (own.id IS NULL OR other.id<>own.id)
-     AND ({history_alias}) IN ({source},{alias}))
+   AND (peer.src IN (s.src,s.alias) OR peer.alias IN (s.src,s.alias)))
+ OR EXISTS (SELECT 1 FROM owned_urls other
+   WHERE (own.id IS NULL OR other.id<>own.id) AND other.url IN (s.src,s.alias))
+ OR EXISTS (SELECT 1 FROM index_urls other
+   WHERE other.external_id IS DISTINCT FROM s.r->>'external_id' AND other.url IN (s.src,s.alias))
 )
 SELECT (SELECT count(*) FROM candidate) staged, (SELECT count(*) FROM scoped) joined,
  COALESCE((SELECT json_agg(external_id ORDER BY external_id) FROM conflicts),'[]'::json)::text held,
  COALESCE((SELECT jsonb_agg(jsonb_build_object('external_id',s.r->>'external_id',
-   'listing',to_jsonb(own),'source_index',to_jsonb(si),'children',jsonb_build_object(
+   'listing',{_parent_proof()},'source_index',to_jsonb(si),'children',jsonb_build_object(
      'contacts',COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM credeals.cre_listing_contacts c WHERE c.listing_id=own.id),'[]'::jsonb),
      'documents',COALESCE((SELECT jsonb_agg(to_jsonb(d) ORDER BY d.id) FROM credeals.cre_listing_documents d WHERE d.listing_id=own.id),'[]'::jsonb),
      'images',COALESCE((SELECT jsonb_agg(to_jsonb(i) ORDER BY i.id) FROM credeals.cre_listing_images i WHERE i.listing_id=own.id),'[]'::jsonb),
@@ -457,7 +484,7 @@ SELECT (SELECT count(*) FROM candidate) staged, (SELECT count(*) FROM scoped) jo
    ORDER BY s.r->>'external_id')
  FROM scoped s LEFT JOIN credeals.cre_listings own
    ON own.brokerage_id=s.brokerage_id AND own.external_id=s.r->>'external_id'
- LEFT JOIN credeals.cre_source_index si
+ LEFT JOIN nai_index si
    ON si.brokerage_id=s.brokerage_id AND si.external_id=s.r->>'external_id'),'[]'::jsonb)::text preimage
 """
 
@@ -474,6 +501,21 @@ def _partition(staged, held, preimage):
         raise ValueError("NAI target partition invalid")
 
 
+def _insert_geo(row):
+    from cre_ingest import partial_insert_geo
+
+    if row["country"] != "US" or row["lat"] is None:
+        return {}
+    # The mapped state may be null even when the native path supplies an
+    # unrecognized region. Require the path to agree with the persisted state.
+    record = json.loads(base64.b64decode(row["observation_base64"]))
+    parts = _first_location_parts(record["publicPost"].get("locations"))
+    region = [row["state"]] if row["state"] else []
+    if not parts or parts[-1].lower() != "united states" or parts[1:-1] != region:
+        return {}
+    return partial_insert_geo(row)
+
+
 def build_partial_sql(staged, held, preimage, job_id, started_at, finished_at):
     """Add post observations under the shared lifecycle lock.
 
@@ -488,28 +530,30 @@ def build_partial_sql(staged, held, preimage, job_id, started_at, finished_at):
     _partition(staged, held, preimage)
     job = str(uuid.UUID(job_id))
     payload, hold, before = _payload(staged), _payload(held), _payload(preimage)
-    source = _url_key("c.r->>'source_url'")
-    alias = _url_key("c.r->>'alias_key'")
-    other_source = _url_key("l.source_url")
-    other_canonical = _url_key("l.canonical_url")
-    index_url = _url_key("si.url")
+    new_ids = {item["external_id"] for item in preimage if item["listing"] is None} - set(held)
+    insert_geo = _payload({row["external_id"]: _insert_geo(row) for row in staged
+                           if row["external_id"] in new_ids})
+    # Lock by exact ID or either URL, without expanding every post for every row.
+    lock_keys = _payload([{key: row[key] for key in ("external_id", "source_url", "alias_key")}
+                          for row in staged])
+    ids = f"SELECT r->>'external_id' FROM jsonb_array_elements({lock_keys}::jsonb) c(r)"
+    urls = f"""SELECT {_url_key("u.url")} FROM jsonb_array_elements({lock_keys}::jsonb) c(r)
+      CROSS JOIN LATERAL (VALUES (c.r->>'source_url'), (c.r->>'alias_key')) u(url)"""
     return f"""
 BEGIN;
+SET LOCAL standard_conforming_strings = on;
 {lifecycle_transaction_lock_sql()}
 DO $$ BEGIN
  IF EXISTS (SELECT 1 FROM credeals.cre_scrape_jobs WHERE id={sql_lit(job)}::uuid)
  THEN RAISE EXCEPTION 'NAI partial job already exists'; END IF;
  PERFORM si.id FROM credeals.cre_source_index si
  WHERE si.brokerage_id=(SELECT id FROM credeals.cre_brokerages WHERE slug='nai-global')
- AND EXISTS (SELECT 1 FROM jsonb_array_elements({payload}::jsonb) c(r)
-    WHERE si.external_id=c.r->>'external_id' OR ({index_url}) IN ({source},{alias}))
+ AND (si.external_id IN ({ids}) OR {_url_key("si.url")} IN ({urls}))
  ORDER BY si.id FOR UPDATE;
  PERFORM l.id FROM credeals.cre_listings l
  WHERE l.brokerage_id=(SELECT id FROM credeals.cre_brokerages WHERE slug='nai-global')
- AND EXISTS (SELECT 1 FROM jsonb_array_elements({payload}::jsonb) c(r)
-    WHERE l.external_id=c.r->>'external_id'
-       OR ({other_source}) IN ({source},{alias})
-       OR ({other_canonical}) IN ({source},{alias}))
+ AND (l.external_id IN ({ids}) OR {_url_key("l.source_url")} IN ({urls})
+      OR {_url_key("l.canonical_url")} IN ({urls}))
  ORDER BY l.id FOR UPDATE;
 END $$;
 CREATE TEMP TABLE _nai_partial_probe ON COMMIT DROP AS {identity_probe_sql(staged)};
@@ -521,7 +565,8 @@ DO $$ BEGIN
  THEN RAISE EXCEPTION 'NAI post identity partition changed'; END IF;
 END $$;
 CREATE TEMP TABLE _nai_partial_rows ON COMMIT DROP AS
- SELECT b.id brokerage_id,value r FROM jsonb_array_elements({payload}::jsonb)
+ SELECT b.id brokerage_id,value r,{insert_geo}::jsonb->(value->>'external_id') geo
+ FROM jsonb_array_elements({payload}::jsonb)
  JOIN credeals.cre_brokerages b ON b.slug='nai-global'
  WHERE NOT (value->>'external_id' IN (SELECT jsonb_array_elements_text({hold}::jsonb)));
 INSERT INTO credeals.cre_scrape_jobs
@@ -550,7 +595,7 @@ INSERT INTO credeals.cre_listings
  (brokerage_id,external_id,source_url,canonical_url,status,transaction_type,property_type,
   title,city,state,lat,lng,description,size_sf,available_sf,min_divisible_sf,max_divisible_sf,
   lot_size_sf,year_built,sale_price_usd,sale_price_per_sf,lease_rate_min,lease_rate_max,lease_rate_type,highlights,building_class,
-  country,scraped_at,raw_data)
+  country,scraped_at,county,cbsa_code,cbsa_name,geo_source,raw_data)
 SELECT brokerage_id,r->>'external_id',r->>'source_url',NULL,NULL,r->>'transaction_type',r->>'property_type',
  r->>'title',r->>'city',r->>'state',(r->>'lat')::double precision,(r->>'lng')::double precision,
  r->>'description',(r->>'size_sf')::numeric,(r->>'available_sf')::numeric,
@@ -559,7 +604,8 @@ SELECT brokerage_id,r->>'external_id',r->>'source_url',NULL,NULL,r->>'transactio
  (r->>'lease_rate_min')::numeric,(r->>'lease_rate_max')::numeric,r->>'lease_rate_type',
  CASE WHEN jsonb_typeof(r->'highlights')='array' THEN ARRAY(SELECT jsonb_array_elements_text(r->'highlights')) END,
  r->>'building_class',
- r->>'country',NULL,jsonb_build_object('sourceKey','nai-global','id',r->>'external_id',
+ r->>'country',NULL,geo->>'county',geo->>'cbsa_code',geo->>'cbsa_name',geo->>'geo_source',
+ jsonb_build_object('sourceKey','nai-global','id',r->>'external_id',
  'identityScope','infabode_public_post','naiPublicPostHistory',
  jsonb_build_object('schema','nai-public-post-history/v1','identityScope','infabode_public_post',
    'externalId',r->>'external_id','entries',
@@ -576,7 +622,7 @@ def partial_readback_sql(staged, held, preimage, job_id, started_at, finished_at
     import copy
     import uuid
 
-    from cre_ingest import sql_lit
+    from cre_ingest import GEO_COLS, sql_lit
 
     _partition(staged, held, preimage)
     job = str(uuid.UUID(job_id))
@@ -587,14 +633,22 @@ def partial_readback_sql(staged, held, preimage, job_id, started_at, finished_at
         entry = {"schema": "nai-public-post-entry/v1", "observedAt": row["observed_at"],
                  "recordBase64": row["observation_base64"], "aliasKey": row["alias_key"]}
         listing = previous["listing"]
+        geo = None
+        compact = listing is not None and "__nai_before_sha256" in listing
         if row["external_id"] in held:
             raw = None
         elif listing is None:
+            geo = _insert_geo(row)
             raw = {"sourceKey": "nai-global", "id": row["external_id"],
                    "identityScope": SCOPE, "naiPublicPostHistory": {
                        "schema": "nai-public-post-history/v1", "identityScope": SCOPE,
                        "externalId": row["external_id"], "entries": [entry]}}
+        elif compact:
+            raw = listing["__nai_after_sha256"]
+            if not isinstance(raw, str) or not re.fullmatch(r"[0-9a-f]{64}", raw):
+                raise ValueError("NAI expected append proof missing")
         else:
+            # Older receipts carry the complete prior raw_data object.
             raw = copy.deepcopy(listing["raw_data"])
             history = raw.get("naiPublicPostHistory")
             if history is None:
@@ -602,7 +656,8 @@ def partial_readback_sql(staged, held, preimage, job_id, started_at, finished_at
                            "externalId": row["external_id"], "entries": []}
                 raw["naiPublicPostHistory"] = history
             history["entries"].append(entry)
-        expected.append({"r": row, "p": previous, "held": row["external_id"] in held, "raw": raw})
+        expected.append({"r": row, "p": previous, "held": row["external_id"] in held,
+                         "compact": compact, "raw": raw, "geo": geo})
     payload = _payload(expected)
     fields = ("transaction_type", "property_type", "title", "city", "state",
               "description", "size_sf", "available_sf", "min_divisible_sf", "max_divisible_sf",
@@ -611,12 +666,15 @@ def partial_readback_sql(staged, held, preimage, job_id, started_at, finished_at
     projected = " OR ".join(f"listing->'{key}' IS DISTINCT FROM r->'{key}'" for key in fields)
     projected += (" OR (listing->>'lat')::double precision IS DISTINCT FROM (r->>'lat')::double precision"
                   " OR (listing->>'lng')::double precision IS DISTINCT FROM (r->>'lng')::double precision")
+    geo_mismatches = " OR ".join(f"listing->>'{key}' IS DISTINCT FROM geo->>'{key}'" for key in GEO_COLS)
     return f"""
 WITH expected AS (
- SELECT value->'r' r,value->'p' p,(value->>'held')::boolean held,value->'raw' raw
+ SELECT value->'r' r,value->'p' p,(value->>'held')::boolean held,value->'raw' raw,value->'geo' geo,
+        (value->>'compact')::boolean compact
  FROM jsonb_array_elements({payload}::jsonb)
 ), observed AS (
- SELECT e.*,to_jsonb(l) listing,to_jsonb(si) source_index,
+ SELECT e.*,CASE WHEN e.compact THEN to_jsonb(l)-'raw_data' ELSE to_jsonb(l) END listing,
+ CASE WHEN e.compact THEN {_digest_sql('l.raw_data')} END raw_sha256,to_jsonb(si) source_index,
  encode(float8send(l.lat),'hex') lat_bits,encode(float8send(l.lng),'hex') lng_bits,
  jsonb_build_object(
   'contacts',COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM credeals.cre_listing_contacts c WHERE c.listing_id=l.id),'[]'::jsonb),
@@ -630,16 +688,20 @@ WITH expected AS (
 ), mismatches AS (
  SELECT 1 FROM observed WHERE source_index IS DISTINCT FROM NULLIF(p->'source_index','null'::jsonb)
  OR children IS DISTINCT FROM p->'children'
- OR (held AND listing IS DISTINCT FROM NULLIF(p->'listing','null'::jsonb))
- OR (NOT held AND (listing IS NULL OR listing->'raw_data' IS DISTINCT FROM raw
+ OR (held AND CASE WHEN compact THEN
+       listing IS DISTINCT FROM ((p->'listing') - ARRAY['__nai_before_sha256','__nai_after_sha256'])
+       OR raw_sha256 IS DISTINCT FROM p->'listing'->>'__nai_before_sha256'
+     ELSE listing IS DISTINCT FROM NULLIF(p->'listing','null'::jsonb) END)
+ OR (NOT held AND (listing IS NULL OR CASE WHEN compact THEN raw_sha256 IS DISTINCT FROM (raw#>>'{{}}')
+                                            ELSE listing->'raw_data' IS DISTINCT FROM raw END
    OR listing->>'source_url' IS DISTINCT FROM r->>'source_url'
    OR (p->'listing'='null'::jsonb AND (
        listing->>'status' IS NOT NULL OR listing->>'canonical_url' IS NOT NULL
        OR listing->>'country' IS DISTINCT FROM r->>'country'
-       OR listing->>'scraped_at' IS NOT NULL OR {projected}))
+       OR listing->>'scraped_at' IS NOT NULL OR {projected} OR {geo_mismatches}))
    OR (p->'listing'<>'null'::jsonb AND (
       (listing - ARRAY['updated_at','raw_data','title','lat','lng']) IS DISTINCT FROM
-      ((p->'listing') - ARRAY['updated_at','raw_data','title','lat','lng'])
+      ((p->'listing') - ARRAY['updated_at','raw_data','title','lat','lng','__nai_before_sha256','__nai_after_sha256'])
       OR listing->'title' IS DISTINCT FROM COALESCE(NULLIF(p->'listing'->'title','null'::jsonb),r->'title')
       OR CASE WHEN p->'listing'->>'lat' IS NULL AND p->'listing'->>'lng' IS NULL
                     AND r->>'lat' IS NOT NULL AND r->>'lng' IS NOT NULL

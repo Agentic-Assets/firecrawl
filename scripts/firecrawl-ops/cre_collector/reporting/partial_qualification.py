@@ -97,6 +97,84 @@ def colliers_main_held_summary(checkpoint: Mapping[str, Any], run_id: str, *, re
     return fields
 
 
+def interra_pipeline_unit(manifest, checkpoint, *, active):
+    """Bind a live write or a persisted receipt to exactly one Interra unit."""
+    source = "interra-realty"
+    pipeline = manifest["pipeline"]
+    ingest = checkpoint.get("ingest") or {}
+    saved_id = ingest.get("interra_pipeline_unit_id")
+    unit_id = pipeline.get("active_unit") if active else saved_id
+    if not isinstance(unit_id, str) or not re.fullmatch(r"unit-[0-9]{4,6}", unit_id):
+        raise ValueError("Interra pipeline unit ID differs")
+    units = [unit for unit in pipeline["units"]
+             if unit.get("unit_id") == unit_id or source in unit.get("sources", ())]
+    if (len(units) != 1 or units[0].get("unit_id") != unit_id
+            or units[0].get("sources") != [source]
+            or units[0].get("candidate_sources") != [source]):
+        raise ValueError("Interra pipeline unit is not an exact singleton")
+    unit = units[0]
+    if active:
+        if (pipeline.get("status") != "running" or unit.get("state") != "committing"
+                or checkpoint.get("pipeline_stage") != "committing"
+                or checkpoint.get("state") not in {"dry_run_passed", "ingesting"}
+                or (checkpoint["state"] == "ingesting" and saved_id != unit_id)
+                or unit.get("aggregate_gate") != manifest.get("aggregate_gate")):
+            raise ValueError("Interra pipeline unit is not the active sealed write")
+    elif unit.get("state") not in {"committing", "validating", "verified", "failed"}:
+        raise ValueError("Interra pipeline unit did not reach its write stage")
+    return unit
+
+
+def _interra_admission_matches(child, checkpoint) -> bool:
+    config = child["config"]
+    if config.get("pipeline") is not True:
+        return (config["sources"] == ["interra-realty"]
+                and config["current_inventory_admission"]["source_key"] == "interra-realty")
+
+    # Match the recorded policy. Only the writer checks today's on-disk policy.
+    source = "interra-realty"
+    entries = config["current_inventory_admissions"]
+    selected = config["sources"]
+    admission = entries[source]
+    if (
+        config.get("current_inventory_admission") is not None
+        or config.get("admit_baseline_hold_additively")
+        or config.get("max_items") != 0
+        or child.get("collector_git_dirty") is not False
+        or not isinstance(selected, list) or len(selected) != len(set(selected))
+        or not entries.keys() <= set(selected)
+        or set(admission) != {"source_key", "source_policy_sha256"}
+        or admission["source_key"] != source
+        or not re.fullmatch(r"[a-f0-9]{64}", admission["source_policy_sha256"])
+    ):
+        return False
+    unit = interra_pipeline_unit(child, checkpoint, active=False)
+    gate = checkpoint["gate"]
+    aggregate = unit["aggregate_gate"]
+    inventory = gate["current_inventory_proof"]
+    target = child["preflight"]["database_target"]
+    return (
+        gate.get("path") == "gates/interra-realty.json"
+        and aggregate.get("path") == f"pipeline/{unit['unit_id']}/aggregate-gate.json"
+        and all(re.fullmatch(r"[a-f0-9]{64}", item["sha256"]) for item in (gate, aggregate))
+        and type(aggregate.get("rc")) is int and aggregate["rc"] == 0
+        and aggregate["non_ok_sources"] == []
+        and gate.get("mark_missing_safe") is False
+        and target["algorithm"] == "sha256"
+        and all(_exact_json_equal(inventory[key], value) for key, value in {
+            "schema": "interra-current-inventory-v1",
+            "scope": "additive_current_inventory",
+            "artifact_sha256": checkpoint["artifact"]["sha256"],
+            "collector_git_sha": child["collector_git_sha"],
+            "database_target_sha256": target["value"],
+            "source_policy_sha256": admission["source_policy_sha256"],
+            "generation_id": child["run_id"],
+            "generation_started_at": child["started_at"],
+            "emitted_count": checkpoint["artifact"]["staged_unique"],
+        }.items())
+    )
+
+
 def interra_readback_matches(child: Mapping[str, Any], proof: Any) -> bool:
     """Bind the exact Interra database partition to one admitted write attempt."""
     try:
@@ -108,13 +186,11 @@ def interra_readback_matches(child: Mapping[str, Any], proof: Any) -> bool:
         held = proof["held_external_ids"]
         emitted, staged = proof["emitted_count"], proof["staged_count"]
         return (
-            config["sources"] == ["interra-realty"]
-            and config["transactions"] == ["sale", "lease"]
-            and config.get("pipeline") is not True
+            config["transactions"] == ["sale", "lease"]
             and config.get("additive") is True
             and config.get("mark_missing") is False
             and config.get("status_activation") is False
-            and config["current_inventory_admission"]["source_key"] == "interra-realty"
+            and _interra_admission_matches(child, checkpoint)
             and checkpoint["gate"].get("verdict") == "ok_additive_current_inventory"
             and _exact_json_equal(binding, {
                 "schema": "interra-identity-partial-v1",
@@ -142,7 +218,7 @@ def interra_readback_matches(child: Mapping[str, Any], proof: Any) -> bool:
         return False
 
 
-def interra_partial_child(child: Mapping[str, Any]) -> bool:
+def interra_partial_child(child: Mapping[str, Any], *, result=None) -> bool:
     """Recognize only a verified mixed Interra partition as partial."""
     try:
         checkpoint = child["sources"]["interra-realty"]
@@ -154,10 +230,39 @@ def interra_partial_child(child: Mapping[str, Any]) -> bool:
             and readback["ok"] is True
             and readback["kind"] == "interra_identity_partial"
             and readback["whole_source_coverage"] is False
-            and readback["expected_staged_unique"] == proof["emitted_count"]
+            and _exact_json_equal(readback["expected_staged_unique"], proof["emitted_count"])
+            and (result is None or (
+                result.get("qualification") == "qualified_partial_subset"
+                and result.get("partial") is True
+                and result.get("whole_source_coverage") is False
+                and _exact_json_equal(result.get("emitted_count"), proof["emitted_count"])
+                and _exact_json_equal(result.get("held_count"), len(proof["held_external_ids"]))
+            ))
         )
     except (AttributeError, KeyError, TypeError, ValueError):
         return False
+
+
+def interra_ingest_settled(checkpoint: Mapping[str, Any]) -> bool:
+    """Accept Interra's exit only after normal success or exact commit recovery."""
+    ingest = checkpoint.get("ingest")
+    if not isinstance(ingest, Mapping) or type(ingest.get("rc")) is not int:
+        return False
+    rc = ingest["rc"]
+    if rc == 0:
+        return True
+    recovery = checkpoint.get("ingest_recovery")
+    return (
+        isinstance(recovery, Mapping)
+        and ingest.get("recovered_from_exact_readback") is True
+        and recovery.get("reason") == "settled_ingest_failure"
+        and type(recovery.get("rc")) is int and recovery["rc"] == 0
+        and type(recovery.get("subprocess_rc")) is int and recovery["subprocess_rc"] == rc
+        and recovery.get("artifact_run_job_match_ok") is True
+        and recovery.get("readback_ok") is True
+        and recovery.get("outcome") in (None, "exact_commit")
+        and recovery.get("replay_safe") is not True
+    )
 
 
 def buildout_observation_held_count(checkpoint, source, run_id):

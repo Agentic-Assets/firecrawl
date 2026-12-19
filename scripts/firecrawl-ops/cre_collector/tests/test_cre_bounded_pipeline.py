@@ -40,6 +40,7 @@ def run_schedule(
     *,
     sources=SOURCES,
     dispatch_sources=None,
+    collection_limit=None,
     failure=None,
     artifact_failure=None,
     oversized_source=None,
@@ -71,6 +72,9 @@ def run_schedule(
     colliers_work_deadline_seconds=None,
     colliers_deadline_in_unit=False,
     scraping_stack_rc=None,
+    collection_seconds=None,
+    db_seconds=0.6,
+    readback_seconds=0.0,
 ):
     run_dir = tmp_path / "2026-10-15T120000Z"
     run_dir.mkdir()
@@ -112,11 +116,13 @@ def run_schedule(
             return (epoch + timedelta(seconds=clock["now"])).isoformat()
 
         monkeypatch.setattr(refresh, "utc_now", utc_now)
-    monkeypatch.setattr(
-        pipeline.time,
-        "sleep",
-        lambda delay: clock.__setitem__("now", clock["now"] + delay),
-    )
+
+    def advance_clock(delay):
+        clock["now"] += delay
+        if collection_seconds is not None and clock["now"] > 180:
+            pytest.fail("matched fixture did not settle within its simulated time bound")
+
+    monkeypatch.setattr(pipeline.time, "sleep", advance_clock)
     monkeypatch.setattr(
         pipeline.shutil,
         "disk_usage",
@@ -148,7 +154,12 @@ def run_schedule(
         if temporary_bytes and source in temporary_bytes:
             with path.open("r+b") as handle:
                 handle.truncate(temporary_bytes[source])
-        ready_at = clock["now"] + (0.2 if source == sources[0] else 0.5)
+        duration = (
+            collection_seconds[source]
+            if collection_seconds is not None
+            else (0.2 if source == sources[0] else 0.5)
+        )
+        ready_at = clock["now"] + duration
         process = SimpleNamespace(poll=lambda: 0 if clock["now"] >= ready_at else None)
         item = SimpleNamespace(
             source=source,
@@ -260,7 +271,12 @@ def run_schedule(
             raise refresh.SettledIngestFailure("settled synthetic ingest failure")
         if db_failure:
             raise refresh.GlobalStageError("synthetic DB fault")
-        until = clock["now"] + 0.6
+        until = clock["now"] + db_seconds
+        pipeline.wait_with_poll_hook(
+            SimpleNamespace(poll=lambda: 0 if clock["now"] >= until else None)
+        )
+        events.append(("saved", tuple(unit["sources"]), clock["now"]))
+        until = clock["now"] + readback_seconds
         pipeline.wait_with_poll_hook(
             SimpleNamespace(poll=lambda: 0 if clock["now"] >= until else None)
         )
@@ -432,6 +448,7 @@ def run_schedule(
         attempts_this_run=attempts_this_run,
         env_file=None,
         source_workers=workers,
+        collection_limit=collection_limit,
         owner_check=owner_check,
         work_deadline_ns=(None if colliers_work_deadline_seconds is None
                           else colliers_work_deadline_seconds * 1_000_000_000),
@@ -536,8 +553,40 @@ def test_pipeline_lyon_partial_keeps_peer_running(tmp_path, monkeypatch, outcome
             assert not manifest["sources"]["lyon-stahl"].get("partial_attempted")
 
 
+@pytest.mark.parametrize("starts_before_pressure", [2, 4])
+def test_pressure_between_starts_and_during_refill(tmp_path, monkeypatch, starts_before_pressure):
+    # A guard update arrives during the disk check before the next spawn.
+    checks = 0
+
+    def disk(_now):
+        nonlocal checks
+        checks += 1
+        return 10 * 1024**3
+
+    manifest, events, failures = run_schedule(
+        tmp_path, monkeypatch, 4, free_bytes=disk,
+        collection_limit=lambda: 4 if checks <= starts_before_pressure else 2,
+    )
+    starts = [event for event in events if event[0] == "start"]
+    assert len([event for event in starts if event[2] == 0]) == starts_before_pressure
+    # Under pressure, wait for at least three of four collectors to drain.
+    if starts_before_pressure == 4:
+        assert starts[4][2] >= 0.5
+    assert [event[1] for event in starts] == list(SOURCES)
+    assert not failures and manifest["pipeline"]["source_workers"] == 4
+    assert all(manifest["pipeline"]["source_results"][source]["state"] == "verified"
+               for source in SOURCES)
+
+
 @pytest.mark.parametrize("workers", [1, 2, 3, 4])
 def test_pipeline_refills_during_slow_compute_and_db(tmp_path, monkeypatch, workers):
+    select = refresh.select_cohort_sources
+
+    def select_when_available(pending, active, *, source_workers):
+        assert pending and len(active) < source_workers
+        return select(pending, active, source_workers=source_workers)
+
+    monkeypatch.setattr(refresh, "select_cohort_sources", select_when_available)
     manifest, events, failures = run_schedule(tmp_path, monkeypatch, workers)
     assert not failures
     assert len([e for e in events if e[0] == "start"]) == len(SOURCES)
@@ -556,7 +605,7 @@ def test_pipeline_refills_during_slow_compute_and_db(tmp_path, monkeypatch, work
     )
     assert any(e[0] == "start" and first_db[2] <= e[2] < first_post[2] for e in events)
     assert len(first_db[1]) == 1  # did not wait to fill a ready cohort
-    assert all(len(unit["sources"]) <= 5 for unit in manifest["pipeline"]["units"])
+    assert all(len(unit["sources"]) == 1 for unit in manifest["pipeline"]["units"])
 
 
 def test_pipeline_same_provider_releases_lane_before_prior_db_finishes(
@@ -672,12 +721,12 @@ def test_pipeline_local_invalid_artifact_is_excluded_before_unit_seals(
     assert manifest["pipeline"]["source_results"]["transwestern"]["state"] == "verified"
 
 
-def test_pipeline_drains_ready_cohort_of_five_without_waiting_to_fill(
+def test_pipeline_drains_ready_sources_as_validated_singleton_units(
     tmp_path, monkeypatch
 ):
     manifest, _, failures = run_schedule(tmp_path, monkeypatch, 4)
     assert not failures
-    assert [len(unit["sources"]) for unit in manifest["pipeline"]["units"]] == [1, 5]
+    assert [len(unit["sources"]) for unit in manifest["pipeline"]["units"]] == [1] * len(SOURCES)
 
 
 @pytest.mark.parametrize("retained_cache", [False, True])
@@ -1005,7 +1054,7 @@ def test_pipeline_terminal_source_refusal_does_not_retry_or_block_peer(
     assert all(source not in unit["sources"] for unit in manifest["pipeline"]["units"])
 
 
-@pytest.mark.parametrize("source", ["foundry-commercial", "colliers-main"])
+@pytest.mark.parametrize("source", ["foundry-commercial", "colliers-main", "matthews"])
 def test_pipeline_settled_provider_stop_is_archived_and_unrelated_peer_verifies(tmp_path, monkeypatch, source):
     manifest, events, failures = run_schedule(
         tmp_path, monkeypatch, 2, sources=(source, "hanley"), failure=source,
@@ -1025,6 +1074,7 @@ def test_pipeline_settled_provider_stop_is_archived_and_unrelated_peer_verifies(
 
 @pytest.mark.parametrize("source,exit_code", [
     ("essex-realty", refresh.PROVIDER_CLEANUP_UNKNOWN_EXIT),
+    ("nai-global", refresh.PROVIDER_CLEANUP_UNKNOWN_EXIT),
     ("colliers-main", refresh.PROVIDER_CLEANUP_UNKNOWN_EXIT),
     ("kidder-mathews", refresh.COHORT_KIDDER_CLEANUP_UNKNOWN_EXIT),
 ])
@@ -1212,7 +1262,7 @@ def test_deadline_defers_first_colliers_window_without_skipping_historical_disco
 def test_deadline_closes_new_colliers_window_and_keeps_last_verified(tmp_path, monkeypatch):
     manifest, events, failures = run_schedule(
         tmp_path, monkeypatch, 1, sources=("colliers",), colliers_partial="deadline_repeat",
-        colliers_failure_nonzero=True, colliers_work_deadline_seconds=180,
+        colliers_failure_nonzero=True, colliers_work_deadline_seconds=480,
     )
     checkpoint = manifest["sources"]["colliers"]
     assert failures == []
@@ -1226,7 +1276,7 @@ def test_deadline_closes_new_colliers_window_and_keeps_last_verified(tmp_path, m
 def test_deadline_during_unit_prep_keeps_deferred_unit_out_of_the_writer(tmp_path, monkeypatch):
     manifest, events, failures = run_schedule(
         tmp_path, monkeypatch, 1, sources=("colliers",), colliers_partial="accepted",
-        colliers_failure_nonzero=True, colliers_work_deadline_seconds=180,
+        colliers_failure_nonzero=True, colliers_work_deadline_seconds=480,
         colliers_deadline_in_unit=True,
     )
     unit, = manifest["pipeline"]["units"]
@@ -1247,8 +1297,8 @@ def test_deadline_rechecked_at_real_colliers_ingest_marker(tmp_path, monkeypatch
                       subset_ingest_attempt_id="a" * 32)
     monkeypatch.setattr(refresh, "subset_ingest_arguments", lambda *_: [])
     monkeypatch.setattr(refresh, "run_command", lambda *_a, **_kw: pytest.fail("late ingest started"))
-    monkeypatch.setattr(pipeline.time, "monotonic_ns", lambda: 177_000_000_000)
-    token = pipeline._WORK_DEADLINE_NS.set(180_000_000_000)
+    monkeypatch.setattr(pipeline.time, "monotonic_ns", lambda: 477_000_000_000)
+    token = pipeline._WORK_DEADLINE_NS.set(480_000_000_000)
     try:
         with pytest.raises(pipeline.ColliersWorkAdmissionClosed):
             refresh.ingest_source(tmp_path, manifest, "colliers", tmp_path / "colliers.json", None)
@@ -1279,7 +1329,7 @@ def test_admitted_colliers_write_always_runs_exact_validation_and_cursor(tmp_pat
         pipeline.require_colliers_work_budget()
         events.append("ingest")
         checkpoint["state"] = "ingested"
-        now[0] = 177_000_000_000
+        now[0] = 477_000_000_000
 
     def validate(*_a, evidence_dir, **_kw):
         assert not pipeline._colliers_work_budget_available()
@@ -1298,7 +1348,7 @@ def test_admitted_colliers_write_always_runs_exact_validation_and_cursor(tmp_pat
     monkeypatch.setattr(refresh, "_admit_current_inventory", lambda *_a, **_kw: None)
     monkeypatch.setattr(refresh, "ingest_source", ingest)
     monkeypatch.setattr(refresh, "run_final_validation", validate)
-    token = pipeline._WORK_DEADLINE_NS.set(180_000_000_000)
+    token = pipeline._WORK_DEADLINE_NS.set(480_000_000_000)
     try:
         pipeline.run_database_unit(tmp_path, manifest, unit, None, None)
     finally:
@@ -1417,12 +1467,12 @@ def test_cursor_publication_uncertainty_stays_recorded_in_pipeline(tmp_path, mon
     assert manifest["pipeline"]["cursor_recovery_outcome_unknown"] is True
 
 
-@pytest.mark.parametrize("source", ["daum-commercial", "gibson-commercial"])
+@pytest.mark.parametrize("source", ["daum-commercial", "gibson-commercial", "avison-young"])
 @pytest.mark.parametrize("valid", [True, False])
 def test_settled_ingest_failure_is_singleton_and_peer_continues(tmp_path, monkeypatch, valid, source):
     kwargs = dict(sources=("savills", source, "hanley"),
                   settled_ingest_failure=source, atomic_rollback_valid=valid,
-                  buildout_partition=source if source != "daum-commercial" else None)
+                  buildout_partition=source if source == "gibson-commercial" else None)
     if not valid:
         with pytest.raises(refresh.GlobalStageError, match="rollback evidence changed"):
             run_schedule(tmp_path, monkeypatch, 2, **kwargs)
@@ -1440,6 +1490,32 @@ def test_settled_ingest_failure_is_singleton_and_peer_continues(tmp_path, monkey
     assert prior < failed < later
 
 
+@pytest.mark.parametrize("valid", [True, False])
+def test_interra_rollback_does_not_strand_ready_svn_peer(tmp_path, monkeypatch, valid):
+    source = "interra-realty"
+    kwargs = {
+        "sources": (source, "svn"),
+        "collection_seconds": {source: 0.2, "svn": 0.2},
+        "settled_ingest_failure": source,
+        "atomic_rollback_valid": valid,
+    }
+    if not valid:
+        with pytest.raises(refresh.GlobalStageError, match="rollback evidence changed"):
+            run_schedule(tmp_path, monkeypatch, 2, **kwargs)
+        return
+
+    manifest, events, failures = run_schedule(tmp_path, monkeypatch, 2, **kwargs)
+    first_write = next(i for i, event in enumerate(events) if event[0] == "db_start")
+    assert any(event[:2] == ("published", "svn") for event in events[:first_write])
+    assert [event[1] for event in events if event[0] == "db_start"] == [(source,), ("svn",)]
+    assert failures == [source]
+    state = manifest["pipeline"]
+    assert state["status"] == "partial"
+    assert state["units"][0]["state"] == "source_held"
+    assert state["source_results"][source]["reason"] == "settled_ingest_failure"
+    assert state["source_results"]["svn"]["state"] == "verified"
+
+
 @pytest.mark.parametrize("source", ["gibson-commercial", "metro-commercial", "nai-hallmark", "nai-isaac", "nai-martens"])
 def test_verified_buildout_partition_preserves_later_unit(tmp_path, monkeypatch, source):
     manifest, events, failures = run_schedule(
@@ -1455,6 +1531,16 @@ def test_verified_buildout_partition_preserves_later_unit(tmp_path, monkeypatch,
     assert result["emitted_count"] == 2 and result["held_count"] == 1
     assert pipeline_state["source_results"]["hanley"]["state"] == "verified"
     assert [event[1] for event in events if event[0] == "db_start" and source in event[1]] == [(source,)]
+
+
+@pytest.mark.parametrize("pair", [("cbre", "cbre-dealflow"), ("jll", "jll-investor"), ("colliers", "colliers-main")])
+def test_folded_brokerage_sources_each_reach_verified_singleton_unit(tmp_path, monkeypatch, pair):
+    manifest, events, failures = run_schedule(tmp_path, monkeypatch, 2, sources=pair)
+    assert failures == []
+    assert manifest["pipeline"]["status"] == "complete"
+    assert all(manifest["pipeline"]["source_results"][source]["state"] == "verified" for source in pair)
+    units = [event[1] for event in events if event[0] == "db_start"]
+    assert len(units) == 2 and set(units) == {(pair[0],), (pair[1],)}
 
 
 def test_daum_all_held_preseal_keeps_peer_running(tmp_path, monkeypatch):
@@ -1491,3 +1577,164 @@ def test_scraper_outage_holds_dependent_while_direct_peer_verifies(tmp_path, mon
     else:
         assert failures == []
         assert manifest["pipeline"]["source_results"]["cbre"]["state"] == "verified"
+
+
+# Collection duration and pending output size (MiB), entirely synthetic.
+MATCHED_FEEDS = {
+    "jll": (32, 70),
+    "jll-investor": (28, 75),
+    "cbre": (22, 65),
+    "cbre-dealflow": (17, 80),
+    "svn": (13, 45),
+    "lee-associates": (10, 42),
+    "savills": (1, 1),
+    "interra-realty": (2, 2),
+    "kidder-mathews": (1, 2),
+    "nai-global": (14, 40),
+}
+
+
+@pytest.mark.parametrize(
+    "disk_pressure", [False, True], ids=["publisher", "disk-pressure"]
+)
+def test_offline_matched_workers(tmp_path, monkeypatch, disk_pressure):
+    """Measure the real scheduler against fixed synthetic collectors and publishes."""
+    sources = tuple(MATCHED_FEEDS)
+    durations = {source: data[0] for source, data in MATCHED_FEEDS.items()}
+    sizes = {source: data[1] * 1024**2 for source, data in MATCHED_FEEDS.items()}
+    small = {source for source, seconds in durations.items() if seconds <= 2}
+    if disk_pressure:
+        sizes["jll"] = 460 * 1024**2
+
+    def free_bytes(now):
+        # A second pressure condition is independent of the pending artifact size.
+        if disk_pressure and 1 <= now < 5:
+            disk_denials.append(now)
+            return 512 * 1024**2
+        return 10 * 1024**3
+
+    def assert_exact_coverage(phase):
+        assert sorted(phase) == sorted(sources)
+
+    from scheduling.priority import mixed_order
+    # Prior measurements are fixed before the later fixture runs.
+    earlier = dict(zip(sources, (29, 30, 25, 16, 12, 9, 1, 3, 2, 15), strict=True))
+    # Explore four source orders using the existing dispatch input. Each order
+    # keeps its source scope, costs, provider groups and disk profile matched.
+    results = {}
+    orders = {
+        "configured": sources,
+        "short-first": sorted(sources, key=earlier.__getitem__),
+        "long-first": sorted(sources, key=earlier.__getitem__, reverse=True),
+        "mixed": mixed_order(sources, [earlier]),
+    }
+    for order, dispatch_sources in orders.items():
+        for workers in (2, 3, 4):
+            trial = tmp_path / f"{order}-{workers}"
+            trial.mkdir()
+            disk_denials = []
+            with monkeypatch.context() as patch:
+                manifest, events, failures = run_schedule(
+                    trial,
+                    patch,
+                    workers,
+                    sources=sources,
+                    dispatch_sources=dispatch_sources,
+                    deterministic_clock=True,
+                    collection_seconds=durations,
+                    temporary_bytes=sizes,
+                    db_seconds=4,
+                    readback_seconds=2,
+                    free_bytes=free_bytes,
+                )
+
+            started = {
+                source: when for kind, source, when, *_ in events if kind == "start"
+            }
+            observed = [source for kind, source, *_ in events if kind == "published"]
+            saved = [
+                source
+                for kind, members, *_ in events
+                if kind == "saved"
+                for source in members
+            ]
+            verified = {
+                source: when
+                for kind, members, when, *_ in events
+                if kind == "db_end"
+                for source in members
+            }
+            assert not failures
+            assert manifest["pipeline"]["status"] == "complete"
+            assert_exact_coverage(
+                source for kind, source, *_ in events if kind == "start"
+            )
+            assert_exact_coverage(observed)
+            assert_exact_coverage(saved)
+            assert_exact_coverage(
+                source
+                for kind, members, *_ in events
+                if kind == "db_end"
+                for source in members
+            )
+            assert_exact_coverage(
+                source
+                for source, result in manifest["pipeline"]["source_results"].items()
+                if result["state"] == "verified"
+            )
+
+            lane_pairs = (
+                ("jll", "jll-investor"),
+                ("cbre", "cbre-dealflow"),
+                ("svn", "lee-associates"),
+            )
+            published_at = {
+                source: when for kind, source, when, *_ in events if kind == "published"
+            }
+            for one, two in lane_pairs:
+                assert (
+                    published_at[one] <= started[two]
+                    or published_at[two] <= started[one]
+                )
+
+            publisher_events = [
+                kind for kind, *_ in events if kind in {"db_start", "saved", "db_end"}
+            ]
+            assert publisher_events == [
+                "db_start",
+                "saved",
+                "db_end",
+            ] * publisher_events.count("db_end")
+            if disk_pressure:
+                assert all(not 1 <= when < 5 for when in started.values())
+                if order == "configured":
+                    assert sum(when == 0 for when in started.values()) == 2
+                # Long-first can occupy every slot until after disk pressure clears.
+                if order != "long-first" and (workers > 2 or order == "short-first"):
+                    assert disk_denials
+
+            makespan = round(max(verified.values()), 2)
+            small_last = round(max(verified[source] for source in small), 2)
+            results[order, workers] = (makespan, small_last)
+            print(
+                f"order={order} workers={workers} simulated_total={makespan:.2f}s "
+                f"first={min(verified.values()):.2f}s worst_wait={max(started.values()):.2f}s "
+                f"simulated_last_small={small_last:.2f}s "
+                f"observed_feeds={len(observed)} saved_feeds={len(saved)} "
+                f"verified_feeds={len(verified)}"
+            )
+            for source in sources:
+                print(
+                    f"  {source} start={started[source]:.2f}s observed={published_at[source]:.2f}s "
+                    f"simulated_verified={verified[source]:.2f}s"
+                )
+
+    # With the configured order in the resource-healthy fixture, a third
+    # slot can start the small feeds sooner without paying an end-to-end cost.
+    if not disk_pressure:
+        two_total, two_small = results["configured", 2]
+        three_total, three_small = results["configured", 3]
+        assert three_small < two_small
+        assert three_total <= two_total
+        mixed_total, mixed_small = results["mixed", 2]
+        assert mixed_total < two_total and mixed_small < two_small

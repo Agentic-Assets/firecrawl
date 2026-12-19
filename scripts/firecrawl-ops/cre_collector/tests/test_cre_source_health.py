@@ -10,6 +10,7 @@ from pathlib import Path
 import cre_checkpoint_series as series
 import pytest
 from reporting import source_health as health
+from tests.test_notification_summary import bind_interra_pipeline_proof
 
 
 def _manifest(
@@ -107,6 +108,114 @@ def _publish_after_lock(series_dir: str, manifest: dict, started, finished) -> N
     started.set()
     health.publish_series_health(Path(series_dir), manifest)
     finished.set()
+
+
+def test_interra_pipeline_partial_attempt_counts_no_whole_source_success():
+    source = "interra-realty"
+    start, observed, finish = (
+        f"2026-08-11T12:00:0{second}+00:00" for second in (1, 2, 3)
+    )
+    child = {
+        "run_id": "2026-08-11T120001Z",
+        "status": "failed",
+        "collector_git_sha": "a" * 40,
+        "collector_git_dirty": False,
+        "started_at": start,
+        "finished_at": finish,
+        "preflight": {"database_target": {"algorithm": "sha256", "value": "b" * 64}},
+        "config": {
+            "pipeline": True, "sources": [source, "svn"], "transactions": ["sale", "lease"],
+            "max_items": 0, "mark_missing": False, "additive": True, "status_activation": False,
+        },
+        "sources": {source: {
+            "state": "ingested", "artifact": {"staged_unique": 3, "sha256": "c" * 64},
+            "ingest": {"rc": 0}, "readback": {"ok": True},
+        }},
+        "pipeline": {
+            "source_results": {source: {"state": "verified"}},
+            "units": [{"unit_id": "unit-0001", "sources": [source]}],
+        },
+    }
+    bind_interra_pipeline_proof(child)
+    result = child["pipeline"]["source_results"][source]
+    checkpoint = {"state": "qualified_partial_subset", "pipeline_result": dict(result)}
+
+    assert health._publication_status(
+        checkpoint, child, observed, computed_at=finish, source_key=source
+    ) == "partial"
+    assert health._successful_values(source, checkpoint, child, observed, computed_at=finish) is None
+
+    checkpoint["pipeline_result"]["held_count"] = 2
+    assert health._publication_status(
+        checkpoint, child, observed, computed_at=finish, source_key=source
+    ) == "unknown"
+
+
+@pytest.mark.parametrize("case", ["partial", "clean", "missing_witness", "changed_peer_audit"])
+def test_whole_peer_uses_qualified_interra_witness(tmp_path, monkeypatch, case):
+    from tests.test_pipeline_configuration import (
+        PARENT_ATTEMPTS,
+        PARENT_END,
+        PARENT_START,
+        RUN_ID,
+        qualified_child,
+    )
+
+    source, peer = "interra-realty", "cbre"
+    relative = f"runs/{RUN_ID}"
+    root = tmp_path / relative
+    child = qualified_child(root)
+    target = {"algorithm": "sha256", "value": "b" * 64}
+    clean = case == "clean"
+    child_status = "additive_scope_complete_current_inventory" if clean else "qualified_partial_subset"
+    child.update(
+        status=child_status, collector_git_sha="a" * 40, collector_git_dirty=False,
+        preflight={"database_target": target},
+        config={"pipeline": True, "sources": [source, peer], "transactions": ["sale", "lease"]},
+    )
+    child["sources"][peer].update(state="ingested", gate={"verdict": "ok"})
+    child["sources"][source] = {
+        "state": "ingested", "artifact": {"sha256": "e" * 64, "staged_unique": 3},
+        "ingest": {"rc": 0}, "readback": {"ok": True},
+    }
+    pipeline = child["pipeline"]
+    pipeline["status"] = "complete" if clean else "partial"
+    pipeline["source_results"][source] = {"state": "verified"}
+    pipeline["units"].insert(0, {"unit_id": "unit-0002", "sources": [source]})
+    bind_interra_pipeline_proof(child, held=() if clean else ("101",))
+    parent = {
+        "series_id": "series-1", "status": "complete" if clean else child_status,
+        "started_at": PARENT_START, "finished_at": PARENT_END, "updated_at": PARENT_END,
+        "collector_git_sha": child["collector_git_sha"], "database_target": target, "config": child["config"],
+        "sources": {key: {
+            "state": "qualified_partial_subset" if key == source and not clean else "complete",
+            "checkpoint_status": child_status, "checkpoint_run": relative, "attempts": PARENT_ATTEMPTS,
+            "pipeline_result": result,
+        } for key, result in pipeline["source_results"].items()},
+    }
+    original_qualify = series.pipeline_source_qualified
+    checked = []
+
+    def qualify(manifest, key, **scope):
+        checked.append(key)
+        if key == source:
+            return case != "missing_witness"
+        return original_qualify(manifest, key, **scope)
+
+    monkeypatch.setattr(series, "pipeline_source_qualified", qualify)
+    if case == "changed_peer_audit":
+        path = root / pipeline["source_results"][peer]["validation_path"]
+        path.write_bytes(path.read_bytes() + b"\n")
+    (root / "manifest.json").write_text(json.dumps(child))
+    receipt = health.build_receipt(tmp_path, parent)["sources"][peer]
+
+    assert source in checked
+    if case in {"partial", "clean"}:
+        assert receipt["publicationStatus"] == "complete"
+        assert receipt["lastSuccessfulObservationAt"] == "2026-10-15T12:00:15Z"
+    else:
+        assert receipt["publicationStatus"] == "unknown"
+        assert receipt["lastSuccessfulObservationAt"] is None
 
 
 def test_current_cache_cannot_make_august_observation_fresh(tmp_path):
@@ -226,6 +335,17 @@ def test_validated_child_queue_health_is_published(tmp_path):
     assert source["retryCount"] == 3
     assert source["deadLetterCount"] == 1
     assert source["unclassifiedFailureCount"] == 2
+
+    path = tmp_path / run / "manifest.json"
+    child = json.loads(path.read_text())
+    child["sources"]["cbre"]["readback"]["queue_health"]["ownership_conflict_count"] = "1"
+    path.write_text(json.dumps(child))
+    updated = health.build_receipt(
+        tmp_path,
+        _manifest(state="complete", updated_at="2026-09-08T12:31:00+00:00", checkpoint_run=run),
+        previous=receipt,
+    )
+    assert updated["sources"]["cbre"]["deadLetterCount"] is None
 
 
 def test_success_without_observation_does_not_erase_prior_success(tmp_path):

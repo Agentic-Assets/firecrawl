@@ -53,6 +53,8 @@ def source_stage_timing(value: object) -> dict:
             "collection_finished_at",
             "validation_started_at",
         ),
+        "ready_to_writer_seconds": ("collection_finished_at", "ingest_started_at"),
+        "writer_seconds": ("ingest_started_at", "ingested_at"),
         "validation_to_ingested_seconds": ("validation_started_at", "ingested_at"),
         "post_ingest_to_verified_seconds": ("ingested_at", "verified_at"),
         "source_elapsed_seconds": ("collection_started_at", "verified_at"),
@@ -198,6 +200,13 @@ def compare_reports(current: Mapping, baseline: Mapping) -> dict:
             differences.append(f"{source}:settings_changed")
         if now.get("staged_unique") != before.get("staged_unique"):
             differences.append(f"{source}:staged_count_changed")
+            same_work = False
+        counts = (
+            now.get("verified_current_inventory_unique"),
+            before.get("verified_current_inventory_unique"),
+        )
+        if any(type(n) is not int or n < 0 for n in counts) or counts[0] != counts[1]:
+            differences.append(f"{source}:verified_count_changed_or_unknown")
             same_work = False
         if now.get("acquisition_quality_signals") != before.get(
             "acquisition_quality_signals"

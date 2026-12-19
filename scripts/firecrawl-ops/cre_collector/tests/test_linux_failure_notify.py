@@ -162,7 +162,33 @@ def test_dry_run_prints_the_alert_and_sends_nothing(monkeypatch, capsys, wire):
     handler = wire()
     code, captured = _run(monkeypatch, capsys, ["--unit", "cre-data-age-daily.service", "--dry-run"])
     assert code == 0 and handler.requests == []
-    assert "Freshness check failed" in json.loads(captured.out)["text"]
+    assert "Freshness unknown" in json.loads(captured.out)["text"]
+
+
+def test_age_warning_reports_current_cloud_gaps_without_claiming_a_run_failure(monkeypatch):
+    import cre_data_age_check as age
+
+    unit = "cre-data-age-daily.service"
+    for key, value in {"UNIT": unit, "SERVICE_RESULT": "exit-code", "EXIT_CODE": "exited", "EXIT_STATUS": "1"}.items():
+        monkeypatch.setenv("MONITOR_" + key, value)
+    monkeypatch.setattr(age.cre_series_launcher, "monitored_source_keys",
+                        lambda: ("berger-commercial", "svn", "srs"))
+    rows = [
+        {"source": "berger-commercial", "state": "missing"},
+        {"source": "svn", "state": "stale", "ageHours": 40.5},
+        {"source": "srs", "state": "fresh"},
+    ]
+    monkeypatch.setattr(age, "evaluate", lambda *a, **kw: {"sources": rows, "manifestsUnreadable": 0})
+    result = notify.message(unit)["text"]
+    assert "1 of 3" in result and "36h" in result
+    assert "• Berger Commercial  ·  No recent result" in result and "\n• SVN  ·  40.5h" in result
+    assert "failed" not in result.lower() and "database" in result
+    rows[0]["state"] = rows[1]["state"] = "fresh"
+    assert "Freshness unknown" in notify.message(unit)["text"]
+    monkeypatch.setattr(age, "evaluate", lambda *a, **kw: (_ for _ in ()).throw(OSError("private")))
+    assert "private" not in notify.message(unit)["text"]
+    monkeypatch.setenv("MONITOR_SERVICE_RESULT", "timeout")
+    assert "Freshness unknown" in notify.message(unit)["text"]
 
 
 def test_message_time_is_utc():
@@ -191,3 +217,37 @@ def test_no_fallback_after_bot_error(monkeypatch, capsys, wire):
     monkeypatch.setattr(notify, "send_thread", fail)
     code, captured = _run(monkeypatch, capsys, ["--unit", UNIT])
     assert code == 1 and "unconfirmed" in captured.err and not handler.requests
+
+
+def test_verified_chart_reaches_only_bot(monkeypatch, capsys, wire):
+    handler = wire()
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "synthetic")
+    cards = [{"text": "Warning and counts", "blocks": []}, {"text": "Details", "blocks": []}]
+    png = b"synthetic"
+    calls = []
+
+    def report(*args, **kwargs):
+        assert kwargs == {"threaded": True, "chart": True}
+        return notify.ChartNotification(cards, png)
+
+    monkeypatch.setattr(notify, "message", report)
+    monkeypatch.setattr(notify, "send_thread", lambda *a, **kw: calls.append((a, kw)))
+    code, _ = _run(monkeypatch, capsys, ["--unit", UNIT])
+    assert code == 0 and not handler.requests
+    assert calls == [(("synthetic", cards), {"chart_png": png})]
+
+
+@pytest.mark.parametrize("flag", ["--dry-run", "--thread-preview"])
+def test_bot_previews_never_render_or_send(monkeypatch, capsys, wire, flag):
+    handler = wire()
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "synthetic")
+
+    def report(*args, **kwargs):
+        assert kwargs == {"threaded": True, "chart": False}
+        return [{"text": "Preview", "blocks": []}]
+
+    monkeypatch.setattr(notify, "message", report)
+    monkeypatch.setattr(notify, "send_thread", lambda *a, **kw: pytest.fail("Sent preview"))
+    code, captured = _run(monkeypatch, capsys, ["--unit", UNIT, flag])
+    assert code == 0 and not handler.requests
+    assert json.loads(captured.out)[0]["text"] == "Preview"

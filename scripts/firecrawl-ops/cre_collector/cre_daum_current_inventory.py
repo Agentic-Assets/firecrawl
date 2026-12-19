@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from cre_current_inventory_admission import (
+    DAUM_STABLE_POLICY,
     SCOPE,
     VERDICT,
     _time,
@@ -93,38 +94,42 @@ def _post(value):
 TENURES = {"sale", "lease", "sale_or_lease", "unknown"}
 
 
-def _held_inventory_observations(proof, held, native):
-    """Check optional card audit against the already-derived held partition."""
-    if "heldInventoryObservations" not in proof:
-        return
-    observations = proof["heldInventoryObservations"]
-    require(isinstance(observations, list) and len(observations) == len(held))
+def validate_inventory_card(inventory):
     nullable_text = {
         "tenureText", "city", "state", "postalCode", "sizeText", "assetType",
         "salePriceText", "leaseRateText", "imageUrl",
     }
     numeric = {"spaceCount", "latitude", "longitude"}
     fields = nullable_text | numeric | {"url", "title", "tenure", "brokerNames"}
+    require(isinstance(inventory, dict) and set(inventory) == fields)
+    require(all(isinstance(inventory[key], str) for key in ("url", "title", "tenure")))
+    require(bool(inventory["title"].strip()))
+    require(all(inventory[key] is None or isinstance(inventory[key], str)
+                for key in nullable_text))
+    for key in numeric:
+        value = inventory[key]
+        if value is not None:
+            require(type(value) in {int, float})
+            try:
+                finite = math.isfinite(value)
+            except OverflowError:
+                finite = False
+            require(finite)
+    require(isinstance(inventory["brokerNames"], list)
+            and all(isinstance(name, str) for name in inventory["brokerNames"]))
+
+
+def _held_inventory_observations(proof, held, native):
+    """Check optional card audit against the already-derived held partition."""
+    if "heldInventoryObservations" not in proof:
+        return
+    observations = proof["heldInventoryObservations"]
+    require(isinstance(observations, list) and len(observations) == len(held))
     for observation, (post, _reason) in zip(observations, held, strict=True):
         require(isinstance(observation, dict) and set(observation) == {"postId", "inventory"})
         require(observation["postId"] == post)
         inventory = observation["inventory"]
-        require(isinstance(inventory, dict) and set(inventory) == fields)
-        require(all(isinstance(inventory[key], str) for key in ("url", "title", "tenure")))
-        require(bool(inventory["title"].strip()))
-        require(all(inventory[key] is None or isinstance(inventory[key], str)
-                    for key in nullable_text))
-        for key in numeric:
-            value = inventory[key]
-            if value is not None:
-                require(type(value) in {int, float})
-                try:
-                    finite = math.isfinite(value)
-                except OverflowError:
-                    finite = False
-                require(finite)
-        require(isinstance(inventory["brokerNames"], list)
-                and all(isinstance(name, str) for name in inventory["brokerNames"]))
+        validate_inventory_card(inventory)
         url, _key, tenure, raw, *_ = native[post]
         require(inventory["url"] == url and inventory["tenure"] == tenure
                 and inventory["tenureText"] == raw
@@ -362,7 +367,7 @@ def subset_source_scope(data):
         require(
             entry.get("supported") is True
             and entry.get("error") is None
-            and entry.get("truncated") is bool(proof["held"])
+            and entry.get("truncated") is bool(proof["held"] or "stableInventory" in proof)
             and type(entry.get("listingsCollected")) is int
             and type(entry.get("totalAvailableOnSource")) is int
         )
@@ -498,6 +503,27 @@ def checkpoint_retained_unknown_ids(data):
     require(seen == set(retained))
     return frozenset(retained)
 
+def stable_exclusions(checkpoint, saved):
+    """Read the gate-bound URL count after a qualified serial or pipeline save."""
+    try:
+        binding = checkpoint["gate"]["current_inventory_proof"]
+        excluded = binding["inventory_excluded_count"]
+        if (binding["subset_policy"] == DAUM_STABLE_POLICY
+                and binding["scope"] == SUBSET_SCOPE_V2
+                and binding["artifact_sha256"] == checkpoint["artifact"]["sha256"]
+                and binding["whole_source_coverage"] is False
+                and binding["whole_lease_coverage"] == "unknown"
+                and type(saved) is int and saved == binding["emitted_count"] >= 100
+                and type(binding["held_count"]) is int and binding["held_count"] >= 0
+                and binding["inventory_count"] == saved + binding["held_count"]
+                and binding["reported_slots"] > binding["inventory_count"]
+                and type(excluded) is int and 0 < excluded <= 999_999_999):
+            return excluded
+    except (KeyError, TypeError):
+        pass
+    return None
+
+
 def admit(artifact_path, manifest, report, **kwargs):
     return _admit(artifact_path, manifest, report, subset=False, **kwargs)
 
@@ -530,8 +556,9 @@ def _admit(
     expected_configuration = configuration(SOURCE)
     selected = admission_configuration(config, SOURCE)
     v2 = subset and isinstance(selected, dict) and selected.get("admission_scope") == SUBSET_SCOPE_V2
+    policy_name = selected["subset_policy"] if v2 else "tenure-only-v1"
     if subset:
-        expected_configuration = subset_configuration(SUBSET_POLICY_V2 if v2 else "tenure-only-v1")
+        expected_configuration = subset_configuration(policy_name)
     require(selected == expected_configuration)
     schema, scope_kind, verdict, reason = (
         (SUBSET_SCHEMA, SUBSET_SCOPE, SUBSET_VERDICT, SUBSET_REASON)
@@ -628,14 +655,28 @@ def _admit(
     observed = _time(proof["observedAt"])
     require(collect_start <= observed <= end)
     passes = proof["passes"]
-    require(isinstance(passes, list) and len(passes) == 2)
-    first, previous = _pass(passes[0], collect_start, observed, total)
-    second, _ = _pass(passes[1], previous, observed, total)
-    require(
-        {url: row[0] for url, row in first.items()}
-        == {url: row[0] for url, row in second.items()}
-        and passes[1]["index"] == passes[0]["index"] + 1
-    )
+    stable = "stableInventory" in proof
+    if stable:
+        from daum.stable_inventory import stable_members
+
+        require(v2 and policy_name == DAUM_STABLE_POLICY and config.get("page_cap") == 0)
+        second = stable_members(proof, collect_start, observed)
+        stable_cards = {
+            card["url"]: card for page in passes[-1]["pages"]
+            for card in page["inventory"] if card["url"] in second
+        }
+        # The input total counts publisher slots. All equations below concern
+        # the independently reconciled, freshly detailed cohort only.
+        total = len(second)
+    else:
+        require(isinstance(passes, list) and len(passes) == 2)
+        first, previous = _pass(passes[0], collect_start, observed, total)
+        second, _ = _pass(passes[1], previous, observed, total)
+        require(
+            {url: row[0] for url, row in first.items()}
+            == {url: row[0] for url, row in second.items()}
+            and passes[1]["index"] == passes[0]["index"] + 1
+        )
     cohort = proof["cohort"]
     require(isinstance(cohort, list) and len(cohort) == total)
     native, keys, urls = {}, set(), []
@@ -681,6 +722,8 @@ def _admit(
             require(isinstance(post, str) and post in details and post not in title_fallbacks and post not in empty_titles)
             require(isinstance(card, str) and bool(card.strip()) and card == card.strip())
             require(document == f"{card} – Daum Commercial")
+            if stable:
+                require(stable_cards[native[post][0]]["title"] == card)
             title_fallbacks[post] = {"cardTitle": card, "documentTitle": document}
             fallback_urls.append(native[post][0])
         require(fallback_urls == sorted(fallback_urls))
@@ -695,6 +738,10 @@ def _admit(
         )
         _held_inventory_observations(proof, held, native)
         _held_detail_observations(proof, held, native, details, v2, empty_titles)
+        if stable:
+            require("heldDetailObservations" in proof and proof.get("heldInventoryObservations") == [
+                {"postId": post, "inventory": stable_cards[native[post][0]]} for post, _ in held
+            ])
     retained = proof.get("retainedUnknownTenure", []) if subset else []
     require(isinstance(retained, list))
     require(not retained or retained == [post for post, reason in held
@@ -801,7 +848,7 @@ def _admit(
     # Held members deliberately make this proved subset incomplete. The raw
     # gate must still see truncation; only this exact, independently validated
     # subset may proceed to its separate additive admission.
-    expected_error = "source pass truncated" if subset and held else None
+    expected_error = "source pass truncated" if subset and (held or stable) else None
     require(
         sources == {SOURCE}
         and errors.get(SOURCE) == expected_error
@@ -865,7 +912,7 @@ def _admit(
         if "retainedUnknownTenure" in proof:
             binding["retained_unknown_tenure_count"] = len(retained_ids)
         if v2:
-            binding.update(subset_policy=SUBSET_POLICY_V2,
+            binding.update(subset_policy=policy_name,
                            title_observations_sha256=_sha(proof["titleObservations"]))
             if title_fallbacks:
                 from cre_daum_fallback_partition import staged_fallback_members, transaction_guard_sql
@@ -951,6 +998,14 @@ def _admit(
                 and target_ids == {row[0] for row in cohort} - held_ids):
             raise DaumAllIdentitiesHeld("all emitted DAUM observations are held")
         require(binding["emitted_count"] > 0)
+        if stable:
+            require(binding["emitted_count"] >= 100)
+            reason = "verified stable cards only; inconsistent inventory excluded, no whole-source coverage"
+            binding.update(
+                reported_slots=proof["total"],
+                inventory_excluded_count=len(proof["stableInventory"]["excludedUrls"]),
+                whole_lease_coverage="unknown",
+            )
     if phase == "aggregate":
         require(
             manifest["sources"][SOURCE].get("gate", {}).get("current_inventory_proof")
@@ -1050,7 +1105,7 @@ def ingest_subset_context(
     result["identityPartition"] = manifest["sources"][SOURCE]["daum_identity_probe"]["partition"]
     require(_sha(result["identityPartition"]) == binding["identity_partition_sha256"])
     if proof["schema"] == SUBSET_SCHEMA_V2:
-        result.update(subset_policy=SUBSET_POLICY_V2, titleObservations=proof["titleObservations"])
+        result.update(subset_policy=binding["subset_policy"], titleObservations=proof["titleObservations"])
         if proof.get("titleFallbackObservations"):
             from cre_daum_fallback_partition import staged_fallback_members
 

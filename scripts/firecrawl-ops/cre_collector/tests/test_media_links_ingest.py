@@ -920,7 +920,8 @@ def test_base_row_preserves_child_collections(tmp_path):
 
 
 def test_dealflow_reconciles_provider_pv_and_fails_on_ambiguous_live_identity():
-    sql = _sql()
+    row = _row(_svn(sourceKey="cbre-dealflow", url="https://example.test/listing?pv=one"))
+    sql = build_sql([row], [], _SCRAPED_AT, set())
     assert "CREATE TEMP TABLE _dealflow_pv_identity" in sql
     assert "substring(t.source_url from '[?&]pv=([^&#]+)')" in sql
     assert "active_count > 1" in sql
@@ -930,6 +931,13 @@ def test_dealflow_reconciles_provider_pv_and_fails_on_ambiguous_live_identity():
     assert 'sourceKey ? (@ == "cbre-dealflow")' in sql
     assert "JOIN _stage s" in sql
     assert "substring(s.source_url from '[?&]pv=([^&#]+)') = e.provider_pv" in sql
+
+
+def test_dealflow_reconciliation_skips_non_cbre_listing_stages():
+    sql = build_sql([_row(_svn())], [], _SCRAPED_AT, set())
+
+    assert "_dealflow_pv_identity" not in sql
+    assert "_dealflow_pv_identity" not in _sql()
 
 
 def test_media_links_archive_emitted_guarded_on_mark_missing(tmp_path):

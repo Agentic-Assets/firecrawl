@@ -14,7 +14,7 @@ import cre_ingest as ingest
 import cre_transwestern_image_outcome as outcome
 import cre_validate as validate
 from test_cre_checkpoint_refresh import strict_artifact
-from test_cre_preflight_validation_profile import declared_full
+from test_cre_preflight_validation_profile import declared_full, reduced
 from test_transwestern_image_outcome import checkpoint_fixture as receipt_fixture
 from test_transwestern_image_outcome import valid_outcome, report_row
 
@@ -95,6 +95,47 @@ def reports(receipt):
         ]
     after["transwestern_image_state"] = [report_row(receipt["raw_after"], receipt["image_state_sha256"])]
     return before, after
+
+
+@pytest.mark.parametrize(
+    "profile", [validate.FULL_VALIDATION_PROFILE, validate.CHECKPOINT_PREFLIGHT_PROFILE]
+)
+@pytest.mark.parametrize(
+    "fault", [None, "missing_before", "malformed_before", "missing_readback", "malformed_readback"]
+)
+def test_first_load_quality_requires_explicit_zero_and_exact_readback(profile, fault):
+    receipt = valid_outcome()
+    receipt.update(
+        raw_before=0,
+        raw_retained_after=0,
+        raw_new_after=10,
+        protected_before=0,
+        protected_retained_after=0,
+        excluded_before=0,
+    )
+    before, after = reports(receipt)
+    if profile == validate.CHECKPOINT_PREFLIGHT_PROFILE:
+        before = reduced(before)
+
+    if fault == "missing_before":
+        before["queries"]["child_counts"].clear()
+    elif fault == "malformed_before":
+        before["queries"]["child_counts"][0]["count"] = "00"
+    elif fault == "missing_readback":
+        del after["transwestern_image_state"]
+    elif fault == "malformed_readback":
+        after["transwestern_image_state"][0]["image_count"] = "010"
+
+    result = refresh.compare_validation_quality(
+        before, after, transwestern_image_transition=receipt
+    )
+    if fault is None:
+        assert result == {"ok": True, "failures": [], "transwestern_image_transition": receipt}
+    else:
+        assert result == {
+            "ok": False,
+            "failures": ["Transwestern image transition count or image-state readback mismatch"],
+        }
 
 
 def test_raw_audit_waiver_requires_actual_role_digest_and_all_other_guards():
@@ -233,7 +274,7 @@ def test_validator_main_keeps_all_raw_queries_and_supplements_same_snapshot(tmp_
     monkeypatch.setattr(validate, "find_psql", lambda: "fixture-psql")
     calls = []
 
-    def execute(_psql, _url, queries):
+    def execute(_psql, _url, queries, **_kwargs):
         calls.append(queries)
         assert all(queries[key] == sql for key, sql in validate.QUERIES.items())
         result = {key: [] for key in queries}

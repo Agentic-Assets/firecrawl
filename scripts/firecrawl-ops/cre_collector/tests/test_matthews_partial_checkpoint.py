@@ -334,7 +334,7 @@ class MatthewsCandidateTest(unittest.TestCase):
 
     def test_candidate_is_derived_from_private_settled_attempt_and_refuses_mutation(self):
         with tempfile.TemporaryDirectory() as directory:
-            root=Path(directory)/"fixture"; (root/"rejected").mkdir(parents=True)
+            root=Path(directory).resolve()/"fixture"; (root/"rejected").mkdir(parents=True)
             source = artifact()
             source["sources"][0]["matthewsPartialOutcome"] = {"schema": "matthews-partial-outcome/v1",
                 "transaction": "sale", "temporaryRedirects": 0, "detailFailures": 0, "httpFailures": 0}
@@ -414,8 +414,19 @@ class MatthewsCandidateTest(unittest.TestCase):
             from matthews_partial.worker import context
             envelope={"manifest":manifest,"source_report":source_report,"aggregate_report":aggregate,
                 "binding":proof,"attempt_id":"d"*32}
-            bound=context(gate_path,envelope,code_sha="a"*40,dirty=False,target_sha256="b"*64,attempt_id="d"*32)
-            self.assertEqual(bound["rows"][0]["external_id"],"example")
+            def checked(claims):
+                return context(gate_path, claims, code_sha="a"*40, dirty=False, target_sha256="b"*64, attempt_id="d"*32)
+            with patch("matthews_partial.checkpoint.derive", wraps=derive) as projection:
+                bound = checked(envelope)
+                self.assertEqual(projection.call_count, 1)
+                bound["rows"][0]["external_id"] = "corrupt"
+                self.assertEqual(checked(envelope)["rows"][0]["external_id"], "example")
+                self.assertEqual(projection.call_count, 2)
+            for phase in ("source_report", "aggregate_report"):
+                invalid = copy.deepcopy(envelope)
+                invalid[phase]["summary"]["torow_errors"] = 1
+                with self.subTest(phase=phase), self.assertRaisesRegex(ValueError, "gate scope differs"):
+                    checked(invalid)
             invalid=copy.deepcopy(envelope); invalid["aggregate_report"]["per_source"]["matthews"]["current_inventory_proof"]["candidate_count"]=99
             with self.assertRaises(ValueError):
                 context(gate_path,invalid,code_sha="a"*40,dirty=False,target_sha256="b"*64,attempt_id="d"*32)
@@ -432,7 +443,7 @@ class MatthewsCandidateTest(unittest.TestCase):
         from cre_refresh_pipeline import archive_failed_candidate
 
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "fixture"; (root / "sources").mkdir(parents=True)
+            root = Path(directory).resolve() / "fixture"; (root / "sources").mkdir(parents=True)
             raw = json.dumps(artifact(), separators=(",", ":")).encode()
             candidate = root / "sources" / "matthews.json"; candidate.write_bytes(raw); os.chmod(candidate, 0o600)
             attempt = {"number": 1, "rc": 0, "started_at": "2026-11-06T23:59:00Z", "finished_at": "2026-11-07T00:02:00Z"}
@@ -487,9 +498,13 @@ class MatthewsCandidateTest(unittest.TestCase):
                 root=Path(directory); manifest=make_manifest()
                 observed={"occupied_jobs":counts[0],"matching_jobs":counts[1],"verified_jobs":counts[2],
                     "artifact_sha256":"c"*64,"generation_id":"fixture","database_target_sha256":"b"*64,"attempt_id":"d"*32}
-                with patch("cre_checkpoint_refresh.subset_ingest_arguments",return_value=["--matthews-partial-claims",str(root/"claims.json")]), \
-                     patch("matthews_partial.checkpoint._read_private",return_value=b"{}"), \
-                     patch("matthews_partial.worker.context",return_value={}), \
+                root = root.resolve()
+                claims = root / "claims.json"
+                refresh.atomic_write_json(claims, {})
+                manifest["sources"]["matthews"]["matthews_partial_claims"] = {
+                    "path": str(claims), "sha256": refresh.sha256_file(claims), "attempt_id": "d" * 32,
+                }
+                with patch("matthews_partial.worker.context",return_value={}), \
                      patch("cre_checkpoint_refresh.git_identity",return_value=("a"*40,False)), \
                      patch("cre_checkpoint_refresh._run_checkpoint_owned_command",return_value=1), \
                      patch("cre_checkpoint_refresh.matthews_partial_readback",return_value=observed), \
@@ -498,6 +513,27 @@ class MatthewsCandidateTest(unittest.TestCase):
                         with self.assertRaises(refresh.SettledIngestFailure):
                             refresh.ingest_source(root,manifest,"matthews",root/"sources/matthews.json",None)
                         self.assertTrue(refresh.verified_matthews_partial_rollback(root,manifest))
+                        from cre_checkpoint_series import settled_atomic_hold
+                        from scheduling.source_holds import verified_serial_refusal
+
+                        manifest.update(status="failed", serial_guard_holds=["matthews"])
+                        manifest["pipeline"] = {
+                            "units": [{"unit_id": "u", "state": "source_held", "sources": ["matthews"]}],
+                            "source_results": {"matthews": {
+                                "unit_id": "u", "state": "failed", "reason": "settled_ingest_failure",
+                            }},
+                        }
+                        receipt = manifest["sources"]["matthews"]["ingest_recovery"]
+                        original = receipt.copy()
+                        for change in ({}, {"subprocess_rc": 2}, {"validation_sha256": "0" * 64},
+                                       {"validation_path": "recovery/./matthews-partial-validation.json"}):
+                            receipt.update(original | change)
+                            intact = not change
+                            self.assertIs(settled_atomic_hold(manifest, "matthews", root), intact)
+                            self.assertIs(verified_serial_refusal(
+                                refresh.PYRAMID_GUARD_SETTLED_EXIT, "matthews", root, manifest,
+                                manifest["preflight"]["database_target"], fresh=True,
+                            ), intact)
                     elif outcome=="commit":
                         refresh.ingest_source(root,manifest,"matthews",root/"sources/matthews.json",None)
                         self.assertEqual(manifest["sources"]["matthews"]["ingest_recovery"]["outcome"],"exact_commit")
@@ -526,9 +562,8 @@ class MatthewsCandidateTest(unittest.TestCase):
                      patch("cre_checkpoint_refresh.git_identity",return_value=("a"*40,False)), \
                      patch("cre_checkpoint_refresh._run_checkpoint_owned_command",return_value=1), \
                      patch("cre_checkpoint_refresh.matthews_partial_readback",side_effect=TimeoutError("lock timeout")), \
-                     patch("cre_checkpoint_refresh.save_manifest"):
-                    with self.assertRaises(refresh.GlobalStageError):
-                        refresh.ingest_source(root,manifest,"matthews",root/"sources/matthews.json",None)
+                     patch("cre_checkpoint_refresh.save_manifest"), self.assertRaises(refresh.GlobalStageError):
+                    refresh.ingest_source(root,manifest,"matthews",root/"sources/matthews.json",None)
                 self.assertTrue(refresh.serial_write_outcome_unknown(manifest))
                 # The same finalization condition in main must leave authority armed.
                 if not refresh.serial_write_outcome_unknown(manifest):

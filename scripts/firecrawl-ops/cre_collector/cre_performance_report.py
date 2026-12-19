@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import cre_current_inventory_admission as current_inventory
 import hashlib
 import json
 import math
@@ -19,14 +18,22 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
+import cre_current_inventory_admission as current_inventory
 from cre_ingest import SOURCE_TO_BROKERAGE
 from cre_performance_compare import compare_reports, source_stage_timing
 from cre_run_insights import build_trial_report, overlap, resource_report
 from cre_series_status import (
+    CHILD_MANIFEST_LIMIT,
     CHILD_STATES,
     _contained_path,
     _read_regular_file,
     resolve_series_path,
+    verified_pipeline_counts,
+)
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from limits_and_budgets import (
+    CRE_PERFORMANCE_VALIDATION_MAX_TOTAL_BYTES as MAX_TOTAL_VALIDATION_BYTES,
 )
 
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
@@ -37,17 +44,22 @@ MAX_CPU_BYTES = 4 * 1024 * 1024
 MAX_FILES_PER_SOURCE = 1024
 MAX_TOTAL_JOURNAL_BYTES = 16 * 1024 * 1024
 MAX_VALIDATION_UNITS = 1024
-MAX_TOTAL_VALIDATION_BYTES = 16 * 1024 * 1024
 MAX_LOG_DIRECTORY_ENTRIES = 4096
 MAX_COMMANDS_PER_SOURCE = 2048
-RUN_ID = re.compile(r"\d{4}-\d{2}-\d{2}T\d{6}Z(?:-[0-9a-f]{12})?\Z")
+RUN_ID = re.compile(r"\d{4}-\d{2}-\d{2}T\d{6}Z(?P<child>-[0-9a-f]{12})?\Z")
 COMMAND_ID = re.compile(r"[0-9a-f]{32}\Z")
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 SAFE_FILE = re.compile(r"[a-zA-Z0-9_.-]{1,200}\Z")
 DIRECT_PROVIDER_ROLES = {
     "essex-realty": {"current_archive", "closed_archive", "sitemap", "detail"},
     "pyramid-brokerage": {"current_archive", "detail"},
+    "foundry-commercial": {"sitemap", "facet", "detail"},
+    "matthews": {"sitemap", "detail"},
 }
+# Three transaction labels per role, plus Foundry's shared sale + lease.
+DIRECT_GROUP_LIMIT = 3 * sum(map(len, DIRECT_PROVIDER_ROLES.values())) + len(
+    DIRECT_PROVIDER_ROLES["foundry-commercial"]
+)
 DIRECT_PROVIDER_ERRORS = (
     "timeout",
     "http_4xx",
@@ -167,7 +179,7 @@ def _source_metrics(value: object, names: tuple[str, ...]) -> list[dict[str, Any
 
 def _direct_provider_metrics(value: object) -> list[dict[str, Any]]:
     records = _object(value).get("by_source_transaction_role")
-    if not isinstance(records, list) or len(records) > 18:
+    if not isinstance(records, list) or len(records) > DIRECT_GROUP_LIMIT:
         return []
     result = []
     seen: set[tuple[str, str, str]] = set()
@@ -197,7 +209,10 @@ def _direct_provider_metrics(value: object) -> list[dict[str, Any]]:
             not isinstance(source, str)
             or source not in DIRECT_PROVIDER_ROLES
             or not isinstance(transaction, str)
-            or transaction not in {"sale", "lease", "unknown"}
+            or (
+                transaction not in {"sale", "lease", "unknown"}
+                and not (source == "foundry-commercial" and transaction == "both")
+            )
             or not isinstance(role, str)
             or role not in DIRECT_PROVIDER_ROLES[source]
         ):
@@ -220,11 +235,24 @@ def _direct_provider_metrics(value: object) -> list[dict[str, Any]]:
             and all(left < right for left, right in pairwise(bounds))
         ):
             clean_histogram = {"bounds_ms": bounds, "counts": counts}
+        transport = {}
+        if source in {"foundry-commercial", "matthews"}:
+            transport = _numeric_fields(
+                record,
+                ("initial_fetches", "retries", "redirects", "responses_received", "bodies_measured"),
+            )
+            transport["refusals"] = _numeric_fields(
+                record.get("refusals"), ("denial", "delay", "challenge", "cleanup_unknown")
+            )
+            if record.get("payload_method") == "http_decoded_body":
+                transport["payload_method"] = "http_decoded_body"
+                transport["payload_bytes"] = _number(record.get("payload_bytes"))
         result.append(
             {
                 "source": source,
                 "transaction": transaction,
                 "role": role,
+                **transport,
                 **_numeric_fields(record, counters),
                 "latency_histogram": clean_histogram,
                 "error_categories": _numeric_fields(
@@ -304,6 +332,8 @@ def _snapshot(
     if direct_coverage not in (
         "essex_only_other_direct_sources_unknown",
         "essex_pyramid_only_other_direct_sources_unknown",
+        "essex_pyramid_foundry_only_other_direct_sources_unknown",
+        "essex_pyramid_foundry_matthews_only_other_direct_sources_unknown",
     ):
         direct_coverage = (
             "essex_only_other_direct_sources_unknown"
@@ -733,6 +763,13 @@ def _validation_timings(run_dir: Path, manifest: Mapping[str, Any]) -> list[dict
                         relative = unit.get("before_source_path")
                     if isinstance(relative, str):
                         files.append((stage, relative, unit.get(hash_key), True))
+    for stage, owner in (
+        ("batch_audit", "pipeline"),
+        ("stopped_batch_audit", "preflight"),
+    ):
+        audit = _object(_object(manifest.get(owner)).get(stage))
+        if isinstance(audit.get("path"), str):
+            files.append((stage, audit["path"], audit.get("sha256"), True))
     result = []
     if unit_budget_exhausted:
         result.append(
@@ -808,7 +845,8 @@ def _validation_timings(run_dir: Path, manifest: Mapping[str, Any]) -> list[dict
                 "run_id": run_dir.name,
                 "stage": stage,
                 "validation_profile": data.get("validation_profile")
-                if data.get("validation_profile") in {"full", "checkpoint-preflight"}
+                if data.get("validation_profile")
+                in {"full", "checkpoint-preflight", "brokerage"}
                 else "unknown",
                 "queries": {
                     name: {
@@ -869,17 +907,23 @@ def _source_report(
         if multi_source or _object(manifest.get("config")).get("pipeline") is True
         else _duration(manifest.get("started_at"), manifest.get("finished_at"))
     )
-    subset_qualified = _verified_subset_scope(manifest.get("config") or {}, source) and (
-        manifest.get("status") == "qualified_partial_subset"
-        or _object(_object(_object(manifest.get("pipeline")).get("source_results")).get(source)).get("qualification") == "qualified_partial_subset"
-    )
-    verified_count = (
-        artifact.get("staged_unique")
-        if verified_current_inventory
-        and type(artifact.get("staged_unique")) is int
-        and artifact["staged_unique"] >= 0
-        else None
-    )
+    pipeline = _object(manifest.get("pipeline"))
+    result = _object(_object(pipeline.get("source_results")).get(source))
+    subset_qualified = False
+    verified_count = basis = None
+    if verified_current_inventory:
+        if _object(manifest.get("config")).get("pipeline") is True:
+            verified_count, subset_qualified = verified_pipeline_counts(
+                source, checkpoint, result, unique=True
+            )
+            basis = (
+                "pipeline_verified_subset"
+                if subset_qualified
+                else "pipeline_source_unit_full_readback"
+            )
+        else:
+            verified_count = artifact["staged_unique"]
+            basis = "serial_generation_full_readback"
     return {
         "source": source,
         "run_id": run_dir.name,
@@ -919,12 +963,7 @@ def _source_report(
         and source_elapsed is not None
         and source_elapsed > 0
         else None,
-        "verified_current_inventory_basis": (
-            "pipeline_source_unit_full_readback"
-            if _object(manifest.get("config")).get("pipeline") is True
-            else "serial_generation_full_readback"
-        ) if verified_current_inventory
-        else None,
+        "verified_current_inventory_basis": basis if verified_count is not None else None,
         "raw_emitted_rows": _number(artifact.get("flat_listings")),
         "fresh_qualified_unique": None,
         "ingested_rows": None,
@@ -944,11 +983,11 @@ def _source_report(
             if type(_object(checkpoint.get("readback")).get("ok")) is bool
             else None
         ),
-        "quality_no_regression": True
-        if _object(
-            _object(_object(manifest.get("pipeline")).get("source_results")).get(source)
-        ).get("state")
-        == "verified"
+        # A batch load counts only once the batch's one full audit has passed.
+        "quality_no_regression": {"passed": True if verified_current_inventory else None, "failed": False}.get(
+            _object(pipeline.get("batch_audit")).get("status", "passed")
+        )
+        if result.get("state") == "verified"
         else _object(manifest.get("validation")).get("quality_no_regression")
         if type(_object(manifest.get("validation")).get("quality_no_regression"))
         is bool
@@ -978,7 +1017,10 @@ def build_report(path: Path, *, now: datetime | None = None) -> dict[str, Any]:
     if path.is_dir():
         path = path / "manifest.json"
     root = path.parent.resolve()
-    manifest = _read_json(path, limit=MAX_MANIFEST_BYTES)
+    # Checkpoint directories have a generation suffix. A series uses the UTC stamp alone.
+    match = RUN_ID.fullmatch(root.name)
+    child_path = match is not None and match["child"] is not None
+    manifest = _read_json(path, limit=CHILD_MANIFEST_LIMIT if child_path else MAX_MANIFEST_BYTES)
     sha = manifest.get("collector_git_sha")
     if not isinstance(sha, str) or not SHA.fullmatch(sha):
         raise ValueError("manifest collector identity is unavailable")
@@ -999,7 +1041,7 @@ def build_report(path: Path, *, now: datetime | None = None) -> dict[str, Any]:
         )
 
     if "series_id" in manifest:
-        if not _schema(manifest.get("schema_version"), 1):
+        if child_path or not _schema(manifest.get("schema_version"), 1):
             raise ValueError("unsupported series schema")
         generation = manifest.get("series_id")
         if generation != root.name:
@@ -1034,7 +1076,7 @@ def build_report(path: Path, *, now: datetime | None = None) -> dict[str, Any]:
                     bound_runs[child_root][0]
                     if child_root in bound_runs
                     else _read_json(
-                        child_root / "manifest.json", limit=MAX_MANIFEST_BYTES
+                        child_root / "manifest.json", limit=CHILD_MANIFEST_LIMIT
                     )
                 )
                 expected_sources = (
@@ -1145,6 +1187,11 @@ def build_report(path: Path, *, now: datetime | None = None) -> dict[str, Any]:
                 and end >= start
             ):
                 collection_intervals.append((start.timestamp(), end.timestamp()))
+    verified_times = [
+        row["stage_wall_seconds"]["queued_to_verified_seconds"] for row in rows
+        if row.get("verified_current_inventory_unique")
+        and _object(row.get("stage_wall_seconds")).get("queued_to_verified_seconds") is not None
+    ]
     collection_overlap = overlap(collection_intervals)
     collection_overlap["basis"] = (
         "terminal_collection_subprocess_wall_timestamps_not_request_or_server_concurrency"
@@ -1177,6 +1224,8 @@ def build_report(path: Path, *, now: datetime | None = None) -> dict[str, Any]:
         ),
         "resources": resource_report(root, now=now),
         "collection_overlap": collection_overlap,
+        "first_positive_readback_from_queue_seconds": min(verified_times, default=None),
+        "last_positive_readback_from_queue_seconds": max(verified_times, default=None),
         "shared_commands": [
             command
             for _, evidence in bound_runs.values()
@@ -1218,6 +1267,8 @@ def render(report: Mapping[str, Any]) -> str:
     lines = [
         f"CRE performance  {report['generation_id']}",
         f"Collector SHA    {report['collector_git_sha']}",
+        (f"Positive readbacks from queue   first {_display(report.get('first_positive_readback_from_queue_seconds'))}s"
+         f" / last {_display(report.get('last_positive_readback_from_queue_seconds'))}s"),
         f"Run elapsed     {_display(report.get('run_elapsed_seconds'))}s (wall time; overlapping commands are not summed)",
         "",
         "Source                Status                     Raw  Staged  Verified-current  Rejected  Readback   Timed commands",
@@ -1242,8 +1293,13 @@ def render(report: Mapping[str, Any]) -> str:
         )
         verified_rate = row.get("verified_current_inventory_per_minute")
         if row.get("verified_current_inventory_unique") is not None:
+            label = (
+                "Verified subset"
+                if row.get("verified_current_inventory_basis") == "pipeline_verified_subset"
+                else "Verified current staged inventory"
+            )
             lines.append(
-                "  Verified current staged inventory: "
+                f"  {label}: "
                 f"{row['verified_current_inventory_unique']} unique identities; "
                 "collection-to-verified rate="
                 f"{_display(verified_rate)}/min. This is not a new-row or strict-detail count."
@@ -1261,6 +1317,12 @@ def render(report: Mapping[str, Any]) -> str:
             lines.append(
                 f"  Dispatch wait={_display(stage.get('dispatch_wait_seconds'))}s; awaiting validation={stage['awaiting_validation_seconds']}s; collection-to-verified={_display(stage.get('source_elapsed_seconds'))}s."
             )
+        if stage.get("ready_to_writer_seconds") is not None:
+            lines.append(
+                f"  Collection finish to writer (including checks) {_display(stage['ready_to_writer_seconds'])}s"
+                f" / write {_display(stage.get('writer_seconds'))}s"
+                f" / post-write verification {_display(stage.get('post_ingest_to_verified_seconds'))}s"
+            )
         collection = [item for item in row["commands"] if item.get("scrape")]
         if collection:
             scrape = collection[-1]["scrape"]
@@ -1272,7 +1334,11 @@ def render(report: Mapping[str, Any]) -> str:
                 f"max locally awaited={requests['max_active_locally_awaited'] if requests['max_active_locally_awaited'] is not None else '?'}"
             )
             for direct in scrape.get("direct_provider_requests", []):
-                label = "Essex" if direct["source"] == "essex-realty" else "Pyramid"
+                label = {
+                    "essex-realty": "Essex",
+                    "pyramid-brokerage": "Pyramid",
+                    "foundry-commercial": "Foundry",
+                }[direct["source"]]
                 lines.append(
                     f"  {label} direct {direct['transaction']}/{direct['role']}: "
                     f"started={_display(direct['attempts_started'])}, "
@@ -1285,6 +1351,15 @@ def render(report: Mapping[str, Any]) -> str:
                     f"{_display(direct['pacing_wait_ms_elapsed'])}ms; "
                     f"HTTP statuses={direct['status_counts']}"
                 )
+                if direct["source"] == "foundry-commercial":
+                    lines.append(
+                        f"    Initial/retry/redirect {_display(direct['initial_fetches'])}/"
+                        f"{_display(direct['retries'])}/{_display(direct['redirects'])}"
+                        f" · HTTP responses {_display(direct['responses_received'])}"
+                        f" · decoded bytes {_display(direct.get('payload_bytes'))}"
+                        f" · bodies measured {_display(direct['bodies_measured'])}"
+                        f" · refusals {direct['refusals']}"
+                    )
         if row.get("warnings"):
             lines.append("  Evidence: " + ", ".join(row["warnings"]))
     if pending:
@@ -1428,6 +1503,14 @@ def _render_resources(
         lines.append(
             f"  Host RAM={_gib(_object(metrics.get('memory_total_bytes')).get('last_observed'))}; Docker VM capacity={_gib(_object(metrics.get('docker_vm_memory_total_bytes')).get('last_observed'))}; compressed memory sampled peak={_gib(_object(metrics.get('vm_compressor_bytes')).get('sampled_max'))}."
         )
+        effective_memory = _object(session.get("effective_memory_available_bytes"))
+        if effective_memory:
+            lines.append(
+                "  Minimum sampled effective available memory "
+                f"{_gib(effective_memory.get('sampled_min'))} "
+                f"(valid samples {_display(effective_memory.get('sample_count'))}, "
+                f"unavailable {_display(effective_memory.get('unavailable_samples'))})."
+            )
         swap = _object(metrics.get("swap_used_bytes"))
         first, last = (
             _number(swap.get("first_observed")),

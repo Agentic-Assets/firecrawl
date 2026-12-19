@@ -109,7 +109,17 @@ def test_build_sql_places_source_scoped_child_guard_before_commit():
     commit = sql.index("COMMIT;", guard)
 
     assert baseline < child_delete < guard < commit
-    assert "JOIN _ingest_child_sources ingest_scope USING (source_key)" in sql
+    assert "SELECT DISTINCT brokerage_id, source_key" in sql
+    assert "JOIN credeals.cre_listings l ON l.brokerage_id = ingest_scope.brokerage_id" in sql
+    assert f"{ingest.source_key_sql()} = ingest_scope.source_key" in sql
+    assert sql.index("ANALYZE _ingest_child_sources;") < sql.index(
+        "CREATE TEMP TABLE _active_child_scope_before"
+    ) < sql.index("ANALYZE _active_child_scope_before;") < baseline
+    assert sql.index("ANALYZE _retained_child_scope_after;") < sql.index(
+        "INSERT INTO _child_counts_after"
+    )
+    for alias in "cdimk":
+        assert sql.count(f"count({alias}.listing_id)") == 2
     assert "s.external_id LIKE 'dealflow:%'" in sql
     assert "l.external_id LIKE 'dealflow:%'" in sql
     assert "prior_counts.child_count >= 10" in sql
@@ -133,7 +143,7 @@ def test_build_sql_excludes_legitimately_retired_parents_from_child_guard():
     assert (
         "JOIN _retained_child_scope_after retained\n  USING (listing_id, source_key)"
     ) in sql
-    assert sql.count("FROM _retained_child_scope_after a") == 6
+    assert sql.count("FROM _retained_child_scope_after a") == 5
 
 
 BEFORE_SNAPSHOT = "CREATE TEMP TABLE _child_counts_by_listing_before"
@@ -190,6 +200,18 @@ def test_build_sql_counts_all_checkpoint_child_types_and_guards_optional_tables(
         assert f"'{child_type}'" in sql
     assert "to_regclass('credeals.cre_listing_media')" in sql
     assert "to_regclass('credeals.cre_listing_links')" in sql
+
+
+def test_ordinary_colliers_ingest_uses_the_physical_image_guard():
+    row = ingest.to_row(
+        {"sourceKey": "colliers-main", "id": "one", "url": "https://example.test/one"},
+        {},
+        SCRAPED_AT,
+    )
+    sql = ingest.build_sql([row], [], SCRAPED_AT, set())
+
+    assert "_colliers_semantic_images_before" not in sql
+    assert "checkpoint child quality regression before commit" in sql
 
 
 def test_colliers_first_party_image_transition_uses_narrow_semantic_guard():

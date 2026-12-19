@@ -129,6 +129,7 @@ def test_historical_policy_reconciles_but_cannot_resume(tmp_path, monkeypatch):
 
     import cre_checkpoint_series as series
 
+    monkeypatch.setattr(memory.sys, "platform", "linux")
     monkeypatch.setattr(memory, "windows_wsl", lambda: True)
     config = series.series_config(
         sources=("cbre",), page_cap=1, concurrency=1, attempts_per_source=1,

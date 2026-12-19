@@ -165,6 +165,52 @@ test("an invalid Newmark website holds only that identity without copying unsafe
   assert.ok(!JSON.stringify(result).includes("secret"));
 });
 
+test("a corroborated Buildout migration preserves both provider records and emits one canonical sale", async t => {
+  const { srcNewmark } = await import("../../../sources/newmark.js");
+  const property = { countryCode: "US", country: "US", address: "1 Main St", city: "Miami",
+    stateAbbreviation: "FL", zip: "33101", latitude: 25.7, longitude: -80.2, sizeSf: 3200 };
+  const current = {
+    id: "new", name: "Example", externalSourceSystem: "ideal-buildout",
+    secureDocumentsUrl: "https://buildout.com/docs/documents/123", mainImageUrl: "https://example.org/new.jpg",
+    slug: "example", externalWebsiteUrl: "https://www.nmrk.com/properties/example",
+    properties: [property], status: 2, propertyListingType: 2, isPortfolio: false,
+    createdOn: "2025-01-01T00:00:00Z", modifiedOn: "2025-04-01T00:00:00Z",
+  };
+  const prior = { ...current, id: "old", slug: "example-1", externalSourceSystem: "buildout", mainImageUrl: "https://example.org/prior.jpg",
+    properties: [{ ...property, country: "United States" }], modifiedOn: "2025-02-01T00:00:00Z" };
+  let data: unknown[] = [prior, current];
+  t.mock.method(globalThis, "fetch", async () => Response.json({ total: data.length, data }));
+  const before = process.env.CRE_REQUIRE_FRESH_DETAILS;
+  t.after(() => {
+    if (before === undefined) delete process.env.CRE_REQUIRE_FRESH_DETAILS;
+    else process.env.CRE_REQUIRE_FRESH_DETAILS = before;
+  });
+  process.env.CRE_REQUIRE_FRESH_DETAILS = "1";
+  assert.equal((await srcNewmark("sale", 10, false)).listings.length, 0);
+  for (const pair of [[prior, current], [current, prior]]) {
+    data = pair;
+    const result = await srcNewmark("sale", Infinity, false);
+    assert.equal(result.truncated, false);
+    assert.equal(result.totalAvailable, 1);
+    assert.deepEqual(result.listings[0].photos, [current.mainImageUrl, prior.mainImageUrl]);
+    assert.equal((result.listings[0] as any).newmarkMirrorProviderId, "old");
+    assert.deepEqual((result.listings[0] as any).rawNewmarkNimRecord, current);
+    assert.deepEqual((result.retainedObservations?.[0] as any).aliases[0].rawRecord, prior);
+  }
+  for (const changed of [{ name: "Different" }, { createdOn: null }, { modifiedOn: current.modifiedOn },
+    { priceSummary: "Other" }, { slug: "other" }, { externalSourceSystem: "unknown" }, { secureDocumentsUrl: null },
+    { properties: [{ ...prior.properties[0], sizeSf: 0 }] }]) {
+    data = [current, { ...prior, ...changed }];
+    const result = await srcNewmark("sale", Infinity, false);
+    assert.equal(result.truncated, true);
+    assert.equal(result.listings.length, 0);
+  }
+  data = [prior, current, { ...prior, id: "third" }];
+  const triple = await srcNewmark("sale", Infinity, false);
+  assert.equal(triple.listings.length, 0);
+  assert.equal((triple.retainedObservations?.[0] as any).heldCount, 3);
+});
+
 test("Newmark holds both canonical URL owners before applying the sample cap", async t => {
   const { srcNewmark } = await import("../../../sources/newmark.js");
   const data = [row, { ...row, id: "peer", slug: "safe" }, { ...row, id: "second" }];

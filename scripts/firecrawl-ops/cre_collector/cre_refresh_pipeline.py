@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 import time
@@ -16,6 +17,9 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from limits_and_budgets import CRE_COLLIERS_WRITE_RESERVE_SECONDS
 
 _CALLBACK: ContextVar[Callable[[], None] | None] = ContextVar(
     "cre_pipeline_poll_callback", default=None
@@ -85,8 +89,6 @@ _OWNER_LEASE: ContextVar[str | None] = ContextVar(
 _WORK_DEADLINE_NS: ContextVar[int | None] = ContextVar(
     "cre_pipeline_work_deadline_ns", default=None
 )
-# Settled units on the affected schedule took up to 111.343 seconds.
-_COLLIERS_PARTIAL_WRITE_RESERVE_NS = 150_000_000_000
 
 
 class ColliersWorkAdmissionClosed(RuntimeError):
@@ -95,7 +97,7 @@ class ColliersWorkAdmissionClosed(RuntimeError):
 
 def _colliers_work_budget_available() -> bool:
     deadline = _WORK_DEADLINE_NS.get()
-    return deadline is None or deadline - time.monotonic_ns() >= _COLLIERS_PARTIAL_WRITE_RESERVE_NS
+    return deadline is None or deadline - time.monotonic_ns() >= CRE_COLLIERS_WRITE_RESERVE_SECONDS * 1_000_000_000
 
 
 def require_colliers_work_budget() -> None:
@@ -125,7 +127,9 @@ class PipelineBudget:
 
 
 def resolve_source_workers(pipeline: bool, configured: int | None) -> int:
-    value = (2 if pipeline else 1) if configured is None else configured
+    from cre_platform import default_pipeline_workers
+
+    value = (default_pipeline_workers() if pipeline else 1) if configured is None else configured
     if type(value) is not int or not 1 <= value <= 4:
         raise ValueError("source-workers must be between 1 and 4")
     return value
@@ -614,14 +618,15 @@ def preseal_source_gate(run_dir: Path, manifest: dict, source: str, env_file) ->
         )
     try:
         refresh.gate_source(run_dir, manifest, source, artifact, env_file)
-    except refresh.NaiPartialProbeHold:
+    except refresh.NaiPartialProbeHold as exc:
         require_pipeline_owner(manifest, _OWNER_LEASE.get())
         if (source != "nai-global" or refresh.git_identity() != (binding["collector_git_sha"], False)
                 or refresh.manifest_database_target_sha256(manifest) != binding["database_target_sha256"]
                 or refresh.sha256_file(artifact) != binding["artifact_sha256"]):
             raise refresh.GlobalStageError("NAI held probe owner or target changed")
         checkpoint["state"] = "gate_blocked"
-        checkpoint["partial_probe_hold"] = "source_identity_partition_invalid"
+        checkpoint["partial_probe_hold"] = ("identity_probe_too_large" if isinstance(exc, refresh.NaiProbeTooLarge)
+                                            else "source_identity_partition_invalid")
         refresh.save_manifest(run_dir, manifest)
         return False
     except refresh.DaumPartialProbeHold as exc:
@@ -701,6 +706,8 @@ def preseal_source_gate(run_dir: Path, manifest: dict, source: str, env_file) ->
             f"pre-seal gate evidence changed or is invalid: {source}"
         )
     if refresh.gate_verdict_is_admitted(manifest, gate["verdict"], source=source):
+        if source == "interra-realty":
+            gate["sha256"] = digest
         return (preseal_essex_identity(run_dir, manifest, artifact, env_file, path, digest, dict(gate))
                 if source == "essex-realty" else True)
     if (gate["verdict"], gate["rc"]) not in {
@@ -852,9 +859,14 @@ def unit_before_report(
     previous: dict | None,
     *,
     initial_before: InitialBeforeReport | None = None,
+    brokerage: str | None = None,
 ) -> Path:
     import cre_checkpoint_refresh as refresh
 
+    if brokerage is not None:
+        # A whole-database report cannot be compared with one brokerage's counts.
+        previous = initial_before = None
+    profile = refresh.BROKERAGE_PROFILE if brokerage else refresh.CHECKPOINT_PREFLIGHT_PROFILE
     target = refresh.manifest_database_target_sha256(manifest)
     sequence = manifest["pipeline"]["commit_sequence"]
     handed_before = (
@@ -887,7 +899,8 @@ def unit_before_report(
                 before,
                 env_file,
                 expected_db_target_sha256=target,
-                profile=refresh.CHECKPOINT_PREFLIGHT_PROFILE,
+                profile=profile,
+                brokerage=brokerage,
             ),
             run_dir / "logs" / f"{unit['unit_id']}-pre-validation.log",
             env=refresh.safe_process_env(),
@@ -896,7 +909,7 @@ def unit_before_report(
             raise refresh.GlobalStageError("pipeline before comparison failed")
         report = refresh._load_json(before)
         refresh.require_checkpoint_preflight_report(
-            report, expected_profile=refresh.CHECKPOINT_PREFLIGHT_PROFILE
+            report, expected_profile=profile, brokerage=brokerage
         )
         refresh.require_lifecycle_schema_contract(report)
         unit["before_reused"] = False
@@ -915,16 +928,22 @@ def run_database_unit(
     *,
     initial_before: InitialBeforeReport | None = None,
 ) -> dict:
-    """Retain existing gates, serial transactions, full audit and exact readback."""
+    """Retain existing gates, serial transactions, audits and exact readback.
+
+    A multi-source batch audits only the loaded brokerage here and owes one full
+    audit after its last load. A single-source run keeps the full audit.
+    """
     import cre_checkpoint_refresh as refresh
+    from recovery import batch_audit
 
     sources = tuple(unit["sources"])
+    brokerage = batch_audit.brokerage_for(sources) if batch_audit.is_batch(manifest) else None
     if sources == ("colliers",) and refresh.colliers_partial_candidate(manifest, "colliers"):
         require_colliers_work_budget()
     evidence = run_dir / "pipeline" / unit["unit_id"]
     evidence.mkdir(parents=True, exist_ok=True)
     before = unit_before_report(
-        run_dir, manifest, unit, env_file, previous, initial_before=initial_before
+        run_dir, manifest, unit, env_file, previous, initial_before=initial_before, brokerage=brokerage
     )
     for source in sources:
         checkpoint = manifest["sources"][source]
@@ -936,6 +955,8 @@ def run_database_unit(
             run_dir, manifest, env_file, sources=sources, evidence_dir=evidence
         )
     )
+    if brokerage is not None:
+        batch_audit.owe(run_dir, manifest, lambda: require_pipeline_owner(manifest, _OWNER_LEASE.get()))
     unit["state"] = "committing"
     refresh.save_manifest(run_dir, manifest)
     for source in sources:
@@ -964,6 +985,7 @@ def run_database_unit(
                 run_dir, manifest, aggregate, existing[0], "aggregate", source=source
             )
         require_pipeline_owner(manifest, _OWNER_LEASE.get())
+        manifest["pipeline"]["source_timings"][source]["ingest_started_at"] = refresh.utc_now()
         refresh.ingest_source(run_dir, manifest, source, existing[0], env_file)
         manifest["pipeline"]["source_timings"][source]["ingested_at"] = (
             refresh.utc_now()
@@ -981,6 +1003,7 @@ def run_database_unit(
         sources=sources,
         evidence_dir=evidence,
         before_path=before,
+        brokerage=brokerage,
     )
     if "colliers" in sources and refresh.colliers_partial_candidate(manifest, "colliers"):
         settle_colliers_partial_cursor(run_dir, manifest)
@@ -1045,6 +1068,7 @@ def reconcile_pipeline_ingests(
     pipeline; a new generation can begin only after ordinary owner settlement.
     """
     import cre_checkpoint_refresh as refresh
+    from interra import checkpoint as interra
 
     if probe_allowed and _OWNER_CHECK.get() is not None:
         try:
@@ -1055,6 +1079,10 @@ def reconcile_pipeline_ingests(
         source
         for source, checkpoint in manifest["sources"].items()
         if checkpoint.get("state") in {"ingesting", "ingest_recovery_required"}
+        # A child can exit successfully just before the coordinator loses
+        # validation. Probe the original attempt only, never repeat its write.
+        or (source == interra.SOURCE and checkpoint.get("state") == "ingested"
+            and interra.write_outcome_unresolved(run_dir, manifest))
     ]
     unresolved = False
     manifest["pipeline"]["commit_outcome_unknown"] = bool(uncertain)
@@ -1091,6 +1119,7 @@ def run_bounded_pipeline(
     attempts_this_run,
     env_file,
     source_workers,
+    collection_limit: Callable[[], int] | None = None,
     owner_check: Callable[[], None] | None = None,
     initial_before: InitialBeforeReport | None = None,
     work_deadline_ns: int | None = None,
@@ -1239,6 +1268,12 @@ def run_bounded_pipeline(
             # Do not start an exclusive source before the foreground partial
             # lane has had a chance to claim its settled work.
             return
+        # Poll active work above, but avoid rebuilding the whole queue and
+        # scanning artifacts until there is room to admit another collector.
+        slots = min(source_workers, collection_limit()) if collection_limit else source_workers
+        if (not pending or len(active) >= slots
+                or len(ready) + len(active) + len(preparing) >= budget.max_pending):
+            return
         oversized = any(
             (manifest["sources"][source].get("candidate") or {}).get("bytes", 0)
             >= budget.soft_bytes
@@ -1266,7 +1301,7 @@ def run_bounded_pipeline(
             )
         }
         candidates = refresh.select_cohort_sources(
-            pending, [item.source for item in active], source_workers=source_workers
+            pending, [item.source for item in active], source_workers=slots
         )
         for source in candidates:
             if source in refresh.COHORT_EXCLUSIVE_SOURCE_KEYS and (
@@ -1285,6 +1320,10 @@ def run_bounded_pipeline(
                 active_sizes=active_sizes,
                 free_bytes=free,
             ):
+                break
+            # A guard may publish new evidence during selection or disk checks.
+            # Let busy slots drain without creating a deferred source attempt.
+            if collection_limit and len(active) >= collection_limit():
                 break
             dispatch_pending = True
             try:
@@ -1466,44 +1505,14 @@ def run_bounded_pipeline(
                         close_colliers_admission()
                         counts()
                         continue
-                    oversized_index = next(
-                        (
-                            index
-                            for index, source in enumerate(ready)
-                            if (manifest["sources"][source].get("candidate") or {}).get(
-                                "bytes", 0
-                            )
-                            >= budget.soft_bytes
-                        ),
-                        None,
-                    )
-                    if oversized_index is not None and active:
+                    # Seal one source at a time so its exact readback is final
+                    # before a later source can roll back. Acquisition still overlaps.
+                    checkpoint = manifest["sources"][ready[0]]
+                    if active and (checkpoint.get("candidate") or {}).get("bytes", 0) >= budget.soft_bytes:
                         time.sleep(0.05)
                         continue
-                    take = (
-                        budget.max_pending
-                        if oversized_index is None
-                        else (oversized_index or 1)
-                    )
-                    # A Pyramid write owns a singleton unit. Previously
-                    # completed siblings therefore use the normal verified
-                    # unit/baseline chain before a source-local rollback.
-                    from source_fields.buildout_checkpoint_partition import selected as buildout_partition_selected
-                    from source_fields.cbre_dealflow_shortfall import eligible_configuration as dealflow_shortfall_enabled
-
-                    guarded = next((source for source in ready[:take] if source in {"pyramid-brokerage", "transwestern", "jll", "daum-commercial"}
-                                    or (source == "cbre-dealflow" and dealflow_shortfall_enabled(manifest["config"]))
-                                    or buildout_partition_selected(manifest, source)
-                                    or (source == "matthews" and (manifest["sources"][source].get("attempts") or [{}])[-1].get("matthews_partial_candidate", {}).get("state") == "sealed_unadmitted")
-                                    or refresh.colliers_partial_candidate(manifest, source)
-                                    or (source == "colliers" and
-                                        (manifest["sources"][source].get("attempts") or [{}])[-1]
-                                        .get("colliers_partial", {}).get("outcome") == "source_error")), None)
-                    if guarded is not None:
-                        index = ready.index(guarded)
-                        take = index if index else 1
-                    preparing = tuple(ready[:take])
-                    del ready[: len(preparing)]
+                    source = ready.pop(0)
+                    preparing = (source,)
                     unit_id = f"unit-{len(state['units']) + 1:04d}"
                     unit = {
                         "unit_id": unit_id,
@@ -1514,50 +1523,34 @@ def run_bounded_pipeline(
                     }
                     state["units"].append(unit)
                     state["active_unit"] = unit_id
-                    for source in preparing:
-                        checkpoint = manifest["sources"][source]
-                        checkpoint["pipeline_stage"] = "validating"
-                        state["source_timings"][source]["validation_started_at"] = (
-                            refresh.utc_now()
-                        )
+                    checkpoint["pipeline_stage"] = "validating"
+                    state["source_timings"][source]["validation_started_at"] = refresh.utc_now()
                     counts()
                     refresh.save_manifest(run_dir, manifest)
-                    prepared = []
-                    for source in preparing:
-                        try:
-                            if not prepare_candidate(run_dir, manifest, source):
-                                raise refresh.ArtifactValidationError(
-                                    "candidate validation failed"
-                                )
-                        except refresh.ArtifactValidationError as exc:
-                            checkpoint = manifest["sources"][source]
-                            checkpoint["state"] = "artifact_rejected"
-                            checkpoint["attempts"][-1]["error"] = str(exc)
-                            archive_failed_candidate(run_dir, manifest, source)
-                            partial = checkpoint["attempts"][-1].get("colliers_partial") or {}
-                            if (source == "colliers" and partial.get("state") == "sealed_local"
-                                    and partial.get("outcome") == "source_error"):
-                                # Run partial windows on the regular foreground lane,
-                                # after already-ready peers have had their turn.
-                                partial_ready.append(source)
-                                continue
-
+                    try:
+                        if not prepare_candidate(run_dir, manifest, source):
+                            raise refresh.ArtifactValidationError("candidate validation failed")
+                    except refresh.ArtifactValidationError as exc:
+                        checkpoint["state"] = "artifact_rejected"
+                        checkpoint["attempts"][-1]["error"] = str(exc)
+                        archive_failed_candidate(run_dir, manifest, source)
+                        partial = checkpoint["attempts"][-1].get("colliers_partial") or {}
+                        if (source == "colliers" and partial.get("state") == "sealed_local"
+                                and partial.get("outcome") == "source_error"):
+                            # Let ready peers run before the partial window.
+                            partial_ready.append(source)
+                        else:
                             retry_or_fail(source, "artifact validation failed")
-                            continue
-                        prepared.append(source)
-                    # Check each prepared source once at the final pre-seal
-                    # boundary, before any member can enter a database unit.
-                    qualified = []
-                    for source in prepared:
+                    else:
                         if preseal_source_gate(run_dir, manifest, source, env_file):
-                            qualified.append(source)
+                            sealed = preparing
                         else:
                             terminal_source_holds.add(source)
-                            reason = ("all emitted observations held by target checks"
-                                      if manifest["sources"][source].get("partial_probe_hold") == "all_emitted_target_held"
-                                      else "pre-seal source gate refused")
+                            reason = {
+                                "all_emitted_target_held": "all emitted observations held by target checks",
+                                "identity_probe_too_large": "identity evidence exceeds admission budget",
+                            }.get(checkpoint.get("partial_probe_hold"), "pre-seal source gate refused")
                             retry_or_fail(source, reason)
-                    sealed = tuple(qualified)
                     preparing = ()
                     unit.update(
                         sources=list(sealed), state="sealed" if sealed else "rejected"
@@ -1598,10 +1591,7 @@ def run_bounded_pipeline(
                         require_pipeline_owner(manifest, _OWNER_LEASE.get())
                         if isinstance(exc, refresh.SettledIngestFailure):
                             from recovery.atomic_ingest_rollback import verified_rollback as verify_atomic
-                            verified = (len(sealed) == 1 and
-                                (refresh.verified_matthews_partial_rollback(run_dir, manifest)
-                                 if sealed[0] == "matthews" and refresh.matthews_partial_candidate(manifest, "matthews")
-                                 else verify_atomic(run_dir, manifest, sealed[0])))
+                            verified = len(sealed) == 1 and verify_atomic(run_dir, manifest, sealed[0])
                         else:
                             verified = (len(sealed) == 1 and sealed[0] in {"pyramid-brokerage", "transwestern", "jll"}
                                         and verified_rollback(run_dir, manifest, sealed[0]))
@@ -1632,6 +1622,7 @@ def run_bounded_pipeline(
                         buildout_partial_child,
                         colliers_main_held_candidate,
                         colliers_main_held_summary,
+                        interra_partial_child,
                     )
 
                     colliers_main_summary = {}
@@ -1659,12 +1650,16 @@ def run_bounded_pipeline(
                         }
                         if source == "colliers-main":
                             state["source_results"][source].update(colliers_main_summary)
-                        elif buildout_partial_child(manifest, source):
-                            proof = checkpoint["readback"]["buildout_partition_proof"]
+                        elif buildout_partial_child(manifest, source) or (
+                            source == "interra-realty" and interra_partial_child(manifest)
+                        ):
+                            readback = checkpoint["readback"]
+                            proof = (readback["interra_identity_proof"] if source == "interra-realty"
+                                     else readback["buildout_partition_proof"])
                             state["source_results"][source].update(
                                 qualification="qualified_partial_subset", partial=True,
                                 whole_source_coverage=False,
-                                emitted_count=proof["emitted_count"], held_count=proof["held_count"],
+                                emitted_count=proof["emitted_count"], held_count=len(proof["held_external_ids"]),
                             )
                         elif refresh.dealflow_shortfall_candidate(manifest, source):
                             from source_fields.cbre_dealflow_checkpoint import qualified_summary
@@ -1693,6 +1688,8 @@ def run_bounded_pipeline(
                                 whole_source_coverage=False,
                                 emitted_count=binding.get("emitted_count"), held_count=binding.get("held_count"),
                             )
+                            if source == "daum-commercial" and "inventory_excluded_count" in binding:
+                                state["source_results"][source]["inventory_excluded_count"] = binding["inventory_excluded_count"]
                             if binding.get("schema") == "matthews-existing-parent-partial-v1":
                                 observed = (checkpoint.get("readback") or {}).get("observation") or {}
                                 state["source_results"][source].update(
@@ -1745,6 +1742,9 @@ def run_bounded_pipeline(
                     raise refresh.GlobalStageError(
                         "pipeline disk/output admission cannot make progress"
                     )
+        from recovery import batch_audit
+
+        batch_audit.settle(run_dir, manifest, env_file, lambda: require_pipeline_owner(manifest, lease))
         failures = [
             source
             for source in selected

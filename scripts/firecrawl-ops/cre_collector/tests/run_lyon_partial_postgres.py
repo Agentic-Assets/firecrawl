@@ -113,16 +113,19 @@ WHERE b.slug='lyon-stahl' AND l.deleted_at IS NULL AND (l.canonical_url IS NULL 
         assert sql(actual_readback) == "1|1|0"
         assert sql("SELECT count(*) FROM credeals.cre_listings WHERE external_id='example' AND status IS NULL AND transaction_type IS NULL") == "1"
         sql("""
-INSERT INTO credeals.cre_listings (brokerage_id,external_id,source_url,status,address,raw_data)
+INSERT INTO credeals.cre_listings
+ (brokerage_id,external_id,source_url,status,address,raw_data,county,cbsa_code,cbsa_name,geo_source)
 SELECT id,'legacy','https://lyonstahl.com/properties/legacy/','active','Same address',
- '{"sourceKey":"lyon-stahl","lyonStahlPostId":"777"}'::jsonb FROM credeals.cre_brokerages WHERE slug='lyon-stahl';
+ '{"sourceKey":"lyon-stahl","lyonStahlPostId":"777"}'::jsonb,
+ 'Los Angeles County, CA','31080','Los Angeles-Long Beach-Anaheim, CA','source'
+FROM credeals.cre_brokerages WHERE slug='lyon-stahl';
 INSERT INTO credeals.cre_listing_images (listing_id,url)
 SELECT id,'https://example.test/image.jpg' FROM credeals.cre_listings WHERE external_id='legacy';
 """)
         legacy = record("https://lyonstahl.com/properties/legacy/", "property_path", "legacy")
         legacy["occurrences"][0]["row"].update(title="New title", address="Same address", zip="12345", latitude=34.1, longitude=-118.2)
         query = record("https://lyonstahl.com/?post_type=properties&p=40201", "wordpress_post", "40201")
-        query["occurrences"][0]["row"].update(title="Separate", address="Same address")
+        query["occurrences"][0]["row"].update(title="Separate", address="Same address", zip="90012")
         conflict = record("https://lyonstahl.com/?post_type=properties&p=777", "wordpress_post", "777")
         staged = [stage_record(item) for item in (legacy, query, conflict)]
         result = sql(identity_probe_sql(staged)).split("|", 3)
@@ -138,6 +141,13 @@ SELECT id,'https://example.test/image.jpg' FROM credeals.cre_listings WHERE exte
         assert sql("SELECT count(*) FROM credeals.cre_listings WHERE external_id='wordpress:40201' AND status IS NULL AND transaction_type IS NULL") == "1"
         assert sql("SELECT count(*) FROM credeals.cre_listings WHERE external_id='legacy' AND status='active' AND address='Same address'") == "1"
         assert sql("SELECT count(*) FROM credeals.cre_listings WHERE external_id='legacy' AND lat=34.1 AND lng=-118.2") == "1"
+        assert sql("""
+SELECT county,cbsa_code,cbsa_name,geo_source FROM credeals.cre_listings
+WHERE external_id IN ('legacy','wordpress:40201') ORDER BY external_id;
+""").splitlines() == [
+            "Los Angeles County, CA|31080|Los Angeles-Long Beach-Anaheim, CA|source",
+            "Los Angeles County, CA|31080|Los Angeles-Long Beach-Anaheim, CA|crosswalk_zip",
+        ]
         assert sql("SELECT count(*) FROM credeals.cre_listing_images") == "1"
         assert sql("SELECT count(*) FROM credeals.cre_listings WHERE external_id='wordpress:777'") == "0"
         assert sql(write, check=False).returncode != 0
@@ -150,6 +160,50 @@ SELECT id,'https://example.test/image.jpg' FROM credeals.cre_listings WHERE exte
         sql(build_partial_sql(staged, held_again, before_again, next_job, start, finish))
         assert sql(partial_readback_sql(staged, held_again, before_again, next_job, start, finish)) == "1|3|0"
         assert sql("SELECT jsonb_array_length(raw_data#>'{lyonSearchObservations,entries}') FROM credeals.cre_listings WHERE external_id='legacy'") == "1"
+        la_point = {"latitude": 34.066, "longitude": -118.2386}
+        geo_cases = {
+            "geo-coordinate": ({"state": "California", **la_point}, None),
+            "geo-foreign": ({"country": "Canada", "zip": "90012", **la_point}, None),
+            "geo-postal": ({"zip": "M5V 2T6", **la_point}, None),
+            "geo-country-conflict": ({"country": "United States", "zip": "90012"},
+                                     {"country": "Canada", "zip": "90012"}),
+            "geo-zip-conflict": ({"zip": "90012", **la_point}, {"zip": "33131", **la_point}),
+            "geo-state-conflict": ({"state": "California", "zip": "90012"}, {"state": "FL", "zip": "90012"}),
+            "geo-zip-point-conflict": ({"zip": "33131", **la_point}, None),
+        }
+        geo_rows = []
+        for external_id, (card, repeated) in geo_cases.items():
+            item = record(f"https://lyonstahl.com/properties/{external_id}/", "property_path", external_id)
+            occurrence = item["occurrences"][0]
+            occurrence["row"].update(card)
+            if repeated is not None:
+                item["occurrences"].append({**occurrence, "index": 1,
+                                            "row": {"permalink": item["url"], **repeated}})
+            geo_rows.append(stage_record(item))
+        geo_probe = sql(identity_probe_sql(geo_rows)).split("|", 3)
+        geo_held, geo_before = json.loads(geo_probe[2]), json.loads(geo_probe[3])
+        assert geo_held == []
+        geo_job = str(uuid.uuid4())
+        sql(build_partial_sql(geo_rows, geo_held, geo_before, geo_job, start, finish))
+        geo_readback = partial_readback_sql(geo_rows, geo_held, geo_before, geo_job, start, finish)
+        assert sql(geo_readback) == "1|7|0"
+        assert sql("""
+BEGIN;
+UPDATE credeals.cre_listings SET cbsa_name=NULL WHERE external_id='geo-coordinate';
+UPDATE credeals.cre_listings SET geo_source='source' WHERE external_id='geo-foreign';
+""" + geo_readback + "; ROLLBACK;") == "1|7|2"
+        assert json.loads(sql("""
+SELECT json_object_agg(external_id,json_build_array(county,cbsa_code,cbsa_name,geo_source))
+FROM credeals.cre_listings WHERE external_id LIKE 'geo-%';
+""")) == {
+            "geo-coordinate": ["Los Angeles County, CA", "31080", "Los Angeles-Long Beach-Anaheim, CA", "crosswalk_latlng"],
+            "geo-foreign": [None, None, None, None],
+            "geo-postal": [None, None, None, None],
+            "geo-country-conflict": [None, None, None, None],
+            "geo-zip-conflict": [None, None, None, None],
+            "geo-state-conflict": [None, None, None, None],
+            "geo-zip-point-conflict": [None, None, None, None],
+        }
         # The ordinary full path must preserve the exact partial search history.
         retained = json.loads(sql("SELECT raw_data->'lyonSearchObservations' FROM credeals.cre_listings WHERE external_id='legacy'"))
         full = {"sourceKey": "lyon-stahl", "transactionMode": "sale", "id": "legacy",

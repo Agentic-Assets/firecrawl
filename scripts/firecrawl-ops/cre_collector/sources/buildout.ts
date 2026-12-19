@@ -288,8 +288,7 @@ type BuildoutPageObservation = {
   parsedJsonSha256?: string;
 };
 
-function observeBuildoutPage(data: any, endpoint: string, transport: "direct_json" | "firecrawl_json"): any {
-  requireBuildoutJsonValue(data);
+function observeValidatedPage(data: any, endpoint: string, transport: "direct_json" | "firecrawl_json"): any {
   return annotateBuildoutPage(data, {
     observedAt: observationNow(),
     generationId: refreshGenerationId(),
@@ -340,7 +339,9 @@ function annotateBuildoutPage(data: any, observation: BuildoutPageObservation): 
 function buildoutInventoryRows(data: any): any[] {
   const observation = buildoutPageObservation(data);
   return (Array.isArray(data?.inventory) ? data.inventory : []).map((item: any) => {
-    const row = { ...item };
+    // JSON.parse gives each object its own identity. Preserve the legacy
+    // projection for malformed non-object rows in non-strict inventories.
+    const row = item && typeof item === "object" && !Array.isArray(item) ? item : { ...item };
     if (observation) annotateBuildoutPage(row, observation);
     return row;
   });
@@ -399,22 +400,15 @@ export function writeBuildoutPageCache(
   const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
   const observation = buildoutPageObservation(data);
   const cachedAt = observation?.observedAt ?? observationNow();
-  writeFileSync(
-    tmp,
-    JSON.stringify(
-      {
-        pluginKey,
-        page,
-        queryFingerprint: buildoutQueryFingerprint(opts),
-        cachedAt,
-        generationId: observation?.generationId ?? refreshGenerationId(),
-        observation,
-        data,
-      },
-      null,
-      2
-    )
-  );
+  writeFileSync(tmp, JSON.stringify({
+    pluginKey,
+    page,
+    queryFingerprint: buildoutQueryFingerprint(opts),
+    cachedAt,
+    generationId: observation?.generationId ?? refreshGenerationId(),
+    observation,
+    data,
+  }));
   renameSync(tmp, path);
 }
 
@@ -503,7 +497,10 @@ export async function directBuildoutJson(
     if (parsed === null && body.trimStart().startsWith("<") && possibleChallengeHeader(body)) {
       throw new ProviderDeferred(`direct GET ${res.status} (Buildout access challenge)`);
     }
-    if (res.ok && parsed !== null) return observeBuildoutPage(parsed, res.url || url, "direct_json");
+    if (res.ok && parsed !== null) {
+      requireBuildoutJsonValue(parsed);
+      return observeValidatedPage(parsed, res.url || url, "direct_json");
+    }
     const contentType = res.headers.get("content-type") ?? "unknown";
     const shape = parsed === null ? "non-json" : "json-error-status";
     throw new Error(`direct GET ${res.status} ${contentType} (${shape})`);
@@ -515,22 +512,33 @@ export async function directBuildoutJson(
 async function directBuildoutInventoryPage(url: string, referer: string, control: BuildoutRequestControl): Promise<any> {
   const deadline = performance.now() + BUILDOUT_DIRECT_BUDGET_MS;
   let pressure: BuildoutDirectBackpressure | undefined;
-  for (let attempt = 1; ; attempt++) {
+  let connectTimeout: TypeError | undefined;
+  let pressureCount = 0;
+  for (;;) {
     await awaitBuildoutRequestWindow(control, deadline);
     if (control.hold) throw control.hold;
     const remaining = Math.floor(deadline - performance.now());
-    if (remaining <= 0 && pressure) {
-      control.hold = pressure;
-      throw control.hold;
+    if (remaining <= 0) {
+      if (pressure) control.hold = pressure;
+      throw pressure ?? connectTimeout ?? new Error("Buildout direct request budget exhausted");
     }
     try {
-      return await directBuildoutJson(url, referer, Math.max(1, remaining));
+      return await directBuildoutJson(url, referer, remaining);
     } catch (error) {
       if (error instanceof ProviderCleanupUnknown) control.hold = error;
       if (control.hold) throw control.hold;
+      // Node can time out before connecting. Retry only that GET, inside the
+      // original deadline. Never retry an ambiguous body read or a refusal.
+      if (!pressure && !connectTimeout && error instanceof TypeError &&
+          (error.cause as NodeJS.ErrnoException | undefined)?.code === "UND_ERR_CONNECT_TIMEOUT" &&
+          performance.now() < deadline) {
+        connectTimeout = error;
+        console.error("Buildout connection timed out, retrying once");
+        continue;
+      }
       if (error instanceof BuildoutDirectBackpressure) {
         pressure = error;
-        const delayMs = providerRetryDelayMs(error.headers, error.status, deadline - performance.now(), attempt);
+        const delayMs = providerRetryDelayMs(error.headers, error.status, deadline - performance.now(), ++pressureCount);
         if (delayMs !== null) {
           control.notBefore = Math.max(control.notBefore, performance.now() + delayMs);
           await sleepBuildoutJitter();
@@ -594,12 +602,12 @@ export async function fetchBuildoutInventoryPage(
     },
     ...(requireFreshDetails() ? { maxAge: 0 } : {}),
   });
-  requireBuildoutJsonValue(data);
+  if (!directSucceeded) requireBuildoutJsonValue(data);
   captureBuildoutParsedPage(pluginKey, page, opts, data, "live", directSucceeded ? "direct_json" : "firecrawl_json");
   // Reject malformed, partial, or cross-page-incoherent strict pages before
   // they can poison the generation-scoped recovery cache.
   assertBuildoutInventoryPage(data, page, expected, requireComplete);
-  if (!directObservation) observeBuildoutPage(data, url, "firecrawl_json");
+  if (!directObservation) observeValidatedPage(data, url, "firecrawl_json");
   if (cachePolicy.write) writeBuildoutPageCache(company, pluginKey, page, opts, data);
   return data;
 }
@@ -662,9 +670,7 @@ export async function buildoutInventory(
       }`
     );
   }
-  const inventoryByPage = new Map<number, any[]>();
   const observedPages = new Map<number, any>([[0, first]]);
-  inventoryByPage.set(0, buildoutInventoryRows(first));
   const failedPages = new Set<number>();
   const attemptedPages = new Set<number>([0]);
   const unattemptedPages = new Set<number>();
@@ -700,7 +706,6 @@ export async function buildoutInventory(
         );
         assertBuildoutInventoryPage(d, p, firstPage, requireComplete);
         observedPages.set(p, d);
-        inventoryByPage.set(p, buildoutInventoryRows(d));
         done++;
         if (done % 25 === 0) console.error(`  ${company}: inventory page ${done}/${pages}`);
       } catch (err) {
@@ -781,7 +786,6 @@ export async function buildoutInventory(
             });
           }
           observedPages.set(p, d);
-          inventoryByPage.set(p, buildoutInventoryRows(d));
           if (buildoutPageCachePolicy(opts).write) {
             writeBuildoutPageCache(company, pluginKey, p, opts, d);
           }
@@ -799,7 +803,7 @@ export async function buildoutInventory(
     }
 
     if (cacheOnly) {
-      const missingAttempted = [...pageNums].filter((p) => !inventoryByPage.has(p));
+      const missingAttempted = [...pageNums].filter((p) => !observedPages.has(p));
       const cacheError = new Error(
         `${company}: cache-only Buildout window complete (${pageWindow?.start ?? 0}-${pageWindow?.end ?? pages - 1}); ` +
           `${attemptedPages.size} page(s) attempted, ${missingAttempted.length} selected page(s) missing; not producing listing artifact`
@@ -818,7 +822,7 @@ export async function buildoutInventory(
 
     if (assembleFromCache) {
       for (let p = 0; p < pages; p++) {
-        if (!inventoryByPage.has(p)) failedPages.add(p);
+        if (!observedPages.has(p)) failedPages.add(p);
       }
     }
 
@@ -838,7 +842,8 @@ export async function buildoutInventory(
     }
   }
   const items: any[] = [];
-  for (let p = 0; p < pages; p++) items.push(...(inventoryByPage.get(p) ?? []));
+  // Pages may finish out of order. Flatten once after recovery in provider order.
+  for (let p = 0; p < pages; p++) items.push(...buildoutInventoryRows(observedPages.get(p)));
   assertBuildoutInventoryReconciled(items, total, requireComplete);
   // In non-strict mode retain readable rows, but do not imply complete
   // coverage when the same page and identity checks used by strict mode fail.

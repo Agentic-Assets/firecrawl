@@ -41,8 +41,15 @@ test("targeted caller keeps its previous 307 behavior", async t => {
   assert.equal(result.status,307); assert.equal(cancelled,false);
 });
 
-test("dispatcher destruction rejection propagates cleanup unknown", async () => {
-  const server=createServer((_req,res)=>{res.writeHead(307,{location:"/other"});res.end("redirect");});
+for (const status of [307, 429]) test(`HTTP ${status} dispatcher destruction rejection propagates cleanup unknown`, async t => {
+  if (status === 429) {
+    for (const [key, value] of Object.entries({ CRE_REQUIRE_FRESH_DETAILS: "1", CRE_REFRESH_GENERATION: "guarded-fixture" })) {
+      const previous = process.env[key];
+      process.env[key] = value;
+      t.after(() => { if (previous == null) delete process.env[key]; else process.env[key] = previous; });
+    }
+  }
+  const server=createServer((_req,res)=>{res.writeHead(status, status === 429 ? {"Retry-After":"900"} : {location:"/other"});res.end("redirect");});
   server.listen(0,"127.0.0.1"); await once(server,"listening");
   const original=Agent.prototype.destroy;
   let destroys=0;

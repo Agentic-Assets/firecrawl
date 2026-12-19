@@ -533,7 +533,8 @@ def run_partial_readback(artifact_path, envelope, *, code_sha, target, attempt_i
     source = before["source_receipt"]
     sql, history_holds = partial_readback_sql(before["records"], before["staged"], before["held"],
         before["preimage"], source["generation"], source["attempt"], source["started_at"],
-        source["finished_at"], before["artifact_finished_at"], before["job_id"])
+        source["finished_at"], before["artifact_finished_at"], before["job_id"],
+        historical=verifier_sha is not None and verifier_sha != code_sha)
     if history_holds != before["history_holds"]:
         source_mismatch("partial readback held partition changed")
     result = _run_psql_script(find_psql(), db_url,

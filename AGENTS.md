@@ -88,16 +88,16 @@ For development, launcher, runtime, and isolated-test checkout roles—including
 handoff and database rollback limits, see [Development and runtime checkouts](docs/firecrawl-ops/references/development-and-runtime-checkouts.md).
 
 Keep the supported pipeline operating from healthy current state. Follow that
-guide's routine operation procedure; historical maintenance packets and full
-51-source acceptance are not normal restart prerequisites. Skip or hold a failed
+guide's routine operation procedure. Historical maintenance packets and full
+registry acceptance are not normal restart prerequisites. Skip or hold a failed
 source while eligible sources continue, preserving local writer exclusion, data
 ownership and unresolved-write protections.
 
-Design for the pipeline to keep making useful progress with the simplest
-maintainable supported path. Schedule every registered brokerage feed on Windows;
-past failures or count mismatches are reasons to retry and fix a source, not to
-leave it out. Let an individual failure leave eligible peers running and report
-the outcome honestly.
+Use the [cloud handoff](https://linear.app/agenticassets/issue/AGENTIC-6915)
+to verify the sole production writer. Keep Windows and WSL schedulers disabled
+while Linux owns production. Account for every registered feed, distinguishing
+scheduled sources from cloud and publisher holds. Retry eligible failures
+after settlement and report incomplete coverage.
 
 Keep identifiable listings and every available field even when optional data is
 missing. Preserve the original source evidence and existing populated values;

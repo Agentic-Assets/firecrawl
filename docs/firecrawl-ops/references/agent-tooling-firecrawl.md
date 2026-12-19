@@ -2,6 +2,16 @@
 
 This repo keeps the local Firecrawl tool layer separate from any one agent model or IDE.
 
+## Lightweight public pages
+
+For a small static scrape, map or bounded crawl, consider Firecrawl Local
+with `FIRECRAWL_CLOUD=off`. In the [matched trial](https://linear.app/agenticassets/issue/AGENTIC-5666)
+it started quickly and passed the static checks. Compose was faster for warm
+JavaScript and remains the choice for the existing collector, uploaded PDF
+processing, configured search and AI formats. Local keeps crawl jobs in memory.
+For remote agent access, follow the [private gateway guide](../../../scripts/firecrawl-ops/shared-api/README.md).
+It has its own asynchronous job protocol and restricts destinations and features.
+
 ## Onboarding an app to the local service
 
 Use the repository's `firecrawl-local-api` and `firecrawl-ops` skills. Inspect

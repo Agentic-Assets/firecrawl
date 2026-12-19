@@ -71,6 +71,19 @@ def main():
             (directory / "016_cre_listing_lifecycle.sql").read_text()]))
         pr = projection()
         a, b, c, d, e, f, g = pr["rows"]
+        for prior in (a, b):
+            prior["zip"] = "33125"
+            prior["raw_data"].update(postalCode="33125", state="FL", country="US")
+        native_insert = {
+            **e["raw_data"], "sourceKey": SOURCE, "id": e["raw_data"]["listingPv"],
+            "url": e["source_url"], "canonicalUrl": e["source_url"], "transactionMode": "sale",
+            "transactionType": "Investment Sale", "street": e["address"], "city": "Miami",
+            "state": "FL", "postalCode": "33125", "country": "US", "latitude": 25.7838,
+            "longitude": -80.2363, "county": "Other provider county",
+        }
+        stamp = pr["binding"]["finished_at"]
+        e.update(to_row(native_insert, {}, stamp), county="Other staged county", cbsa_code="00000",
+                 cbsa_name="Other staged CBSA", geo_source="source")
         prior_rows = ((a, "prior title", False), (b, None, False), (c, "retired", True), (d, "alias", False),
                       (g, "detail failed", False))
         for row, title, retired in prior_rows:
@@ -93,7 +106,15 @@ INSERT INTO credeals.cre_listing_contacts(listing_id,name) SELECT id,'Prior cont
 FROM credeals.cre_listings WHERE external_id={sql_lit(a['external_id'])};
 INSERT INTO credeals.cre_listing_images(listing_id,url) SELECT id,'https://example.test/prior.png'
 FROM credeals.cre_listings WHERE external_id={sql_lit(a['external_id'])};
+UPDATE credeals.cre_listings SET county='Prior county',cbsa_code='00001',
+  cbsa_name='Prior market',geo_source='source' WHERE external_id={sql_lit(a['external_id'])};
 """)
+        geo_columns = "jsonb_build_array(county,cbsa_code,cbsa_name,geo_source,lat,lng)"
+        inserted_geo = f"SELECT {geo_columns} FROM credeals.cre_listings WHERE external_id={sql_lit(e['external_id'])};"
+        existing_geo = f"""SELECT jsonb_agg({geo_columns} ORDER BY external_id) FROM credeals.cre_listings
+WHERE external_id IN ({sql_lit(a['external_id'])},{sql_lit(b['external_id'])});"""
+        prior_geo = sql(existing_geo)
+        assert json.loads(prior_geo) == [["Prior county", "00001", "Prior market", "source", None, None], [None] * 6]
         child_snapshot = """SELECT jsonb_build_array(to_jsonb(d),to_jsonb(c),to_jsonb(i))
 FROM credeals.cre_listing_documents d JOIN credeals.cre_listing_contacts c USING (listing_id)
 JOIN credeals.cre_listing_images i USING (listing_id);"""
@@ -103,6 +124,37 @@ JOIN credeals.cre_listing_images i USING (listing_id);"""
         before_idx, before_held = sql(index_snapshot), sql(untouched)
         attempt = uuid.uuid4().hex
         write = build_positive_sql(pr, attempt)
+        # One historical record can conflict with multiple offers through
+        # different keys. Also keep retired index URLs in the conflict set.
+        probe = """
+UPDATE credeals.cre_listings
+SET raw_data=jsonb_build_object('primary',jsonb_build_object('listingPv',repeat('B',64)),
+                               'secondary_pass',jsonb_build_object('listingPv',repeat('E',64)))
+WHERE external_id='dealflow:historic-alias';
+"""
+        index_probe = f"""
+INSERT INTO credeals.cre_source_index(brokerage_id,external_id,url,source_key,soft_deleted)
+SELECT id,'historic-index','https://example.test/?other=1&pv=' || repeat('E',64) || '#old','{SOURCE}',true
+FROM credeals.cre_brokerages WHERE slug='cbre';
+"""
+        for seed, expected in ((probe, "A"), (index_probe, "AB")):
+            trial = write.replace("COMMIT;", """
+SELECT string_agg(right(external_id,1),'' ORDER BY external_id)
+FROM _flow_partition WHERE listing_id IS NOT NULL;
+ROLLBACK;""")
+            assert sql(trial.replace("BEGIN;", "BEGIN;"+seed, 1)) == expected
+        for overrides, expected in (
+            ({"state": "NY"}, [None] * 6),
+            ({"state": "Ontario"}, [None] * 6),
+            ({"country": "CA"}, [None] * 6),
+            ({"postalCode": None}, [None] * 6),
+            ({"postalCode": "33125A"}, [None] * 6),
+            ({"postalCode": "32008"}, ["Lafayette County, FL", None, None, "crosswalk_zip", None, None]),
+        ):
+            variant_row = to_row({**native_insert, **overrides}, {}, stamp)
+            variant = {**pr, "rows": [a, b, c, d, variant_row, f, g]}
+            trial = build_positive_sql(variant, attempt).replace("COMMIT;", inserted_geo + "\nROLLBACK;")
+            assert json.loads(sql(trial)) == expected, overrides
         sql(write)
         result = sql(exact_readback_sql(pr, attempt))
         fields = ("jobs", "expected", "accounted", "emitted", "mismatches", "unknown", "sale", "lease", "both",
@@ -112,6 +164,13 @@ JOIN credeals.cre_listing_images i USING (listing_id);"""
                             "inserted": 1, "whole_source_coverage": False}, outcomes
         assert sql(index_snapshot) == before_idx
         assert sql(untouched) == before_held
+        assert sql(existing_geo) == prior_geo
+        assert json.loads(sql(inserted_geo)) == [
+            "Miami-Dade County, FL", "33100", "Miami-Fort Lauderdale-West Palm Beach, FL", "crosswalk_zip", None, None,
+        ]
+        damaged_geo = sql(f"BEGIN; UPDATE credeals.cre_listings SET county=NULL "
+                          f"WHERE external_id={sql_lit(e['external_id'])}; {exact_readback_sql(pr, attempt)}; ROLLBACK;")
+        assert dict(zip(fields, damaged_geo.split("|"), strict=True))["mismatches"] == "1"
         assert prior_children and sql(child_snapshot) == prior_children
         assert sql("SELECT count(*) FROM credeals.cre_listing_events") == "0"
         assert sql("SELECT count(*) FROM credeals.cre_listings") == "7"
@@ -166,6 +225,7 @@ JOIN credeals.cre_listing_images i USING (listing_id);"""
                    + "; ROLLBACK;")
         assert zero.split("|")[-2:] == ["0", "0"]
         print(json.dumps({"positive_saved":3,"new_active":1,"held":4,"provisional_unchanged":True,
+                          "insert_geo_verified":True,"existing_geo_unchanged":True,
                           "failed_detail_unchanged":True,
                           "retired_unchanged":True,"replay_refused":True,"damaged_readback_refused":True}))
     finally:

@@ -32,8 +32,6 @@ MAX_TRANSACTION_ARTIFACT_BYTES = 16 * 1024 * 1024
 TRANSACTION_BREAKDOWN_BUDGET_SECONDS = 8.0
 PIPELINE_SOURCE_KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,79}")
 MAX_VALIDATION_REPORT_BYTES = 4 * 1024 * 1024
-# A full scheduled scope can have 50 distinct audits of about 420 KiB each.
-MAX_TOTAL_VALIDATION_REPORT_BYTES = 32 * 1024 * 1024
 MAX_ARTIFACT_BINDING_BYTES = (1 << 63) - 1
 
 
@@ -235,16 +233,45 @@ def _subset_summary_fields(child, source, count):
                 and sum(missing.values()) >= binding["incomplete_count"])
     unknown = binding.get("retained_unknown_tenure_count", 0)
     require(type(unknown) is int and 0 <= unknown <= count and (not pyramid or unknown == 0))
-    lease_coverage = "unknown" if binding["held_count"] or unknown or (pyramid and (binding.get("incomplete_count") or binding.get("transition_count"))) else "proved"
+    excluded = binding.get("inventory_excluded_count", 0)
+    if "inventory_excluded_count" in binding:
+        require(v2 and binding.get("subset_policy") == current_inventory.DAUM_STABLE_POLICY
+                and type(excluded) is int and excluded > 0 and count >= 100
+                and type(binding.get("reported_slots")) is int
+                and binding["reported_slots"] > binding["inventory_count"])
+    lease_coverage = "unknown" if binding["held_count"] or excluded or unknown or (pyramid and (binding.get("incomplete_count") or binding.get("transition_count"))) else "proved"
     require(binding.get("whole_lease_coverage") == lease_coverage)
     return {"measurement": "generation_exact_verified_subset",
             "qualification": "qualified_partial_subset", "partial": True,
             "whole_source_coverage": False,
             **{key: binding[key] for key in ("inventory_count", "emitted_count", "held_count")},
             "whole_lease_coverage": lease_coverage,
+            **({"inventory_excluded_count": excluded} if excluded else {}),
             **({"retained_unknown_tenure_count": unknown} if "retained_unknown_tenure_count" in binding else {}),
             **({"incomplete_count": binding["incomplete_count"], "transition_count": binding["transition_count"],
                 "missing_field_counts": binding["missing_field_counts"]} if pyramid and "incomplete_count" in binding else {})}
+
+
+def _matthews_updated_breakdown(checkpoint):
+    """Use only the verified readback partition, never whole-candidate totals."""
+    observed = checkpoint["readback"]["observation"]
+    updated, held = observed["updated"], observed["held"]
+    if not all(isinstance(key, str) and key for key in updated + held):
+        return None
+    if len(set(updated + held)) != len(updated) + len(held):
+        return None
+    counts = observed.get("updated_transactions")
+    if not isinstance(counts, dict) or set(counts) != {"sale", "lease"}:
+        return None
+    if not all(type(n) is int and n >= 0 for n in counts.values()):
+        return None
+    if sum(counts.values()) != len(updated):
+        return None
+    try:
+        require(0 <= time.time() - timestamp(checkpoint["artifact"].get("finished_at")) <= 86400)
+    except (ValueError, OverflowError, OSError):
+        return None
+    return {**counts, "both": 0, "measurement": "current_staged_inventory_transaction_types"}
 
 
 def _pyramid_emitted_breakdown(child, source, count):
@@ -576,7 +603,7 @@ def verified_summary(
         require(control["last_checkpoint"].get("child_invocation_id") == child_id)
         runs = directory(series_fd, "runs")
         child_fd = directory(runs, run_id)
-        child = read(child_fd, "manifest.json")
+        child = read(child_fd, "manifest.json", CRE_NOTIFICATION_PIPELINE_CHILD_MANIFEST_MAX_BYTES)
         require(
             type(child.get("schema_version")) is int
             and child["schema_version"] == 2
@@ -673,7 +700,9 @@ def verified_summary(
             require(len(held) + len(updated) <= observed["candidate_count"])
             for descriptor, name, limit, raw in snapshots:
                 require(safe._read_at(descriptor, name, limit)[0] == raw)
-            return {"schema_version": 1, "verified": True, "source": source,
+            transaction_started = time.monotonic()
+            breakdown = _matthews_updated_breakdown(checkpoint)
+            result = {"schema_version": 1, "verified": True, "source": source,
                 "collector_git_sha": expected_sha, "windows_admission_unix_ms": windows_admission_ms,
                 "series_id": selected.name, "invocation_id": invocation, "run_id": run_id,
                 "verified_listings": len(updated), "transaction_scope": ["sale", "lease"],
@@ -685,13 +714,24 @@ def verified_summary(
                 "receipt_warnings": checkpoint["gate"]["current_inventory_proof"].get("receipt_warnings", []),
                 "visibility_limitation": "active existing parents only; fills 12 fields; pricing, new children and unsupported fields are not saved; new listing IDs and ambiguous or stale identities are held; private source evidence is not a durable history"}
 
+            if breakdown is not None:
+                result["transaction_breakdown"] = breakdown
+            result["transaction_breakdown_status"] = _breakdown_status(
+                breakdown, "bound_emitted_partition" if breakdown else "none",
+                None if breakdown else "updated_transactions_unavailable", transaction_started,
+            )
+            return result
+
         from reporting.partial_qualification import interra_partial_child
 
         ingest = checkpoint["ingest"]
         recovery = checkpoint.get("ingest_recovery") or {}
+        from avison.reporting import avison_positive_candidate, avison_positive_summary
+
+        avison_peer = source == "avison-young" and avison_positive_candidate(checkpoint)
         require(
             type(ingest.get("rc")) is int
-            and (ingest["rc"] == 0 or (
+            and (ingest["rc"] == 0 or avison_peer or (
                 source == "interra-realty" and interra_partial_child(child)
                 and ingest.get("recovered_from_exact_readback") is True
                 and recovery.get("artifact_run_job_match_ok") is True
@@ -699,12 +739,9 @@ def verified_summary(
             ))
         )
         readback, artifact = checkpoint["readback"], checkpoint["artifact"]
-        from avison.reporting import avison_positive_candidate, avison_positive_summary
-
         from foundry.reporting import foundry_active_peers_candidate, foundry_active_peers_summary
 
         active_peer_summary = None
-        avison_peer = source == "avison-young" and avison_positive_candidate(checkpoint)
         foundry_peer = source == "foundry-commercial" and foundry_active_peers_candidate(checkpoint)
         if avison_peer or foundry_peer:
             summarize = avison_positive_summary if avison_peer else foundry_active_peers_summary
@@ -1162,8 +1199,27 @@ def verified_pipeline_summary(
         failed = []
         pending = []
         unverifiable = []
-        validated_units = {}
-        total_validation_bytes = 0
+        validated_unit_id = None
+        validation = None
+        validation_snapshots = []
+
+        def recheck_evidence():
+            for descriptor, digest in validation_snapshots:
+                raw, _ = safe._read_at(descriptor, "validation.json", MAX_VALIDATION_REPORT_BYTES)
+                require(hashlib.sha256(raw).hexdigest() == digest)
+            for descriptor, name, limit, original in snapshots:
+                require(safe._read_at(descriptor, name, limit)[0] == original)
+
+        # Each load of a batch checked one brokerage; the batch's full audit covers them all.
+        from recovery.batch_audit import batch_load_report, passed_audit
+
+        batch_unaudited = False
+        if "batch_audit" in pipeline:
+            try:
+                passed_audit(selected / run_relative, child)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                batch_unaudited = True
+
         for source in selected_sources:
             result = source_results.get(source)
             checkpoint = checkpoints[source]
@@ -1172,6 +1228,23 @@ def verified_pipeline_summary(
             require(parent_entry.get("attempts", [])[-1].get("series_control_child_id") == child_id)
             state = result.get("state") if isinstance(result, dict) else None
             if state == "failed":
+                # A command may have returned successfully before its independent
+                # validation failed. Never count that unit or authorize a replay.
+                # The settled owner and all sibling proofs are still mandatory.
+                if (checkpoint.get("state") == "ingested"
+                        and parent_entry.get("state") == "failed_global"):
+                    ingest = checkpoint.get("ingest")
+                    require(parent.get("status") == child.get("status") == "failed"
+                            and pipeline_status == "reconciliation_required"
+                            and result.get("reason") == "global pipeline stop"
+                            and checkpoint.get("pipeline_stage") == "failed"
+                            and isinstance(ingest, dict)
+                            and type(ingest.get("rc")) is int and ingest["rc"] == 0
+                            and not checkpoint.get("ingest_recovery")
+                            and [u["state"] for u in units if source in u["sources"]] == ["failed"])
+                    failed.append(source)
+                    unverifiable.append(source)
+                    continue
                 settled_global_stop = (
                     parent.get("status") == child.get("status") == "failed"
                     and pipeline.get("status") == "reconciliation_required"
@@ -1229,6 +1302,10 @@ def verified_pipeline_summary(
                 pending.append(source)
                 continue
             require(state == "verified")
+            if batch_unaudited:
+                failed.append(source)
+                unverifiable.append(source)
+                continue
             from reporting.partial_qualification import (
                 colliers_main_held_candidate,
                 colliers_main_held_summary,
@@ -1245,6 +1322,20 @@ def verified_pipeline_summary(
             source_artifact = checkpoint.get("artifact")
             source_readback = checkpoint.get("readback")
             source_ingest = checkpoint.get("ingest")
+            interra_partial_candidate = source == "interra-realty" and (
+                parent_entry.get("state") == "qualified_partial_subset"
+                or result.get("partial") is True
+                or (isinstance(source_readback, dict)
+                    and source_readback.get("kind") == "interra_identity_partial")
+            )
+            if (
+                interra_partial_candidate
+                and not interrupted
+                and parent_entry.get("state") != "qualified_partial_subset"
+            ):
+                failed.append(source)
+                unverifiable.append(source)
+                continue
             buildout_partition_candidate = (
                 (isinstance(source_ingest, dict) and source_ingest.get("buildout_partial_readback") is not None)
                 or (isinstance(source_readback, dict) and source_readback.get("kind") == "buildout_identity_partial")
@@ -1400,6 +1491,7 @@ def verified_pipeline_summary(
                     or (source == "pyramid-brokerage" and __import__("cre_checkpoint_series").pyramid_partial_child(child))
                     or jll_partial_candidate or colliers_partial_candidate or lyon_partial_candidate
                     or franklin_partial_candidate or matthews_partial_candidate or nai_partial_candidate
+                    or interra_partial_candidate
                     or buildout_partition_candidate or colliers_main_candidate
                     or cushman_partial_candidate or dealflow_partial or avison_candidate or foundry_candidate or essex_partial_candidate) else "complete"))
                 and parent_entry.get("pipeline_result") == result
@@ -1432,48 +1524,79 @@ def verified_pipeline_summary(
                 and re.fullmatch(r"[0-9a-f]{64}", validation_sha)
                 and validation_path == f"pipeline/{unit_id}/validation.json"
             )
-            if unit_id not in validated_units:
+            if unit_id != validated_unit_id:
+                # Keep only the current parsed report, including for legacy
+                # grouped units. Retain hashes for both final custody checks.
+                validation = None
                 pipeline_fd = directory(child_fd, "pipeline")
                 unit_fd = directory(pipeline_fd, unit_id)
                 validation_raw, _ = safe._read_at(
                     unit_fd, "validation.json", limit=MAX_VALIDATION_REPORT_BYTES
                 )
-                snapshots.append(
-                    (
-                        unit_fd,
-                        "validation.json",
-                        MAX_VALIDATION_REPORT_BYTES,
-                        validation_raw,
-                    )
-                )
-                total_validation_bytes += len(validation_raw)
-                require(total_validation_bytes <= MAX_TOTAL_VALIDATION_REPORT_BYTES)
                 require(hashlib.sha256(validation_raw).hexdigest() == validation_sha)
+                validation_snapshots.append((unit_fd, validation_sha))
                 validation = json.loads(validation_raw)
+                del validation_raw
                 from cre_validate import require_full_validation_report
 
-                require(
-                    validation.get("validation_profile") == "full"
-                    and validation.get("audit_scope")
-                    == "full_standalone_post_ingest_or_recovery"
-                )
-                require_full_validation_report(validation)
+                if batch_load_report(validation, unit["sources"]):
+                    require("batch_audit" in pipeline)
+                else:
+                    require(
+                        validation.get("validation_profile") == "full"
+                        and validation.get("audit_scope")
+                        == "full_standalone_post_ingest_or_recovery"
+                    )
+                    require_full_validation_report(validation)
                 require(validation.get("ok") is True)
-                validated_units[unit_id] = validation
-            if source == "jll-investor" and "jll_partial_readback" in validated_units[unit_id]:
+                validated_unit_id = unit_id
+            if source == "jll-investor" and "jll_partial_readback" in validation:
                 jll_partial_candidate = True
             checkpoint = checkpoints[source]
-            if source == "colliers" and "colliers_partial_readback" in validated_units[unit_id]:
+            if source == "colliers" and "colliers_partial_readback" in validation:
                 colliers_partial_candidate = True
-            if source == "lyon-stahl" and "lyon_partial_readback" in validated_units[unit_id]:
+            if source == "lyon-stahl" and "lyon_partial_readback" in validation:
                 lyon_partial_candidate = True
-            if source == "matthews" and "matthews_partial_readback" in validated_units[unit_id]:
+            if source == "matthews" and "matthews_partial_readback" in validation:
                 matthews_partial_candidate = True
-            if source == "franklin-street" and "franklin_partial_readback" in validated_units[unit_id]:
+            if source == "franklin-street" and "franklin_partial_readback" in validation:
                 franklin_partial_candidate = True
-            if source == "nai-global" and "nai_post_partial_readback" in validated_units[unit_id]:
+            if source == "nai-global" and "nai_post_partial_readback" in validation:
                 nai_partial_candidate = True
-            if dealflow_partial or (source == "cbre-dealflow" and DEALFLOW_REPORT in validated_units[unit_id]):
+            interra_proven = False
+            if source == "interra-realty" and (
+                interra_partial_candidate
+                or "interra_identity_readback" in validation
+                or (isinstance(source_ingest, dict) and "interra_identity_binding" in source_ingest)
+                or (isinstance(source_readback, dict) and "interra_identity_proof" in source_readback)
+            ):
+                from cre_checkpoint_series import _interra_unit_gates_match
+                from reporting.partial_qualification import (
+                    _exact_json_equal,
+                    interra_ingest_settled,
+                    interra_partial_child,
+                    interra_readback_matches,
+                )
+
+                proof = validation.get("interra_identity_readback")
+                try:
+                    interra_proven = (
+                        unit["sources"] == [source]
+                        and interra_ingest_settled(checkpoint)
+                        and interra_readback_matches(child, proof)
+                        and isinstance(source_readback, dict)
+                        and _exact_json_equal(proof, source_readback.get("interra_identity_proof"))
+                        and bool(proof["held_external_ids"]) == interra_partial_candidate
+                        and (not interra_partial_candidate or interra_partial_child(child, result=result))
+                        and _interra_unit_gates_match(child_fd, unit, checkpoint)
+                    )
+                except (OSError, AttributeError, KeyError, TypeError, ValueError):
+                    interra_proven = False
+                if not interra_proven:
+                    failed.append(source)
+                    unverifiable.append(source)
+                    continue
+            if dealflow_partial or (source == "cbre-dealflow" and DEALFLOW_REPORT in validation):
                 from cre_checkpoint_series import _pipeline_member_report_matches
                 from source_fields.cbre_dealflow_checkpoint import qualified_summary
 
@@ -1482,7 +1605,7 @@ def verified_pipeline_summary(
                         or parent_entry.get("state") != "qualified_partial_subset"
                         or type(source_ingest.get("rc")) is not int
                         or (source_ingest["rc"] != 0 and source_ingest.get("recovered_from_exact_readback") is not True)
-                        or not _pipeline_member_report_matches(validated_units[unit_id], checkpoint, source, run_id)):
+                        or not _pipeline_member_report_matches(validation, checkpoint, source, run_id)):
                     failed.append(source)
                     unverifiable.append(source)
                     continue
@@ -1499,7 +1622,7 @@ def verified_pipeline_summary(
                 summarize = avison_positive_summary if avison_candidate else foundry_active_peers_summary
                 summary = summarize(checkpoint, run_id, result=result)
                 if (summary is None or parent_entry.get("state") != "qualified_partial_subset"
-                        or not _pipeline_member_report_matches(validated_units[unit_id], checkpoint, source, run_id)):
+                        or not _pipeline_member_report_matches(validation, checkpoint, source, run_id)):
                     failed.append(source)
                     unverifiable.append(source)
                     continue
@@ -1517,7 +1640,7 @@ def verified_pipeline_summary(
                 proven = (checkpoint.get("state") == "ingested" and type(ingest.get("rc")) is int
                           and ingest["rc"] == 0 and parent_entry.get("state") == "qualified_partial_subset"
                           and nai_post_partial_child(child)
-                          and _pipeline_member_report_matches(validated_units[unit_id], checkpoint, source, run_id)
+                          and _pipeline_member_report_matches(validation, checkpoint, source, run_id)
                           and result.get("qualification") == "qualified_partial_subset"
                           and result.get("partial") is True and result.get("whole_source_coverage") is False
                           and type(count) is int and count >= 0
@@ -1542,14 +1665,15 @@ def verified_pipeline_summary(
                 artifact = source_artifact if isinstance(source_artifact, dict) else {}
                 ingest = checkpoint.get("ingest") or {}
                 recovery = checkpoint.get("ingest_recovery") or {}
-                observed = validated_units[unit_id].get("matthews_partial_readback") or {}
+                observed = validation.get("matthews_partial_readback") or {}
                 held, updated = observed.get("held"), observed.get("updated")
                 proven = (checkpoint.get("state") == "ingested" and type(ingest.get("rc")) is int
                     and (ingest["rc"] == 0 or (recovery.get("outcome") == "exact_commit" and recovery.get("readback_ok") is True))
                     and parent_entry.get("state") == "qualified_partial_subset" and matthews_partial_child(child)
-                    and partial_member_report_matches(validated_units[unit_id], checkpoint, source, run_id)
+                    and partial_member_report_matches(validation, checkpoint, source, run_id)
                     and result.get("qualification") == "qualified_partial_subset" and result.get("partial") is True
                     and result.get("whole_source_coverage") is False and isinstance(held, list) and isinstance(updated, list)
+                    and len(held) + len(updated) <= binding["candidate_count"]
                     and type(result.get("emitted_count")) is int and result["emitted_count"] == len(updated)
                     and type(result.get("held_count")) is int and result["held_count"] == len(held)
                     and result.get("source_held_count") == binding.get("source_held_count")
@@ -1581,7 +1705,7 @@ def verified_pipeline_summary(
                         and ingest["rc"] == 0
                         and parent_entry.get("state") == "qualified_partial_subset"
                         and franklin_partial_child(child)
-                        and partial_member_report_matches(validated_units[unit_id], checkpoint, source, run_id)
+                        and partial_member_report_matches(validation, checkpoint, source, run_id)
                         and result.get("qualification") == "qualified_partial_subset"
                         and result.get("partial") is True and result.get("whole_source_coverage") is False
                         and type(count) is int and 0 <= count <= 500000
@@ -1614,7 +1738,7 @@ def verified_pipeline_summary(
                         and checkpoint["ingest"]["rc"] == 0
                         and parent_entry.get("state") == "qualified_partial_subset"
                         and lyon_partial_child(child)
-                        and partial_member_report_matches(validated_units[unit_id], checkpoint, source, run_id)
+                        and partial_member_report_matches(validation, checkpoint, source, run_id)
                         and result.get("qualification") == "qualified_partial_subset"
                         and result.get("partial") is True and result.get("whole_source_coverage") is False
                         and type(count) is int and 0 <= count <= 500000
@@ -1644,7 +1768,7 @@ def verified_pipeline_summary(
                         and checkpoint["ingest"]["rc"] == 0
                         and parent_entry.get("state") == "qualified_partial_subset"
                         and colliers_partial_child(child)
-                        and partial_member_report_matches(validated_units[unit_id], checkpoint, source, run_id)
+                        and partial_member_report_matches(validation, checkpoint, source, run_id)
                         and result.get("qualification") == "qualified_partial_subset"
                         and result.get("partial") is True and result.get("whole_source_coverage") is False
                         and type(count) is int and 0 <= count <= 500000
@@ -1712,7 +1836,7 @@ def verified_pipeline_summary(
                     and source_artifact.get("path") == f"sources/{source}.json"
                     and source_artifact.get("rejected_by_ingest") == 0
                     and result.get("artifact_sha256") == partition["artifact_sha256"]
-                    and _pipeline_member_report_matches(validated_units[unit_id], checkpoint, source, run_id)
+                    and _pipeline_member_report_matches(validation, checkpoint, source, run_id)
                 ):
                     failed.append(source)
                     unverifiable.append(source)
@@ -1742,7 +1866,7 @@ def verified_pipeline_summary(
                               and result.get("partial") is True and result.get("whole_source_coverage") is False
                               and all(result.get(key) == proof[key] for key in ("held_count", "emitted_count"))
                               and type(count) is int and 0 < count <= 500000
-                              and _pipeline_member_report_matches(validated_units[unit_id], checkpoint, source, run_id))
+                              and _pipeline_member_report_matches(validation, checkpoint, source, run_id))
                 except (KeyError, TypeError, ValueError, AttributeError):
                     proved = False
                 if not proved:
@@ -1771,7 +1895,7 @@ def verified_pipeline_summary(
                         and parent_entry.get("state") == "qualified_partial_subset"
                         and jll_partial_child(child)
                         and checkpoint["gate"]["current_inventory_proof"].get("excluded_source_identities") == "unknown"
-                        and _pipeline_member_report_matches(validated_units[unit_id], checkpoint, source, run_id)
+                        and _pipeline_member_report_matches(validation, checkpoint, source, run_id)
                         and type(count) is int and 0 < count <= 500000
                         and isinstance(artifact.get("sha256"), str)
                         and re.fullmatch(r"[0-9a-f]{64}", artifact["sha256"])
@@ -1796,7 +1920,9 @@ def verified_pipeline_summary(
                     continue
             else:
                 require(checkpoint.get("state") == "ingested")
-                require(type(checkpoint.get("ingest", {}).get("rc")) is int and checkpoint["ingest"]["rc"] == 0)
+                require(interra_proven or (
+                    type(checkpoint.get("ingest", {}).get("rc")) is int and checkpoint["ingest"]["rc"] == 0
+                ))
                 artifact, readback = checkpoint["artifact"], checkpoint["readback"]
             count = readback["expected_staged_unique"]
             artifact_sha = artifact.get("sha256")
@@ -1831,7 +1957,7 @@ def verified_pipeline_summary(
                 held = colliers_main_held_summary(checkpoint, run_id, result=result)
                 try:
                     proved = held is not None and _pipeline_member_report_matches(
-                        validated_units[unit_id], checkpoint, source, run_id,
+                        validation, checkpoint, source, run_id,
                     )
                 except (AttributeError, KeyError, TypeError, ValueError):
                     proved = False
@@ -1846,7 +1972,7 @@ def verified_pipeline_summary(
 
                 partial = qualified_summary(checkpoint, run_id, result=result)
                 if (parent_entry.get("state") != "qualified_partial_subset" or partial is None
-                        or not _pipeline_member_report_matches(validated_units[unit_id], checkpoint, source, run_id)):
+                        or not _pipeline_member_report_matches(validation, checkpoint, source, run_id)):
                     failed.append(source)
                     unverifiable.append(source)
                     continue
@@ -1857,8 +1983,7 @@ def verified_pipeline_summary(
                 )
             qualified.append((source, count, checkpoint, unit, inventory_only, source_summary, jll_breakdown))
 
-        for descriptor, name, limit, raw in snapshots:
-            require(safe._read_at(descriptor, name, limit)[0] == raw)
+        recheck_evidence()
 
         result_rows = []
         total_artifact_bytes = 0
@@ -1875,6 +2000,17 @@ def verified_pipeline_summary(
             staged_stats = artifact.get("transaction_breakdown")
             if source in {"lyon-stahl", "franklin-street", "nai-global"} and row.get("partial") is True:
                 breakdown_reason = "source_membership_not_transaction_authority"
+            elif source == "interra-realty" and row.get("partial") is True:
+                breakdown = {
+                    "sale": count, "lease": 0, "both": 0,
+                    "measurement": "current_staged_inventory_transaction_types",
+                }
+                breakdown_basis = "bound_emitted_partition"
+                breakdown_reason = None
+            elif source == "matthews" and row.get("partial") is True:
+                breakdown = _matthews_updated_breakdown(checkpoint)
+                breakdown_basis = "bound_emitted_partition" if breakdown else "none"
+                breakdown_reason = None if breakdown else "updated_transactions_unavailable"
             elif jll_breakdown is not None:
                 breakdown = jll_breakdown
                 breakdown_basis = "bound_emitted_partition"
@@ -1978,8 +2114,7 @@ def verified_pipeline_summary(
             }:
                 require(breakdown is not None)
             result_rows.append(row)
-        for descriptor, name, limit, raw in snapshots:
-            require(safe._read_at(descriptor, name, limit)[0] == raw)
+        recheck_evidence()
         failed_sources = [s for s in selected_sources if s in set(failed)]
         pending_sources = [s for s in selected_sources if s in set(pending)]
         qualified_subset_sources = [row["source_key"] for row in result_rows if row.get("partial") is True]

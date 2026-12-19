@@ -53,9 +53,14 @@ def verified_rollback(run_dir, manifest, source):
     import cre_checkpoint_refresh as refresh
 
     try:
+        if refresh.matthews_partial_candidate(manifest, source):
+            return refresh.verified_matthews_partial_rollback(Path(run_dir), manifest)
         if refresh.dealflow_shortfall_candidate(manifest, source):
             from source_fields.cbre_dealflow_checkpoint import verify_rollback
             return verify_rollback(run_dir, manifest)
+        if refresh.avison_positive_candidate(manifest, source):
+            from avison.partition import SCOPE
+            return verified_subset_rollback(run_dir, manifest, source, SCOPE, "positive")
         if not eligible(manifest, source):
             return False
         root = Path(run_dir)
@@ -114,4 +119,38 @@ def verified_rollback(run_dir, manifest, source):
             for row in rows
         )
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, refresh.RefreshError):
+        return False
+
+
+def verified_subset_rollback(run_dir, manifest, source, scope, label):
+    """Requalify the coordinator's sealed zero-write proof after a settled error."""
+    from cre_checkpoint_refresh import (
+        manifest_database_target_sha256,
+        subset_ingest_arguments,
+    )
+    from source_evidence.automatic import _read_private
+
+    try:
+        checkpoint = manifest["sources"][source]
+        recovery, ingest = checkpoint["ingest_recovery"], checkpoint["ingest"]
+        relative = f"recovery/{source}-{label}-settlement.json"
+        if (ingest.get("additive") is not True or ingest.get("status_activation") is not False
+                or ingest.get("mark_missing") is not False or checkpoint["state"] != "settled_ingest_failed" or recovery.get("validation_path") != relative
+                or recovery.get("reason") != "settled_ingest_failure" or recovery.get("outcome") != "exact_rollback"
+                or recovery.get("replay_safe") is not True or type(ingest.get("rc")) is not int
+                or type(recovery.get("subprocess_rc")) is not int or recovery.get("readback_ok") is not False
+                or ingest["rc"] == 0 or ingest["rc"] != recovery.get("subprocess_rc")
+                or not ingest.get("finished_at") or ingest.get("attempt_id") != checkpoint.get("subset_ingest_attempt_id")
+                or not subset_ingest_arguments(run_dir, manifest, source)):
+            return False
+        raw = _read_private(run_dir / relative, 16384)
+        if len(raw) > 16384 or hashlib.sha256(raw).hexdigest() != recovery.get("validation_sha256"):
+            return False
+        report = json.loads(raw, object_pairs_hook=_unique_object)
+        if not isinstance(report, dict) or report.get("ok") is not False or report.get("whole_source_coverage") is not False:
+            return False
+        return report == {"kind": scope, "artifact_sha256": checkpoint["artifact"]["sha256"],
+            "generation_id": manifest["run_id"], "database_target_sha256": manifest_database_target_sha256(manifest),
+            "attempt_id": ingest["attempt_id"], "whole_source_coverage": False, "ok": False, "outcome": "exact_rollback"}
+    except (KeyError, TypeError, OSError, ValueError, RuntimeError):
         return False

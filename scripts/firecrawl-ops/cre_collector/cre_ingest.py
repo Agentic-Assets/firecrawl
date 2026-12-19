@@ -44,9 +44,15 @@ import sys
 import tempfile
 import unicodedata
 import uuid
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import Optional  # used in the "Optional[str]" string return annotations
 from urllib.parse import parse_qsl, quote, unquote_to_bytes, urlsplit, urlunsplit
+
+import cre_avison_lease_facts as avison_leases
+import cre_avison_price_visibility as avison_prices
+import cre_geo
 
 # Phase-2 data-lift: the shared text parsers live in cre_parse.py (the Python
 # mirror of lib/parse.ts), so the ingest, the monitor, and the WS2 backfill all
@@ -55,12 +61,17 @@ from urllib.parse import parse_qsl, quote, unquote_to_bytes, urlsplit, urlunspli
 # below (parse_lease_rates, parse_money, parse_size_text, is_sale_psf_text)
 # delegate to it without changing their observable to_row()-level behavior.
 import cre_parse
-import cre_geo
-import cre_avison_price_visibility as avison_prices
-import cre_avison_lease_facts as avison_leases
-from cre_document_boilerplate import document_boilerplate_sql
 from cre_artifact_scope import require_canonical_artifact
+from cre_document_boilerplate import document_boilerplate_sql
 from source_fields import rcm as rcm_fields
+from source_fields.image_refresh_sql import ordinary_image_refresh_sql
+from source_fields.postgres_input import (
+    has_invalid_json_text,
+    has_invalid_text,
+    normalized_display_changes,
+    project_stage_display_fields,
+    replace_invalid_text,
+)
 from source_fields.sql import RESERVED_KEY, build_field_updates
 
 # ---------------------------------------------------------------------------
@@ -892,6 +903,54 @@ def guard_row_coordinates(row):
     }
 
 
+def partial_postal_geo(row, listing):
+    """Only use a ZIP retained intact on the parent. Native fields can veto it."""
+    postal = row.get("zip")
+    if (not postal or str(listing.get("postalCode")) != postal
+            or (listing.get("state") and not row.get("state"))):
+        return dict.fromkeys(GEO_COLS)
+    return partial_insert_geo({"zip": postal, "state": row.get("state"), "country": listing.get("country")})
+
+
+def partial_insert_geo(row):
+    """Derive only from the location a partial writer admits for a new parent.
+
+    Never trust derived fields carried in an observation. Do not mutate the
+    source projection, which also binds identity and history checks.
+    """
+    state = norm_state(row.get("state"))
+    if row.get("state") and not state:
+        return dict.fromkeys(GEO_COLS)
+    for country in (row.get("country"), row.get("_geo_country")):
+        if country is None or country == "":
+            continue
+        code = re.sub(r"[^A-Z]", "", country.upper()) if isinstance(country, str) else ""
+        if code not in _GEO_US_COUNTRIES:
+            return dict.fromkeys(GEO_COLS)
+        if code in {"PR", "PUERTORICO"}:
+            if state and state != "PR":
+                return dict.fromkeys(GEO_COLS)
+            state = "PR"
+    postal = row.get("zip")
+    if not postal and row.get("lat") is None:
+        return dict.fromkeys(GEO_COLS)
+    if postal and (not isinstance(postal, str) or not re.fullmatch(r"[0-9]{5}(?:-?[0-9]{4})?", postal.strip())):
+        return dict.fromkeys(GEO_COLS)
+    match = _geo_crosswalk().by_zip(postal) if postal else None
+    if match and state and match["state"] != state:
+        return dict.fromkeys(GEO_COLS)
+    location = {
+        "state": state or (match and match["state"]),
+        "zip": postal,
+        "lat": coordinate_or_none(row.get("lat"), 90),
+        "lng": coordinate_or_none(row.get("lng"), 180),
+    }
+    guard_row_coordinates(location)
+    if location.get("extra_facts", {}).get("coordinates_rejected", {}).get("reason") == "outside_listing_state":
+        return dict.fromkeys(GEO_COLS)
+    return derive_row_geo(location)
+
+
 def derive_row_geo(row):
     """Return the staged geo bundle for one row: county, CBSA and geo_source.
 
@@ -1189,6 +1248,11 @@ def strict_full_source_scope(
     if (source_key == "colliers-main" and not allow_colliers_main_unavailable
             and colliers_main_retains_observations(matching)):
         raise ValueError("colliers_main_retained_unavailable_members")
+    if source_key == "newmark":
+        from source_fields.newmark_mirrors import validate_mirrors
+
+        if validate_mirrors(data):
+            raise ValueError("newmark_mirrors_additive_only")
     transactions = [entry.get("transaction") for entry in matching]
     if (
         len(matching) != len(expected_transactions)
@@ -2717,7 +2781,7 @@ def _safe_jll_freshness_provenance(value):
     projected = {}
     for key, allowed in _JLL_SAFE_FRESHNESS_VALUES.items():
         candidate = value.get(key)
-        if candidate in allowed:
+        if isinstance(candidate, str) and candidate in allowed:
             projected[key] = candidate
     generation = _safe_jll_generation_id(value.get("generationId"))
     if generation is not None:
@@ -2751,6 +2815,15 @@ def _safe_jll_withheld_projection(value, pricing):
     projected = {
         key: item for key, item in raw.items() if key in _JLL_WITHHELD_TOP_LEVEL
     }
+    # The writer needs these markers to protect prior children and detail time.
+    # Provider error messages can disclose prices, so retain only booleans.
+    if "detailError" in raw:
+        projected["detailError"] = True
+    if raw.get("preserveChildCollections") is True or raw.get("preserveChildCollections") == "true":
+        projected["preserveChildCollections"] = True
+    sparse = "detailError" in projected or projected.get("preserveChildCollections")
+    if sparse:
+        projected.pop("detailObservedAt", None)
     inventory = _safe_jll_inventory_observation(raw.get("inventoryObservedAt"))
     if inventory is None:
         projected.pop("inventoryObservedAt", None)
@@ -2790,6 +2863,9 @@ def _safe_jll_withheld_projection(value, pricing):
         else:
             projected.pop(key, None)
     freshness = _safe_jll_freshness_provenance(raw.get("freshnessProvenance"))
+    if sparse and freshness:
+        # Keep the inventory's run identity, without claiming successful detail.
+        freshness = {k: v for k, v in freshness.items() if k == "generationId"}
     if freshness:
         projected["freshnessProvenance"] = freshness
     else:
@@ -3589,6 +3665,12 @@ def _merge_child_collections(collection, primary, secondary):
 def merge_rows(a, b):
     """Merge two staged rows for the same (slug, external_id) within a batch."""
     from source_fields.merge import merge_building_candidates
+
+    # Choose among writable display fields before the first-pass/longest-value
+    # rules. Keep the original observations for the raw-data merge below.
+    a.update(normalized_display_changes(a))
+    if incoming_changes := normalized_display_changes(b):
+        b = {**b, **incoming_changes}
     avison_prose = avison_prices.mixed_prose_snapshot(a, b)
     a["source_field_building"], a["_source_building_conflicts"] = merge_building_candidates(a, b)
     prior_candidate, incoming_candidate = a.get("source_field_count"), b.get("source_field_count")
@@ -3826,25 +3908,6 @@ def validate_duplicate_identity_before_merge(a, b):
 # ---------------------------------------------------------------------------
 
 
-# PostgreSQL text and jsonb cannot hold U+0000: a NUL in a text field cuts the
-# psql input line, and the jsonb escape \u0000 is rejected. Either aborts the
-# whole ingest transaction, so every staged string (jsonb keys and values
-# included) carries U+FFFD in its place. Replacing rather than deleting keeps
-# two otherwise-equal identities distinct.
-NUL_REPLACEMENT = "\ufffd"
-
-
-def _replace_nul(value):
-    """Return a JSON value with U+0000 replaced in every string and key."""
-    if isinstance(value, str):
-        return value.replace("\x00", NUL_REPLACEMENT)
-    if isinstance(value, dict):
-        return {_replace_nul(key): _replace_nul(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_replace_nul(item) for item in value]
-    return value
-
-
 def copy_field(v):
     """Encode one value for PostgreSQL COPY text format."""
     if v is None:
@@ -3855,10 +3918,12 @@ def copy_field(v):
         v = int(v)
     if isinstance(v, (dict, list)):
         encoded = json.dumps(v, ensure_ascii=False, separators=(",", ":"))
-        if "\\u0000" in encoded:
-            encoded = json.dumps(_replace_nul(v), ensure_ascii=False, separators=(",", ":"))
+        if "\\u0000" in encoded and has_invalid_json_text(v):
+            raise ValueError("unrepresentable PostgreSQL JSON text in staged input")
         v = encoded
-    s = str(v).replace("\x00", NUL_REPLACEMENT)
+    s = str(v)
+    if has_invalid_text(s):
+        raise ValueError("unrepresentable PostgreSQL text in staged input")
     return (
         s.replace("\\", "\\\\")
         .replace("\t", "\\t")
@@ -4037,6 +4102,15 @@ def stage_json_value(column, value):
     if domain.get("integer") and isinstance(value, float):
         return int(value)
     return value
+
+
+def stage_json_row(row):
+    """Return a staged row with domain fields ready for PostgreSQL JSON casts."""
+    return {
+        column: stage_json_value(column, value) if column in STAGE_VALUE_DOMAINS else value
+        for column, value in row.items()
+    }
+
 
 INVENTORY_ONLY_COLS = [
     "slug",
@@ -4220,6 +4294,8 @@ def build_sql(
     interra_identity_binding=None,
     buildout_partial_attempt=None,
     essex_positive_claims=None,
+    *,
+    write_line=None,
 ):
     def daum_marker(payload):
         if not isinstance(payload, dict):
@@ -4535,6 +4611,15 @@ WHERE p.image_id IS NULL;
     essex_id_list = ", ".join(sql_lit(key) for key in sorted(essex_positive_ids))
     essex_positive_source = (f"s.slug='essex-realty' AND s.external_id IN ({essex_id_list})"
                              if essex_positive_ids else "FALSE")
+    additive_children = essex_positive_source
+    preserve_existing_assets = ""
+    if daum_verified_subset_claims and "inventory_excluded_count" in daum_verified_subset_claims["binding"]:
+        # Stable cards prove positive observations only. Retain prior children,
+        # primary images and contact details even when today's detail succeeded.
+        additive_children = "s.slug='daum-commercial'"
+        # A repeated card is no authority to rewrite an existing asset label,
+        # order or observation clock. The insert paths still add new URLs.
+        preserve_existing_assets = " AND s.slug <> 'daum-commercial'"
     essex_positive_target = (f"EXCLUDED.external_id IN ({essex_id_list}) AND "
                              "EXISTS (SELECT 1 FROM credeals.cre_brokerages WHERE id=EXCLUDED.brokerage_id "
                              "AND slug='essex-realty')" if essex_positive_ids else "FALSE")
@@ -4626,8 +4711,16 @@ WHERE p.image_id IS NULL;
         "EXISTS (SELECT 1 FROM credeals.cre_brokerages sb WHERE sb.id=EXCLUDED.brokerage_id AND " +
         inventory_preserve_sql + ")"
     )
+    ordinary_image_refresh = not any((
+        targeted, inventory_preserve_enrichment_ids, mark_missing_slugs,
+        inventory_only_rows, inventory_only_scopes, colliers_first_party_transition,
+        image_transition_binding, transwestern_image_transition_binding,
+        daum_verified_subset_claims, pyramid_verified_subset_claims,
+        pyramid_guard_binding, jll_guard_binding, newmark_page_attempt,
+        buildout_observation_context, interra_identity_binding,
+    )) and any(row["slug"] != "jll" and row.get("images") for row in rows)
     lines = []
-    w = lines.append
+    w = lines.append if write_line is None else write_line
     staged_source_key_sql = source_key_sql("s", "b")
     buildout_source_keys_sql = ", ".join(f"'{key}'" for key in sorted(BUILDOUT_SOURCE_KEYS))
     live_source_key_sql = source_key_sql("l", "b")
@@ -4764,8 +4857,17 @@ CREATE TEMP TABLE _stage (
     county text, cbsa_code text, cbsa_name text, geo_source text
 ) ON COMMIT DROP;""")
     w(f"COPY _stage ({', '.join(STAGE_COLS)}) FROM stdin;")
-    for r in rows:
-        w("\t".join(copy_field(r[c]) for c in STAGE_COLS))
+    projected_fields = {}
+    for row in rows:
+        projected = project_stage_display_fields(row)
+        for column in STAGE_COLS:
+            if projected[column] is not row[column]:
+                projected_fields[column] = projected_fields.get(column, 0) + 1
+        w("\t".join(copy_field(projected[c]) for c in STAGE_COLS))
+    if projected_fields:
+        fields = ", ".join(f"{field}={count}" for field, count in sorted(projected_fields.items()))
+        print(f"warning: projected optional PostgreSQL text; source artifact retains originals ({fields})",
+              file=sys.stderr)
     w("\\.")
 
     w("""
@@ -4811,7 +4913,7 @@ CREATE TEMP TABLE _jobmeta (
                     jm["discovered"],
                     jm["saved"],
                     jm["errors"],
-                    jm["notes"],
+                    replace_invalid_text(jm["notes"]) if isinstance(jm["notes"], str) else jm["notes"],
                     jm["job_id"],
                     jm["artifact_run_key"],
                     started_at,
@@ -5006,7 +5108,10 @@ ON CONFLICT (brokerage_id, external_id) DO UPDATE SET
   last_seen = EXCLUDED.last_seen,
   last_enumerated_at = EXCLUDED.last_enumerated_at
 WHERE EXCLUDED.last_enumerated_at > si.last_enumerated_at;
+""")
 
+    if any(row["slug"] == "cbre" for row in rows):
+        w("""
 -- CBRE Deal Flow may expose the same provider `pv` token under agreement,
 -- brochure, legacy landing, and modern landing paths. Reconcile by the
 -- provider token rather than the full URL. Prefer one active identity; when no
@@ -5060,7 +5165,9 @@ WHERE s.slug = e.slug
   )
   AND jsonb_path_exists(s.raw_data, '$.**.sourceKey ? (@ == "cbre-dealflow")')
   AND s.external_id IS DISTINCT FROM e.external_id;
+""")
 
+    w("""
 CREATE TEMP TABLE _src ON COMMIT DROP AS
 SELECT b.id AS brokerage_id, s.*
 FROM _stage s JOIN credeals.cre_brokerages b ON b.slug = s.slug;""")
@@ -5102,23 +5209,26 @@ DELETE FROM _src s USING _daum_identity_held h
 -- brokerage slug, so a child regression in one source cannot be hidden by a
 -- sibling source sharing the brokerage.
 CREATE TEMP TABLE _ingest_child_sources ON COMMIT DROP AS
-SELECT DISTINCT source_key
+SELECT DISTINCT brokerage_id, source_key
 FROM (
-  SELECT {staged_source_key_sql} AS source_key
+  SELECT s.brokerage_id, {staged_source_key_sql} AS source_key
   FROM _src s
   JOIN credeals.cre_brokerages b ON b.id = s.brokerage_id
 ) staged_sources
 WHERE source_key IS NOT NULL;
+-- Temporary tables start without statistics. Give the planner the actual
+-- feed size before it chooses between scoped probes and a full child scan.
+ANALYZE _ingest_child_sources;
 
+-- Each canonical source key belongs to one brokerage. Restrict by that ID
+-- before resolving source keys, then keep the exact folded-feed comparison.
 CREATE TEMP TABLE _active_child_scope_before ON COMMIT DROP AS
-SELECT listing_id, source_key
-FROM (
-  SELECT l.id AS listing_id, {live_source_key_sql} AS source_key
-  FROM credeals.cre_listings l
-  JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
-  WHERE l.deleted_at IS NULL
-) active
-JOIN _ingest_child_sources ingest_scope USING (source_key);
+SELECT l.id AS listing_id, ingest_scope.source_key
+FROM _ingest_child_sources ingest_scope
+JOIN credeals.cre_listings l ON l.brokerage_id = ingest_scope.brokerage_id
+JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
+WHERE l.deleted_at IS NULL AND {live_source_key_sql} = ingest_scope.source_key;
+ANALYZE _active_child_scope_before;
 
 -- Snapshot per-listing counts before mutation. The final guard compares only
 -- parents that remain active after reconciliation: a legitimately retired
@@ -5126,22 +5236,25 @@ JOIN _ingest_child_sources ingest_scope USING (source_key);
 -- a retained parent must still fail the whole transaction.
 CREATE TEMP TABLE _child_counts_by_listing_before ON COMMIT DROP AS
 SELECT a.listing_id, a.source_key, 'contacts'::text AS child_type,
-       count(c.id)::bigint AS child_count
+       count(c.listing_id)::bigint AS child_count
 FROM _active_child_scope_before a
 LEFT JOIN credeals.cre_listing_contacts c ON c.listing_id = a.listing_id
 GROUP BY a.listing_id, a.source_key
 UNION ALL
-SELECT a.listing_id, a.source_key, 'documents'::text, count(d.id)::bigint
+SELECT a.listing_id, a.source_key, 'documents'::text, count(d.listing_id)::bigint
 FROM _active_child_scope_before a
 LEFT JOIN credeals.cre_listing_documents d ON d.listing_id = a.listing_id
   AND NOT {boilerplate_document_sql}
 GROUP BY a.listing_id, a.source_key
 UNION ALL
-SELECT a.listing_id, a.source_key, 'images'::text, count(i.id)::bigint
+SELECT a.listing_id, a.source_key, 'images'::text, count(i.listing_id)::bigint
 FROM _active_child_scope_before a
 LEFT JOIN credeals.cre_listing_images i ON i.listing_id = a.listing_id
 GROUP BY a.listing_id, a.source_key;
+""")
 
+    if colliers_first_party_transition:
+        w(f"""
 -- Colliers' legacy renderer captured image size variants, malformed entity
 -- suffixes, and recommendation-carousel images on unrelated parents. Preserve
 -- the distinct underlying asset baseline before any child replacement so the
@@ -5156,14 +5269,16 @@ SELECT count(DISTINCT regexp_replace(
 FROM _active_child_scope_before a
 JOIN credeals.cre_listing_images i ON i.listing_id = a.listing_id
 WHERE a.source_key = 'colliers-main';
+""")
 
+    w("""
 DO $$ BEGIN
   IF EXISTS (
     SELECT 1
     WHERE to_regclass('credeals.cre_listing_media') IS NOT NULL
   ) THEN
     INSERT INTO _child_counts_by_listing_before
-    SELECT a.listing_id, a.source_key, 'media', count(m.id)
+    SELECT a.listing_id, a.source_key, 'media', count(m.listing_id)
     FROM _active_child_scope_before a
     LEFT JOIN credeals.cre_listing_media m ON m.listing_id = a.listing_id
     GROUP BY a.listing_id, a.source_key;
@@ -5173,7 +5288,7 @@ DO $$ BEGIN
     WHERE to_regclass('credeals.cre_listing_links') IS NOT NULL
   ) THEN
     INSERT INTO _child_counts_by_listing_before
-    SELECT a.listing_id, a.source_key, 'links', count(k.id)
+    SELECT a.listing_id, a.source_key, 'links', count(k.listing_id)
     FROM _active_child_scope_before a
     LEFT JOIN credeals.cre_listing_links k ON k.listing_id = a.listing_id
     GROUP BY a.listing_id, a.source_key;
@@ -5648,6 +5763,11 @@ WITH ins AS (
              WHEN {essex_positive_source}
                THEN raw_data || jsonb_build_object('latestEssexPositiveObservation', raw_data::text)
              WHEN {jll_prior_partial_source_sql} THEN raw_data
+             -- Keep the canonical privacy marker above any sparse observation.
+             WHEN s.slug='jll' AND EXISTS (
+               SELECT 1 FROM credeals.cre_brokerages b
+               WHERE b.id=s.brokerage_id AND {jll_price_withheld_stage_sql}
+             ) THEN raw_data
              -- A first-seen Newmark detail is not an inventory observation.
              -- Preserve its sparse source facts without manufacturing a feed
              -- clock or nesting them under latestInventoryObservation. Existing
@@ -5872,6 +5992,8 @@ WITH ins AS (
                                     WHERE jb.id=EXCLUDED.brokerage_id AND jb.slug='jll')
                                 THEN EXCLUDED.scraped_at
                               WHEN {jll_prior_partial_target_sql} THEN EXCLUDED.scraped_at
+                              WHEN EXCLUDED.scraped_at IS NULL AND {jll_price_withheld_row_sql}
+                                THEN t.scraped_at
                               WHEN EXCLUDED.raw_data#>>'{avisonRetainedPrior,state}' = 'snapshot_limit'
                                 AND EXISTS (SELECT 1 FROM credeals.cre_brokerages avb WHERE avb.id=EXCLUDED.brokerage_id AND avb.slug='avison-young')
                                 THEN t.scraped_at
@@ -5907,6 +6029,8 @@ WITH ins AS (
                               ELSE EXCLUDED.scraped_at
                             END,
         raw_data          = CASE
+                              -- Prior public prices must not survive a sparse withheld observation.
+                              WHEN {jll_price_withheld_row_sql} THEN EXCLUDED.raw_data
                               WHEN {essex_positive_target}
                                 THEN COALESCE(t.raw_data, '{}'::jsonb) || jsonb_build_object(
                                   'latestEssexPositiveObservation', EXCLUDED.raw_data->'latestEssexPositiveObservation')
@@ -6366,17 +6490,23 @@ ON CONFLICT DO NOTHING;
     if buildout_observation_fragment:
         w(buildout_observation_fragment)
 
+    image_comparison = (
+        ordinary_image_refresh_sql(tw_image_primary, tw_image_order)
+        if ordinary_image_refresh else ""
+    )
+    image_refresh = "_image_replacements" if image_comparison else "_child_refresh"
+    image_comparison_inputs = ", s.slug, s.images" if image_comparison else ""
     w(f"""-- Children: refresh wholesale only when the latest source row completed a
 -- detail pass. This protects previously good documents/images/contacts from
 -- transient errors and from deliberate API-only/base refresh modes.
 CREATE TEMP TABLE _child_refresh ON COMMIT DROP AS
-SELECT DISTINCT u.id
+SELECT DISTINCT u.id{image_comparison_inputs}
 FROM _up u
 JOIN _src s USING (brokerage_id, external_id)
 WHERE NOT jsonb_path_exists(s.raw_data, '$.**.detailError')
   AND NOT ({avison_price_sql.get('transition_predicate', 'false')})
   AND (
-    (NOT ({essex_positive_source}) AND NOT jsonb_path_exists(
+    (NOT ({additive_children}) AND NOT jsonb_path_exists(
       s.raw_data,
       '$.**.preserveChildCollections ? (@ == true || @ == "true")'
     ))
@@ -6396,16 +6526,23 @@ CREATE TEMP TABLE _child_additive ON COMMIT DROP AS
 SELECT DISTINCT u.id
 FROM _up u
 JOIN _src s USING (brokerage_id, external_id)
-JOIN _prior_vals p
+LEFT JOIN _prior_vals p
   ON p.brokerage_id = s.brokerage_id
  AND p.external_id = s.external_id
-WHERE ({avison_price_sql.get('transition_predicate', 'false')})
-   OR ({essex_positive_source})
+-- A first-seen, withheld JLL card with a detail error is excluded from
+-- wholesale refresh. Its sanitized card children still belong to the new row.
+WHERE (p.id IS NOT NULL OR (
+          s.slug='jll' AND jsonb_path_exists(s.raw_data, '$.**.detailError')
+          AND EXISTS (SELECT 1 FROM credeals.cre_brokerages b
+                      WHERE b.id=s.brokerage_id AND {jll_price_withheld_stage_sql})
+      ))
+  AND (({avison_price_sql.get('transition_predicate', 'false')})
+   OR ({additive_children})
    OR jsonb_path_exists(s.raw_data, '$.**.detailError')
    OR jsonb_path_exists(
         s.raw_data,
         '$.**.preserveChildCollections ? (@ == true || @ == "true")'
-      );
+      ));
 
 -- A current JLL withholding control is a privacy boundary even when the
 -- detail request failed.  Such rows take the additive path above, which
@@ -6469,7 +6606,7 @@ FROM _up u
 JOIN credeals.cre_brokerages b ON b.id=u.brokerage_id
 WHERE u.brokerage_id=s.brokerage_id AND u.external_id=s.external_id
   AND ((b.slug='jll' AND {jll_partial_source_sql} AND s.raw_data->>'sourceKey'='jll-investor')
-       OR ({essex_positive_source}))
+       OR ({additive_children}))
   AND jsonb_typeof(s.images)='array';
 
 -- Partial observations retain prior contact facts when they conflict; the new
@@ -6484,7 +6621,7 @@ WHERE (b.slug = 'daum-commercial'
        AND s.raw_data->'daumUnknownTenure' = 'true'::jsonb)
    OR (b.slug = 'jll' AND s.raw_data->>'sourceKey' = 'jll-investor'
        AND {jll_partial_source_sql})
-   OR ({essex_positive_source});
+   OR ({additive_children});
 
 -- Preserve every observed contact in raw_data; choose the first matching
 -- identity for canonical child writes so duplicates in one batch cannot race
@@ -6528,9 +6665,9 @@ SELECT id FROM _child_additive
 UNION
 SELECT id FROM _contact_preserve;
 
-DELETE FROM credeals.cre_listing_contacts  WHERE listing_id IN (SELECT id FROM _contact_refresh);
+{image_comparison}DELETE FROM credeals.cre_listing_contacts  WHERE listing_id IN (SELECT id FROM _contact_refresh);
 DELETE FROM credeals.cre_listing_documents WHERE listing_id IN (SELECT id FROM _child_refresh);
-DELETE FROM credeals.cre_listing_images    WHERE listing_id IN (SELECT id FROM _child_refresh);
+DELETE FROM credeals.cre_listing_images    WHERE listing_id IN (SELECT id FROM {image_refresh});
 
 DO $$ BEGIN
   IF EXISTS (
@@ -6613,7 +6750,7 @@ SELECT u.id, x->>'url', {tw_image_primary},
 FROM _up u
 JOIN _src s USING (brokerage_id, external_id)
 CROSS JOIN LATERAL jsonb_array_elements(s.images) x
-WHERE u.id IN (SELECT id FROM _child_refresh)
+WHERE u.id IN (SELECT id FROM {image_refresh})
   AND jsonb_typeof(s.images) = 'array' AND x->>'url' IS NOT NULL;
 
 -- Sparse existing rows: upsert the contacts and images that were observed on
@@ -6842,7 +6979,7 @@ FROM _up u
 JOIN _src s USING (brokerage_id, external_id)
 CROSS JOIN LATERAL jsonb_array_elements(s.images) x
 WHERE u.id IN (SELECT id FROM _child_additive)
-  {tw_additive_filter}
+  {tw_additive_filter}{preserve_existing_assets}
   AND i.listing_id = u.id
   AND jsonb_typeof(s.images) = 'array'
   AND COALESCE((x->>'isPrimary')::boolean, false);
@@ -6853,7 +6990,7 @@ WITH incoming AS (
   JOIN _src s USING (brokerage_id, external_id)
   CROSS JOIN LATERAL jsonb_array_elements(s.images) x
   WHERE u.id IN (SELECT id FROM _child_additive)
-    {tw_additive_filter}
+    {tw_additive_filter}{preserve_existing_assets}
     AND jsonb_typeof(s.images) = 'array'
     AND x->>'url' IS NOT NULL
 )
@@ -6886,7 +7023,7 @@ WITH incoming AS (
   FROM _up u
   JOIN _src s USING (brokerage_id, external_id)
   CROSS JOIN LATERAL jsonb_array_elements(s.documents) x
-  WHERE u.id IN (SELECT id FROM _child_additive)
+  WHERE u.id IN (SELECT id FROM _child_additive){preserve_existing_assets}
     AND jsonb_typeof(s.documents) = 'array'
     AND x->>'url' IS NOT NULL
 )
@@ -7269,6 +7406,7 @@ SELECT before.listing_id, before.source_key
 FROM _active_child_scope_before before
 JOIN credeals.cre_listings l ON l.id = before.listing_id
 WHERE l.deleted_at IS NULL;
+ANALYZE _retained_child_scope_after;
 
 CREATE TEMP TABLE _child_counts_before (
   source_key text NOT NULL,
@@ -7292,18 +7430,18 @@ CREATE TEMP TABLE _child_counts_after (
 ) ON COMMIT DROP;
 
 INSERT INTO _child_counts_after
-SELECT a.source_key, 'contacts', count(c.id)
+SELECT a.source_key, 'contacts', count(c.listing_id)
 FROM _retained_child_scope_after a
 LEFT JOIN credeals.cre_listing_contacts c ON c.listing_id = a.listing_id
 GROUP BY a.source_key
 UNION ALL
-SELECT a.source_key, 'documents', count(d.id)
+SELECT a.source_key, 'documents', count(d.listing_id)
 FROM _retained_child_scope_after a
 LEFT JOIN credeals.cre_listing_documents d ON d.listing_id = a.listing_id
   AND NOT {boilerplate_document_sql}
 GROUP BY a.source_key
 UNION ALL
-SELECT a.source_key, 'images', count(i.id)
+SELECT a.source_key, 'images', count(i.listing_id)
 FROM _retained_child_scope_after a
 LEFT JOIN credeals.cre_listing_images i ON i.listing_id = a.listing_id
 GROUP BY a.source_key;
@@ -7314,7 +7452,7 @@ DO $$ BEGIN
     WHERE to_regclass('credeals.cre_listing_media') IS NOT NULL
   ) THEN
     INSERT INTO _child_counts_after
-    SELECT a.source_key, 'media', count(m.id)
+    SELECT a.source_key, 'media', count(m.listing_id)
     FROM _retained_child_scope_after a
     LEFT JOIN credeals.cre_listing_media m ON m.listing_id = a.listing_id
     GROUP BY a.source_key;
@@ -7324,7 +7462,7 @@ DO $$ BEGIN
     WHERE to_regclass('credeals.cre_listing_links') IS NOT NULL
   ) THEN
     INSERT INTO _child_counts_after
-    SELECT a.source_key, 'links', count(k.id)
+    SELECT a.source_key, 'links', count(k.listing_id)
     FROM _retained_child_scope_after a
     LEFT JOIN credeals.cre_listing_links k ON k.listing_id = a.listing_id
     GROUP BY a.source_key;
@@ -7369,7 +7507,10 @@ BEGIN
       'checkpoint child quality regression before commit: %',
       regressions;
   END IF;
+""")
 
+    if colliers_first_party_transition:
+        w(f"""
   -- The retired rendered-page parser attached recommendation-carousel images,
   -- size variants, and malformed &quot; suffixes to unrelated Colliers parents.
   -- A fully reconciled first-party record transition therefore compares unique
@@ -7420,6 +7561,8 @@ BEGIN
     END IF;
 {image_outcome_sql}
   END IF;
+""")
+    w("""
 END $$;
 """)
     if interra_identity_binding is not None:
@@ -7462,7 +7605,25 @@ FROM credeals.cre_listings l
 JOIN credeals.cre_brokerages b ON b.id = l.brokerage_id
 GROUP BY 1 ORDER BY 1;
 """)
-    return "\n".join(lines)
+    if write_line is None:
+        return "\n".join(lines)
+
+
+def _stream_sql(path, generate):
+    """Publish only complete SQL, matching the in-memory builder's newline join."""
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as staging:
+        with tempfile.NamedTemporaryFile("w", dir=staging, encoding="utf-8", delete=False) as output:
+            first = True
+
+            def write_line(line):
+                nonlocal first
+                if not first:
+                    output.write("\n")
+                first = False
+                output.write(line)
+
+            generate(write_line=write_line)
+        os.replace(output.name, path)
 
 
 def sql_lit(s):
@@ -8363,11 +8524,14 @@ def main():
                 or set(page_claim) != {"id", "claimedAt", "attempts", "brokerageId"}):
             sys.exit("refusing invalid Newmark page claim")
         newmark_page_claim = {**page_claim, "externalId": item.get("externalId"), "url": item.get("url")}
+    staged_inputs = []
     for path in args.inputs:
         with open(path, "rb") as f:
             image_transition_input = f.read()
+        input_digest = hashlib.sha256(image_transition_input).hexdigest()
+        staged_inputs.append((path, input_digest))
         if (interra_binding is not None
-                and hashlib.sha256(image_transition_input).hexdigest() != interra_binding["artifact_sha256"]):
+                and input_digest != interra_binding["artifact_sha256"]):
             raise ValueError("Interra checkpoint artifact changed before staging")
         data = json.loads(image_transition_input)
         # Franklin card subsets require a future, exact guarded claims lane.
@@ -8384,7 +8548,7 @@ def main():
         if cushman_partial_marked(data) != (cushman_partial_claims is not None):
             sys.exit("refusing Cushman partial artifact without guarded checkpoint admission")
         if (cushman_partial_claims is not None
-                and hashlib.sha256(image_transition_input).hexdigest() != cushman_partial_claims["artifact_sha256"]):
+                and input_digest != cushman_partial_claims["artifact_sha256"]):
             sys.exit("Cushman partial artifact changed after gate revalidation")
         if data.get("schema") == "foundry-existing-active-peers/v1":
             sys.exit("refusing Foundry positive artifact without guarded checkpoint admission")
@@ -8395,13 +8559,13 @@ def main():
         if is_lyon_partial != (lyon_partial_claims is not None):
             sys.exit("refusing Lyon partial artifact without guarded checkpoint admission")
         if (lyon_partial_claims is not None and
-                hashlib.sha256(image_transition_input).hexdigest() != lyon_partial_claims["binding"]["artifact_sha256"]):
+                input_digest != lyon_partial_claims["binding"]["artifact_sha256"]):
             sys.exit("Lyon partial artifact changed after gate revalidation")
         is_colliers_partial = data.get("schema") == "colliers-partial-window/v1"
         if is_colliers_partial != (colliers_partial_claims is not None):
             sys.exit("refusing Colliers partial artifact without guarded checkpoint admission")
         if (colliers_partial_claims is not None and
-                hashlib.sha256(image_transition_input).hexdigest() != colliers_partial_claims["binding"]["artifact_sha256"]):
+                input_digest != colliers_partial_claims["binding"]["artifact_sha256"]):
             sys.exit("Colliers partial artifact changed after gate revalidation")
         if data.get("artifactKind") == RETIRED_OM_PARSE_ARTIFACT_KIND:
             sys.exit(
@@ -8417,7 +8581,7 @@ def main():
         if is_jll_partial != (jll_partial_claims is not None and not complete_jll_capture):
             sys.exit("refusing JLL partial artifact without its guarded claims")
         if (jll_partial_claims is not None
-                and hashlib.sha256(image_transition_input).hexdigest() != jll_partial_claims["binding"]["artifact_sha256"]):
+                and input_digest != jll_partial_claims["binding"]["artifact_sha256"]):
             sys.exit("JLL partial artifact changed after gate revalidation")
         is_pyramid_subset = any(
             isinstance(entry, dict) and isinstance(entry.get("currentInventoryProof"), dict)
@@ -8427,7 +8591,7 @@ def main():
         # the target identity probe finds holds or native identity transitions.
         if is_pyramid_subset and pyramid_subset_claims is None:
             sys.exit("refusing Pyramid subset without its guarded claims")
-        if pyramid_subset_claims is not None and hashlib.sha256(image_transition_input).hexdigest() != pyramid_subset_claims["binding"]["artifact_sha256"]:
+        if pyramid_subset_claims is not None and input_digest != pyramid_subset_claims["binding"]["artifact_sha256"]:
             sys.exit("Pyramid subset artifact changed after gate revalidation")
         is_daum_subset = any(
             isinstance(entry, dict) and isinstance(entry.get("currentInventoryProof"), dict)
@@ -8437,7 +8601,7 @@ def main():
             sys.exit("refusing DAUM subset without its explicit guarded claims")
         if daum_subset_claims is not None:
             from pathlib import Path
-            if hashlib.sha256(image_transition_input).hexdigest() != daum_subset_claims["binding"]["artifact_sha256"]:
+            if input_digest != daum_subset_claims["binding"]["artifact_sha256"]:
                 sys.exit("DAUM subset artifact changed after gate revalidation")
         run_meta = data.get("runMeta") or {}
         is_matthews_enrich = run_meta.get("mode") == "enrich" and any(
@@ -8470,9 +8634,9 @@ def main():
         except ValueError as exc:
             sys.exit(f"refusing strict freshness artifact: {exc}")
         from source_fields.buildout import qualified_counts
-        field_candidates = qualified_counts(data, hashlib.sha256(image_transition_input).hexdigest())
+        field_candidates = qualified_counts(data, input_digest)
         from source_fields.transwestern import qualified_building_fields
-        building_candidates = qualified_building_fields(data, hashlib.sha256(image_transition_input).hexdigest())
+        building_candidates = qualified_building_fields(data, input_digest)
         if is_matthews_enrich and targeted_claims is None:
             sys.exit("refusing strict freshness Matthews enrichment without caller-bound targeted claims")
         has_colliers_main = any(
@@ -8815,7 +8979,11 @@ def main():
         )
     ]
 
+    # Bind the independent disk readback to the bytes used to build these rows.
     artifact_run_key, _ = artifact_run_identity(args.inputs)
+    staged_key, _ = artifact_run_identity_from_digests(digest for _, digest in sorted(staged_inputs))
+    if artifact_run_key != staged_key:
+        sys.exit("refusing ingest: input artifact changed during staging")
     if (interra_binding is not None
             and artifact_run_key != artifact_run_identity_from_digests([interra_binding["artifact_sha256"]])[0]):
         raise ValueError("Interra checkpoint job identity differs")
@@ -8933,7 +9101,8 @@ def main():
         if history_holds != context["history_holds"]:
             sys.exit("Colliers partial history partition changed")
     else:
-        sql = build_sql(
+        generate = partial(
+            build_sql,
             rows,
             job_meta,
             started_at,
@@ -8964,6 +9133,8 @@ def main():
             buildout_partial_attempt=(args.checkpoint_ingest_attempt
                                      if args.checkpoint_buildout_partition else None),
         )
+        if cushman_partial_claims is not None:
+            sql = generate()
 
     print(
         f"staged listings: {len(rows)}; inventory-only index rows: "
@@ -8983,8 +9154,13 @@ def main():
         with os.fdopen(descriptor, "w") as f:
             f.write(sql)
     else:
-        with open(sql_path, "w") as f:
-            f.write(sql)
+        try:
+            _stream_sql(sql_path, generate)
+        except BaseException:
+            if not args.keep_artifacts:
+                with suppress(OSError):
+                    os.rmdir(out_dir)  # Only our own empty staging directory.
+            raise
     print(
         f"sql: {sql_path} ({os.path.getsize(sql_path) / 1e6:.1f} MB)", file=sys.stderr
     )

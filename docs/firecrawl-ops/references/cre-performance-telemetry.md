@@ -54,6 +54,57 @@ adapter or helper and reuse a proven family fix where its contract applies.
 The [source-module instructions](../../../scripts/firecrawl-ops/cre_collector/sources/AGENTS.md)
 own that implementation and regression-test guidance.
 
+## Offline source-worker comparison
+
+[AGENTIC-6912](https://linear.app/agenticassets/issue/AGENTIC-6912) compares the
+existing scheduler at two, three and four collection slots. In the standalone
+collector test clone, run:
+
+```bash
+cd scripts/firecrawl-ops/cre_collector
+python3 -m pytest -q -s tests/test_cre_bounded_pipeline.py -k offline_matched_workers
+```
+
+The synthetic fixtures run the bounded scheduler, provider lanes, pending
+output accounting and collection polling through serial publication. Stubbed
+collection, ingest and readback use a deterministic clock. The test reports
+dispatch, observation and verification times by feed and checks exact source
+membership at each phase. It measures scheduler behavior, with no broker
+requests, database work or production resource measurements.
+
+| Simulated case | Two slots | Three slots | Four slots |
+| --- | ---: | ---: | ---: |
+| Publisher contention, total / last small feed | 84.05 s / 76.00 s | 66.90 s / 43.75 s | 66.90 s / 15.20 s |
+| Disk backpressure, total / last small feed | 84.80 s / 76.75 s | 74.10 s / 55.70 s | 69.25 s / 54.80 s |
+
+Putting the shortest feeds first brought the last small-feed verification to
+15.20 s in both cases, while extending whole-run completion in all six matched
+comparisons. The existing `--pipeline --source-workers` opt-in is sufficient for
+testing higher widths when you have comparable live scope and readback. Match
+the effective provider settings, source coverage, field fidelity, error rates
+and resource pressure before treating any elapsed difference as operational
+evidence.
+
+### Comparing order at two workers
+
+For a fresh, uncapped two-worker pipeline only, `--duration-priority` compares
+one long collection first followed by short collections. It changes dispatch
+only. The collector still uses its normal database and writes, so use a
+disposable target for experiments. Omit this flag to restore configured order.
+Deadline recovery takes precedence. Unknown and exclusive feeds keep their
+positions. Timing estimates use up to three matching settled runs from the
+last 14 days, with only single-attempt, fully verified collections eligible.
+Earlier runs need control receipts generated with `--work-deadline-seconds`.
+Do not enable this by default. The two-worker fixture improved first readback
+but the final readback regressed by 0.6 s under disk pressure.
+
+The report measures queue to first and last positive inventory readback.
+These times exclude unverified rows and zero-count checks. Per-source writer
+wait includes preparation. Older runs without a writer start leave that split
+unknown. Matthews reports detail progress through a small private, attempt-bound
+counter beside its spool. It is display-only. The sealed evidence and database
+readback still determine the result.
+
 ## Read it
 
 From `scripts/firecrawl-ops/cre_collector/`:
@@ -92,7 +143,7 @@ audits are distinguishable from a faster individual query.
 
 The comparison shows end-to-end wall time separately from summed command
 durations. It supplies an observed elapsed reduction only for matching source
-sets, transaction/freshness scope, staged counts, successful run/source outcomes
+sets, transaction/freshness scope, staged counts, known verified counts, successful run/source outcomes
 and recorded successful readback/no-regression outcomes. Known changed cache
 work also prevents that matched-work percentage; observed cache/retry/backoff
 counts remain visible in JSON. Changed code, configuration, runtime limits or
@@ -110,6 +161,12 @@ are attributed once to the owning run/unit rather than to every brokerage.
 Unit before/post timings follow their declared paths and SHA bindings; changed
 or missing reports become gaps. Reused initial/post snapshots are counted once,
 even when the initial snapshot is copied into a unit's evidence directory.
+The timing reader retains a 4 MiB per-report bound and a 64 MiB aggregate
+validation-read budget, owned by `scripts/firecrawl-ops/limits_and_budgets.py`.
+At 797,116 bytes per report, 52 per-source audits and one initial report need
+about 40.3 MiB after deduplication. The aggregate budget leaves
+headroom for growth and retries. Exhausted budgets and invalid report bindings
+remain explicit gaps, with already measured timings retained.
 Per-source rates use collection-to-verified wall time when available; the
 separate acquisition rate retains its collection-only meaning.
 
@@ -127,9 +184,14 @@ original artifacts intact. See [AGENTIC-4799](https://linear.app/agenticassets/i
 For pipeline series, `verified_current_inventory_unique` and
 `verified_current_inventory_per_minute` are populated only when the existing
 per-source pipeline qualifier verifies the full unit report, generation-bound
-artifact, database target and exact readback. The count is staged current
-inventory identities confirmed for that generation; it is not the number of
-new database rows, strict-detail records or a full-registry quality result.
+artifact, database target and exact readback. Ordinary feeds use the canonical
+readback count. A verified partial feed uses the emitted count from its bound
+result and reports `pipeline_verified_subset`. Keep `staged_unique` separate.
+Staging can include held candidates, and some holds occur before staging.
+For example, 585 staged candidates with 278 held by the database yield 307
+verified identities. The dashboard adds confirmed writes across Colliers
+windows. Distinct identities across multiple windows remain unknown.
+Zero verified writes never start the positive-readback clock.
 Unqualified and legacy runs keep these values unknown. Inserted-row and
 strict-detail counts are not inferred by the performance report.
 
@@ -154,8 +216,8 @@ are newly on the market. Its `refreshed_since` instead filters `scraped_at`, the
 detail-observation clock. Inventory-only updates and child-preserving updates
 without admitted current detail proof can retain an older clock, so this value
 is not a complete inventory-refresh count. Report these fields separately from
-generation-qualified counts. Each report query uses its own read-only
-transaction; while a writer is active, the report is not one atomic snapshot.
+generation-qualified counts. All sections use one repeatable-read, read-only
+snapshot, including when a writer is active.
 
 A refreshed existing row is also not necessarily a changed business record.
 The current upsert updates existing rows and their `updated_at` even when the
@@ -187,7 +249,7 @@ inconsistent qualification evidence still leaves the metric unknown.
 |---|---|---|
 | Command journal | `logs/COMMAND.performance.jsonl` | Start, terminal outcome and monotonic duration of collection, health, validation, gate and ingest subprocesses. Each invocation has a distinct ID, including repeated uses of the same log during resume. |
 | Validation query timings | `pre-validation.json` and `validation.json` under top-level `query_timings` | Per-query psql client elapsed milliseconds, keyed by the existing validation query name. This includes client-side result handling and is not pure server execution time. |
-| Scrape snapshot | `logs/COMMAND.INVOCATION.scrape-performance.json` | Logical helper calls, Firecrawl client attempts, retry/backoff, latency histogram, locally awaited concurrency, Essex/Pyramid direct-provider requests where instrumented, JLL detail cache, source outcomes and sampled Node resources. |
+| Scrape snapshot | `logs/COMMAND.INVOCATION.scrape-performance.json` | Logical helper calls, Firecrawl client attempts, retry/backoff, latency histogram, locally awaited concurrency, Essex, Pyramid and Foundry direct-provider requests where instrumented, JLL detail cache, source outcomes and sampled Node resources. |
 | Initial runtime configuration | `runtime-performance.json` | Known API/browser container IDs, image IDs and configured CPU/memory/PID/shared-memory/port limits, plus available host CPU/RAM configuration. One narrow read before the guard starts; not current usage. |
 | Resource timeline | `resource-usage.jsonl` | Five-second platform-specific CPU/load, memory/pressure/swap, filesystem capacity, owned process RSS and selected Compose API/browser container usage, limits and OOM/restart snapshots. Each resume has a distinct session ID and monotonic clock. |
 | Required guards | `logs/host-cpu-guard.jsonl`, `logs/host-memory-guard.jsonl` | Platform-selected CPU and memory-pressure stop decisions. Darwin uses Mach/sysctl; Linux uses `/proc`, PSI and visible cgroup evidence. Under WSL these cover the Linux VM, not aggregate Windows load. Memory warning defaults to 20 seconds; critical stops immediately; missing/stale required telemetry fails closed. |
@@ -218,11 +280,22 @@ governed artifact locations, not in the optimization log.
 
 Direct-provider telemetry is separate from Firecrawl helper requests. Supported
 coverage is Essex's current archive, closed archive, sitemap and detail roles,
-plus Pyramid's WordPress inventory (`current_archive`) and property `detail`
-roles. Metrics are grouped by source, transaction and role; a mismatched or
-absent source context has unknown transaction. Other direct adapters remain
-unknown. Read each saved snapshot's coverage: upgrading the reader does not
-add Pyramid timing to historical Essex-only or uninstrumented snapshots.
+Pyramid's WordPress inventory (`current_archive`) and property `detail`,
+and Foundry's `sitemap`, `facet` and `detail` requests. Other adapters and
+uninstrumented historical runs have unknown direct coverage.
+
+An uncapped Foundry run for both transaction types fetches and parses each
+unique property once per attempt. The two projections keep the original
+observation times. A final independent sitemap check guards against changed
+URLs or modification dates. In the request metrics, `both` counts shared
+work once. The first transaction's elapsed time includes that work. Capped,
+monitor and single-transaction runs keep their separate passes.
+
+Foundry counts each HTTP request separately as an initial fetch, retry or
+redirect. `payload_bytes` totals only the `bodies_measured` fully consumed
+after HTTP decoding. Discarded or interrupted bodies have unknown sizes.
+These are not wire bytes. The first request in each group forces a snapshot.
+Later requests use the normal flush interval to limit disk writes.
 
 Request latency covers the direct fetch and bounded body read, excluding local
 pacing and retry backoff. A Pyramid attempt includes its existing manual
@@ -277,6 +350,14 @@ fail-closed. Missing, malformed, duplicated, or structurally invalid optional
 timing output becomes a bounded `unavailable_code` and does not invalidate an
 otherwise complete result frame. Timing metadata never stores SQL, raw psql
 output, credentials, connection strings, or provider bodies.
+
+On a session that supports temporary tables, the validator gathers planner
+statistics on its private listing projection after `source_counts`. That setup
+is included only in command wall time. When the report includes both primary
+conflict checks, the active check computes both groups once and the historical
+check reads its own totals. Compare the two timings together across versions.
+The historical group stays outside active quality decisions. Without session
+affinity or temporary-table privileges, the checks run independently.
 
 Request latency excludes backoff. Histogram percentiles are approximate upper
 bounds; overflow has no finite upper bound and is unknown in the summary.
@@ -486,6 +567,54 @@ structured fields. Do not fill gaps with invented values. Separate internet or
 address enrichment requires verified property identity, cited observation dates
 and conflict handling before it can influence canonical brokerage facts.
 
+### Disposable database regression benchmark
+
+Run the [database benchmark](../../../scripts/firecrawl-ops/cre_collector/tests/run_database_benchmark.py)
+inside a standalone `git clone --no-hardlinks` with the PostgreSQL 17 server,
+`psql`, and `auto_explain` installed. It creates a socket-only disposable
+cluster and prints one JSON record per case and repeat.
+
+```bash
+cd scripts/firecrawl-ops/cre_collector
+python3 tests/run_database_benchmark.py --execute-disposable-fixture --repeats 3
+```
+
+| Source | Offers | Historical listings | Source-index rows |
+| --- | ---: | ---: | ---: |
+| Avison, small | 40 | 2,500 | 2,500 |
+| Avison, large | 607 | 2,324 | 2,340 |
+| CBRE Deal Flow, small | 100 | 5,000 | 5,000 |
+| CBRE Deal Flow, large | 1,342 | 26,274 | 25,866 |
+
+The small Deal Flow case also seeds 60,000 unrelated listings and 60,000
+unrelated source-index rows. These are outside the matching workload and its
+budget. Compare small-case timings only with the same peer population.
+The fixtures include wide Avison evidence, competing aliases and native IDs,
+and deliberate holds. The benchmark runs the actual writers and verifies exact
+receipt membership. It alternates shared projection and direct fallback
+validation on the same committed data under the collector role. It checks
+complete report equality and records client timings for each validation query.
+Both runs include changes common to the current validator.
+
+The JSON records client elapsed time for the write and readback and separates
+instrumented server plans into lock, match, other write, and readback phases.
+Each phase includes output rows, shared buffers, WAL bytes, plan node and index
+names, and peak node memory where PostgreSQL reports it. Logged lock waits
+cover waits above PostgreSQL's logging threshold during this idle-cluster
+test. The plan regression check allows 128 work units per combined offer,
+historical listing, and source-index row in each of the lock, match, and
+readback phases. Work sums actual rows and filter removals multiplied by loops
+across plan nodes. The initial 12-case macOS arm64 PostgreSQL 17.11 calibration
+peaked at 79.34, leaving headroom for planner variation without gating on
+elapsed milliseconds. The budgets live in
+[`limits_and_budgets.py`](../../../scripts/firecrawl-ops/limits_and_budgets.py).
+
+Report revision, PostgreSQL version, workload, and repeated results in
+[AGENTIC-2895](https://linear.app/agenticassets/issue/AGENTIC-2895). Local client
+timings include `psql` startup and instrumentation overhead. Use matched
+production observations for Supabase latency, contention, end-to-end
+throughput, and any index proposal.
+
 ## Bounds and failure behavior
 
 Command records are capped at 4 KiB and journals at 1 MiB; snapshots at 128 KiB.
@@ -493,7 +622,7 @@ An offline report reads at most 1,024 journals and 16 MiB of journal content per
 checkpoint, retaining parsed measurements and reporting a gap if the byte
 budget is exhausted. This accommodates multi-source runs without multiplying
 the same journal scan by the number of brokerages.
-Query timing reads separately allow up to 1,024 unit entries and 16 MiB of
+Query timing reads separately allow up to 1,024 unit entries and 64 MiB of
 report content per checkpoint. Retried preparation units can outnumber sources;
 they do not erase known audit timings. Exhausted budgets retain measurements
 already read and add an explicit evidence gap.

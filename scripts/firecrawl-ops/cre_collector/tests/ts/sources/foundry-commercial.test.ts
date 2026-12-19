@@ -428,6 +428,66 @@ test("Foundry recognizes a single explicit transaction in the matching property 
   }
 });
 
+test("Foundry reads explicit offer labels in the available property's banner", () => {
+  const url = "https://www.foundrycommercial.com/property/example/";
+  const cases = [
+    { title: "Industrial Building", note: "Available for Sale", label: "Available for Sale", sale: true, lease: false },
+    { title: "Retail Building", note: "Available for lease", label: "Available for lease", sale: false, lease: true },
+    { title: "Available for Sublease: One Plaza", note: null, label: "Available for Sublease", sale: false, lease: true },
+    { title: "Office Park – SUBLEASE", note: null, label: "SUBLEASE", sale: false, lease: true },
+    { title: "FOR LEASE or SALE | Storage Yard", note: null, label: "FOR LEASE or SALE", sale: true, lease: true },
+  ];
+  for (const { title, note, label, ...included } of cases) {
+    const html = foundryFixture({ path: "example", status: "Available", title, transactionNote: note });
+    for (const tx of ["sale", "lease"] as const) {
+      const outcome = parseFoundryCommercialDetail(html, url, tx, { strict: true });
+      if (!included[tx]) {
+        assert.equal(outcome.kind, "other_tenure", title);
+        continue;
+      }
+      assert.equal(outcome.kind, "accepted", title);
+      assert.equal(outcome.listing.statusBadge, "available");
+      assert.equal(outcome.listing.extraFacts.providerTenureSource, note ? "property_notes" : "property_title");
+      assert.equal(outcome.listing.extraFacts.providerTenureText, label);
+      assert.equal(outcome.listing.leaseRateText, tx === "lease" ? "$32.00/SF/YR" : undefined);
+    }
+  }
+});
+
+test("Foundry keeps banner labels held when identity, availability or tenure disagrees", () => {
+  const url = "https://www.foundrycommercial.com/property/example/";
+  const fixture = foundryFixture({ path: "example", status: "Available", transactionNote: "Available for Sale" });
+  const conflictingFacet = {
+    option: "lease" as const, postId: "23716", sourceUrl: "https://www.foundrycommercial.com/properties/?_salelease_options=lease",
+    observedAt: "2026-12-14T00:00:00Z", responseSha256: "a".repeat(64),
+  };
+  for (const html of [
+    fixture.replace("postid-23716", "postid-23717"),
+    fixture.replace("class=\"hero--property\"", "class=\"header\""),
+    fixture.replace("<li>Available for Sale</li>", "<li hidden>Available for Sale</li>"),
+    fixture.replace("class=\"hero--property\"", "class=\"hero--property\" style=\"display: NOne !important\""),
+    fixture.replace("<ul class=\"property-notes\">", "<ul class=\"property-notes\" aria-hidden=\" TRUE \">"),
+    fixture.replace("<li>Available for Sale</li>", "<li>Available for <span style=\"visibility: hidden\">Sale</span></li>"),
+    fixture.replace("<li>Available</li>", "<li><span hidden>Available</span></li>"),
+    fixture.replace("<li>Available for Sale</li>", "<li>Available for Sale</li><li>Available for Lease</li>"),
+    fixture.replace("<li>Available for Sale</li>", "<li>Available for Sale</li><li>Fully Leased</li>"),
+    fixture.replace("<li>Available</li>", "<li>Under Contract</li>"),
+    fixture.replace("<li>Available for Sale</li>", "<li>17,000 SF Available</li>"),
+    foundryFixture({ path: "example", status: "Available", title: "FOR LEASE | Storage Yard", transactionNote: "Available for Sale" }),
+  ]) {
+    assert.equal(parseFoundryCommercialDetail(html, url, "sale", { strict: true }).kind, "held");
+  }
+  for (const conflict of [conflictingFacet, null]) {
+    const facets = new Map([["23716", conflict]]);
+    assert.equal(parseFoundryCommercialDetail(fixture, url, "sale", { strict: true, facets }).kind, "held");
+  }
+  const validNote = fixture.replace("<li>Available for Sale</li>", "<li><span aria-hidden=\"true\">▶</span>Available for Sale</li>");
+  assert.equal(parseFoundryCommercialDetail(validNote, url, "sale", { strict: true }).kind, "accepted");
+  const hiddenTitle = foundryFixture({ path: "example", status: "Available", title: "FOR SALE | Storage Yard" })
+    .replace("<h1>FOR SALE", "<h1><span style=\"display:none\">FOR SALE</span>");
+  assert.equal(parseFoundryCommercialDetail(hiddenTitle, url, "sale", { strict: true }).kind, "held");
+});
+
 test("Foundry uses explicit title tenure when its stated city and state match the listing address", () => {
   // These title and address layouts appeared in the retained Foundry attempt.
   const url = "https://www.foundrycommercial.com/property/example/";

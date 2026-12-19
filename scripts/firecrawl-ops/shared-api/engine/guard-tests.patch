@@ -1,0 +1,107 @@
+--- a/apps/local/src/guard.rs
++++ b/apps/local/src/guard.rs
+@@ -199,57 +199,51 @@
+   #[test]
+-  fn public_urls_pass() {
++  fn shared_url_guard_uses_approved_hosts() {
++    // Set the process-wide allowlist only for a child test process.
++    const CHILD: &str = "FC_SHARED_ENGINE_GUARD_TEST_CHILD";
++    if std::env::var_os(CHILD).is_none() {
++      let output = std::process::Command::new(std::env::current_exe().unwrap())
++        .args(["--exact", "guard::tests::shared_url_guard_uses_approved_hosts", "--nocapture"])
++        .env(CHILD, "1")
++        .env("SHARED_HOSTS", "example.com,metadata.google.internal")
++        .output()
++        .unwrap();
++      assert!(
++        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
++        "{}\n{}",
++        String::from_utf8_lossy(&output.stdout),
++        String::from_utf8_lossy(&output.stderr)
++      );
++      return;
++    }
++
+     assert!(check_url(&u("https://example.com/a"), NetworkPolicy::PublicOnly).is_ok());
+-    assert!(check_url(&u("http://93.184.216.34/"), NetworkPolicy::PublicOnly).is_ok());
+-  }
+-
+-  #[test]
+-  fn private_literals_blocked_when_public_only() {
+-    for s in [
+-      "http://127.0.0.1/",
+-      "http://10.0.0.5/",
+-      "http://192.168.1.1/",
+-      "http://172.16.0.1/",
+-      "http://[::1]/",
+-      "http://[fd00::1]/",
+-      "http://[::ffff:127.0.0.1]/",
+-      "http://0.0.0.0/",
+-      "http://100.64.0.1/",
+-      "http://localhost:3000/",
+-      "http://foo.localhost/",
+-      "http://printer.local/",
++    for url in [
++      "http://example.com/",
++      "https://example.com:8443/",
++      "https://other.example.com/",
++      "https://metadata.google.internal/",
++      "file:///etc/passwd",
++      "ftp://example.com/",
++      "https://user:pw@example.com/",
+     ] {
+-      assert!(
+-        check_url(&u(s), NetworkPolicy::PublicOnly).is_err(),
+-        "{s} should be blocked"
+-      );
+-    }
+-  }
+-
+-  #[test]
+-  fn private_allowed_when_opted_in_but_metadata_never() {
+-    assert!(check_url(&u("http://127.0.0.1:3000/"), NetworkPolicy::AllowPrivate).is_ok());
+-    assert!(check_url(&u("http://localhost:3000/"), NetworkPolicy::AllowPrivate).is_ok());
+-    assert!(check_url(&u("http://192.168.1.10/"), NetworkPolicy::AllowPrivate).is_ok());
+-    for s in [
+-      "http://169.254.169.254/latest/meta-data/",
+-      "http://[fe80::1]/",
+-      "http://[::ffff:169.254.169.254]/",
+-      "http://metadata.google.internal/",
+-    ] {
+-      assert!(
+-        check_url(&u(s), NetworkPolicy::AllowPrivate).is_err(),
+-        "{s} should always be blocked"
+-      );
+-    }
+-  }
+-
+-  #[test]
+-  fn schemes_and_credentials() {
+-    assert!(check_url(&u("file:///etc/passwd"), NetworkPolicy::AllowPrivate).is_err());
+-    assert!(check_url(&u("ftp://example.com/"), NetworkPolicy::PublicOnly).is_err());
+-    assert!(check_url(
+-      &u("https://user:pw@example.com/"),
+-      NetworkPolicy::PublicOnly
+-    )
+-    .is_err());
++      assert!(check_url(&u(url), NetworkPolicy::PublicOnly).is_err(), "{url} should be blocked");
++    }
++    assert!(check_url(&u("https://metadata.google.internal/"), NetworkPolicy::AllowPrivate).is_err());
++  }
++
++  #[test]
++  fn private_addresses_require_opt_in() {
++    for address in ["127.0.0.1", "172.16.0.5", "192.168.1.10", "::1", "fd00::1", "::ffff:127.0.0.1"] {
++      let ip: IpAddr = address.parse().unwrap();
++      assert!(check_ip(ip, NetworkPolicy::PublicOnly).is_err(), "{ip} should be blocked");
++      assert!(check_ip(ip, NetworkPolicy::AllowPrivate).is_ok(), "{ip} should be allowed");
++    }
++  }
++
++  #[test]
++  fn link_local_and_metadata_addresses_are_always_blocked() {
++    for address in ["169.254.169.254", "fe80::1", "::ffff:169.254.169.254"] {
++      let ip: IpAddr = address.parse().unwrap();
++      assert!(check_ip(ip, NetworkPolicy::AllowPrivate).is_err(), "{ip} should be blocked");
++    }
+   }

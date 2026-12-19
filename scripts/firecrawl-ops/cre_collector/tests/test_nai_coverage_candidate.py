@@ -78,7 +78,7 @@ def test_interrupted_publication_retries_without_losing_original(tmp_path, monke
             owner.clear_recovery_requirement()
 
 
-@pytest.mark.parametrize("probe_hold", [False, True])
+@pytest.mark.parametrize("probe_hold", [False, True, "oversize"])
 def test_real_preseal_preserves_original_transition_and_peer(tmp_path, monkeypatch, probe_hold):
     import copy
     from datetime import datetime, timezone
@@ -111,10 +111,12 @@ def test_real_preseal_preserves_original_transition_and_peer(tmp_path, monkeypat
         return 2
 
     def probe(artifact, owner_manifest, _env):
-        if probe_hold:
+        if probe_hold is True:
             raise admission.NaiSourceProbeRefusal("synthetic source-local hold")
         binding, _ = candidate(artifact, owner_manifest, code_sha=sha, dirty=False)
         before = '[{"external_id":"infabode:1","listing":null,"source_index":null,"children":{}}]'
+        if probe_hold == "oversize":
+            before = before.replace("{}", json.dumps({"large": "x" * (9 * 1024**2)}))
         return {**binding, "held": [], "preimage": before,
                 "preimage_sha256": hashlib.sha256(before.encode()).hexdigest()}
 
@@ -141,6 +143,13 @@ def test_real_preseal_preserves_original_transition_and_peer(tmp_path, monkeypat
             assert manifest["sources"]["nai-global"]["artifact"]["path"] == CANDIDATE
             if probe_hold:
                 assert manifest["sources"]["nai-global"]["state"] == "gate_blocked"
+                if probe_hold == "oversize":
+                    assert manifest["sources"]["nai-global"]["partial_probe_hold"] == "identity_probe_too_large"
+                    assert "nai_post_identity_probe" not in manifest["sources"]["nai-global"]
+                    retained = manifest["sources"]["nai-global"]["oversized_probe"]
+                    assert (root / retained["path"]).stat().st_size > 8 * 1024**2
+                    assert refresh.sha256_file(root / retained["path"]) == retained["sha256"]
+                    assert (root / "manifest.json").stat().st_size < 100_000
             else:
                 assert manifest["sources"]["nai-global"]["gate"]["verdict"] == "ok_additive_verified_subset"
             # Simulate a stop after the candidate pointer was saved: the next

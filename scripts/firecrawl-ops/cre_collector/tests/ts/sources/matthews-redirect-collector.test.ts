@@ -99,7 +99,7 @@ function interruptedFixture(dir: string, hang: boolean, redirect = true): string
     syncBuiltinESMExports();
     const {registerHooks}=await import("node:module");
     const brokerModule=${JSON.stringify(pathToFileURL(join(root, "lib/broker.ts")).href)};
-    const stub="data:text/javascript,"+encodeURIComponent('import {brokerRef} from '+JSON.stringify(brokerModule)+'; export function foundryRunFacets(){} export async function srcFoundryCommercial(){return {company:"Synthetic",sourceUrl:"https://secret.invalid/PRIVATE_URL",method:"PRIVATE_METHOD",totalAvailable:1,listings:[{id:"public-peer",name:process.env.STUB_SECRET||"Public Peer",url:"https://example.test/PRIVATE_OPAQUE_PATH",extraFacts:{unknown:"PRIVATE_NESTED_VALUE"},brokerIds:[brokerRef({name:"Public Broker",company:"Synthetic"})],...(process.env.STUB_PRIVATE==="1" ? {rawSrs:{key:"PRIVATE_VALUE"},srsRawRetention:{private:true}} : {})}]}}');
+    const stub="data:text/javascript,"+encodeURIComponent('import {brokerRef} from '+JSON.stringify(brokerModule)+'; export function foundryRun(){return srcFoundryCommercial} async function srcFoundryCommercial(){return {company:"Synthetic",sourceUrl:"https://secret.invalid/PRIVATE_URL",method:"PRIVATE_METHOD",totalAvailable:1,listings:[{id:"public-peer",name:process.env.STUB_SECRET||"Public Peer",url:"https://example.test/PRIVATE_OPAQUE_PATH",extraFacts:{unknown:"PRIVATE_NESTED_VALUE"},brokerIds:[brokerRef({name:"Public Broker",company:"Synthetic"})],...(process.env.STUB_PRIVATE==="1" ? {rawSrs:{key:"PRIVATE_VALUE"},srsRawRetention:{private:true}} : {})}]}}');
     const errorsModule=${JSON.stringify(pathToFileURL(join(root, "lib/source-observations.ts")).href)};
     const essexStub="data:text/javascript,"+encodeURIComponent('import {RetainedSourceError} from '+JSON.stringify(errorsModule)+'; export async function srcEssexRealty(){throw new RetainedSourceError(new Error("synthetic Essex mismatch"),[{schema:"essex-inventory-mismatch-v1", privateEvidence:"PRIVATE_ESSEX"}])}');
     registerHooks({resolve(s,c,next){if(c.parentURL?.endsWith("/collect.ts")){if(process.env.STUB_PEER==="1" && s==="./sources/foundry-commercial.js") return {url:stub,shortCircuit:true};if(process.env.STUB_ESSEX==="1" && s==="./sources/essex-realty.js") return {url:essexStub,shortCircuit:true}}return next(s,c)}});
@@ -110,6 +110,7 @@ function interruptedFixture(dir: string, hang: boolean, redirect = true): string
     globalThis.fetch=async input=>{const url=String(input);
       if(url===host+"/sitemap.xml") return new Response("<urlset>"+urls.map(u=>"<url><loc>"+u+"</loc></url>").join("")+"</urlset>");
       if(url===urls[0] && process.env.FAIL_ORDINARY_FIRST==="1") return new Response(null,{status:418});
+      if(url===urls[1] && process.env.PROVIDER_HOLD==="1") return new Response("busy",{status:429,headers:{"Retry-After":"900"}});
       if(url===urls[1] && ${JSON.stringify(redirect)}) {
         if(process.env.FAIL_REDIRECT_CLEANUP==="1") return {ok:false,status:307,headers:new Headers({location:"/listings"}),body:{cancel:()=>Promise.reject(new Error("unsettled"))}};
         return new Response(null,{status:307,headers:{location:"/listings"}});
@@ -121,6 +122,25 @@ function interruptedFixture(dir: string, hang: boolean, redirect = true): string
   `);
   return preload;
 }
+
+test("a long Matthews delay preserves completed peers privately and signals a settled provider stop", () => {
+  const dir = mkdtempSync(join(tmpdir(), "matthews-defer-"));
+  try {
+    const preload = interruptedFixture(dir, false), out = join(dir, "artifact.json");
+    const child = spawnSync(process.execPath, ["--import", "tsx", "--import", pathToFileURL(preload).href,
+      "collect.ts", "--source=matthews", "--transaction=both", "--concurrency=1", `--out=${out}`],
+      { cwd: root, env: { ...process.env, CRE_REQUIRE_FRESH_DETAILS: "1", TMPDIR: dir,
+        CRE_REFRESH_GENERATION: "guarded-fixture", PROVIDER_HOLD: "1" }, encoding: "utf8", timeout: 30_000 });
+    assert.ifError(child.error);
+    assert.equal(child.status, 104, child.stderr);
+    const artifact = JSON.parse(readFileSync(out, "utf8"));
+    assert.equal(artifact.runMeta.evidenceOnly, true);
+    assert.equal(artifact.sources.length, 1);
+    assert.equal(artifact.sources[0].retainedObservations.length, 1);
+    assert.deepEqual(artifact.listings, []);
+    assert.equal(statSync(out).mode & 0o777, 0o600);
+  } finally { rmSync(dir, {recursive: true, force: true}); }
+});
 
 test("no output path still retains a private unqualified redirect sidecar", () => {
   const dir=mkdtempSync(join(tmpdir(),"matthews-direct-"));

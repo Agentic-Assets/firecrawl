@@ -20,7 +20,7 @@ from test_notification_summary import pipeline_evidence, read_pipeline
 
 import cre_checkpoint_refresh as refresh
 import cre_refresh_pipeline as pipeline
-from cre_validate import FULL_VALIDATION_PROFILE, QUERIES, VALIDATION_AUDIT_SCOPES
+from cre_validate import BROKERAGE_QUERY_NAMES, FULL_VALIDATION_PROFILE, QUERIES, VALIDATION_AUDIT_SCOPES
 
 evidence = notification_tests.evidence
 
@@ -47,6 +47,13 @@ def closed_pipeline(tmp_path, monkeypatch, request):
         database_target={"algorithm": "sha256", "value": TARGET},
     )
     manifest["started_at"] = ATTEMPT
+    start = root / "pre-validation.json"
+    start.write_text(json.dumps(lifecycle_schema_contract_validation()))
+    manifest["preflight"].update(
+        shared_lock=str(tmp_path / "private.lock"),
+        validation_path=start.name,
+        validation_sha256=refresh.sha256_file(start),
+    )
     events = []
     gates = {key: ["ok"] for key in sources}
     if "cbre" in gates:
@@ -180,22 +187,35 @@ def closed_pipeline(tmp_path, monkeypatch, request):
         if script == "cre_ingest.py":
             source = Path(argv[argv.index("--in") + 1]).stem
             if "--dry-run" not in argv:
+                if "write" in mutations:
+                    mutations["write"]()
                 events.append(("write", source))
                 return mutations.get("ingest_rc", 0)
             events.append(("dryrun", source))
             return mutations.get("dryrun_rc", 0)
         assert script == "cre_validate.py", argv
         output = Path(argv[argv.index("--out") + 1])
-        if "--profile" in argv:
+        profile = argv[argv.index("--profile") + 1] if "--profile" in argv else FULL_VALIDATION_PROFILE
+        if profile == refresh.CHECKPOINT_PREFLIGHT_PROFILE:
             report = lifecycle_schema_contract_validation()
         else:
             report = {
                 "ok": True,
-                "validation_profile": FULL_VALIDATION_PROFILE,
-                "audit_scope": VALIDATION_AUDIT_SCOPES[FULL_VALIDATION_PROFILE],
-                "queries": {key: [] for key in QUERIES},
+                "generated_at": refresh.utc_now(),
+                "validation_profile": profile,
+                "audit_scope": VALIDATION_AUDIT_SCOPES[profile],
+                "queries": {
+                    **{key: [] for key in QUERIES},
+                    "lifecycle_schema_contract": lifecycle_schema_contract_validation()[
+                        "queries"
+                    ]["lifecycle_schema_contract"],
+                },
                 "historical_primary_child_conflicts": [],
             }
+            brokerage = argv[argv.index("--brokerage") + 1] if "--brokerage" in argv else None
+            if brokerage is not None:
+                report["audit_brokerage"] = brokerage
+                report["queries"] = {key: report["queries"][key] for key in BROKERAGE_QUERY_NAMES}
             written = {source for event, source in events if event == "write"}
             report["queries"]["freshness_generations"] = [
                 freshness_generation_row(source, generation_id=root.name)
@@ -213,9 +233,15 @@ def closed_pipeline(tmp_path, monkeypatch, request):
                 }
                 for source in refresh.SOURCE_KEYS
             ]
-            if "validation" in mutations:
+            if written and "validation" in mutations:
                 mutations["validation"](report)
-            events.append(("full_audit", tuple(written)))
+            if "audit" in mutations:
+                mutations["audit"](report, written)
+            events.append(
+                ("full_audit", tuple(sorted(written)))
+                if brokerage is None
+                else ("brokerage_audit", brokerage)
+            )
         output.write_text(json.dumps(report))
         return 0
 
@@ -306,7 +332,7 @@ def test_preseal_hold_writes_nothing_while_other_unit_gets_full_audit_and_readba
     assert units[0]["state"] == "verified"
     assert units[0]["unit_id"] == "unit-0001"
     report = json.loads((case.root / units[0]["validation_path"]).read_text())
-    assert set(report["queries"]) == set(QUERIES) and len(report["queries"]) == 16
+    assert set(report["queries"]) == set(BROKERAGE_QUERY_NAMES)
     assert case.manifest["pipeline"]["status"] == "partial"
     assert (case.root / "sources/cbre.json").is_file()
     gate = held["gate"]
@@ -509,7 +535,7 @@ def test_report_change_after_preseal_digest_stops_every_lane(
 
 
 @pytest.mark.parametrize(("verdict", "expected"), [("hold", "gate_blocked"), ("first_seen", "baseline_seed_required")])
-def test_hold_during_sibling_preparation_skips_source_before_sealing(closed_pipeline, monkeypatch, verdict, expected):
+def test_hold_after_source_preparation_skips_source_before_sealing(closed_pipeline, monkeypatch, verdict, expected):
     case = closed_pipeline
     case.gates["cbre"] = ["ok"]
     real_prepare = pipeline.prepare_candidate
@@ -517,13 +543,13 @@ def test_hold_during_sibling_preparation_skips_source_before_sealing(closed_pipe
     def prepare(run_dir, manifest, source):
         result = real_prepare(run_dir, manifest, source)
         case.events.append(("prepared", source))
-        if source == "svn":
+        if source == "cbre":
             case.gates["cbre"] = [verdict]
         return result
 
     monkeypatch.setattr(pipeline, "prepare_candidate", prepare)
     assert case.run(workers=2) == ["cbre"]
-    assert case.events.index(("prepared", "svn")) < case.events.index(("gate", "cbre"))
+    assert case.events.index(("prepared", "cbre")) < case.events.index(("gate", "cbre"))
     assert case.manifest["sources"]["cbre"]["state"] == expected
     assert ("write", "cbre") not in case.events
     assert ("write", "svn") in case.events
@@ -552,6 +578,67 @@ def test_malformed_final_gate_refusal_remains_global_before_any_write(closed_pip
     with pytest.raises(refresh.GlobalStageError, match="unrecognized pre-seal source gate refusal"):
         case.run()
     assert not any(event[0] == "write" for event in case.events)
+
+
+@pytest.mark.parametrize("closed_pipeline", [("cbre", "svn", "srs")], indirect=True)
+@pytest.mark.parametrize("exact", [True, False])
+def test_rollback_between_ready_writes_requires_exact_evidence(closed_pipeline, monkeypatch, exact):
+    case = closed_pipeline
+    case.gates["cbre"] = ["ok"]
+    command = refresh.run_command
+
+    def fail_middle_write(argv, log, **kwargs):
+        if "cre_ingest.py" in argv and "--dry-run" not in argv:
+            source = Path(argv[argv.index("--in") + 1]).stem
+            if source == "svn":
+                case.events.append(("rollback", source))
+                return 1
+        rc = command(argv, log, **kwargs)
+        if "--expected-settlement-source" in argv:
+            assert argv[argv.index("--expected-settlement-source") + 1] == "svn"
+            path = Path(argv[argv.index("--out") + 1])
+            report = json.loads(path.read_bytes())
+            key = argv[argv.index("--expected-artifact-run-key") + 1]
+            probe = {
+                "database_target_sha256": TARGET,
+                "artifact_run_key_sha256": hashlib.sha256(key.encode()).hexdigest(),
+                "attempt_id": argv[argv.index("--expected-ingest-attempt") + 1],
+            }
+            report["generated_at"] = refresh.utc_now()
+            report["artifact_run_probe"] = probe
+            report["queries"]["artifact_run_jobs"] = [{"matching_jobs": "0"}]
+            report["atomic_settlement_probe"] = {
+                **probe, "source": "svn", "generation_id": case.root.name,
+            }
+            if exact:
+                report["queries"]["atomic_settlement"] = [
+                    {"matching_jobs": "0", "matching_generations": "0"}
+                ]
+            path.write_text(json.dumps(report))
+        return rc
+
+    monkeypatch.setattr(refresh, "run_command", fail_middle_write)
+    if exact:
+        assert case.run(workers=4) == ["svn"]
+    else:
+        with pytest.raises(refresh.GlobalStageError):
+            case.run(workers=4)
+    state = case.manifest["pipeline"]
+    assert state["source_results"]["cbre"]["state"] == "verified"
+    assert case.events.count(("rollback", "svn")) == 1
+    assert [s for event, s in case.events if event == "write"] == (
+        ["cbre", "srs"] if exact else ["cbre"]
+    )
+    if exact:
+        prior, refused, later = state["units"]
+        assert [u["state"] for u in (prior, refused, later)] == ["verified", "source_held", "verified"]
+        # Each load is compared with its own brokerage, never with a neighbour's report.
+        before = json.loads((case.root / later["before_path"]).read_text())
+        assert before["audit_brokerage"] == "srs" and later["before_path"] != prior["validation_path"]
+        assert case.manifest["sources"]["srs"]["readback"]["ok"] is True
+        assert state["status"] == "partial"
+    else:
+        assert state["status"] == "reconciliation_required"
 
 
 @pytest.mark.parametrize("fault", ["dryrun_rc", "ingest_rc"])

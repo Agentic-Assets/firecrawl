@@ -17,6 +17,7 @@ import { RetainedSourceError } from "../lib/source-observations.js";
 import { captureSourcePageContext, isSourceChallengeShell } from "../lib/source-page-context/index.js";
 
 import { matthewsFetch, MatthewsRedirectCleanupUnknown } from "./matthews-transport.js";
+import { ProviderDeferred } from "../lib/provider-outcome.js";
 export {
   MATTHEWS_FETCH_TIMEOUT_MS,
   MATTHEWS_MAX_RESPONSE_BYTES,
@@ -218,10 +219,17 @@ export function matthewsProviderIdentity(
   url: string,
   strict = requireFreshDetails()
 ): string | null {
+  return matthewsIdentityFromDom(cheerio.load(html), url, strict);
+}
+
+function matthewsIdentityFromDom(
+  $: cheerio.CheerioAPI,
+  url: string,
+  strict: boolean
+): string | null {
   const requested = normalizedMatthewsPropertyUrl(url, MATTHEWS_HOST);
   const requestedComparison = matthewsPropertyComparisonUrl(url, MATTHEWS_HOST);
   if (!requested || !requestedComparison) return null;
-  const $ = cheerio.load(html);
   const declaredRaw =
     $("link[rel='canonical']").first().attr("href") ??
     $("meta[property='og:url']").first().attr("content") ??
@@ -257,12 +265,14 @@ export function matthewsProviderNotFound(
   tx: Tx
 ): boolean {
   if (
-    !matthewsProviderIdentity(html, url, true)
+    !html.includes("NEXT_REDIRECT;replace;/listings;307;")
+    || !/404\s*-\s*Page Not Found/i.test(html)
     || matthewsTenureFromUrl(url) !== tx
   ) {
     return false;
   }
   const $ = cheerio.load(html);
+  if (!matthewsIdentityFromDom($, url, true)) return false;
   const hasPropertyDetailDom = Boolean(
     $("#propertyTitle").length
     || $("#propertyAddress").length
@@ -272,11 +282,7 @@ export function matthewsProviderNotFound(
     || $("#propertyDocumentLink").length
     || $('a[id="agentName"]').length
   );
-  return (
-    !hasPropertyDetailDom
-    && html.includes("NEXT_REDIRECT;replace;/listings;307;")
-    && /404\s*-\s*Page Not Found/i.test(html)
-  );
+  return !hasPropertyDetailDom;
 }
 
 export function parseMatthewsDetail(
@@ -287,11 +293,7 @@ export function parseMatthewsDetail(
 ): any | null {
   const $ = cheerio.load(html);
   const strict = context.strict ?? requireFreshDetails();
-  const identity = matthewsProviderIdentity(
-    html,
-    url,
-    strict
-  );
+  const identity = matthewsIdentityFromDom($, url, strict);
   if (!identity || matthewsTenureFromUrl(url) !== tx) return null;
   const propertyTitle = clean($("#propertyTitle").first().text());
   if (strict) {
@@ -769,7 +771,9 @@ export async function srcMatthews(tx: Tx, max: number, monitor: boolean, spool?:
   let heldDetailFailures = 0;
   let heldHttpFailures = 0;
   let cleanupUnknown: MatthewsRedirectCleanupUnknown | undefined;
+  let deferred: ProviderDeferred | undefined;
   let spoolFailureReported = false;
+  let settledDetails = 0;
   const record = (observation: unknown) => {
     if (!spool || spoolFailureReported) return;
     spool.record({ transaction: tx, pass: 1, page: 0, observedAt: observationNow(),
@@ -909,13 +913,16 @@ export async function srcMatthews(tx: Tx, max: number, monitor: boolean, spool?:
       return { listing, providerNotFound: false, permanentRedirectAlias: false };
     } catch (err) {
       if (err instanceof MatthewsRedirectCleanupUnknown) cleanupUnknown = err;
+      if (err instanceof ProviderDeferred) deferred = err;
       console.error(`  matthews/${tx}: ${url} failed: ${err}`);
       if (requireFreshDetails()) {
         throw err;
       }
       return { listing: null, providerNotFound: false, permanentRedirectAlias: false };
+    } finally {
+      spool?.detailProgress(tx, ++settledDetails, take.length, observationNow());
     }
-  }).catch(error => retain(cleanupUnknown ?? error));
+  }).catch(error => retain(cleanupUnknown ?? deferred ?? error));
   if (heldRedirects || heldDetailFailures || heldHttpFailures) {
     retain(new MatthewsPartialOutcomeError(tx, heldRedirects, heldDetailFailures, heldHttpFailures));
   }

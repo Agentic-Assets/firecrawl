@@ -2,7 +2,12 @@
 
 For a short map of active code, tests, operations, and historical material, see [README.md](README.md).
 
-**Watching a run?** Open a terminal at the repository root and run
+**Watching production?** Run `./scripts/firecrawl-ops/cre-watch.command --cloud`
+from the repository root. Check [AGENTIC-6915](https://linear.app/agenticassets/issue/AGENTIC-6915)
+for the sole writer, current scope and verification. Keep desktop tasks disabled
+while the Linux writer is active.
+
+**Watching local samples?** Use
 `./scripts/firecrawl-ops/cre-watch.command` for local feed checks. Add
 `--candidates` for the candidate board. See [the dashboard guide](README.md#watch-local-feed-checks)
 for reruns, isolated clones and controls. For a checkpoint series, run
@@ -100,13 +105,15 @@ collects, validates, gates, and dry-runs each source into a resumable manifest.
 Default serial mode stops on a refused source gate and requires the complete
 prepared artifact set to pass its aggregate gate before additive live ingest.
 Opt-in pipeline mode applies those gates to each sealed unit before its serial
-writes and full audit, while other sources may collect. The pipeline first
+writes and audit, while other sources may collect. The pipeline first
 checks each validated artifact's source gate before sealing.
 Exactly bound standard `hold` and `first_seen` refusals become terminal
 `gate_blocked` and `baseline_seed_required` source failures; other eligible
 sources continue. Their artifact and gate evidence remain in the checkpoint,
 outside sealed membership. Malformed, foreign, changed or unknown evidence,
-failed admission proof, and any refusal after sealing still stop all lanes.
+failed admission proof and unresolved writes stop all lanes. After sealing,
+a failed ingest can release the writer only after the owner and worker have
+settled and the attempt-bound rollback checks prove that nothing committed.
 For Essex, an uncapped pipeline capture with matching archive and sitemap
 proof can refresh a verified subset around historical identity conflicts. The
 checkpoint binds the original source gate and the held parent, index and child
@@ -126,8 +133,11 @@ Scheduling and full-source acceptance remain separately gated.
 
 The same foreground pipeline runs on macOS and Linux/WSL. Serial behavior is
 still the default on both hosts. Opt in with `--pipeline`; its brokerage-slot
-setting is `--source-workers` (1–4, default 2). Changing this setting changes
-collection capacity only. Database transactions remain serial.
+setting is `--source-workers` (1–4). Native Linux defaults to four collection
+slots. macOS, Windows/WSL and the two-worker `--duration-priority` comparison
+default to two. On an eligible series resume, omitting the width keeps the
+recorded worker count. An explicit width must match. Database transactions
+remain serial.
 
 ```bash
 python3 cre_checkpoint_series.py --pipeline --source-workers 2 \
@@ -149,11 +159,20 @@ generation and any uncertain writes before deciding the next invocation.
 One refresh owner keeps collecting while owned artifact inspection and database
 commands wait. Buildout shares one acquisition lane; existing JLL/CBRE family
 exclusions remain. Colliers Main runs alone through the complete database unit.
-A ready unit seals immediately with 1–5 artifacts, then runs existing gates,
-dry runs and one transaction per source, followed by a complete audit and exact
-member generation readback. Audit quality is enforced after the unit, so an
-audit failure can leave earlier source commits in place and global regressions
-can offset within that unit. Verified counts appear only after this audit.
+The writer seals one ready source at a time. It gates and dry-runs that source,
+then verifies the commit with an audit and exact generation readback before
+writing the next source. A confirmed rollback leaves that source failed and
+preserves the last verified audit as the next comparison baseline. Never retry
+an uncertain write or count an unaudited commit as verified.
+
+A run with one source uses a full audit for that check. A run with several
+audits only the loaded brokerage before and after each write, then runs one full
+audit after the last write and before the batch result. `pipeline.batch_audit`
+records it as `pending`, `passed` or `failed`. No load counts as verified in a
+report until it passes. Before the first write the run saves
+`.batch-audit-pending.json` beside the owner lock. If the batch stops early, the
+next collection run settles that full audit first. Until then, any other listing
+writer that takes the owner lock is refused. Never delete the record by hand.
 
 Outside a sealed unit, ready plus in-flight reservations are capped at five.
 Dispatch pauses at a 512 MiB soft pending-byte watermark, charging at least
@@ -195,7 +214,9 @@ cancelled, unstarted or prepared-but-never-ingested members remain unfinished. T
 summary, not whole-run success; unknown writes, active recovery, unsettled owners
 or invalid qualification evidence still make counts unavailable.
 
-For concise scheduled-run messages, see [Slack setup](slack-setup.md). It owns
+For Linux runs with [live Slack progress](slack-setup.md#live-progress-on-linux),
+watch the initial post for feed outcomes. The separate chart and thread report
+verified listings. [Slack setup](slack-setup.md) also owns
 the private webhook-file format, local configuration check and exact-channel
 delivery verification; it does not authorize or enable a schedule.
 
@@ -226,24 +247,33 @@ python3 cre_checkpoint_refresh.py \
   --env-file "$HOME/.config/cre/equire.env"
 ```
 
-`--source-workers` resolves to `1` in serial mode and `2` in `--pipeline` mode
-unless explicitly set. The collection pool is capped at `4`; this setting does
-not change per-source `--concurrency` or permit concurrent database transactions.
+Serial mode uses one worker by default. In pipeline mode the
+[platform defaults](#opt-in-stage-overlap) affect how many brokerages can
+run together. Each site's `--concurrency` stays independent.
 `cre_checkpoint_series.py` supports the same foreground pipeline mode and worker
 setting. The checkpoint coordinator remains the only manifest writer.
 
 Serial mode waits for the selected artifacts before gates and deterministic
-ingestion. Pipeline mode seals ready units of one to five sources, runs their
-gates and dry runs, then commits each source serially. Verified counts are
-published only after the unit's full audit and exact generation readback.
+ingestion. Pipeline mode overlaps collection with the single-source write and
+verification sequence described above.
 A later pipeline failure can leave earlier source commits in place; partial
 completion is not all-source success. Reconcile the exact failed attempt before
 further work rather than replaying uncertain writes.
 
 Colliers Main is exclusive; the JLL, CBRE, and Buildout source families each
-share a provider lane. Four workers are available for explicitly authorized
-supervised calibration; retain the selected cohort's calibrated setting until
-further evidence supports changing it.
+share a provider lane. The worker count is a ceiling. On native Linux, the
+runner uses fresh watchdog readings before admitting a third or fourth source
+attempt. CPU is measured across the VM and cannot show throttling inside a
+CPU-limited service. With the usual 90% CPU guard, four slots require CPU below
+70% and at least 6 GiB available. Three require CPU below 80% and at least
+5 GiB. Availability is the smaller of host available memory and unused space
+under every visible finite cgroup limit. The optional resource report shows
+the sampled minimum and how many readings were available.
+
+Under pressure or with stale readings, only the first two slots refill.
+Running collectors can finish and spare slots reopen on fresh healthy readings.
+The watchdogs still stop unsafe runs. Set `--source-workers 2` to keep the
+original ceiling. This does not change serial mode, site pacing or writes.
 
 ### CPU and memory safety and evidence
 
@@ -549,7 +579,9 @@ variables in its manifest. Database URLs and all other credentials remain
 excluded from that summary.
 
 The series manifest and per-source runs live under `out/checkpoint-series/`.
-Follow the newest series in a second terminal with the read-only dashboard:
+For production use the [color dashboard](README.md#watch-production-in-color)
+from the repository root with `./scripts/firecrawl-ops/cre-watch.command --cloud`.
+For pinned local diagnostics, open a second terminal and run
 
 ```bash
 cd scripts/firecrawl-ops/cre_collector
@@ -572,12 +604,24 @@ readable, the next invocation fails closed for operator review instead of
 assuming a fresh run or automatic replay. For a bound single-source child, it
 reports the latest recognized exact-source sale/lease detail counter, with its
 attempt number, from up to eight recent linked collection logs (at most 64 KiB
-per log, 512 KiB total). The reported pass counter can include cache/error
-outcomes and need not be monotonic for concurrent adapters; it is not a
-successful-enrichment, qualification, or overall listing-completion percentage.
-In serial mode the main percentage counts completed sources. A valid pipeline
-view counts audit/readback-qualified child members and keeps parent completion
-separate. Source sizes differ.
+per log, 512 KiB total). The counter can include cached or failed items and
+can fluctuate for concurrent adapters. In serial mode the main percentage
+counts completed sources. A valid pipeline view counts audit/readback-qualified
+child members and keeps parent completion separate.
+
+Each `Fetching` row shows a brokerage and its current collection attempt.
+Transwestern can show separate sale and lease detail counters. Matthews can
+show the number of complete observation records written to the current partial
+JSONL file. These records can include retries or failures. Detail and observation
+counts provide visibility into collection while audit/readback is pending.
+Missing, stale or invalid evidence leaves the brokerage row visible without a
+counter when the current attempt is known. Each activity input is checked
+against its run or attempt and limited to 16 MiB. Log and resource journal
+reads inspect at most the last 64 KiB.
+
+CPU and available memory appear when the current child has a valid sample from
+the last minute. On WSL, these samples describe the Linux environment visible
+to the collector. JSON includes the timestamp with each available metric.
 
 During bounded CPU recovery the display shows `cooling_down`, the measured CPU,
 the continuous low-CPU window, remaining recovery budgets and preserved cache
@@ -587,7 +631,7 @@ the database or alters the running series. Recorded state and manifest age
 remain visible so a stopped viewer cannot imply that a process is alive.
 
 The before-collection database audit uses the eight consumed query families.
-Standalone, post-ingest and recovery validation retain the full audit. See
+Standalone, single-source and recovery validation retain the full audit. See
 [validation profiles](../../../docs/firecrawl-ops/references/cre-validation-profiles.md)
 for report scope, completeness checks and timing interpretation.
 
@@ -832,9 +876,9 @@ after a delivered control interruption. A resumed invocation has a fresh explici
 budget; this never extends a child generation's freshness or resume-age limits.
 
 In a controlled pipeline, a new SalesTracker partial window needs at least
-150 seconds before the Linux work deadline for ingest and exact readback.
-Verified units in the November 30 and December 1 runs took up to 111.343
-seconds. The reserve is checked before window preparation and again before
+450 seconds before the Linux work deadline (`CRE_COLLIERS_WRITE_RESERVE_SECONDS`)
+for two brokerage audits, the write and the batch's full audit. Full audits
+averaged 133 seconds on December 15. The reserve is checked before window preparation and again before
 ingest starts. Earlier verified windows remain available when admission closes.
 The hard deadline and owner settlement checks still apply to admitted work.
 
@@ -1089,12 +1133,12 @@ and full audit/readback remain mandatory; see [the source contract](sources/AGEN
 
 DAUM also has a separately authorized verified-subset scope selected by
 `--admit-daum-verified-subset` (`-AdmitDaumVerifiedSubset` on Windows).
-It verifies the complete fresh inventory and every detail. Its default policy
-holds only records whose inventory and detail tenure are both unknown.
-The optional `--daum-subset-policy tenure-and-empty-title-v2` (Windows
-`-DaumSubsetPolicy tenure-and-empty-title-v2`) additionally permits the exactly-one-empty-visible-title
-hold; it requires the subset flag and preserves observed tenure. The default
-remains `tenure-only-v1`; neither policy maps held records into listings.
+It verifies the complete fresh inventory and every detail. New subset runs
+default to `tenure-and-empty-title-v2`. Explicit `tenure-only-v1` remains
+available. A resume preserves the recorded policy. Proven unknown-tenure
+listings may retain a null transaction type. V2 accepts a missing visible
+title only with corroborated card and document titles and exact identity.
+Unresolved title holds stay outside the write set.
 All identity, staging, lifecycle-preservation and database checks remain mandatory. The result
 is explicitly partial, including when no records are held, and cannot advance
 complete-source receipts or certificates. The complete admission flag above

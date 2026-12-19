@@ -1,16 +1,20 @@
 import {
   cancelResponseBody,
-  readBoundedUtf8,
+  readBoundedBytes,
   ResponseBodyDeadlineError,
   ResponseBodyLimitError,
   settleResponseBodyRead,
 } from "../lib/response-body.js";
 import { isProviderAccessWall, ProviderDeferred, ProviderCleanupUnknown } from "../lib/provider-outcome.js";
+import {
+  recordDirectProviderAttemptStarted, recordDirectProviderAttemptCompleted,
+  recordDirectProviderPacingWaitStarted, recordDirectProviderPacingWaitCompleted,
+} from "../lib/performance.js";
 import { providerRetryDelayMs } from "../lib/provider-delay.js";
 import { observationNow } from "../lib/observation-clock.js";
 import { RetainedSourceError } from "../lib/source-observations.js";
 import * as cheerio from "cheerio";
-import { CONCURRENCY } from "../lib/config.js";
+import { CONCURRENCY, FOUNDRY_REQUEST_INTERVAL_MS } from "../lib/config.js";
 import { refreshGenerationId, requireFreshDetails } from "../lib/freshness.js";
 import { dedupeStrings, jsonLdObjects } from "../lib/html.js";
 import { clean, pmap, prune } from "../lib/util.js";
@@ -29,6 +33,7 @@ import {
 import {
   classifyFoundryStatus,
   explicitFoundryTenures,
+  foundryAvailableOffer,
   foundryTitleTenure,
   type FoundryStatusDecision,
 } from "./pure/foundry-status.js";
@@ -203,15 +208,47 @@ function foundryStatusFromNotes(notes: string[]): FoundryStatusDecision {
   return classifyFoundryStatus(notes[0] ?? null);
 }
 
+function foundryVisibleText($: cheerio.CheerioAPI, node: cheerio.Cheerio<any>): string | null {
+  const concealed = (element: cheerio.Cheerio<any>) => {
+    const style = element.attr("style")?.replace(/\/\*[\s\S]*?\*\//g, "") ?? "";
+    return element.is("[hidden], [inert], template, script, style, noscript")
+      || element.attr("aria-hidden")?.trim().toLowerCase() === "true"
+      || /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))\b/i.test(style);
+  };
+  if (node.parents().addBack().toArray().some(element => concealed($(element)))) return null;
+  const visible = node.clone();
+  visible.find("*").filter((_, element) => concealed($(element))).remove();
+  return clean(visible.text());
+}
+
+function foundryBannerOffer($: cheerio.CheerioAPI, heading: string) {
+  const hero = $(".hero--property");
+  const notes = hero.find("ul.property-notes");
+  if (hero.length !== 1 || notes.length !== 1 || $(".property-notes").length !== 1
+    || foundryVisibleText($, hero.find("h1")) !== heading) return null;
+  const items = notes.children("li").toArray().map(element => foundryVisibleText($, $(element)));
+  if (classifyFoundryStatus(items[0] ?? null).status !== "available") return null;
+  return foundryAvailableOffer(heading, items.filter((text): text is string => Boolean(text)));
+}
+
 export function parseFoundryCommercialDetail(
   html: string,
   requestedUrl: string,
   tx: Tx,
   context: FoundryParseContext = {}
 ): FoundryParseOutcome {
+  return parseFoundryPage(html, requestedUrl, [tx], context)(tx);
+}
+
+// Use the projector immediately. No HTML, Cheerio tree or callback survives the worker.
+function parseFoundryPage(
+  html: string, requestedUrl: string, transactions: readonly Tx[], context: FoundryParseContext,
+): (tx: Tx) => FoundryParseOutcome {
   const strict = context.strict ?? requireFreshDetails();
-  const identity = foundryProviderIdentity(html, requestedUrl);
   const $ = cheerio.load(html);
+  const identity = foundryProviderIdentity($, requestedUrl);
+  let captured: ReturnType<typeof captureFoundryPageContext> | undefined;
+  const pageContext = () => captured ??= captureFoundryPageContext(html, requestedUrl, context.detailObservedAt);
   const headings = $("h1");
   const heading = clean(headings.first().text());
   const visibleHeading = [clean($("title").first().text()), heading].filter(Boolean).join(" ");
@@ -219,29 +256,29 @@ export function parseFoundryCommercialDetail(
     /\b(?:404|not found|access denied|forbidden|captcha|just a moment|service unavailable)\b/i.test(
       visibleHeading
     );
-  const observationShell = isSourceChallengeShell(html);
-  if (!identity) return { kind: "rejected", reason: "canonical or WordPress shortlink identity mismatch",
+  const observationShell = isSourceChallengeShell($);
+  if (!identity) return () => ({ kind: "rejected", reason: "canonical or WordPress shortlink identity mismatch",
     ...(!observationShell && foundryUrl(requestedUrl, "detail")
-      ? { pageContext: captureFoundryPageContext(html, requestedUrl, context.detailObservedAt) } : {}) };
+      ? { pageContext: pageContext() } : {}) });
   if (shell) {
-    return { kind: "rejected", reason: "challenge or error shell" };
+    return () => ({ kind: "rejected", reason: "challenge or error shell" });
   }
 
-  const nodes = jsonLdObjects(html);
+  const nodes = jsonLdObjects($);
   const listingNodes = nodes.filter((node) => ldTypes(node).includes("RealEstateListing"));
   const listing = listingNodes[0];
   const listingUrl = clean(listing?.url);
   if (strict && (!listingUrl || !samePage(listingUrl, requestedUrl))) {
-    return { kind: "rejected", reason: "RealEstateListing identity mismatch",
-      ...(!observationShell ? { pageContext: captureFoundryPageContext(html, requestedUrl, context.detailObservedAt) } : {}) };
+    return () => ({ kind: "rejected", reason: "RealEstateListing identity mismatch",
+      ...(!observationShell ? { pageContext: pageContext() } : {}) });
   }
-  const notes = foundryPropertyNotes(html);
+  const notes = foundryPropertyNotes($);
   const status = foundryStatusFromNotes(notes);
-  const heldOutcome = (reason: string): Extract<FoundryParseOutcome, { kind: "held" }> => ({
+  const heldOutcome = (reason: string) => (tx: Tx): FoundryParseOutcome => ({
     kind: "held",
     status: status.status,
     reason,
-    ...(!observationShell ? { pageContext: captureFoundryPageContext(html, requestedUrl, context.detailObservedAt) } : {}),
+    ...(!observationShell ? { pageContext: pageContext() } : {}),
     observation: {
       id: foundryListingId(requestedUrl),
       foundryPostId: identity,
@@ -255,11 +292,11 @@ export function parseFoundryCommercialDetail(
     },
   });
   if (status.disposition === "terminal") {
-    return {
+    return () => ({
       kind: "terminal",
       status: status.status ?? "terminal",
       reason: status.reason,
-    };
+    });
   }
   if (status.disposition === "held") {
     return heldOutcome(status.reason);
@@ -272,26 +309,31 @@ export function parseFoundryCommercialDetail(
     && listingNodes.length === 1 && listingUrl && foundryUrl(listingUrl, "detail")
     && samePage(listingUrl, requestedUrl);
   const titleTenure = available ? foundryTitleTenure(heading, notes, address) : null;
+  const availableFallback = available && !titleTenure && !observationShell && $("body").hasClass("postid-" + identity);
+  const availableOffer = availableFallback ? foundryBannerOffer($, heading) : null;
+  const indexedFacet = availableFallback ? context.facets?.get(identity) : undefined;
+  const confirmedOffer = availableOffer && (indexedFacet === undefined
+    || (indexedFacet && facetTenures(indexedFacet).join() === availableOffer.tenures.join())) ? availableOffer : null;
   // A filter supplies tenure only. Fully leased properties also appear on the map.
-  const facet = available && !titleTenure && !observationShell
-    && $("body").hasClass("postid-" + identity)
+  const facet = indexedFacet && !availableOffer
     && !/\b(?:sale|lease|sublease|sold|leased|closed|withdrawn|pending|contract|unavailable|off.market|not.available)\b/i.test([heading, ...notes].join(" "))
-    ? context.facets?.get(identity) : null;
-  const tenures = facet ? facetTenures(facet) : titleTenure ? [titleTenure] : noteTenures;
+    ? indexedFacet : null;
+  const tenures = facet ? facetTenures(facet) : titleTenure ? [titleTenure] : confirmedOffer?.tenures ?? noteTenures;
   if (!tenures.length) {
     return heldOutcome(`${status.reason}; no explicit sale or lease tenure found`);
   }
-  if (!tenures.includes(tx)) {
-    return {
-      kind: "other_tenure",
-      status: status.status ?? "active",
-      reason: `explicit Foundry status does not include ${tx}`,
-    };
-  }
+  const otherTenure = (tx: Tx): FoundryParseOutcome => ({
+    kind: "other_tenure",
+    status: status.status ?? "active",
+    reason: `explicit Foundry status does not include ${tx}`,
+  });
+  if (!transactions.some(tx => tenures.includes(tx))) return otherTenure;
 
   const name = clean(listing?.name) ?? metaContent($, "og:title") ?? heading;
-  if (!name) return { kind: "rejected", reason: "property page has no listing name",
-    ...(!observationShell ? { pageContext: captureFoundryPageContext(html, requestedUrl, context.detailObservedAt) } : {}) };
+  if (!name) return tx => !tenures.includes(tx) ? otherTenure(tx) : {
+    kind: "rejected", reason: "property page has no listing name",
+    ...(!observationShell ? { pageContext: pageContext() } : {}),
+  };
   const facts = foundryFactMap($);
   const priceText = fact(facts, /^(?:asking |sale |list )?price$/i);
   const floorSize = numeric(entity?.floorSize?.value);
@@ -339,7 +381,7 @@ export function parseFoundryCommercialDetail(
     }
   });
 
-  const listingRow = prune({
+  const common = {
     id: foundryListingId(requestedUrl),
     foundryPostId: identity,
     inventoryObservedAt: context.inventoryObservedAt,
@@ -355,7 +397,6 @@ export function parseFoundryCommercialDetail(
           }
         : undefined,
     name,
-    transactionType: tx === "sale" ? "Sale" : "Lease",
     assetType,
     description: clean(listing?.description) ?? clean($(".property-description").first().text()),
     street: address.street,
@@ -365,16 +406,14 @@ export function parseFoundryCommercialDetail(
     country: address.country ?? "US",
     latitude: lat,
     longitude: lng,
-    salePriceUsd: tx === "sale" ? numeric(priceText) : null,
-    salePriceText: tx === "sale" ? priceText : null,
-    leaseRateText: tx === "lease" ? fact(facts, /lease rate|asking rent/i) : null,
     sizeText: availableText,
     buildingSizeSqft,
     statusBadge: status.status,
     extraFacts: {
       providerStatus: status.status,
-      providerTenureSource: facet ? "property_filter" : titleTenure ? "property_title" : undefined,
+      providerTenureSource: facet ? "property_filter" : titleTenure ? "property_title" : confirmedOffer?.source,
       ...(facet ? { providerTenureEvidence: facet, propertyNotes: notes } : {}),
+      ...(confirmedOffer ? { providerTenureText: confirmedOffer.text, propertyNotes: notes } : {}),
     },
     brochures,
     photos,
@@ -382,8 +421,18 @@ export function parseFoundryCommercialDetail(
     canonicalUrl: foundryUrl(requestedUrl, "detail"),
     lastUpdated: metaContent($, "article:modified_time"),
     brokerIds: [],
-  });
-  return { kind: "accepted", listing: listingRow, status: status.status ?? "active" };
+  };
+  return tx => !tenures.includes(tx) ? otherTenure(tx) : {
+    kind: "accepted",
+    status: status.status ?? "active",
+    listing: prune({
+      ...common,
+      transactionType: tx === "sale" ? "Sale" : "Lease",
+      salePriceUsd: tx === "sale" ? numeric(priceText) : null,
+      salePriceText: tx === "sale" ? priceText : null,
+      leaseRateText: tx === "lease" ? fact(facts, /lease rate|asking rent/i) : null,
+    }),
+  };
 }
 
 type FetchKind = "html" | "xml" | "facet";
@@ -425,22 +474,22 @@ async function foundryCancelBody(
   }
 }
 
-async function foundryBoundedResponseText(
+async function foundryBoundedResponse(
   response: Response,
   maxBytes: number,
   timeoutMs: number,
   controller: AbortController,
   deadlineAt: number
-): Promise<string> {
+): Promise<Uint8Array> {
   const declaredLength = Number(response.headers.get("content-length"));
   if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
     await foundryCancelBody(response.body, timeoutMs);
     throw new Error(`Foundry response exceeds ${maxBytes} bytes`);
   }
-  if (!response.body) return "";
+  if (!response.body) return new Uint8Array(0);
   const reader = response.body.getReader();
   try {
-    return await readBoundedUtf8(reader, { maxBytes, signal: controller.signal, deadlineAt });
+    return await readBoundedBytes(reader, { maxBytes, signal: controller.signal, deadlineAt });
   } catch (error) {
     // A deterministic size refusal remains terminal even if cleanup aborts.
     if (error instanceof ResponseBodyLimitError) {
@@ -464,8 +513,15 @@ async function foundryBoundedResponseText(
   }
 }
 
-// Only sibling requests in this Foundry pass share provider backpressure.
-type FoundryPacing = { resumeAt: number; stopped?: ProviderDeferred | ProviderCleanupUnknown };
+// One collector invocation shares start spacing and provider backpressure.
+type FoundryPacing = {
+  resumeAt: number;
+  nextStartAt?: number;
+  startQueue?: Promise<void>;
+  settling?: Set<Promise<void>>;
+  shared?: boolean;
+  stopped?: ProviderDeferred | ProviderCleanupUnknown;
+};
 
 export async function foundryFetchText(
   url: string,
@@ -476,30 +532,65 @@ export async function foundryFetchText(
   attempts = 3,
   pacing: FoundryPacing = { resumeAt: 0 },
 ): Promise<string> {
+  const role = kind === "html" ? "detail" : kind === "xml" ? "sitemap" : "facet";
+  const safeUrl = (current: string) => kind === "facet"
+    ? (current === url && isFoundryFacetUrl(current) ? current : null)
+    : foundryUrl(current, kind === "html" ? "detail" : "sitemap");
+  const wait = async (ms: number) => {
+    const token = recordDirectProviderPacingWaitStarted(role, ms, "foundry-commercial", pacing.shared);
+    try { await new Promise(resolve => setTimeout(resolve, ms)); }
+    finally { recordDirectProviderPacingWaitCompleted(token); }
+  };
   let lastError: unknown = null;
-  const rateDeadline = performance.now() + timeoutMs;
+  const startedAt = performance.now();
+  const rateDeadline = startedAt + timeoutMs;
   attemptLoop: for (let attempt = 1; attempt <= attempts; attempt++) {
+    let request: ReturnType<typeof recordDirectProviderAttemptStarted>;
+    let releaseStart: (() => void) | undefined;
+    let status: number | undefined;
+    let payloadBytes: number | undefined;
     const deadlineAt = performance.now() + timeoutMs;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      let current = url;
-      for (let redirect = 0; redirect <= 3; redirect++) {
-        while (pacing.resumeAt > performance.now() && !pacing.stopped) {
-          if (pacing.resumeAt >= rateDeadline) throw new ProviderDeferred("Foundry provider delay exceeds budget");
-          await new Promise(resolve => setTimeout(resolve, Math.ceil(pacing.resumeAt - performance.now())));
+      let allowed = safeUrl(url);
+      if (!allowed) throw new Error(`Foundry refused unsafe ${kind} URL`);
+      for (let redirect = 0; ; redirect++) {
+        // Queue starts in order, without serializing downloads. Racing wakeups
+        // can let the faster worker repeatedly take a waiting sibling's slot.
+        const previous = pacing.startQueue;
+        pacing.startQueue = new Promise<void>(resolve => { releaseStart = resolve; });
+        if (previous) await previous;
+        // Recheck after every wake. A sibling may have started or received a longer delay.
+        while (!pacing.stopped) {
+          if (pacing.settling?.size) {
+            await Promise.all(pacing.settling);
+            continue;
+          }
+          const readyAt = Math.max(pacing.resumeAt, pacing.nextStartAt ?? 0);
+          const remaining = readyAt - performance.now();
+          if (remaining <= 0) break;
+          if (pacing.resumeAt > startedAt && readyAt >= rateDeadline) {
+            throw new ProviderDeferred("Foundry provider delay exceeds budget");
+          }
+          if (readyAt >= deadlineAt) throw new FoundryRetryableFetchError("Foundry request timed out before start");
+          await wait(Math.ceil(remaining));
         }
         if (pacing.stopped) throw pacing.stopped;
-        if (pacing.resumeAt && performance.now() >= rateDeadline) {
+        if (pacing.resumeAt > startedAt && performance.now() >= rateDeadline) {
           throw new ProviderDeferred("Foundry provider delay exhausted budget");
         }
-        const allowed = kind === "facet"
-          ? (current === url && isFoundryFacetUrl(current) ? current : null)
-          : foundryUrl(current, kind === "html" ? "detail" : "sitemap");
-        if (!allowed) throw new Error(`Foundry refused unsafe ${kind} URL`);
+        if (controller.signal.aborted || performance.now() >= deadlineAt) {
+          throw new FoundryRetryableFetchError("Foundry request timed out before start");
+        }
         const strict = requireFreshDetails();
+        request = recordDirectProviderAttemptStarted(role, "foundry-commercial", pacing.shared,
+          redirect > 0 ? "redirect" : attempt > 1 ? "retry" : "initial");
         let response: Response;
         try {
+          if (pacing.nextStartAt !== undefined) pacing.nextStartAt = performance.now() + FOUNDRY_REQUEST_INTERVAL_MS;
+          releaseStart!();
+          releaseStart = undefined;
           response = await fetchImpl(allowed, {
             redirect: "manual",
             signal: controller.signal,
@@ -517,6 +608,7 @@ export async function foundryFetchText(
           }
           throw error;
         }
+        status = response.status;
         if (response.status >= 300 && response.status < 400) {
           const location = response.headers.get("location");
           if (!location) {
@@ -531,19 +623,29 @@ export async function foundryFetchText(
             throw new Error(`Foundry redirect ${response.status} has invalid Location`);
           }
           await foundryCancelBody(response.body, timeoutMs);
-          current = next;
+          if (redirect === 3) throw new Error("Foundry exceeded redirect cap");
+          allowed = safeUrl(next);
+          if (!allowed) throw new Error(`Foundry refused unsafe ${kind} URL`);
+          recordDirectProviderAttemptCompleted(request, { outcome: "succeeded", status });
+          request = undefined;
+          status = undefined;
           continue;
         }
         if (!response.ok) {
-          const status = response.status;
-          const hasRetryAfter = response.headers.has("retry-after");
-          await foundryCancelBody(response.body, timeoutMs);
-          if (hasRetryAfter || [401, 403, 429, 451].includes(status)) {
+          if (response.headers.has("retry-after") || [401, 403, 429, 451].includes(status)) {
+            // Fence queued starts from receipt of the headers through body cleanup.
+            // Still let a failed cleanup override any settled provider stop.
+            const cleanup = foundryCancelBody(response.body, timeoutMs);
+            (pacing.settling ??= new Set()).add(cleanup);
+            try { await cleanup; }
+            finally { pacing.settling.delete(cleanup); }
             const delay = providerRetryDelayMs(response.headers, status, rateDeadline - performance.now(), attempt);
             if (delay === null || attempt === attempts) throw new ProviderDeferred(`Foundry HTTP ${status}`);
+            recordDirectProviderAttemptCompleted(request, { outcome: "failed", status, refusal: "delay" });
             pacing.resumeAt = Math.max(pacing.resumeAt, performance.now() + delay);
             continue attemptLoop;
           }
+          await foundryCancelBody(response.body, timeoutMs);
           if (FOUNDRY_RETRYABLE_HTTP_STATUSES.has(status)) {
             throw new FoundryRetryableFetchError(`Foundry HTTP ${status}`);
           }
@@ -563,22 +665,33 @@ export async function foundryFetchText(
           await foundryCancelBody(response.body, timeoutMs);
           throw new Error(`Foundry detail returned ${contentType}`);
         }
-        const body = await foundryBoundedResponseText(response, maxBytes, timeoutMs, controller, deadlineAt);
+        const bytes = await foundryBoundedResponse(response, maxBytes, timeoutMs, controller, deadlineAt);
+        payloadBytes = bytes.byteLength;
+        const body = new TextDecoder().decode(bytes);
         if (isProviderAccessWall(body)) {
           throw new ProviderDeferred("Foundry provider returned a challenge");
         }
         if (!body.trim()) throw new Error(`Foundry returned empty ${kind}`);
+        recordDirectProviderAttemptCompleted(request, { outcome: "succeeded", status, payloadBytes });
         return body;
       }
-      throw new Error("Foundry exceeded redirect cap");
     } catch (error) {
+      recordDirectProviderAttemptCompleted(request, {
+        outcome: "failed", status, payloadBytes, error,
+        errorCategory: error instanceof Error && error.message.startsWith("Foundry response exceeds")
+          ? "response_too_large" : payloadBytes === 0 ? "empty_response" : undefined,
+        refusal: error instanceof ProviderCleanupUnknown ? "cleanup_unknown" :
+          error instanceof ProviderDeferred ? (status === 429 || status === 503 ? "delay"
+            : payloadBytes !== undefined ? "challenge" : "denial") : undefined,
+      });
       lastError = error;
       if (error instanceof ProviderCleanupUnknown || (error instanceof ProviderDeferred && !pacing.stopped)) {
         pacing.stopped = error;
       }
       if (!(error instanceof FoundryRetryableFetchError) || attempt >= attempts) break;
-      await new Promise((resolve) => setTimeout(resolve, 250 * attempt));
+      await wait(250 * attempt);
     } finally {
+      releaseStart?.();
       clearTimeout(timer);
     }
   }
@@ -588,10 +701,10 @@ export async function foundryFetchText(
 // One lookup per collector invocation. Both transaction passes need the same evidence.
 export function foundryRunFacets() {
   let snapshot: { total: number; result: ReturnType<typeof readFoundryFacets> } | undefined;
-  return async (total: number) => {
+  return async (total: number, pacing?: FoundryPacing) => {
     snapshot ??= {
       total,
-      result: readFoundryFacets(total, url => foundryFetchText(url, "facet", fetch, 15_000, 2_000_000, 3), observationNow),
+      result: readFoundryFacets(total, url => foundryFetchText(url, "facet", fetch, 15_000, 2_000_000, 3, pacing), observationNow),
     };
     try {
       return snapshot.total === total ? await snapshot.result : undefined;
@@ -604,42 +717,68 @@ export function foundryRunFacets() {
   };
 }
 
+// One collector invocation owns this function. Only uncapped full runs may
+// share observations. Diagnostics and monitor calls keep one pass per tenure.
+export function foundryRun(max: number, monitor: boolean, bothUncapped: boolean) {
+  const facets = foundryRunFacets();
+  const pacing: FoundryPacing = { resumeAt: 0, nextStartAt: 0, shared: bothUncapped && !monitor && max === Infinity };
+  let shared: ReturnType<typeof collectFoundry> | undefined;
+  const remaining = new Set<Tx>(["sale", "lease"]);
+  return async (tx: Tx) => {
+    if (!pacing.shared) return (await collectFoundry([tx], max, monitor, facets, pacing))(tx);
+    if (!remaining.delete(tx)) throw new Error("Foundry transaction already requested in this attempt");
+    const result = shared ??= collectFoundry(["sale", "lease"], max, false, facets, pacing);
+    if (!remaining.size) shared = undefined;
+    return (await result)(tx);
+  };
+}
+
 export async function srcFoundryCommercial(
   tx: Tx,
   max: number,
   monitor: boolean,
   getFacets?: ReturnType<typeof foundryRunFacets>,
 ): Promise<SourceResult> {
-  const pacing: FoundryPacing = { resumeAt: 0 };
-  const get = (url: string, kind: FetchKind) =>
-    foundryFetchText(url, kind, fetch, FOUNDRY_FETCH_TIMEOUT_MS, FOUNDRY_MAX_RESPONSE_BYTES, 3, pacing);
-  const indexXml = await get(FOUNDRY_SITEMAP_URL, "xml");
+  return (await collectFoundry([tx], max, monitor, getFacets))(tx);
+}
+
+async function foundryInventory(pacing: FoundryPacing) {
+  const get = (url: string) =>
+    foundryFetchText(url, "xml", fetch, FOUNDRY_FETCH_TIMEOUT_MS, FOUNDRY_MAX_RESPONSE_BYTES, 3, pacing);
+  const indexXml = await get(FOUNDRY_SITEMAP_URL);
   const propertySitemaps = foundryPropertySitemaps(indexXml);
   if (!propertySitemaps.length) {
     throw new Error("Foundry: sitemap index has no same-host property sitemap");
   }
-  const propertyXml = await pmap(
-    propertySitemaps,
-    Math.min(propertySitemaps.length, 2),
-    (url) => get(url, "xml")
-  ).catch(error => {
-    // pmap drains in-flight siblings before rethrowing the first error.
-    throw pacing.stopped ?? error;
-  });
-  const propertySnapshots = propertyXml.map((xml, index) => {
+  const propertySnapshots = await pmap(propertySitemaps, 2, async url => {
+    const xml = await get(url);
     try {
       return foundryPropertyEntries(xml);
     } catch (error) {
-      throw new Error(`Foundry property sitemap ${propertySitemaps[index]} is invalid: ${String(error)}`);
+      throw new Error(`Foundry property sitemap ${url} is invalid: ${String(error)}`);
     }
+  }).catch(error => {
+    // pmap drains in-flight siblings before rethrowing the first error.
+    throw pacing.stopped ?? error;
   });
   const lastModifiedByUrl = new Map<string, number>();
+  let conflictingDates = false;
   for (const { url, lastModifiedAt } of propertySnapshots.flat()) {
-    if (!lastModifiedByUrl.has(url)) lastModifiedByUrl.set(url, lastModifiedAt);
+    const first = lastModifiedByUrl.get(url);
+    if (first === undefined) lastModifiedByUrl.set(url, lastModifiedAt);
+    else if (first !== lastModifiedAt) conflictingDates = true;
   }
+  return { lastModifiedByUrl, conflictingDates };
+}
+
+async function collectFoundry(
+  transactions: readonly Tx[], max: number, monitor: boolean, getFacets?: ReturnType<typeof foundryRunFacets>,
+  pacing: FoundryPacing = { resumeAt: 0, nextStartAt: 0 },
+): Promise<(tx: Tx) => SourceResult> {
+  const { lastModifiedByUrl, conflictingDates } = await foundryInventory(pacing);
   const urls = [...lastModifiedByUrl.keys()];
 
-  const facets = monitor ? undefined : await getFacets?.(urls.length);
+  const facets = monitor ? undefined : await getFacets?.(urls.length, pacing);
   const inventoryObservedAt = observationNow();
   const sampleRecent = max < urls.length && !monitor && !requireFreshDetails() && !refreshGenerationId();
   // Use sitemap dates only to choose diagnostic candidates. The detail still proves tenure and status.
@@ -647,32 +786,88 @@ export async function srcFoundryCommercial(
     urls.sort((left, right) => lastModifiedByUrl.get(right)! - lastModifiedByUrl.get(left)!);
   }
   const take = Number.isFinite(max) ? urls.slice(0, Math.max(0, max)) : urls;
-  let fetchFailures = 0;
-  const outcomes = await pmap(take, FOUNDRY_DETAIL_CONCURRENCY, async (url) => {
-    if (pacing.stopped) return { kind: "rejected", reason: "provider requested stop" } as FoundryParseOutcome;
+  const pages = await pmap(take, FOUNDRY_DETAIL_CONCURRENCY, async (url): Promise<FoundryParseOutcome[]> => {
+    if (pacing.stopped) return [];
     try {
-      const html = await get(url, "html");
-      const outcome = parseFoundryCommercialDetail(html, url, tx, {
-        facets, inventoryObservedAt,
-        detailObservedAt: observationNow(),
+      const html = await foundryFetchText(url, "html", fetch, FOUNDRY_FETCH_TIMEOUT_MS, FOUNDRY_MAX_RESPONSE_BYTES, 3, pacing);
+      const project = parseFoundryPage(html, url, transactions, {
+        facets, inventoryObservedAt, detailObservedAt: observationNow(),
       });
-      if (outcome.kind === "held") {
-        console.error(JSON.stringify({
-          event: "foundry_held_observation",
-          schema: "foundry-held-observation-v1",
-          observation: outcome.observation,
-        }));
-      }
-      return outcome;
+      return transactions.map(tx => {
+        const outcome = project(tx);
+        if (outcome.kind === "held") {
+          console.error(JSON.stringify({
+            event: "foundry_held_observation",
+            schema: "foundry-held-observation-v1",
+            observation: outcome.observation,
+          }));
+        }
+        return outcome;
+      });
     } catch (error) {
-      fetchFailures++;
-      console.error(`  foundry-commercial/${tx}: ${url} failed: ${error}`);
-      return { kind: "rejected", reason: String(error) } as FoundryParseOutcome;
+      console.error(`  foundry-commercial/${transactions.join("+")}: ${url} failed: ${error}`);
+      return transactions.map(() => ({ kind: "rejected", reason: String(error) }));
     }
   });
-  const listings = outcomes
-    .filter((outcome): outcome is Extract<FoundryParseOutcome, { kind: "accepted" }> => outcome.kind === "accepted")
-    .map((outcome) => outcome.listing);
+
+  const outcomes = (tx: Tx) => {
+    const index = transactions.indexOf(tx);
+    return pages.map(page => page[index]);
+  };
+  // The second inventory is an independent check, never a second set of
+  // detail downloads. A changed URL or modification time invalidates this run.
+  try {
+    if (pacing.stopped) throw pacing.stopped;
+    if (pacing.shared) {
+      const { lastModifiedByUrl: confirmed, conflictingDates: recheckConflict } = await foundryInventory(pacing);
+      if (conflictingDates || recheckConflict) {
+        throw new Error("Foundry duplicate property URLs have conflicting modification dates");
+      }
+      if (confirmed.size !== urls.length || urls.some(url => confirmed.get(url) !== lastModifiedByUrl.get(url))) {
+        throw new Error("Foundry property inventory changed during collection");
+      }
+    }
+  } catch (error) {
+    // Provider stops end the entire feed on the first receipt. Other failures
+    // reach each transaction separately, so retain only that pass's evidence.
+    return tx => {
+      const completed = pacing.stopped ? pages.flat() : outcomes(tx);
+      throw new RetainedSourceError(error instanceof Error ? error : new Error(String(error)), [
+        ...foundryRetained(completed),
+        ...completed.flatMap(outcome => outcome.kind === "accepted"
+          ? [{ event: "foundry_interrupted_detail", observation: outcome.listing }] : []),
+      ]);
+    };
+  }
+  // Validate one owner per page. Two offers on the same page are valid,
+  // but different pages may not claim one ID even across opposite tenures.
+  try {
+    assertFoundryUniqueProviderIds(pages.flatMap(page => {
+      const owner = page.find(o => o.kind === "accepted" || o.kind === "held");
+      if (owner?.kind === "accepted") return [owner.listing];
+      if (pacing.shared && owner?.kind === "held") return [owner.observation];
+      return [];
+    }));
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    return tx => {
+      const completed = outcomes(tx);
+      throw new RetainedSourceError(error, [
+        ...foundryRetained(completed),
+        ...completed.flatMap(outcome => outcome.kind === "accepted" ? [{
+          event: "foundry_identity_conflict_observation",
+          schema: "foundry-identity-conflict-observation-v1",
+          reason: "source_identity_validation_failed",
+          status: outcome.status,
+          observation: outcome.listing,
+        }] : []),
+      ]);
+    };
+  }
+  return tx => foundryResult(outcomes(tx), urls.length, sampleRecent);
+}
+
+function foundryRetained(outcomes: FoundryParseOutcome[]) {
   const retainedObservations: unknown[] = [];
   for (const outcome of outcomes) {
     if (outcome.kind === "held") retainedObservations.push({
@@ -684,34 +879,22 @@ export async function srcFoundryCommercial(
       reason: outcome.reason, pageContext: outcome.pageContext,
     });
   }
-  if (pacing.stopped) throw new RetainedSourceError(pacing.stopped, [
-    ...retainedObservations,
-    ...listings.map(observation => ({ event: "foundry_interrupted_detail", observation })),
-  ]);
-  try {
-    assertFoundryUniqueProviderIds(listings);
-  } catch (error) {
-    if (!(error instanceof Error)) throw error;
-    throw new RetainedSourceError(error, [
-      ...retainedObservations,
-      ...outcomes.filter((outcome): outcome is Extract<FoundryParseOutcome, { kind: "accepted" }> => outcome.kind === "accepted")
-        .map((outcome) => ({
-        event: "foundry_identity_conflict_observation",
-        schema: "foundry-identity-conflict-observation-v1",
-        reason: "source_identity_validation_failed",
-        status: outcome.status,
-        observation: outcome.listing,
-      })),
-    ]);
-  }
+  return retainedObservations;
+}
+
+function foundryResult(outcomes: FoundryParseOutcome[], total: number, sampleRecent: boolean): SourceResult {
+  const retainedObservations = foundryRetained(outcomes);
+  const listings = outcomes
+    .filter((outcome): outcome is Extract<FoundryParseOutcome, { kind: "accepted" }> => outcome.kind === "accepted")
+    .map((outcome) => outcome.listing);
   const held = outcomes.filter((outcome) => outcome.kind === "held").length;
   const rejected = outcomes.filter((outcome) => outcome.kind === "rejected").length;
   const terminal = outcomes.filter((outcome) => outcome.kind === "terminal").length;
   const otherTenure = outcomes.filter((outcome) => outcome.kind === "other_tenure").length;
-  const finiteCap = take.length !== urls.length;
-  const truncated = finiteCap || held > 0 || rejected > 0 || fetchFailures > 0;
+  const finiteCap = outcomes.length !== total;
+  const truncated = finiteCap || held > 0 || rejected > 0;
   const notes = [
-    finiteCap ? `Selected ${take.length}/${urls.length} property sitemap URL(s)${sampleRecent ? " by latest sitemap modification" : ""}` : null,
+    finiteCap ? `Selected ${outcomes.length}/${total} property sitemap URL(s)${sampleRecent ? " by latest sitemap modification" : ""}` : null,
     held ? `${held} detail page(s) held for unknown or ambiguous status` : null,
     otherTenure ? `${otherTenure} detail page(s) belong only to the other transaction` : null,
     terminal ? `${terminal} terminal detail page(s) excluded` : null,
@@ -723,7 +906,7 @@ export async function srcFoundryCommercial(
     sourceUrl: FOUNDRY_SOURCE_URL,
     method:
       "WordPress property sitemap enumeration to same-host HTML details; stable shortlink identity plus JSON-LD/DOM parsing; explicit status admission",
-    totalAvailable: urls.length,
+    totalAvailable: total,
     listings,
     retainedObservations,
     truncated,

@@ -2,6 +2,29 @@
 
 This directory contains the active collector and ingestor for the shared CRE listing database. Use this map to find the right code; use fresh run receipts and scheduler readback for current operating status.
 
+## Watch production in color
+
+From the repository root in a Codex terminal on an authorized Mac, run
+
+```sh
+./scripts/firecrawl-ops/cre-watch.command --cloud
+```
+
+The read-only board uses the local `cre-ovh` SSH alias, follows the daily
+service's latest series every five seconds and retries a dropped SSH session.
+Use **N** and **P** to page, **Q** to quit, or **Ctrl+C** during reconnection.
+Closing it leaves the service running. A new series resets to page one.
+
+Each brokerage gets one row. Cyan shows collection, yellow marks checks,
+writes or verified subsets, green marks verified results and red flags issues.
+Rows come from qualified readbacks. A dash means no verified count. Detail
+counters show work attempted and may include cached items or failures.
+The denominator is the scheduled run's scope. Worker slots are a ceiling.
+See [Linux operations](linux/README.md) for installation and runtime selection.
+
+For hourly off-host monitoring, incident delivery and recovery, see the
+[Mac freshness check](reporting/independent-freshness.md#hourly-check-from-the-authorized-mac).
+
 ## Watch local feed checks
 
 From the repository root, open a **Codex terminal** and leave one of these
@@ -89,8 +112,10 @@ enumerate inventory or use cached Firecrawl responses. Allow up to 210 seconds
 per feed (240 for Lyon Stahl). The sampler runs up to five checks at once. Two workers handle known
 direct feeds and two handle the remaining sites, including Firecrawl users.
 Sister feeds for CBRE, Colliers and JLL stay together in sequence. One dedicated
-worker handles Buildout serially with bounded provider backoff. Long provider holds defer the remaining shared
-requests. Run one sampler at a time per dashboard.
+worker handles Buildout serially. A connection timeout on the first direct
+inventory request gets one retry within the same 15-second page budget.
+The dashboard reports recovery or failure. Provider backoff is counted separately.
+Long provider holds defer the remaining shared requests. Run one sampler at a time per dashboard.
 
 Use `--inventory` separately from `--max-items` for deeper local diagnosis.
 Berger and Franklin Street use the published IntellCRE inventory request.
@@ -127,6 +152,7 @@ coverage, or establish disappearance. Keep raw observations private.
 | Brokerage inventory and listing detail | [sources/](sources/) and [collect.ts](collect.ts); shared scraping and parsing live in [lib/](lib/) |
 | Find brokerages to test | [Candidate brokerage catalog](../../../docs/firecrawl-ops/references/cre-brokerage-candidates.md) |
 | Normalize and save listings | [cre_ingest.py](cre_ingest.py); existing listing validation is in [cre_validate.py](cre_validate.py) |
+| Checkpoint file integrity | [checkpoint/](checkpoint/) owns file digests, atomic JSON writes and shared errors. The [isolated worker](cre_pipeline_artifact_worker.py) rereads files on every check and loads collector code only for operations that need it. |
 | Run a refresh on Windows | [guarded incremental tiers and Windows launcher](../../../docs/firecrawl-ops/references/guarded-incremental-tiers.md); the shared refresh and series entrypoints are [cre_checkpoint_refresh.py](cre_checkpoint_refresh.py) and [cre_checkpoint_series.py](cre_checkpoint_series.py) |
 | Source health and partial-result qualification | [reporting/](reporting/); series, health, and notification code share source-bound proof checks |
 | Detail enrichment | [cre_guarded_tier.py](cre_guarded_tier.py) and [cre_enrich.py](cre_enrich.py) |

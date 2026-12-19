@@ -18,21 +18,64 @@ def _name(source, target):
     return f".partial-cursor-{source}-{target}.json"
 
 
-def read_cursor(lock_path, source, target):
-    """Read only this source/target cursor; an absent file means initial position 1."""
-    name = _name(source, target)
+def read_record(lock_path, name):
+    """Read one private record kept beside the owner lock, or None when absent."""
     directory = os.open(Path(lock_path).parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         _safe_stat(directory, directory=True)
         try:
             raw, _ = _read_at(directory, name, limit=16384)
         except FileNotFoundError:
-            return 1, None
-        data = json.loads(raw)
+            return None
     finally:
         os.close(directory)
+    data = json.loads(raw)
+    if not isinstance(data, dict) or not data:
+        raise ValueError("empty or malformed owner record")
+    return data
+
+
+def publish_record(lock_path, name, record, owner_check):
+    """Durably replace one private record, or remove it when record is None."""
+    directory = os.open(Path(lock_path).parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    tmp = f".partial-cursor-{secrets.token_hex(16)}.tmp"
+    created = False
+    try:
+        before = _safe_stat(directory, directory=True)
+        if record is None:
+            owner_check()
+            os.unlink(name, dir_fd=directory)
+        else:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+            created = True
+            with os.fdopen(fd, "wb") as stream:
+                stream.write((json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode())
+                stream.flush()
+                os.fsync(stream.fileno())
+            owner_check()
+            os.replace(tmp, name, src_dir_fd=directory, dst_dir_fd=directory)
+            created = False
+        os.fsync(directory)
+        after = _safe_stat(directory, directory=True)
+        if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+            raise ValueError("partial cursor directory changed")
+        owner_check()
+    finally:
+        if created:
+            try:
+                os.unlink(tmp, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+        os.close(directory)
+
+
+def read_cursor(lock_path, source, target):
+    """Read only this source/target cursor; an absent file means initial position 1."""
+    data = read_record(lock_path, _name(source, target))
+    if data is None:
+        return 1, None
     keys = {"schema", "sourceKey", "targetSha256", "position", "generation", "artifactSha256", "attemptId", "outcome"}
-    if (not isinstance(data, dict) or set(data) != keys or data["schema"] != "cre-partial-cursor/v1"
+    if (set(data) != keys or data["schema"] != "cre-partial-cursor/v1"
             or data["sourceKey"] != source or data["targetSha256"] != target
             or type(data["position"]) is not int or data["position"] < 1
             or not isinstance(data["generation"], str) or not data["generation"]
@@ -66,30 +109,5 @@ def advance_cursor(lock_path, source, target, expected, position, *, generation,
         return desired
     if current != expected:
         raise ValueError("partial cursor changed")
-    directory = os.open(Path(lock_path).parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    tmp = f".partial-cursor-{secrets.token_hex(16)}.tmp"
-    created = False
-    try:
-        before = _safe_stat(directory, directory=True)
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
-        created = True
-        with os.fdopen(fd, "wb") as stream:
-            stream.write((json.dumps(desired, sort_keys=True, separators=(",", ":")) + "\n").encode())
-            stream.flush()
-            os.fsync(stream.fileno())
-        owner_check()
-        os.replace(tmp, name, src_dir_fd=directory, dst_dir_fd=directory)
-        created = False
-        os.fsync(directory)
-        after = _safe_stat(directory, directory=True)
-        if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
-            raise ValueError("partial cursor directory changed")
-        owner_check()
-    finally:
-        if created:
-            try:
-                os.unlink(tmp, dir_fd=directory)
-            except FileNotFoundError:
-                pass
-        os.close(directory)
+    publish_record(lock_path, name, desired, owner_check)
     return desired

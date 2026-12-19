@@ -106,6 +106,36 @@ def test_bound_local_evidence_qualifies_without_writing(incident):
     assert (result["cursor"], result["next_cursor"], result["unit_id"]) == (1565, 1670, "unit-0054")
 
 
+@pytest.mark.parametrize("damage", [None, "other_brokerage", "single_source"])
+def test_batch_window_binds_its_own_colliers_before_report(incident, monkeypatch, damage):
+    from cre_validate import (
+        BROKERAGE_PROFILE,
+        BROKERAGE_QUERY_NAMES,
+        VALIDATION_AUDIT_SCOPES,
+    )
+
+    series_dir, run, owner, _, _, child = incident
+    child["config"]["sources"] = ["colliers"] if damage == "single_source" else ["cbre", "colliers"]
+    monkeypatch.setattr(recovery.series, "_expected_child_config", lambda *args: child["config"])
+    before = run / "pipeline" / "unit-0054" / "before.json"
+    _write(before, {
+        "ok": True, "validation_profile": BROKERAGE_PROFILE,
+        "audit_scope": VALIDATION_AUDIT_SCOPES[BROKERAGE_PROFILE],
+        "audit_brokerage": "cbre" if damage == "other_brokerage" else "colliers",
+        "queries": {name: [] for name in BROKERAGE_QUERY_NAMES}, "historical_primary_child_conflicts": [],
+    })
+    child["pipeline"]["units"][1].update(
+        before_path="pipeline/unit-0054/before.json", before_sha256=refresh.sha256_file(before))
+    _write(run / "manifest.json", child)
+    if damage is None:
+        assert recovery.qualify(series_dir, owner)["unit_id"] == "unit-0054"
+    else:
+        with pytest.raises(recovery.SourceEvidenceRefusal) as refused:
+            recovery.qualify(series_dir, owner)
+        assert {"other_brokerage": "for the loaded brokerage is required",
+                "single_source": "not the prior verified window"}[damage] in str(refused.value.__cause__)
+
+
 @pytest.mark.parametrize("case", ["settled", "unconfirmed", "same_boot", "wrong_inode", "changed"])
 def test_pending_window_rechecks_remounted_terminal_control(incident, monkeypatch, case):
     from pathlib import Path
@@ -525,7 +555,8 @@ def test_discovery_only_restarts_a_proven_deadline_rollback(incident, monkeypatc
     "damage", [None, "pending_window", "unknown", "changed_cursor", "unsettled", "readback", "changed_attempt",
                "cursor_uncertain", "reconciliation_required", "unsettled_peer", "new_ingest", "invalid_terminal",
                "missing_finished", "implicit_first", "deadline_implicit_first", "peer_deadline",
-               "peer_deadline_without_closure", "peer_operator_stop", "peer_deadline_unknown"]
+               "peer_deadline_without_closure", "peer_operator_stop", "peer_deadline_unknown",
+               "batch_audit_pending", "batch_audit_failed", "batch_audit_passed"]
 )
 def test_older_manifest_reuses_only_a_published_final_window(incident, monkeypatch, tmp_path, damage):
     series_dir, run, owner, receipt, cursor, child = incident
@@ -552,6 +583,12 @@ def test_older_manifest_reuses_only_a_published_final_window(incident, monkeypat
     if damage == "deadline_implicit_first":
         source["deadline_admission_closed"] = True
         child["pipeline"].update(status="partial", commit_outcome_unknown=False)
+    if damage in {"batch_audit_pending", "batch_audit_failed", "batch_audit_passed"}:
+        # Colliers closed, then its batch stopped before, at or after the full audit.
+        source["deadline_admission_closed"] = True
+        child["status"] = "failed"
+        child["pipeline"].update(status="reconciliation_required", commit_outcome_unknown=False,
+                                 batch_audit={"status": damage.removeprefix("batch_audit_")})
     if damage in {"peer_deadline", "peer_deadline_without_closure", "peer_operator_stop", "peer_deadline_unknown"}:
         source["deadline_admission_closed"] = damage != "peer_deadline_without_closure"
         child["pipeline"].update(status="reconciliation_required", commit_outcome_unknown=damage == "peer_deadline_unknown")
@@ -593,7 +630,8 @@ def test_older_manifest_reuses_only_a_published_final_window(incident, monkeypat
         "before_publish": lambda: pytest.fail("must not publish"),
         "after_publish": lambda: pytest.fail("must not publish"),
     }
-    if damage not in {None, "implicit_first", "deadline_implicit_first", "peer_deadline"}:
+    if damage not in {None, "implicit_first", "deadline_implicit_first", "peer_deadline",
+                      "batch_audit_pending", "batch_audit_failed"}:
         with pytest.raises(refresh.GlobalStageError, match="unknown|changed"):
             recovery.recover_prior_generation(owner, **kwargs)
     else:
@@ -601,6 +639,7 @@ def test_older_manifest_reuses_only_a_published_final_window(incident, monkeypat
         qualified.assert_called_once_with(
             child, "colliers", run_dir=run, parent_started_at=parent["started_at"],
             parent_finished_at=parent["finished_at"], parent_attempts=parent["sources"]["colliers"]["attempts"],
+            require_batch_audit=False,
         )
 
 
@@ -900,8 +939,10 @@ def test_actual_historical_readback_mismatch_is_source_local_except_target(incid
         "preimage": [], "artifact_finished_at": "finish", "job_id": "job", "history_holds": {},
         "binding": {"emitted_count": 100}}
     monkeypatch.setattr(partial, "ingest_subset_context", lambda *args, **kwargs: context)
-    monkeypatch.setattr(partial, "partial_readback_sql",
-        lambda *args: ("SELECT 1", {"conflict": "held"} if mismatch == "held_partition" else {}))
+    def historical_readback(*args, historical):
+        assert historical
+        return "SELECT 1", {"conflict": "held"} if mismatch == "held_partition" else {}
+    monkeypatch.setattr(partial, "partial_readback_sql", historical_readback)
     monkeypatch.setattr(ingest, "load_db_url", lambda _: ("synthetic", None))
     monkeypatch.setattr(ingest, "database_target_fingerprint_from_url",
         lambda _: {"value": "f" * 64 if mismatch == "target" else target})

@@ -40,16 +40,28 @@ export type DirectProviderRequestRole =
   | "current_archive"
   | "closed_archive"
   | "sitemap"
+  | "facet"
   | "detail";
 
-export type DirectProviderSource = "essex-realty" | "pyramid-brokerage";
+export type DirectProviderSource = "essex-realty" | "pyramid-brokerage" | "foundry-commercial" | "matthews";
 const DIRECT_PROVIDER_ROLES = new Map<DirectProviderSource, readonly DirectProviderRequestRole[]>([
   ["essex-realty", ["current_archive", "closed_archive", "sitemap", "detail"]],
   ["pyramid-brokerage", ["current_archive", "detail"]],
+  ["foundry-commercial", ["sitemap", "facet", "detail"]],
+  ["matthews", ["sitemap", "detail"]],
 ]);
 
 export type DirectProviderErrorCategory = PerformanceErrorCategory | "response_too_large";
-type DirectProviderTransaction = Tx | "unknown";
+type DirectProviderTransaction = Tx | "both" | "unknown";
+type DirectAttempt = "initial" | "retry" | "redirect";
+type DirectAttemptResult = {
+  outcome: "succeeded" | "failed";
+  status?: number;
+  error?: unknown;
+  errorCategory?: DirectProviderErrorCategory;
+  payloadBytes?: number;
+  refusal?: "denial" | "challenge" | "delay" | "cleanup_unknown";
+};
 
 type SourceContext = {
   source: SourceKey;
@@ -110,6 +122,14 @@ type DirectProviderRequestCounts = {
   error_categories: Record<DirectProviderErrorCategory, number>;
   status_counts: Map<number, number>;
   other_valid_statuses: number;
+  initial_fetches?: number;
+  retries?: number;
+  redirects?: number;
+  responses_received?: number;
+  bodies_measured?: number;
+  payload_bytes?: number;
+  payload_method?: "http_decoded_body";
+  refusals?: Record<NonNullable<DirectAttemptResult["refusal"]>, number>;
   pacing_waits_started: number;
   pacing_waits_completed: number;
   pacing_waits_active: number;
@@ -400,13 +420,14 @@ export class PerformanceRecorder {
   private directProviderCountsFor(
     role: DirectProviderRequestRole,
     context: SourceContext | undefined,
-    source: DirectProviderSource
+    source: DirectProviderSource,
+    shared: boolean
   ): DirectProviderRequestCounts {
     if (!DIRECT_PROVIDER_ROLES.get(source)?.includes(role)) {
       throw new Error("unsupported direct-provider telemetry source or role");
     }
     const transaction: DirectProviderTransaction =
-      context?.source === source ? context.transaction : "unknown";
+      shared && source === "foundry-commercial" ? "both" : context?.source === source ? context.transaction : "unknown";
     const key = `${source}\u0000${transaction}\u0000${role}`;
     let counts = this.directProviderRequests.get(key);
     if (!counts) {
@@ -425,6 +446,11 @@ export class PerformanceRecorder {
         error_categories: emptyDirectProviderErrors(),
         status_counts: new Map<number, number>(),
         other_valid_statuses: 0,
+        ...(source === "foundry-commercial" || source === "matthews" ? {
+          initial_fetches: 0, retries: 0, redirects: 0, responses_received: 0, bodies_measured: 0,
+          payload_method: "http_decoded_body" as const,
+          refusals: { denial: 0, challenge: 0, delay: 0, cleanup_unknown: 0 },
+        } : {}),
         pacing_waits_started: 0,
         pacing_waits_completed: 0,
         pacing_waits_active: 0,
@@ -439,10 +465,16 @@ export class PerformanceRecorder {
   recordDirectProviderAttemptStarted(
     role: DirectProviderRequestRole,
     context?: SourceContext,
-    source: DirectProviderSource = "essex-realty"
+    source: DirectProviderSource = "essex-realty",
+    shared = false,
+    kind: DirectAttempt = "initial"
   ): DirectProviderAttemptToken {
     const startedMs = this.readMonotonic();
-    const counts = this.directProviderCountsFor(role, context, source);
+    const counts = this.directProviderCountsFor(role, context, source, shared);
+    if (counts.initial_fetches !== undefined) {
+      const field = kind === "initial" ? "initial_fetches" : kind === "retry" ? "retries" : "redirects";
+      counts[field] = safeAdd(counts[field] ?? 0);
+    }
     counts.attempts_started = safeAdd(counts.attempts_started);
     counts.active_locally_awaited = safeAdd(counts.active_locally_awaited);
     counts.max_active_locally_awaited = Math.max(
@@ -454,18 +486,14 @@ export class PerformanceRecorder {
       startedMs,
       completed: false,
     };
-    this.flush(false, true);
+    // A large detail inventory must not force a disk rewrite on every GET.
+    this.flush(false, counts.initial_fetches === undefined || counts.attempts_started === 1);
     return token;
   }
 
   recordDirectProviderAttemptCompleted(
     token: DirectProviderAttemptToken,
-    options: {
-      outcome: "succeeded" | "failed";
-      status?: number;
-      error?: unknown;
-      errorCategory?: DirectProviderErrorCategory;
-    }
+    options: DirectAttemptResult
   ): void {
     if (token.completed) return;
     const elapsed = this.readMonotonic() - token.startedMs;
@@ -481,8 +509,19 @@ export class PerformanceRecorder {
     counts.latency_histogram[bucketIndex] = safeAdd(
       counts.latency_histogram[bucketIndex] ?? 0
     );
+    if (counts.refusals) {
+      const { payloadBytes, refusal } = options;
+      if (payloadBytes !== undefined && Number.isSafeInteger(payloadBytes) && payloadBytes >= 0) {
+        counts.payload_bytes = safeAdd(counts.payload_bytes ?? 0, payloadBytes);
+        counts.bodies_measured = safeAdd(counts.bodies_measured ?? 0);
+      }
+      if (refusal && Object.hasOwn(counts.refusals, refusal)) {
+        counts.refusals[refusal] = safeAdd(counts.refusals[refusal]);
+      }
+    }
     if (typeof options.status === "number" && Number.isInteger(options.status)
       && options.status >= 100 && options.status <= 599) {
+      if (counts.refusals) counts.responses_received = safeAdd(counts.responses_received ?? 0);
       const current = counts.status_counts.get(options.status);
       if (current !== undefined || counts.status_counts.size < MAX_STATUS_KEYS) {
         counts.status_counts.set(options.status, safeAdd(current ?? 0));
@@ -506,10 +545,11 @@ export class PerformanceRecorder {
     role: DirectProviderRequestRole,
     scheduledMs: number,
     context?: SourceContext,
-    source: DirectProviderSource = "essex-realty"
+    source: DirectProviderSource = "essex-realty",
+    shared = false
   ): DirectProviderPacingToken {
     const startedMs = this.readMonotonic();
-    const counts = this.directProviderCountsFor(role, context, source);
+    const counts = this.directProviderCountsFor(role, context, source, shared);
     const boundedScheduledMs = Number.isFinite(scheduledMs) && scheduledMs > 0
       ? scheduledMs
       : 0;
@@ -525,7 +565,7 @@ export class PerformanceRecorder {
       scheduledMs: boundedScheduledMs,
       completed: false,
     };
-    this.flush(false, true);
+    this.flush(false, source !== "matthews" || counts.pacing_waits_started === 1);
     return token;
   }
 
@@ -817,10 +857,12 @@ export class PerformanceRecorder {
       },
       coverage: {
         client_requests: "firecrawl_scrape_only",
-        direct_provider_requests: "essex_pyramid_only_other_direct_sources_unknown",
+        direct_provider_requests: "essex_pyramid_foundry_matthews_only_other_direct_sources_unknown",
         direct_provider_request_sources: {
           "essex-realty": "instrumented",
           "pyramid-brokerage": "instrumented",
+          "foundry-commercial": "instrumented",
+          matthews: "instrumented",
           other_direct_adapters: "unknown_uninstrumented",
         },
         jll_detail_cache: "instrumented",
@@ -1027,12 +1069,14 @@ export function recordClientAttemptCompleted(
 
 export function recordDirectProviderAttemptStarted(
   role: DirectProviderRequestRole,
-  source: DirectProviderSource = "essex-realty"
+  source: DirectProviderSource = "essex-realty",
+  shared = false,
+  kind: DirectAttempt = "initial"
 ): DirectProviderAttemptToken | undefined {
   const recorder = performanceRecorder();
   if (!recorder) return undefined;
   try {
-    return recorder.recordDirectProviderAttemptStarted(role, sourceContext.getStore(), source);
+    return recorder.recordDirectProviderAttemptStarted(role, sourceContext.getStore(), source, shared, kind);
   } catch {
     recorder.diagnosticFailure();
     return undefined;
@@ -1041,12 +1085,7 @@ export function recordDirectProviderAttemptStarted(
 
 export function recordDirectProviderAttemptCompleted(
   token: DirectProviderAttemptToken | undefined,
-  options: {
-    outcome: "succeeded" | "failed";
-    status?: number;
-    error?: unknown;
-    errorCategory?: DirectProviderErrorCategory;
-  }
+  options: DirectAttemptResult
 ): void {
   if (!token) return;
   const recorder = performanceRecorder();
@@ -1061,7 +1100,8 @@ export function recordDirectProviderAttemptCompleted(
 export function recordDirectProviderPacingWaitStarted(
   role: DirectProviderRequestRole,
   scheduledMs: number,
-  source: DirectProviderSource = "essex-realty"
+  source: DirectProviderSource = "essex-realty",
+  shared = false
 ): DirectProviderPacingToken | undefined {
   const recorder = performanceRecorder();
   if (!recorder) return undefined;
@@ -1070,7 +1110,7 @@ export function recordDirectProviderPacingWaitStarted(
       role,
       scheduledMs,
       sourceContext.getStore(),
-      source
+      source, shared
     );
   } catch {
     recorder.diagnosticFailure();

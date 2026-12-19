@@ -54,6 +54,16 @@ fingerprint changes can queue enrichment; revision-only, text/image/document-onl
 changes and reappearance alone do not automatically queue it. Full acquisition
 remains responsible for creating previously un-ingested listings.
 
+An unchanged monitor fingerprint covers the observed price and status fields.
+If detail age or a reliable change signal is unknown, use the existing guarded
+source refresh to obtain current detail evidence. A fresh
+`cre_checkpoint_series.py --sources all --page-cap 0` is a manual full-scope
+backstop. A finite scope can reverify a source between full runs. Scope is
+independent of Windows Task Scheduler cadence. Both invocations require their
+ordinary additive write and readback gates. Strict JLL can reuse a detail from
+the same generation only with a current detail observation timestamp. A stale,
+missing or malformed detail clock takes the ordinary uncached acquisition path.
+
 Unbound Matthews enrichment is refused before listing ingestion or claim
 completion. Its caller-bound targeted contract requires a current sitemap,
 genuine detail observations and the existing Linux/WSL guarded owner, with a
@@ -749,6 +759,52 @@ readiness and private credential gates. Installer preview still creates no task;
 registration/activation and cadence changes remain separate operator actions.
 
 The full [pipeline contract](../../../scripts/firecrawl-ops/cre_collector/START_HERE.md#opt-in-stage-overlap)
-owns provider lanes, byte/disk backpressure, immediate sealed units, cohort audit
+owns provider lanes, byte/disk backpressure, single-source units, per-source audit
 semantics, exact evidence paths and hard-stop reconciliation. Terminal Slack
 summaries list qualified brokerages and counts, with honest partial outcomes.
+
+## Linux VPS (systemd)
+
+A cloud Ubuntu 24.04 host can run the same checkpoint series through
+`scripts/firecrawl-ops/cre_collector/linux/`. The kit is reviewable code with
+offline tests; nothing is deployed, enabled or scheduled by it. **Activation
+needs Cayman's recorded approval of the host, the service owner, the
+credentials, the observation window and the rollback.**
+
+**Sole writer.** The collector lock is local to one machine. The cloud host and
+the Windows desktop must never both be active writers. Before any production
+run or `--enable`, verify Windows scheduled tasks are disabled, drain Windows
+and WSL workers including manual starts, and confirm no writer locks remain
+held or unsettled. Reconcile the last generation and possible writes against
+receipts, database jobs and listing readback. Keep new starts off if any
+outcome is uncertain. Record proof and the sole writer on the live refresh
+issue before enabling a timer. `Persistent=true` can trigger immediate catch-up.
+Reverse those steps before Windows resumes.
+
+`linux/cre_series_launcher.py` keeps the Windows series contract: one 90-second
+startup budget for anonymous HTTP 200 readiness at `http://127.0.0.1:3002/` and
+a start-time memory floor, no Docker start or restart, a required reviewed
+`--expected-sha` verified by the runner, an explicit owner-only `--env-file`
+that the launcher never reads, `--work-deadline-seconds` 30 to 86400, an
+overlap refusal (exit 73) equivalent to `IgnoreNew`, the same per-source
+environment and guard pins, and the runner's exit code returned unchanged.
+Eight sources that block cloud IP ranges (`cbre`, `colliers`, `colliers-main`,
+`daum-commercial`, `jll`, `jll-investor`, `kidder-mathews`, `newmark`) are
+excluded by default. Never route around a bot check. The separate publisher
+hold on `marcus-millichap` also excludes it from the pilot and cannot be
+lifted by an IP exception.
+
+`linux/install_systemd.py` renders a oneshot service and timer (plus a data-age
+pair), previewing by default. `--install` copies them create-only and reloads
+systemd; only `--install --enable` enables and starts the timers. The service
+has no `Restart=` loop and `TimeoutStartSec` is the work deadline plus a settle
+margin. `Persistent=true` gives one catch-up start after downtime; a trigger
+during an active run is skipped, not queued.
+
+`linux/cre_data_age_check.py` reports the newest successful series result per
+source from existing manifests, by hand or from its timer; pair it with
+`cre_status.sh --scheduler external` for the database view. Bootstrap (Docker
+Engine and compose plugin, Node 24, a non-root service user outside the docker
+group, `~/.config/cre/equire.env` at mode 0600, ufw with port 3002 bound to
+loopback through `docker-compose.loopback.yaml`), usage and rollback:
+[linux/README.md](../../../scripts/firecrawl-ops/cre_collector/linux/README.md).

@@ -1,0 +1,14 @@
+.cloudflare/
+.wrangler/
+.dev.vars*
+dist/
+.env*
+node_modules/
+gateway.json
+endpoint
+runner
+pilot
+codex
+claude
+corbis-preview
+equire-preview

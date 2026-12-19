@@ -33,3 +33,10 @@ def require_canonical_artifact(data, *, allow_matthews_partial_gate=False):
             or ("evidenceOnly" in meta and meta["evidenceOnly"] is not False)
             or "evidencePurpose" in meta):
         raise ValueError("private source observations are not a canonical inventory artifact")
+    if isinstance(data.get("sources"), list) and any(
+        isinstance(entry, dict) and entry.get("sourceKey") == "newmark"
+        for entry in data["sources"]
+    ):
+        from source_fields.newmark_mirrors import validate_mirrors
+
+        validate_mirrors(data)

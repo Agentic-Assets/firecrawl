@@ -11,6 +11,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 PSI_SOME_WARNING = 10.0
 PSI_FULL_WARNING = 2.0
@@ -41,6 +42,16 @@ def memory_policy() -> dict[str, float | str]:
 
 class LinuxTelemetryError(RuntimeError):
     """Required Linux resource evidence cannot be trusted."""
+
+
+def effective_available_bytes(sample: dict[str, Any]) -> int:
+    """Return host availability constrained by every finite visible memory limit."""
+    available = sample["host"]["memory_available_bytes"]
+    for group in sample["cgroups"]:
+        limit = group["limit_bytes"]
+        if limit is not None:
+            available = min(available, max(0, limit - group["current_bytes"]))
+    return available
 
 
 def _read(path: Path, maximum: int = 65536) -> str:

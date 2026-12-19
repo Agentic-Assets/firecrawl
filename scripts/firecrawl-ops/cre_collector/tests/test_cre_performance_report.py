@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import os
 import shutil
 import subprocess
 from datetime import datetime, timezone
+from itertools import pairwise
 from pathlib import Path
 
 import cre_performance_report as report
@@ -23,7 +24,7 @@ LOG = "jll-collect-attempt-1.log"
 METRICS = f"jll-collect-attempt-1.{COMMAND}.scrape-performance.json"
 
 
-def pipeline_query_evidence(tmp_path, count):
+def pipeline_query_evidence(tmp_path, count, *, report_bytes=0):
     run = tmp_path / RUN
     run.mkdir()
     manifest = {
@@ -40,7 +41,7 @@ def pipeline_query_evidence(tmp_path, count):
                 "source_counts": {"status": "available", "elapsed_ms": 5}
             },
         }
-    ).encode()
+    ).encode().ljust(report_bytes)
     for number in range(1, count + 1):
         name = f"unit-{number:04d}"
         path = run / "pipeline" / name / "validation.json"
@@ -65,6 +66,24 @@ def test_retry_units_beyond_source_count_retain_query_metrics(tmp_path):
     assert (
         sum(frame["queries"]["source_counts"]["elapsed_ms"] for frame in frames) == 260
     )
+
+
+def test_full_registry_production_sized_reports_retain_all_query_metrics(tmp_path):
+    # Dec 15's 39 production reports ranged from 538,398 to 797,116 bytes.
+    # Whitespace gives the synthetic timing fixture that upper observed size
+    # without retaining production query results or allocating many fake rows.
+    run, manifest, size = pipeline_query_evidence(tmp_path, 52, report_bytes=797_116)
+    assert size * 52 > 16 * 1024 * 1024
+    units = manifest["pipeline"]["units"]
+    for previous, unit in pairwise(units):
+        # The previous post-report is reused by the next singleton unit.
+        unit["before_path"] = previous["validation_path"]
+        unit["before_sha256"] = previous["validation_sha256"]
+    frames = report._validation_timings(run, manifest)
+    assert len(frames) == 52
+    assert all("unavailable_code" not in frame for frame in frames)
+    assert all(frame["validation_profile"] == "full" for frame in frames)
+    assert sum(frame["queries"]["source_counts"]["elapsed_ms"] for frame in frames) == 260
 
 
 def test_query_unit_budget_preserves_known_frames_and_exposes_gap(
@@ -162,12 +181,13 @@ def test_pipeline_report_reads_shared_child_journals_once(tmp_path, monkeypatch)
             }
         }
     }
-    (run / "manifest.json").write_text(json.dumps(data))
+    (run / "manifest.json").write_text(json.dumps(data).ljust(6_572_037))
     journal(run)
     series = tmp_path / SERIES
     (series / "runs").mkdir(parents=True)
     moved = series / "runs" / RUN
     shutil.move(run, moved)
+    assert report.build_report(moved, now=NOW)["sources"][1]["staged_unique"] == 20
     (series / "manifest.json").write_text(
         json.dumps(
             {
@@ -227,6 +247,7 @@ def _verified_pipeline_series(tmp_path, *, fault=None, parent_status="failed"):
             "collection_started_at": "2026-10-15T12:00:01Z",
             "collection_finished_at": "2026-10-15T12:00:20Z",
             "validation_started_at": "2026-10-15T12:00:25Z",
+            "ingest_started_at": "2026-10-15T12:00:55Z",
             "ingested_at": "2026-10-15T12:01:00Z",
             "verified_at": "2026-10-15T12:01:30Z",
         }
@@ -273,6 +294,45 @@ def _verified_pipeline_series(tmp_path, *, fault=None, parent_status="failed"):
     return series_dir
 
 
+@pytest.mark.parametrize("tamper", [False, True])
+def test_verified_subset_uses_bound_emissions_instead_of_staged_rows(tmp_path, tamper):
+    from tests.test_lyon_partial_series import RUN_ID, mixed_child
+    from tests.test_pipeline_configuration import PARENT_ATTEMPTS, PARENT_END, PARENT_START
+
+    root = tmp_path / "2026-10-15T115959Z"
+    run = root / "runs" / RUN_ID
+    child = mixed_child(run)
+    child["schema_version"] = 2
+    child["config"]["sources"] = list(child["sources"])
+    child["pipeline"]["source_timings"] = {"lyon-stahl": {
+        "queued_at": PARENT_START, "collection_started_at": child["started_at"],
+        "verified_at": "2026-10-15T12:01:01Z",
+    }}
+    if tamper:
+        child["pipeline"]["source_results"]["lyon-stahl"]["emitted_count"] = 3
+    (run / "manifest.json").write_text(json.dumps(child))
+    (root / "manifest.json").write_text(json.dumps({
+        "schema_version": 1, "series_id": root.name, "collector_git_sha": SHA,
+        "started_at": PARENT_START, "finished_at": PARENT_END, "status": "failed",
+        "database_target": child["preflight"]["database_target"], "config": child["config"],
+        "sources": {s: {"checkpoint_run": f"runs/{RUN_ID}", "attempts": PARENT_ATTEMPTS}
+                    for s in child["sources"]},
+    }))
+    result = report.build_report(root, now=PIPELINE_NOW)
+    row = next(r for r in result["sources"] if r["source"] == "lyon-stahl")
+    assert row["staged_unique"] == 3
+    assert row["verified_current_inventory_unique"] == (None if tamper else 2)
+    assert row["verified_current_inventory_per_minute"] == (None if tamper else 2)
+    if tamper:
+        assert row["verified_current_inventory_basis"] is None
+        assert result["first_positive_readback_from_queue_seconds"] is None
+    else:
+        assert row["status"] == "qualified_partial_subset"
+        assert row["verified_current_inventory_basis"] == "pipeline_verified_subset"
+        assert result["first_positive_readback_from_queue_seconds"] == 61
+        assert "Verified subset: 2" in report.render(result)
+
+
 def test_pipeline_performance_report_counts_only_a_source_with_exact_readback(tmp_path):
     series_dir = _verified_pipeline_series(tmp_path)
 
@@ -280,6 +340,11 @@ def test_pipeline_performance_report_counts_only_a_source_with_exact_readback(tm
 
     assert result["run_status"] == "failed"
     row = result["sources"][0]
+    assert row["stage_wall_seconds"]["ready_to_writer_seconds"] == 35
+    assert row["stage_wall_seconds"]["writer_seconds"] == 5
+    assert result["first_positive_readback_from_queue_seconds"] == 90
+    assert result["last_positive_readback_from_queue_seconds"] == 90
+    assert "Collection finish to writer (including checks) 35" in report.render(result)
     assert row["verified_current_inventory_unique"] == 1
     assert row["verified_current_inventory_per_minute"] == pytest.approx(
         round(60 / 89, 3)
@@ -292,6 +357,27 @@ def test_pipeline_performance_report_counts_only_a_source_with_exact_readback(tm
     rendered = report.render(result)
     assert "Verified current staged inventory: 1 unique identities" in rendered
     assert "not a new-row or strict-detail count" in rendered
+
+
+@pytest.mark.parametrize("status,quality", [("passed", True), ("failed", False), ("pending", None)])
+def test_batch_load_counts_only_after_the_batch_full_audit(tmp_path, status, quality):
+    from test_pipeline_configuration import RUN_ID, as_batch_load
+
+    series_dir = _verified_pipeline_series(tmp_path)
+    run = series_dir / "runs" / RUN_ID
+    child = as_batch_load(run, json.loads((run / "manifest.json").read_text()), status)
+    (run / "manifest.json").write_text(json.dumps(child))
+
+    result = report.build_report(series_dir, now=PIPELINE_NOW)
+
+    row = result["sources"][0]
+    assert row["quality_no_regression"] is quality
+    assert row["verified_current_inventory_unique"] == (1 if status == "passed" else None)
+    if status == "passed":
+        (run / "batch-audit.json").unlink()
+        missing = report.build_report(series_dir, now=PIPELINE_NOW)["sources"][0]
+        assert missing["verified_current_inventory_unique"] is None
+        assert missing["quality_no_regression"] is None
 
 
 @pytest.mark.parametrize(
@@ -859,6 +945,11 @@ def test_real_typescript_snapshot_is_consumed_by_python_report(tmp_path):
           clock += 125;
           recordDirectProviderAttemptCompleted(attempt, {outcome:'succeeded', status:200});
         });
+        await withPerformanceSource('matthews', 'lease', async () => {
+          const attempt = recordDirectProviderAttemptStarted('detail', 'matthews');
+          clock += 125;
+          recordDirectProviderAttemptCompleted(attempt, {outcome:'succeeded', status:200, payloadBytes:150000});
+        });
         clock = 2000;
         for (const token of tokens) recorder.recordClientAttemptCompleted(token, 'succeeded');
         recorder.flush(true);
@@ -891,13 +982,17 @@ def test_real_typescript_snapshot_is_consumed_by_python_report(tmp_path):
     assert scrape["collector_process"]["rss_bytes"] == 200_000_000
     assert (
         scrape["coverage"]["direct_provider_requests"]
-        == "essex_pyramid_only_other_direct_sources_unknown"
+        == "essex_pyramid_foundry_matthews_only_other_direct_sources_unknown"
     )
     direct = scrape["direct_provider_requests"]
-    assert len(direct) == 1
+    assert len(direct) == 2
     assert direct[0]["role"] == "current_archive"
     assert direct[0]["attempts_completed"] == 1
     assert direct[0]["status_counts"] == {"200": 1}
+    assert direct[1]["source"] == "matthews"
+    assert direct[1]["transaction"] == "lease"
+    assert direct[1]["payload_bytes"] == 150_000
+    assert direct[1]["payload_method"] == "http_decoded_body"
     assert direct[0]["latency_histogram"] == {
         "bounds_ms": [100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000],
         "counts": [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -1191,10 +1286,16 @@ def test_pipeline_text_report_renders_shared_checkpoint_resources_once():
     second = "2026-10-18T045740Z-bbbbbbbbbbbb"
     missing = "2026-10-18T045741Z-cccccccccccc"
 
-    def resource_session(sample_count, cpu_mean=None):
+    def resource_session(sample_count, cpu_mean=None, *, minimum=None):
         metrics = {"host_cpu_percent": {"mean": cpu_mean}} if cpu_mean else {}
+        valid = 1 if minimum is not None else 0
         return {
             "sample_count": sample_count,
+            "effective_memory_available_bytes": {
+                "sampled_min": minimum,
+                "sample_count": valid,
+                "unavailable_samples": sample_count - valid,
+            },
             "memory_pressure_samples": {},
             "runtime_availability_samples": {},
             "runtime_gap_code_samples": {},
@@ -1231,7 +1332,7 @@ def test_pipeline_text_report_renders_shared_checkpoint_resources_once():
                 "run_id": shared,
                 "resources": {
                     "state": "observed",
-                    "sessions": [resource_session(29, 11.5)],
+                    "sessions": [resource_session(29, 11.5, minimum=2 * 1024**3)],
                 },
             },
             {
@@ -1253,5 +1354,13 @@ def test_pipeline_text_report_renders_shared_checkpoint_resources_once():
     assert "mean/p50/p95=11.5/unknown/unknown%" in rendered
     assert f"Shared checkpoint resources ({second})" in rendered
     assert "7 observations" in rendered
+    assert rendered.count(
+        "Minimum sampled effective available memory 2.00 GiB "
+        "(valid samples 1, unavailable 28)."
+    ) == 1
+    assert (
+        "Minimum sampled effective available memory unknown (valid samples 0, unavailable 7)."
+        in rendered
+    )
     assert f"Shared checkpoint resources ({missing})" in rendered
     assert rendered.count("Resource usage unknown: saved telemetry unavailable.") == 2

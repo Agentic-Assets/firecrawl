@@ -6,17 +6,19 @@ import json
 import os
 import re
 import sys
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 COLLECTOR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(COLLECTOR))
 
-from cre_run_metrics import metric_lines
-from cre_run_notes import broker_note, performance_lines
-
 import cre_notification_summary as proof
 import cre_stop_guarded_tier as safe
+from cre_source_policy import load_source_policy
+from linux.cre_run_chart import ChartError, build_chart_rows, render_png
+from linux.cre_run_metrics import metric_lines
+from linux.cre_run_notes import broker_note, performance_lines
 from reporting.fleet_watch import FEED_KEY, Feed
 
 AUDIT_NAME = re.compile(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{32}\.json")
@@ -53,29 +55,34 @@ def _candidates(directory, pattern):
     )[:LOOKBACK]
 
 
-def find_audit(unit, filename):
+def audit_for_invocation(invocation_id):
+    proof.require(re.fullmatch("[0-9a-f]{32}", invocation_id))
     directory = COLLECTOR / "out/linux-launcher"
-    if filename:
-        proof.require(AUDIT_NAME.fullmatch(filename))
-        audit = _read(directory, filename, 65536)
-    else:
-        key = os.environ.get("MONITOR_INVOCATION_ID", "")
-        proof.require(
-            re.fullmatch("[0-9a-f]{32}", key) and os.environ.get("MONITOR_UNIT") == unit
-        )
-        matches = []
-        for path in _candidates(directory, AUDIT_NAME):
-            try:
-                item = _read(directory, path.name, 65536)
-            except (OSError, ValueError, safe.StopRefused):
-                continue
-            if isinstance(item, dict) and item.get("systemdInvocationId") == key:
-                matches.append(item)
-        (audit,) = matches
+    matches = []
+    for path in _candidates(directory, AUDIT_NAME):
+        try:
+            item = _read(directory, path.name, 65536)
+        except (OSError, ValueError, safe.StopRefused):
+            continue
+        if isinstance(item, dict) and item.get("systemdInvocationId") == invocation_id:
+            matches.append(item)
+    (audit,) = matches
+    return _checked_audit(audit)
+
+
+def _checked_audit(audit):
     proof.require(
         audit["schemaVersion"] == 1 and audit["launcher"] == "linux_checkpoint_series"
     )
     return audit
+
+
+def find_audit(unit, filename):
+    if filename:
+        proof.require(AUDIT_NAME.fullmatch(filename))
+        return _checked_audit(_read(COLLECTOR / "out/linux-launcher", filename, 65536))
+    proof.require(os.environ.get("MONITOR_UNIT") == unit)
+    return audit_for_invocation(os.environ.get("MONITOR_INVOCATION_ID", ""))
 
 
 def verify(audit):
@@ -191,16 +198,57 @@ def payload(title, lines, context):
     }
 
 
+def _partial(row):
+    return (
+        row.get("partial")
+        or row.get("whole_source_coverage") is False
+        or row.get("baseline_hold_retained")
+    )
+
+
+def verified_chart_counts(result):
+    """Return disjoint counts and partial keys from this already-verified result."""
+    rows = result["per_source_summaries"]
+    counts = {row["source_key"]: _types(row) for row in rows}
+    if len(counts) != len(rows):
+        raise ChartError("Duplicate verified chart source")
+    return counts, {row["source_key"] for row in rows if _partial(row)}
+
+
+def _chart_rows(audit, result):
+    counts, partial = verified_chart_counts(result)
+    failed = set(result["failed_source_keys"])
+    pending = result["pending_source_keys"]
+    selected = audit["sources"]
+    unverified = set(result.get("unverifiable_source_keys", ()))
+    if (
+        set(selected) != set(counts).union(failed, pending)
+        or len(selected) != len(set(selected))
+        or not unverified <= failed
+    ):
+        raise ChartError("Chart rows do not match the verified run scope")
+    return build_chart_rows(
+        set(load_source_policy()).union(selected),
+        counts,
+        partial=partial,
+        failed=failed - unverified,
+        pending=pending,
+        unverified=unverified,
+    )
+
+
+@dataclass(frozen=True)
+class ChartNotification:
+    cards: list[dict]
+    png: bytes
+
+
 def _result(audit, result, failed, context, *, threaded=False):
     rows = result["per_source_summaries"]
     full, partial = [], []
     totals = [0, 0, 0, 0]
     for row in rows:
-        limited = (
-            row.get("partial")
-            or row.get("whole_source_coverage") is False
-            or row.get("baseline_hold_retained")
-        )
+        limited = _partial(row)
         counts = _types(row)
         for i, count in enumerate(counts):
             totals[i] += count
@@ -215,6 +263,16 @@ def _result(audit, result, failed, context, *, threaded=False):
         and not (partial or missing or pending or failed)
     )
     title = "✅ CRE listings | Complete" if done else "⚠️ CRE listings | Needs attention"
+    partial_only = (
+        bool(partial)
+        and not (failed or missing or pending or result.get("unverifiable_source_keys"))
+        and audit.get("wrapperExitCode") == 0
+        and len(rows) == scope
+        and {row["source_key"] for row in rows} == set(audit["sources"])
+        and all(row["verified_listings"] > 0 for row in rows)
+    )
+    if partial_only:
+        title = "☁️ CRE listings | Finished with partial coverage"
     lines = [f"{len(rows)} of {scope} feeds with verified database results"]
     if rows:
         lines.insert(0, f"{sum(totals):,} verified brokerage listings")
@@ -240,7 +298,7 @@ def _result(audit, result, failed, context, *, threaded=False):
     ]
     problems.extend(f"• {_label(k)}  ·  Pending" for k in pending)
     problems.extend(partial)
-    if not done:
+    if not (done or partial_only):
         problems.append(
             "Check the series report before retrying. Counts cover verified rows only."
         )
@@ -249,7 +307,8 @@ def _result(audit, result, failed, context, *, threaded=False):
 
     cards = [payload(title, lines, context)]
     if problems:
-        cards.append(payload("Needs attention", problems, context))
+        heading = "Partial coverage" if partial_only else "Needs attention"
+        cards.append(payload(heading, problems, context))
     if full:
         cards.append(payload("Brokerage results", full, context))
     diagnostics = performance_lines(audit)
@@ -269,7 +328,66 @@ def start_message(unit):
     )
 
 
-def message(unit, filename=None, now=None, *, threaded=False):
+def _age_alert(unit, context):
+    """Describe a fresh cloud-wide snapshot, never infer a failed collection."""
+    unknown = payload(
+        "⚠️ CRE listings | Freshness unknown",
+        [
+            "Check the age service log. This alert does not confirm a collection failure."
+        ],
+        context,
+    )
+    if not (
+        os.environ.get("MONITOR_UNIT") == unit
+        and os.environ.get("MONITOR_SERVICE_RESULT") == "exit-code"
+        and os.environ.get("MONITOR_EXIT_CODE") == "exited"
+        and os.environ.get("MONITOR_EXIT_STATUS") == "1"
+    ):
+        return unknown
+    try:
+        import cre_data_age_check as age
+
+        # Custom units can check a different roster or interval. State our
+        # independent scope instead of attributing it to the original check.
+        hours = age.DEFAULT_MAX_AGE_HOURS
+        sources = age.cre_series_launcher.monitored_source_keys()
+        report = age.evaluate(sources, max_age_hours=hours)
+        gaps = []
+        for row in report["sources"]:
+            if row["state"] == "fresh":
+                continue
+            if row["state"] == "stale":
+                note = f"{row['ageHours']}h since last result"
+            else:
+                note = {"missing": "No recent result", "future": "Future timestamp"}[
+                    row["state"]
+                ]
+            gaps.append(f"• {_label(row['source'])}  ·  {note}")
+        if not gaps:
+            return unknown
+        lines = [
+            f"Cloud recheck  ·  {len(sources) - len(gaps)} of {len(sources)} feeds with a result in {hours}h",
+            *gaps,
+        ]
+        if report["manifestsUnreadable"]:
+            lines.append("Some run records could not be read.")
+        lines.append("Includes partial results. Check database writes separately.")
+        return payload("⚠️ CRE listings | Feed freshness gaps", lines, context)
+    except (
+        ImportError,
+        OSError,
+        RuntimeError,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        IndexError,
+        OverflowError,
+    ):
+        return unknown
+
+
+def message(unit, filename=None, now=None, *, threaded=False, chart=False):
     stamp = (
         (now or datetime.now(timezone.utc))
         .astimezone(timezone.utc)
@@ -280,14 +398,7 @@ def message(unit, filename=None, now=None, *, threaded=False):
         unit = "audit " + filename[17:25]
     context = f"{mode}  ·  {stamp}  ·  {unit}"
     if not filename and unit.startswith("cre-data-age-"):
-        return payload(
-            "⚠️ CRE listings | Freshness check failed",
-            [
-                "A feed may be overdue or the check could not run.",
-                "Check the age report and the last database update.",
-            ],
-            context,
-        )
+        return _age_alert(unit, context)
     lines = ["No matching run evidence. Database results are unknown."]
     try:
         audit = find_audit(unit, filename)
@@ -329,7 +440,19 @@ def message(unit, filename=None, now=None, *, threaded=False):
                 f"{reason} Serial runs with multiple feeds require individual readback."
             ]
             raise proof.SummaryUnavailable()
-        return _result(audit, verify(audit), failed, context, threaded=threaded)
+        result = verify(audit)
+        cards = _result(audit, result, failed, context, threaded=threaded or chart)
+        if chart and result["per_source_summaries"]:
+            try:
+                rows = _chart_rows(audit, result)
+                png = render_png(rows, caption=context)
+            except (OSError, ValueError):
+                return cards
+            outside = [f"• {row.name}" for row in rows if row.state == "Not selected"]
+            if outside:
+                cards.append(payload("Feeds outside this run", outside, context))
+            return ChartNotification(cards, png)
+        return cards
     except (
         OSError,
         ValueError,

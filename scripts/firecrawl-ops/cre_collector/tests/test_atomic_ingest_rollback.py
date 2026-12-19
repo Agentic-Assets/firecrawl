@@ -10,7 +10,7 @@ from cre_ingest import artifact_run_identity_from_digests
 from cre_validate import FULL_VALIDATION_PROFILE, QUERIES, VALIDATION_AUDIT_SCOPES
 
 
-@pytest.mark.parametrize("source", ["daum-commercial", "cbre"])
+@pytest.mark.parametrize("source", ["daum-commercial", "cbre", "matthews"])
 @pytest.mark.parametrize(
     "fault",
     [
@@ -236,6 +236,7 @@ def test_ingest_failure_requires_actual_bound_recovery_before_local_exit(
                 "held_external_ids": ["101"]}
 
     def verify(_root, probe_manifest, validation, **_kwargs):
+        assert _kwargs["sources"] == (source,)
         if not interra_case:
             return {"ok": committed}
         proof = validation["interra_identity_readback"]
