@@ -398,3 +398,25 @@ def test_series_reaps_child_that_exits_between_poll_and_signal(monkeypatch):
     monkeypatch.setattr(refresh.os, "killpg", vanished)
     series._terminate_child(process)
     assert process.reaped
+
+
+def test_cleanup_skips_log_already_closed_by_finalization(tmp_path, monkeypatch):
+    # Dec 17 regression: finalization closed the log, then a later error ran
+    # interrupt cleanup, whose informational write turned a settled cleanup
+    # into "failed process or log evidence".
+    monkeypatch.setattr(refresh, "COHORT_INTERRUPT_GRACE_SECONDS", 0.1)
+    worker = subprocess.Popen(
+        [sys.executable, "-c", f"raise SystemExit({refresh.COHORT_SETTLED_FAILURE_EXIT})"],
+        start_new_session=True,
+    )
+    while subprocess.run(["ps", "-o", "stat=", "-p", str(worker.pid)],
+                         capture_output=True, text=True).stdout.strip()[:1] not in ("Z", ""):
+        time.sleep(0.01)
+    log = io.StringIO()
+    log.close()
+    item = refresh.CohortCollectionProcess(
+        "franklin-street", worker, log, tmp_path / "unused",
+        {"number": 1}, "2026-12-17T03:00:00+00:00",
+    )
+    refresh._terminate_cohort_processes([item])
+    assert worker.returncode == refresh.COHORT_SETTLED_FAILURE_EXIT

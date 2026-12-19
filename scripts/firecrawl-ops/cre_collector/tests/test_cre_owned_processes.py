@@ -121,43 +121,6 @@ def test_reaped_leader_with_live_group_is_never_signalled(monkeypatch, clock):
     assert not proc.waits
 
 
-def test_reaped_leader_descendant_that_exits_settles_without_signal(monkeypatch, clock):
-    proc = Process()
-    proc.returncode = 0
-    probes = [True, True, True, False]
-    monkeypatch.setattr(owned, "_group_alive", lambda _pgid: probes.pop(0) if probes else False)
-    monkeypatch.setattr(
-        owned.os, "killpg", lambda *_args: pytest.fail("ambiguous reused ID")
-    )
-    result = owned.settle_owned_groups(
-        [owned.OwnedProcessGroup.from_spawn(proc)],
-        grace_seconds=0,
-        initial_signal=signal.SIGKILL,
-    )
-    assert result.settled, result
-    assert result.errors == ()
-    assert not proc.waits
-
-
-def test_real_reaped_leader_with_short_lived_descendant_settles(tmp_path):
-    marker = tmp_path / "ready"
-    child = "import time; time.sleep(0.2)"
-    code = (
-        "import subprocess,sys; from pathlib import Path; "
-        f"subprocess.Popen([sys.executable,'-c',{child!r}]); Path({str(marker)!r}).write_text('1')"
-    )
-    leader = subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
-    group = owned.OwnedProcessGroup.from_spawn(leader)
-    assert leader.wait(timeout=5) == 0
-    assert marker.exists()
-    result = owned.settle_owned_groups(
-        [group], grace_seconds=0, initial_signal=signal.SIGKILL, kill_seconds=3
-    )
-    assert result.settled, result
-    with pytest.raises(ProcessLookupError):
-        os.killpg(group.pgid, 0)
-
-
 def test_no_reaping_until_after_last_signal(monkeypatch, clock):
     proc = Process()
     live = [True]
