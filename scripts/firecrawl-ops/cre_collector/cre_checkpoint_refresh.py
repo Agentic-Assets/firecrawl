@@ -816,6 +816,13 @@ class HostCpuGuard:
                     or not math.isfinite(percent) or not 0 <= percent < self.max_percent):
                 # Name the exact refusal so a trip is diagnosable from the
                 # journal alone: which rule refused recovery, and by how much.
+                try:
+                    sample_ok = (not isinstance(percent, bool)
+                                 and isinstance(percent, (int, float))
+                                 and math.isfinite(percent)
+                                 and 0 <= percent < self.max_percent)
+                except (TypeError, ValueError, OverflowError):
+                    sample_ok = False
                 refused = [
                     name for name, hit in (
                         ("non_linux_sampler", not sys.platform.startswith("linux")
@@ -823,11 +830,7 @@ class HostCpuGuard:
                         ("recovery_cooldown_active", self.gap_resampled),
                         ("prior_sample_high", was_high),
                         ("gap_over_cap", gap > min(8.0, self.sustain_seconds * 0.8)),
-                        ("stalled_sample_not_below_threshold",
-                         isinstance(percent, bool)
-                         or not isinstance(percent, (int, float))
-                         or not math.isfinite(percent)
-                         or not 0 <= percent < self.max_percent),
+                        ("stalled_sample_not_below_threshold", not sample_ok),
                     ) if hit
                 ]
                 raise CpuTelemetryError(

@@ -228,3 +228,18 @@ def test_stalled_read_trip_reports_read_seconds(setup_guard):
     assert message.startswith("host CPU read time stale")
     assert "read 1.500s" in message
     assert "recovery_cooldown_active" in message
+
+
+def test_refusal_message_survives_absurd_sample_and_names_rules(setup_guard):
+    """Building the diagnostic must never raise something other than the trip."""
+    guard, now, monkeypatch = setup_guard
+    guard.sample_once()
+    monkeypatch.setattr(refresh.sys, "platform", "darwin")
+    monkeypatch.setattr(refresh, "linux_cpu_percent", lambda *_: 10**400)
+    now[0] = 5.0
+    with pytest.raises(refresh.CpuTelemetryError) as raised:
+        guard.sample_once()
+    message = str(raised.value)
+    assert "non_linux_sampler" in message
+    assert "stalled_sample_not_below_threshold" in message
+    assert "recovery_cooldown_active" not in message
