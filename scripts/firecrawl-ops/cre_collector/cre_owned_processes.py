@@ -22,8 +22,8 @@ from dataclasses import dataclass
 from typing import Any
 
 # Bounded passive window for a completed leader's descendants to exit on
-# their own. Observed tsx/esbuild lingering is 20-35 ms; this is generous.
-COMPLETED_GROUP_EXIT_SECONDS = 5.0
+# their own. Observed tsx/esbuild lingering is 20-35 ms (about 30x margin).
+COMPLETED_GROUP_EXIT_SECONDS = 1.0
 
 
 @dataclass
