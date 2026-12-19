@@ -2,7 +2,7 @@ import { vi } from "vitest";
 
 // Fork: the schema helper that lib/structuredOutputFallback.ts validates
 // provider output against. Kept out of upstream's llmExtract.test.ts.
-vi.mock("../lib/extractSmartScrape", () => ({
+vi.mock("../lib/jsonExtract", () => ({
   extractData: vi.fn(),
 }));
 
@@ -32,7 +32,8 @@ describe("normalizeJsonSchemaForModel", () => {
       required: ["items"],
       additionalProperties: false,
     });
-    expect(normalized.properties.items.items.pattern).toBeUndefined();
+    expect(normalized).toHaveProperty("properties.items.items");
+    expect(normalized).not.toHaveProperty("properties.items.items.pattern");
   });
 
   it("turns a bare property map into a strict object schema", () => {

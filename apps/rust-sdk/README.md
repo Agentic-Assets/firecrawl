@@ -1,5 +1,8 @@
 # Firecrawl Rust SDK
-The Firecrawl Rust SDK is a library that lets you easily search, scrape, and interact with the web for AI agents — returning clean Markdown or structured data your agents can ship with. It provides a simple and intuitive interface for the Firecrawl API.
+
+Firecrawl is the knowledge infrastructure to make your agents smarter. It connects your agents to the web, and to Alexandria, our library of everything else. On the web, your agent can search, read any page and act on it. In Alexandria, it calls data providers for company filings, court records, research papers and more, and gets the answer from the source. It's one account and one key, and it works in the tools you already use.
+
+This is the Rust SDK. Use it to search, scrape, parse, crawl, map and interact with the web, run Agent and Monitor jobs, and call Firecrawl Alexandria, our library of everything else (see [Alexandria tools](#alexandria-tools) below).
 
 ## Installation
 
@@ -56,6 +59,20 @@ let doc = client
     .scrape("https://www.youtube.com/watch?v=dQw4w9WgXcQ", options)
     .await?;
 println!("{:?}", doc.video);
+```
+
+To cap the rendition height, set `video_options`. Leave it unset for best quality.
+
+```rust
+use firecrawl::{Format, ScrapeOptions, VideoMaxResolution, VideoOptions};
+
+let options = ScrapeOptions {
+    formats: Some(vec![Format::Video]),
+    video_options: Some(VideoOptions {
+        max_resolution: Some(VideoMaxResolution::P480),
+    }),
+    ..Default::default()
+};
 ```
 
 ### Product extraction
@@ -131,9 +148,9 @@ for f in formats.iter().filter(|f| f.available) {
 }
 ```
 
-### Scraping with Extract
+### Scraping with JSON extraction
 
-With Extract, you can easily extract structured data from any URL. You need to specify your schema in the JSON Schema format, using the `serde_json::json!` macro.
+With the JSON format, you can easily extract structured data from any URL. You need to specify your schema in the JSON Schema format, using the `serde_json::json!` macro.
 
 ```rust
 let json_schema = json!({
@@ -160,20 +177,23 @@ let json_schema = json!({
 });
 
 let llm_extraction_options = ScrapeOptions {
-    formats: vec![ ScrapeFormats::Extract ].into(),
-    extract: ExtractOptions {
+    formats: vec![ Format::Json ].into(),
+    json_options: JsonOptions {
         schema: json_schema.into(),
         ..Default::default()
     }.into(),
     ..Default::default()
 };
 
-let llm_extraction_result = app
-    .scrape_url("https://news.ycombinator.com", llm_extraction_options)
+let llm_extraction_result = client
+    .scrape("https://news.ycombinator.com", llm_extraction_options)
     .await;
 
 match llm_extraction_result {
-    Ok(data) => println!("LLM Extraction Result:\n{:#?}", data.extract.unwrap()),
+    Ok(data) => match data.json {
+        Some(json) => println!("LLM Extraction Result:\n{:#?}", json),
+        None => eprintln!("LLM Extraction returned no JSON"),
+    },
     Err(e) => eprintln!("LLM Extraction failed: {}", e),
 }
 ```
@@ -189,7 +209,7 @@ let crawl_options = CrawlOptions {
 };
 
 let crawl_result = app
-    .crawl_url("https://mendable.ai", crawl_options)
+    .crawl_url("https://firecrawl.dev", crawl_options)
     .await;
 
 match crawl_result {
@@ -203,7 +223,7 @@ match crawl_result {
 To crawl without waiting for the result, use the `crawl_url_async` method. It takes the same parameters, but it returns a `CrawlAsyncRespone` struct, containing the crawl's ID. You can use that ID with the `check_crawl_status` method to check the status at any time. Do note that completed crawls are deleted after 24 hours.
 
 ```rust
-let crawl_id = app.crawl_url_async("https://mendable.ai", None).await?.id;
+let crawl_id = app.crawl_url_async("https://firecrawl.dev", None).await?.id;
 
 // ... later ...
 
@@ -228,6 +248,30 @@ let map_result = app
 match map_result {
     Ok(data) => println!("Mapped URLs: {:#?}", data),
     Err(e) => eprintln!("Map failed: {}", e),
+}
+```
+
+### Developer search
+
+Search public repositories, GitHub issues, merged pull requests, READMEs and code documentation. It replaces the research index GitHub search, which was removed after 2026-11-03.
+
+```rust
+use firecrawl::{Client, DeveloperSearchOptions};
+
+let client = Client::new("fc-YOUR-API-KEY")?;
+let response = client
+    .developer_search(
+        "retry an http request with exponential backoff",
+        DeveloperSearchOptions {
+            k: Some(5),
+            repos: Some(vec!["tokio-rs/tokio".to_string()]),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+for result in response.results {
+    println!("{} {}", result.title.unwrap_or_default(), result.url);
 }
 ```
 

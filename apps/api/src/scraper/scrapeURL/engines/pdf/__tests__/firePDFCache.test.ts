@@ -1469,7 +1469,9 @@ describe("FirePDF cache through the lookup service", () => {
         false,
       ),
     ).toBeNull();
-    expect(fetchMock.mock.calls[0][0].body.keys).toEqual(["raw-abc"]);
+    expect(fetchMock.mock.calls[0][0].body).toMatchObject({
+      keys: ["raw-abc"],
+    });
   });
 
   it("serves a stale answer, and treats a failed lookup as a miss", async () => {
@@ -1515,7 +1517,7 @@ describe("FirePDF cache through the lookup service", () => {
         false,
       ),
     ).toBeNull();
-    expect(fetchMock.mock.calls[0][0].body.refresh).toBe(true);
+    expect(fetchMock.mock.calls[0][0].body).toMatchObject({ refresh: true });
     expect(consumeRefresh).not.toHaveBeenCalled();
     // The service's decision is remembered for a fallback engine.
     expect(recordRefreshDecision).toHaveBeenCalledWith("svc-test", "allowed");
@@ -1554,7 +1556,7 @@ describe("FirePDF cache through the lookup service", () => {
         false,
         false,
       );
-      expect(fetchMock.mock.calls[0][0].body.refresh).toBe(false);
+      expect(fetchMock.mock.calls[0][0].body).toMatchObject({ refresh: false });
       expect(recordRefreshDecision).not.toHaveBeenCalled();
     } finally {
       config.FIRE_PDF_CACHE_REFRESH_PER_MINUTE = perMinute;
@@ -1598,8 +1600,10 @@ describe("FirePDF cache through the lookup service", () => {
         true,
       ),
     ).toMatchObject({ markdown: "<!-- page 1 -->\n# doc" });
-    expect(fetchMock.mock.calls[1][0].body.options).toEqual({
-      page_markers: true,
+    expect(fetchMock.mock.calls[1][0].body).toMatchObject({
+      options: {
+        page_markers: true,
+      },
     });
   });
 
@@ -1634,7 +1638,9 @@ describe("FirePDF cache through the lookup service", () => {
         false,
       ),
     ).toBeNull();
-    expect(fetchMock.mock.calls[0][0].body.source_kind).toBe("image");
+    expect(fetchMock.mock.calls[0][0].body).toMatchObject({
+      source_kind: "image",
+    });
   });
 
   it("never lets a poorer entry satisfy a richer request", async () => {
@@ -1711,41 +1717,46 @@ describe("FirePDF cache with the local Docling adapter", () => {
     expect(isLocalFirePdfAdapter("not a url")).toBe(false);
   });
 
-  it("makes ocr requests uncacheable while other modes keep caching", () => {
+  it("keeps both auto and ocr uncacheable", () => {
     (config as { FIRE_PDF_BASE_URL?: string }).FIRE_PDF_BASE_URL =
       "http://host.docker.internal:31337";
 
     expect(cacheKeyShape("ocr", undefined, false, false).cacheable).toBe(false);
     expect(cacheKeyShape("ocr", undefined, true, true).cacheable).toBe(false);
-    expect(cacheKeyShape("auto", undefined, false, false).cacheable).toBe(true);
-  });
-
-  it("never reads or writes the cache for local ocr requests", async () => {
-    (config as { FIRE_PDF_BASE_URL?: string }).FIRE_PDF_BASE_URL =
-      "http://host.docker.internal:31337";
-    vi.clearAllMocks();
-
-    const cached = await tryGetCached(
-      makeMeta(),
-      "BASE64",
-      "ocr",
-      undefined,
-      1,
-      false,
+    expect(cacheKeyShape("auto", undefined, false, false).cacheable).toBe(
       false,
     );
-    await maybeSaveResult({
-      meta: makeMeta(),
-      base64Content: "BASE64",
-      mode: "ocr",
-      maxPages: undefined,
-      includePageMarkdown: false,
-      includeBlocks: false,
-      result: { markdown: "fresh", html: "<p>fresh</p>", pagesProcessed: 1 },
-    });
-
-    expect(cached).toBeNull();
-    expect(getCached).not.toHaveBeenCalled();
-    expect(saveCached).not.toHaveBeenCalled();
   });
+
+  it.each(["ocr", "auto"] as const)(
+    "never reads or writes the cache in local %s mode",
+    async mode => {
+      (config as { FIRE_PDF_BASE_URL?: string }).FIRE_PDF_BASE_URL =
+        "http://host.docker.internal:31337";
+      vi.clearAllMocks();
+
+      const cached = await tryGetCached(
+        makeMeta(),
+        "BASE64",
+        mode,
+        undefined,
+        1,
+        false,
+        false,
+      );
+      await maybeSaveResult({
+        meta: makeMeta(),
+        base64Content: "BASE64",
+        mode: "ocr",
+        maxPages: undefined,
+        includePageMarkdown: false,
+        includeBlocks: false,
+        result: { markdown: "fresh", html: "<p>fresh</p>", pagesProcessed: 1 },
+      });
+
+      expect(cached).toBeNull();
+      expect(getCached).not.toHaveBeenCalled();
+      expect(saveCached).not.toHaveBeenCalled();
+    },
+  );
 });
