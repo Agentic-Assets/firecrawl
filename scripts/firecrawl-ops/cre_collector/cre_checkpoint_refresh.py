@@ -98,6 +98,7 @@ from scheduling.source_dependencies import (
 )
 from cre_refresh_pipeline import (artifact_compute_enabled, artifact_compute_scope, compute_root, initial_preflight_binding, poll_hook, resolve_source_workers, run_artifact_compute, run_bounded_pipeline, wait_with_poll_hook)
 from cre_performance_report import save_report
+from settlement_retry import retry_settlement_readback
 from cre_resource_usage import observe_resource_usage
 from cre_runtime_observability import append_incident
 from cre_source_policy import load_source_policy
@@ -7047,7 +7048,25 @@ def ingest_source(
 
             checkpoint["state"] = "ingest_recovery_required"
             save_manifest(run_dir, manifest)
-            observed = run_readback(run_dir, manifest, env_file, allow_exact_rollback=True)
+            readback_retries: list[dict[str, Any]] = []
+            try:
+                observed = retry_settlement_readback(
+                    lambda: run_readback(run_dir, manifest, env_file, allow_exact_rollback=True),
+                    on_retry=lambda n, exc: (
+                        readback_retries.append(
+                            {"attempt": n, "error": type(exc).__name__, "at": utc_now()}),
+                        checkpoint["ingest_recovery"].__setitem__("readback_retries", readback_retries),
+                        save_manifest(run_dir, manifest)),
+                    never_retry=_cleanup_unknown_in_chain,
+                )
+            except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+                if isinstance(exc, RefreshError):
+                    raise
+                checkpoint["ingest_recovery"]["readback_retries"] = readback_retries
+                save_manifest(run_dir, manifest)
+                raise GlobalStageError(
+                    f"{source} write outcome could not be read back after retries"
+                ) from exc
             relative = (f"recovery/{source}-positive-settlement.json" if is_avison
                         else f"recovery/{source}-shortfall-settlement.json")
             outcome_path = run_dir / relative
@@ -7058,6 +7077,7 @@ def ingest_source(
                 "reason": "settled_ingest_failure", "outcome": observed["outcome"],
                 "validation_path": relative, "validation_sha256": sha256_file(outcome_path),
                 "subprocess_rc": rc, "replay_safe": not observed["ok"], "readback_ok": observed["ok"],
+                **({"readback_retries": readback_retries} if readback_retries else {}),
             }
             if observed["ok"]:
                 checkpoint["ingest"]["recovered_from_exact_readback"] = True
