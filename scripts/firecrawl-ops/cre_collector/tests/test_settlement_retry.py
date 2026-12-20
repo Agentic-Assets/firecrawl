@@ -3,12 +3,23 @@
 The exact-outcome readback after a nonzero Avison or Deal Flow write is
 read-only, so it is retried. Only transport failures are retried.
 """
+import io
+import os
+import shutil
+import stat
 import subprocess
 from pathlib import Path
 
-import cre_checkpoint_refresh as refresh
 import pytest
-from settlement_retry import SETTLEMENT_READBACK_DELAYS_SECONDS, retry_settlement_readback
+
+import cre_checkpoint_refresh as refresh
+from recovery.settlement_retry import (
+    PSQL_CONNECT_RETRY_DELAYS_SECONDS,
+    SETTLEMENT_READBACK_DELAYS_SECONDS,
+    psql_initial_connection_failed,
+    retry_settlement_readback,
+    run_psql_with_connect_retry,
+)
 
 
 def flaky(failures, error):
@@ -145,3 +156,101 @@ def test_retries_are_saved_to_the_manifest_while_waiting(tmp_path, monkeypatch):
     monkeypatch.setattr(refresh, "avison_positive_readback", readback)
     refresh.ingest_source(run_dir, manifest, "svn", Path(run_dir / "sources" / "svn.json"), None)
     assert any(len(entries) == 1 for entries in saved)
+
+
+# --- psql initial-connection retry (AGENTIC-7238, 2026-12-19 Avison write) ---
+
+CONNECT_TIMEOUT = ('psql: error: connection to server at "db.example.supabase.co" '
+                   '(2600:1f18::1), port 5432 failed: timeout expired\n')
+
+
+def scripted(*outcomes):
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(kwargs)
+        rc, err = outcomes[min(len(calls), len(outcomes)) - 1]
+        return subprocess.CompletedProcess(argv, rc, stdout="", stderr=err)
+
+    return run, calls
+
+
+@pytest.mark.parametrize(("rc", "stderr", "expected"), [
+    (2, CONNECT_TIMEOUT, True),
+    (2, 'psql: error: connection to server on socket "/tmp/.s.PGSQL.5432" failed: No such file\n', True),
+    (2, "psql: error: could not connect to server: Connection refused\n", True),
+    # Lost after connecting: statements may have run, so never retried.
+    (2, "server closed the connection unexpectedly\n\tThis probably means the server terminated abnormally\n", False),
+    (2, "psql:/tmp/x.sql:3: SSL SYSCALL error: EOF detected\nconnection to server was lost\n", False),
+    (3, 'psql:/tmp/x.sql:9: ERROR:  duplicate key value violates unique constraint "k"\n', False),
+    (1, CONNECT_TIMEOUT, False),
+])
+def test_only_a_failed_first_connection_counts(rc, stderr, expected):
+    assert psql_initial_connection_failed(rc, stderr) is expected
+    assert psql_initial_connection_failed(rc, stderr.encode()) is expected
+
+
+def test_real_psql_refused_connection_is_classified_as_never_connected():
+    psql = shutil.which("psql") or next(
+        (p for p in ("/opt/homebrew/opt/libpq/bin/psql", "/usr/local/opt/libpq/bin/psql") if os.path.exists(p)), None)
+    if psql is None:
+        pytest.skip("psql is not installed")
+    result = subprocess.run([psql, "host=127.0.0.1 port=1 dbname=x user=x connect_timeout=3", "-X", "-c", "select 1"],
+                            capture_output=True, text=True, timeout=30, check=False)
+    assert psql_initial_connection_failed(result.returncode, result.stderr), result.stderr
+
+
+def test_write_is_replayed_after_a_failed_first_connection_and_stderr_is_kept():
+    run, calls = scripted((2, CONNECT_TIMEOUT), (0, ""))
+    waits, err = [], io.StringIO()
+    result = run_psql_with_connect_retry(["psql", "-f", "-"], input="BEGIN; ... COMMIT;", text=True,
+                                         stderr=err, run=run, sleep=waits.append)
+    assert result.returncode == 0
+    assert [c["input"] for c in calls] == ["BEGIN; ... COMMIT;"] * 2
+    assert waits == [PSQL_CONNECT_RETRY_DELAYS_SECONDS[0]]
+    assert err.getvalue() == CONNECT_TIMEOUT
+
+
+def test_failure_after_connecting_is_returned_without_a_second_run():
+    lost = "server closed the connection unexpectedly\n"
+    run, calls = scripted((2, lost), (0, ""))
+    result = run_psql_with_connect_retry(["psql"], text=True, capture_output=True, run=run, sleep=lambda _s: None)
+    assert (result.returncode, result.stderr, len(calls)) == (2, lost, 1)
+
+
+def test_persistent_connection_failure_returns_the_last_result():
+    run, calls = scripted((2, CONNECT_TIMEOUT))
+    waits = []
+    result = run_psql_with_connect_retry(["psql"], text=True, capture_output=True, run=run, sleep=waits.append)
+    assert result.returncode == 2 and result.stderr == CONNECT_TIMEOUT
+    assert len(calls) == len(PSQL_CONNECT_RETRY_DELAYS_SECONDS) + 1
+    assert waits == list(PSQL_CONNECT_RETRY_DELAYS_SECONDS)
+
+
+def test_timeout_bounds_all_attempts_together():
+    now = [0.0]
+    run, calls = scripted((2, CONNECT_TIMEOUT))
+    result = run_psql_with_connect_retry(
+        ["psql"], text=True, capture_output=True, timeout=10, run=run,
+        sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+    # 2 s wait fits inside 10 s, the 5 s wait would end at 7 s (fits), 15 s does not.
+    assert result.returncode == 2 and len(calls) == 3
+    assert calls[0]["timeout"] == 10 and calls[1]["timeout"] == 8
+
+
+def test_shared_validation_runner_survives_a_failed_first_connection(tmp_path, monkeypatch):
+    """End to end through cre_validate._run_psql_script with a fake psql binary."""
+    import cre_validate
+    counter = tmp_path / "attempts"
+    fake = tmp_path / "psql"
+    fake.write_text(
+        "#!/bin/sh\n"
+        f'n=$(cat "{counter}" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "{counter}"\n'
+        f'if [ "$n" = 1 ]; then printf %s \'{CONNECT_TIMEOUT}\' >&2; exit 2; fi\n'
+        'echo "result"; echo "ok"\n')
+    fake.chmod(stat.S_IRWXU)
+    monkeypatch.setattr("recovery.settlement_retry.time.sleep", lambda _s: None)
+    result = cre_validate._run_psql_script(str(fake), "postgresql://u:p@db.example.supabase.co:5432/postgres",
+                                           "select 1;", timeout=30)
+    assert result.returncode == 0 and result.stdout == "result\nok\n"
+    assert counter.read_text().strip() == "2"

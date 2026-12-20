@@ -1595,7 +1595,9 @@ def _run_psql_script(psql, db_url, script, *, variables=None, timeout=None):
                 "LC_NUMERIC": "C",
             }
         )
-        return subprocess.run(
+        from recovery.settlement_retry import run_psql_with_connect_retry
+
+        return run_psql_with_connect_retry(
             argv,
             env=child_env,
             text=True,

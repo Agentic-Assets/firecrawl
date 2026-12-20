@@ -52,7 +52,7 @@ from checkpoint.errors import (
     SourceGuardRefusal,
 )
 import cre_recovery_guard_journal as recovery_guard_journal
-from cre_guard_stall_trace import StallStackTracer
+from checkpoint.guard_stall_trace import StallStackTracer
 from cre_partial_page_custody import PARTIAL_PAGE_SOURCES, partial_env_name
 import cre_current_inventory_admission as current_inventory
 from cre_ingest import (
@@ -98,7 +98,7 @@ from scheduling.source_dependencies import (
 )
 from cre_refresh_pipeline import (artifact_compute_enabled, artifact_compute_scope, compute_root, initial_preflight_binding, poll_hook, resolve_source_workers, run_artifact_compute, run_bounded_pipeline, wait_with_poll_hook)
 from cre_performance_report import save_report
-from settlement_retry import retry_settlement_readback
+from recovery.settlement_retry import retry_settlement_readback
 from cre_resource_usage import observe_resource_usage
 from cre_runtime_observability import append_incident
 from cre_source_policy import load_source_policy

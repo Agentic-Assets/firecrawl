@@ -2,7 +2,7 @@
 import time
 
 import cre_checkpoint_refresh as refresh
-from cre_guard_stall_trace import StallStackTracer
+from checkpoint.guard_stall_trace import StallStackTracer
 
 
 def test_missed_tick_dumps_every_thread_stack(tmp_path):
