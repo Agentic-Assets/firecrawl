@@ -70,6 +70,11 @@ PROC_ROOT = Path("/proc")
 # eligible.
 # ---------------------------------------------------------------------------
 PUBLISHER_HOLD = "marcus-millichap"
+# Feeds whose registered source no longer exists. A scheduled series skips them
+# so one retired feed cannot end every daily run with an error. Existing rows
+# are untouched and nothing is retired or marked missing. Remove a key here when
+# its replacement adapter is admitted (berger-commercial: AGENTIC-4285).
+RETIRED_FEED_HOLDS = frozenset({"berger-commercial"})
 CLOUD_BLOCKED_SOURCE_KEYS = frozenset(
     {
         "cbre",
@@ -182,7 +187,7 @@ def cloud_eligible_source_keys(collector_dir: Path | None = None) -> tuple[str, 
     return tuple(
         key
         for key in registry_source_keys(collector_dir)
-        if key not in CLOUD_BLOCKED_SOURCE_KEYS
+        if key not in CLOUD_BLOCKED_SOURCE_KEYS and key not in RETIRED_FEED_HOLDS
     )
 
 
@@ -222,6 +227,7 @@ class Invocation:
     sources_defaulted: bool = field(default=False)
     duration_priority: bool = False
     daum_subset_policy: str | None = None
+    retired_feeds_skipped: tuple[str, ...] = ()
 
     def series_command(self, python: str, collector_dir: Path) -> list[str]:
         command = [
@@ -273,6 +279,7 @@ class Invocation:
                 else None
             ),
             "minAvailableMemoryGiB": self.min_available_memory_gib,
+            "retiredFeedsSkipped": list(self.retired_feeds_skipped),
         }
 
 
@@ -378,7 +385,10 @@ def parse_invocation(argv: list[str] | None, collector_dir: Path | None = None) 
     registry = registry_source_keys(collector_dir)
     defaulted = args.sources is None
     if defaulted:
-        sources = tuple(key for key in registry if key not in CLOUD_BLOCKED_SOURCE_KEYS)
+        sources = tuple(
+            key for key in registry
+            if key not in CLOUD_BLOCKED_SOURCE_KEYS and key not in RETIRED_FEED_HOLDS
+        )
     else:
         if args.sources == "all":
             raise LauncherUsageError(
@@ -395,6 +405,13 @@ def parse_invocation(argv: list[str] | None, collector_dir: Path | None = None) 
 
     if PUBLISHER_HOLD in sources:
         raise LauncherUsageError(f"{PUBLISHER_HOLD} requires publisher authorization")
+    # An installed unit that still names a retired feed keeps starting: the feed
+    # and its admission are dropped and recorded instead of refusing the series.
+    retired_skipped = tuple(key for key in sources if key in RETIRED_FEED_HOLDS)
+    if retired_skipped:
+        sources = tuple(key for key in sources if key not in RETIRED_FEED_HOLDS)
+        if not sources:
+            raise LauncherUsageError("every selected source is a retired feed")
     overrides = tuple(args.allow_cloud_blocked_source)
     if len(set(overrides)) != len(overrides):
         raise LauncherUsageError("duplicate --allow-cloud-blocked-source keys")
@@ -423,7 +440,10 @@ def parse_invocation(argv: list[str] | None, collector_dir: Path | None = None) 
     elif reason is not None:
         raise LauncherUsageError("--cloud-blocked-override-reason requires an override key")
 
-    admissions = tuple(args.admit_current_inventory_source)
+    admissions = tuple(
+        key for key in args.admit_current_inventory_source
+        if key not in retired_skipped
+    )
     if len(set(admissions)) != len(admissions):
         raise LauncherUsageError("duplicate admission keys")
     if any(key not in sources for key in admissions):
@@ -472,6 +492,7 @@ def parse_invocation(argv: list[str] | None, collector_dir: Path | None = None) 
         min_available_memory_gib=memory_floor,
         sources_defaulted=defaulted,
         duration_priority=args.duration_priority,
+        retired_feeds_skipped=retired_skipped,
     )
 
 
