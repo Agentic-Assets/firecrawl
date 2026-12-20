@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 import cre_checkpoint_refresh as refresh
-from settlement_retry import (
+from recovery.settlement_retry import (
     PSQL_CONNECT_RETRY_DELAYS_SECONDS,
     SETTLEMENT_READBACK_DELAYS_SECONDS,
     psql_initial_connection_failed,
@@ -249,7 +249,7 @@ def test_shared_validation_runner_survives_a_failed_first_connection(tmp_path, m
         f'if [ "$n" = 1 ]; then printf %s \'{CONNECT_TIMEOUT}\' >&2; exit 2; fi\n'
         'echo "result"; echo "ok"\n')
     fake.chmod(stat.S_IRWXU)
-    monkeypatch.setattr("settlement_retry.time.sleep", lambda _s: None)
+    monkeypatch.setattr("recovery.settlement_retry.time.sleep", lambda _s: None)
     result = cre_validate._run_psql_script(str(fake), "postgresql://u:p@db.example.supabase.co:5432/postgres",
                                            "select 1;", timeout=30)
     assert result.returncode == 0 and result.stdout == "result\nok\n"

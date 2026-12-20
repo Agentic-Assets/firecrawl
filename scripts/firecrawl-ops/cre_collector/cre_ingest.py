@@ -9183,7 +9183,7 @@ def main():
         raise ValueError("Cushman partial checkpoint inputs changed before dispatch")
     print(f"credentials: {env_path}", file=sys.stderr)
     psql = find_psql()
-    from settlement_retry import run_psql_with_connect_retry
+    from recovery.settlement_retry import run_psql_with_connect_retry
 
     proc = run_psql_with_connect_retry(
         [

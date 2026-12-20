@@ -92,7 +92,7 @@ def run_ingest(args):
     assert_expected_database_target(db_url, args.expected_db_target_sha256)
     if context() != (descriptors, projection):
         raise ValueError("Deal Flow write proof changed before dispatch")
-    from settlement_retry import run_psql_with_connect_retry
+    from recovery.settlement_retry import run_psql_with_connect_retry
 
     proc = run_psql_with_connect_retry([find_psql(), *psql_connection_args(db_url), "-X", "-q", "-v", "ON_ERROR_STOP=1", "-f", "-"],
                           input=sql, text=True, env=psql_connection_env(db_url), stdout=sys.stdout,

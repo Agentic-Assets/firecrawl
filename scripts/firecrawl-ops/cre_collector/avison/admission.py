@@ -215,7 +215,7 @@ def run_ingest(args):
     if (context(artifact, envelope, code_sha=code_sha, dirty=dirty, target=target, attempt_id=attempt) != data
             or _require_active_checkpoint(args, raw, envelope, source_key=SOURCE, claims_key=CLAIMS_KEY) != owned):
         raise ValueError("Avison staged source or writer authority changed")
-    from settlement_retry import run_psql_with_connect_retry
+    from recovery.settlement_retry import run_psql_with_connect_retry
 
     result = run_psql_with_connect_retry([find_psql(), *psql_connection_args(db_url), "-X", "-q", "-v", "ON_ERROR_STOP=1", "-f", "-"],
                             input=sql, text=True, env=psql_connection_env(db_url), stdout=sys.stdout,
@@ -267,7 +267,7 @@ def run_readback(artifact, envelope, *, target, attempt_id, env_file, allow_exac
     db_url, _ = load_db_url(env_file)
     assert_expected_database_target(db_url, target)
     binding = envelope["binding"]
-    from settlement_retry import run_psql_with_connect_retry
+    from recovery.settlement_retry import run_psql_with_connect_retry
 
     result = run_psql_with_connect_retry([find_psql(), *psql_connection_args(db_url), "-X", "-qAt", "-v", "ON_ERROR_STOP=1"],
                             input=readback_sql(data, binding, attempt_id), text=True, capture_output=True,
