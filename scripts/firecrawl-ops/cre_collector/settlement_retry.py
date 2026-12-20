@@ -103,19 +103,19 @@ def run_psql_with_connect_retry(
     run = run if run is not None else subprocess.run
     capture = bool(kwargs.pop("capture_output", False))
     target = kwargs.pop("stderr", None)
-    if capture:
-        kwargs["stdout"] = subprocess.PIPE
+    streams = {"capture_output": True} if capture else {"stderr": subprocess.PIPE}
     timeout = kwargs.pop("timeout", None)
     deadline = None if timeout is None else clock() + timeout
     attempt = 0
     while True:
         remaining = None if deadline is None else max(deadline - clock(), 0.001)
-        result = run(argv, stderr=subprocess.PIPE, **kwargs,
+        result = run(argv, **streams, **kwargs,
                      **({"timeout": remaining} if remaining is not None else {}))
+        stderr = getattr(result, "stderr", None)
         if not capture:
-            _forward(result.stderr, target)
+            _forward(stderr, target)
         if (attempt >= len(delays)
-                or not psql_initial_connection_failed(result.returncode, result.stderr)
+                or not psql_initial_connection_failed(result.returncode, stderr)
                 or (deadline is not None and deadline - clock() <= delays[attempt])):
             return result
         pause(delays[attempt])
