@@ -125,7 +125,8 @@ def run_psql_with_connect_retry(
 def _forward(stderr: str | bytes | None, target: Any) -> None:
     if not stderr or target in (subprocess.DEVNULL, subprocess.PIPE):
         return
-    stream = sys.stderr if target is None else target
+    stream = (sys.stderr if target is None
+              else sys.stdout if target == subprocess.STDOUT else target)
     if isinstance(stream, int):
         os.write(stream, stderr if isinstance(stderr, bytes) else stderr.encode())
         return
