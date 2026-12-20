@@ -336,9 +336,7 @@ def test_data_age_counts_verified_writes_from_an_unfinished_pipeline_series(tmp_
     from tests.test_pipeline_configuration import RUN_ID
     from tests.test_scheduled_deadline_priority import case
 
-    prior_dir, _current_dir, _current, prior, child, _receipt = case(tmp_path, monkeypatch)
-    prior["status"] = "failed"
-    (prior_dir / "manifest.json").write_text(json.dumps(prior))
+    prior_dir, _current_dir, _current, _prior, child, _receipt = case(tmp_path, monkeypatch)
     if tampered:
         report = prior_dir / "runs" / RUN_ID / child["pipeline"]["units"][0]["validation_path"]
         report.write_bytes(report.read_bytes() + b" ")
