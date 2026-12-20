@@ -18,17 +18,64 @@ from collections.abc import Callable
 from typing import Any
 
 from checkpoint.errors import RefreshError
+from limits_and_budgets import CRE_DATABASE_OUTAGE_PATIENCE_SECONDS, CRE_DATABASE_OUTAGE_POLL_SECONDS
 
 # 4 attempts over about 85 s of waiting: long enough for a managed-database
 # restart to finish crash recovery, short enough not to stall the series.
 SETTLEMENT_READBACK_DELAYS_SECONDS: tuple[float, ...] = (5.0, 20.0, 60.0)
+# cre_validate exits with this (EX_UNAVAILABLE) when psql never connected.
+EXIT_DATABASE_UNREACHABLE = 69
+
+
+class DatabaseUnreachable(RuntimeError):
+    """psql never connected: the database ran nothing and answered nothing."""
+
+
+def raise_if_unreachable(result: subprocess.CompletedProcess, message: str) -> None:
+    if psql_initial_connection_failed(result.returncode, getattr(result, "stderr", None)):
+        raise DatabaseUnreachable(message)
+
+
+class _Outage:
+    """One patience budget across consecutive unreachable-database answers."""
+
+    def __init__(self, patience: float, poll: float, clock: Callable[[], float]):
+        self.patience, self.poll, self.clock, self.started = patience, poll, clock, None
+
+    def delay(self) -> float | None:
+        """The next wait, or None once waiting would exceed the patience."""
+        now = self.clock()
+        self.started = now if self.started is None else self.started
+        return None if now - self.started + self.poll > self.patience else self.poll
+
+
+def repeat_while_unreachable(
+    run: Callable[[], int],
+    *,
+    patience: float = CRE_DATABASE_OUTAGE_PATIENCE_SECONDS,
+    poll: float = CRE_DATABASE_OUTAGE_POLL_SECONDS,
+    sleep: Callable[[float], None] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> int:
+    """Rerun a read-only probe command while it reports an unreachable database."""
+    pause = sleep if sleep is not None else time.sleep
+    outage = _Outage(patience, poll, clock)
+    while True:
+        rc = run()
+        delay = outage.delay() if rc == EXIT_DATABASE_UNREACHABLE else None
+        if delay is None:
+            return rc
+        pause(delay)
 
 
 def retry_settlement_readback(
     readback: Callable[[], Any],
     *,
     delays: tuple[float, ...] = SETTLEMENT_READBACK_DELAYS_SECONDS,
+    patience: float = CRE_DATABASE_OUTAGE_PATIENCE_SECONDS,
+    poll: float = CRE_DATABASE_OUTAGE_POLL_SECONDS,
     sleep: Callable[[float], None] | None = None,
+    clock: Callable[[], float] = time.monotonic,
     on_retry: Callable[[int, BaseException], None] | None = None,
     never_retry: Callable[[BaseException], bool] | None = None,
 ) -> Any:
@@ -43,22 +90,33 @@ def retry_settlement_readback(
     cleanup-unknown errors that do not derive from RefreshError.
 
     Worst case the coordinator waits the delays plus one psql timeout (60 s) per
-    attempt, about 325 s.
+    attempt, about 325 s. A ``DatabaseUnreachable`` answer instead repeats every
+    ``poll`` seconds for up to ``patience`` (30 minutes): the owner stays alive
+    through the outage and settles the write once the database answers.
     """
     pause = sleep if sleep is not None else time.sleep
-    attempt = 0
+    outage = _Outage(patience, poll, clock)
+    attempt = failures = 0
     while True:
         try:
             return readback()
         except RefreshError:
             raise
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
-            if attempt >= len(delays) or (never_retry is not None and never_retry(exc)):
+            if never_retry is not None and never_retry(exc):
+                raise
+            if isinstance(exc, DatabaseUnreachable):
+                delay = outage.delay()
+            else:
+                outage.started = None
+                delay = delays[failures] if failures < len(delays) else None
+                failures += 1
+            if delay is None:
                 raise
             attempt += 1
             if on_retry is not None:
                 on_retry(attempt, exc)
-            pause(delays[attempt - 1])
+            pause(delay)
 
 
 # A psql that cannot open its first connection prints this and exits 2 before

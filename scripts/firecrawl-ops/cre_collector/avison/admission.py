@@ -267,12 +267,13 @@ def run_readback(artifact, envelope, *, target, attempt_id, env_file, allow_exac
     db_url, _ = load_db_url(env_file)
     assert_expected_database_target(db_url, target)
     binding = envelope["binding"]
-    from recovery.settlement_retry import run_psql_with_connect_retry
+    from recovery.settlement_retry import raise_if_unreachable, run_psql_with_connect_retry
 
     result = run_psql_with_connect_retry([find_psql(), *psql_connection_args(db_url), "-X", "-qAt", "-v", "ON_ERROR_STOP=1"],
                             input=readback_sql(data, binding, attempt_id), text=True, capture_output=True,
                             env=psql_connection_env(db_url), timeout=60, check=False)
     if result.returncode:
+        raise_if_unreachable(result, "Avison positive readback could not reach the database")
         raise RuntimeError("Avison positive readback did not settle")
     lines = [line for line in result.stdout.splitlines() if line]
     if len(lines) != 1:

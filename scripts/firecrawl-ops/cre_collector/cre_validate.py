@@ -1730,6 +1730,17 @@ def _shared_validation_queries(queries):
     return projection, variants
 
 
+def _exit_psql_failure(proc):
+    """A distinct exit lets a checkpoint owner wait out an unreachable database."""
+    from recovery.settlement_retry import EXIT_DATABASE_UNREACHABLE, psql_initial_connection_failed
+
+    sys.stderr.write(proc.stderr)
+    if psql_initial_connection_failed(proc.returncode, proc.stderr):
+        print("database unreachable: psql never connected", file=sys.stderr)
+        raise SystemExit(EXIT_DATABASE_UNREACHABLE)
+    raise SystemExit(f"psql exited {proc.returncode}")
+
+
 def run_query(psql, db_url, sql):
     wrapped = (
         "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
@@ -1739,8 +1750,7 @@ def run_query(psql, db_url, sql):
     )
     proc = _run_psql_script(psql, db_url, wrapped)
     if proc.returncode != 0:
-        sys.stderr.write(proc.stderr)
-        raise SystemExit(f"psql exited {proc.returncode}")
+        _exit_psql_failure(proc)
     return parse_tsv(proc.stdout), proc.stderr.strip()
 
 
@@ -2077,8 +2087,7 @@ def run_queries_with_timings(psql, db_url, queries, *, brokerage=None):
             variables={"CRE_VALIDATION_RESULTS": str(result_path)},
         )
         if proc.returncode != 0:
-            sys.stderr.write(proc.stderr)
-            raise SystemExit(f"psql exited {proc.returncode}")
+            _exit_psql_failure(proc)
         result_output = result_path.read_text(encoding="utf-8")
     rows = parse_query_batch(result_output, queries)
     timings = parse_query_timings(proc.stdout, queries)

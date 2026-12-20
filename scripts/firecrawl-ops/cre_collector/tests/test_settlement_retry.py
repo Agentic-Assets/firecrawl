@@ -14,9 +14,12 @@ import pytest
 
 import cre_checkpoint_refresh as refresh
 from recovery.settlement_retry import (
+    EXIT_DATABASE_UNREACHABLE,
     PSQL_CONNECT_RETRY_DELAYS_SECONDS,
     SETTLEMENT_READBACK_DELAYS_SECONDS,
+    DatabaseUnreachable,
     psql_initial_connection_failed,
+    repeat_while_unreachable,
     retry_settlement_readback,
     run_psql_with_connect_retry,
 )
@@ -254,3 +257,75 @@ def test_shared_validation_runner_survives_a_failed_first_connection(tmp_path, m
                                            "select 1;", timeout=30)
     assert result.returncode == 0 and result.stdout == "result\nok\n"
     assert counter.read_text().strip() == "2"
+
+
+# --- waiting out a database outage (AGENTIC-7238 follow-up) ---
+
+def test_owner_waits_out_an_unreachable_database_then_settles(tmp_path, monkeypatch):
+    # More unreachable answers than the short schedule allows: the owner keeps
+    # waiting instead of leaving an unknown write and a latched lock.
+    run_dir, manifest = avison_manifest(tmp_path, monkeypatch)
+    calls = []
+
+    def readback(*_args, **_kwargs):
+        calls.append(1)
+        if len(calls) <= len(SETTLEMENT_READBACK_DELAYS_SECONDS) + 3:
+            raise DatabaseUnreachable("Avison positive readback could not reach the database")
+        return {"ok": True, "outcome": "exact_commit"}
+
+    monkeypatch.setattr(refresh, "avison_positive_readback", readback)
+    refresh.ingest_source(run_dir, manifest, "svn", Path(run_dir / "sources" / "svn.json"), None)
+    assert manifest["sources"]["svn"]["state"] == "ingested"
+    assert len(calls) == len(SETTLEMENT_READBACK_DELAYS_SECONDS) + 4
+
+
+class FakeClock:
+    def __init__(self):
+        self.now, self.waits = 0.0, []
+
+    def sleep(self, seconds):
+        self.waits.append(seconds)
+        self.now += seconds
+
+
+def test_outage_patience_is_bounded_and_ordinary_failures_keep_the_short_schedule():
+    clock = FakeClock()
+    readback, calls = flaky(10_000, DatabaseUnreachable("unreachable"))
+    with pytest.raises(DatabaseUnreachable):
+        retry_settlement_readback(readback, patience=1800, poll=60, sleep=clock.sleep, clock=lambda: clock.now)
+    assert set(clock.waits) == {60} and sum(clock.waits) == 1800 and len(calls) == 31
+
+    clock = FakeClock()
+    readback, calls = flaky(10_000, RuntimeError("did not settle"))
+    with pytest.raises(RuntimeError):
+        retry_settlement_readback(readback, patience=1800, poll=60, sleep=clock.sleep, clock=lambda: clock.now)
+    assert clock.waits == list(SETTLEMENT_READBACK_DELAYS_SECONDS)
+
+
+def test_read_only_probe_repeats_only_while_the_database_is_unreachable():
+    clock = FakeClock()
+    codes = iter([EXIT_DATABASE_UNREACHABLE, EXIT_DATABASE_UNREACHABLE, 0])
+    assert repeat_while_unreachable(lambda: next(codes), poll=60, sleep=clock.sleep, clock=lambda: clock.now) == 0
+    assert clock.waits == [60, 60]
+    clock = FakeClock()
+    assert repeat_while_unreachable(lambda: 1, sleep=clock.sleep, clock=lambda: clock.now) == 1
+    assert clock.waits == []
+    clock = FakeClock()
+    assert repeat_while_unreachable(lambda: EXIT_DATABASE_UNREACHABLE, patience=300, poll=60,
+                                    sleep=clock.sleep, clock=lambda: clock.now) == EXIT_DATABASE_UNREACHABLE
+    assert sum(clock.waits) == 300
+
+
+@pytest.mark.parametrize(("stderr", "code"), [
+    (CONNECT_TIMEOUT, EXIT_DATABASE_UNREACHABLE),
+    ("server closed the connection unexpectedly\n", "psql exited 2"),
+])
+def test_validator_reports_an_unreachable_database_with_its_own_exit(tmp_path, monkeypatch, stderr, code):
+    import cre_validate
+    fake = tmp_path / "psql"
+    fake.write_text(f"#!/bin/sh\nprintf %s '{stderr}' >&2\nexit 2\n")
+    fake.chmod(stat.S_IRWXU)
+    monkeypatch.setattr("recovery.settlement_retry.time.sleep", lambda _s: None)
+    with pytest.raises(SystemExit) as stop:
+        cre_validate.run_query(str(fake), "postgresql://u:p@db.example.supabase.co:5432/postgres", "select 1")
+    assert stop.value.code == code

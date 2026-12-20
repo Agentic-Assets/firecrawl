@@ -137,3 +137,9 @@ CRE_MONITOR_DISK_MIN_SECONDS = 15 * 60
 CRE_MONITOR_DISK_MAX_SECONDS = 24 * 3600
 CRE_MONITOR_HISTORY_DAYS = 14
 CRE_MONITOR_VALIDATION_BYTES = 32 * 1024 * 1024
+
+# AGENTIC-7238: a live owner whose write outcome is unknown waits out a database
+# it cannot reach, then reads the outcome back exactly. Longer than a managed
+# database failover or restart; past it the lock still latches for review.
+CRE_DATABASE_OUTAGE_PATIENCE_SECONDS = 30 * 60
+CRE_DATABASE_OUTAGE_POLL_SECONDS = 60
