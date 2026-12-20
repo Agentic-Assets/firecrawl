@@ -108,7 +108,7 @@ def retry_settlement_readback(
             if isinstance(exc, DatabaseUnreachable):
                 delay = outage.delay()
             else:
-                outage.started = None
+                # One outage budget for the whole readback, even if it flaps.
                 delay = delays[failures] if failures < len(delays) else None
                 failures += 1
             if delay is None:
