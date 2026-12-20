@@ -3,8 +3,12 @@
 
 Read-only and offline: it reads existing series manifests under
 ``out/checkpoint-series`` through ``cre_series_status.load_manifest`` and
-writes nothing. This is local series artifact age, not database readback; pair
-it with ``cre_status.sh --scheduler external`` for the database view.
+writes nothing. A pipeline series that stopped before recording its results
+(a crash, a guard stop or an unknown write elsewhere in the run) still counts
+each source its run owner wrote and read back, through the series' own
+read-only reconciliation. This is local series artifact age, not database
+readback; pair it with ``cre_status.sh --scheduler external`` for the database
+view.
 
 Exit codes: 0 every selected source is fresh; 1 a source is stale, future-dated
 or has no successful result in the scanned manifests; 2 invalid arguments.
@@ -13,6 +17,7 @@ or has no successful result in the scanned manifests; 2 invalid arguments.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import sys
 from datetime import datetime, timezone
@@ -56,6 +61,30 @@ def _newest_manifests(root: Path) -> list[Path]:
     return candidates[:MAX_MANIFESTS_SCANNED]
 
 
+def _recorded_results(path: Path, manifest: dict) -> dict:
+    """Add verified owner results that an unfinished pipeline series never recorded.
+
+    The series reconciles the same way when it orders a later dispatch: exact
+    owner custody and per-source readback, without the batch audit a stopped
+    run still owes. Any refusal keeps the manifest as written.
+    """
+    states = [checkpoint.get("state") for checkpoint in manifest["sources"].values()]
+    if (
+        not manifest["config"].get("pipeline")
+        or manifest.get("status") == "running"
+        or all(state in FRESH_STATES or state == "failed_source" for state in states)
+    ):
+        return manifest
+    from cre_checkpoint_series import SeriesError, reconcile_pipeline_series
+
+    candidate = copy.deepcopy(manifest)
+    try:
+        reconcile_pipeline_series(path.parent, candidate, publish=False, require_batch_audit=False)
+    except (SeriesError, OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, OverflowError):
+        return manifest
+    return candidate
+
+
 def evaluate(
     sources: tuple[str, ...],
     *,
@@ -69,7 +98,7 @@ def evaluate(
     manifests = _newest_manifests(series_root)
     for path in manifests:
         try:
-            manifest = load_manifest(path)
+            manifest = _recorded_results(path, load_manifest(path))
         except (OSError, TypeError, ValueError, KeyError):
             unreadable += 1
             continue
