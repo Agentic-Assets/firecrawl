@@ -3,12 +3,22 @@
 The exact-outcome readback after a nonzero Avison or Deal Flow write is
 read-only, so it is retried. Only transport failures are retried.
 """
+import io
+import os
+import shutil
+import stat
 import subprocess
 from pathlib import Path
 
 import cre_checkpoint_refresh as refresh
 import pytest
-from settlement_retry import SETTLEMENT_READBACK_DELAYS_SECONDS, retry_settlement_readback
+from settlement_retry import (
+    PSQL_CONNECT_RETRY_DELAYS_SECONDS,
+    SETTLEMENT_READBACK_DELAYS_SECONDS,
+    psql_initial_connection_failed,
+    retry_settlement_readback,
+    run_psql_with_connect_retry,
+)
 
 
 def flaky(failures, error):
@@ -148,18 +158,6 @@ def test_retries_are_saved_to_the_manifest_while_waiting(tmp_path, monkeypatch):
 
 
 # --- psql initial-connection retry (AGENTIC-7238, 2026-12-19 Avison write) ---
-
-import io
-import os
-import shutil
-import stat
-import sys
-
-from settlement_retry import (
-    PSQL_CONNECT_RETRY_DELAYS_SECONDS,
-    psql_initial_connection_failed,
-    run_psql_with_connect_retry,
-)
 
 CONNECT_TIMEOUT = ('psql: error: connection to server at "db.example.supabase.co" '
                    '(2600:1f18::1), port 5432 failed: timeout expired\n')
