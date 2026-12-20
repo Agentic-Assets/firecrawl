@@ -10,8 +10,9 @@ import stat
 import subprocess
 from pathlib import Path
 
-import cre_checkpoint_refresh as refresh
 import pytest
+
+import cre_checkpoint_refresh as refresh
 from settlement_retry import (
     PSQL_CONNECT_RETRY_DELAYS_SECONDS,
     SETTLEMENT_READBACK_DELAYS_SECONDS,
