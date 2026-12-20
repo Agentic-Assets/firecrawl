@@ -17,8 +17,12 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from limits_and_budgets import (
+    CRE_DATABASE_OUTAGE_PATIENCE_SECONDS,
+    CRE_DATABASE_OUTAGE_POLL_SECONDS,
+)
+
 from checkpoint.errors import RefreshError
-from limits_and_budgets import CRE_DATABASE_OUTAGE_PATIENCE_SECONDS, CRE_DATABASE_OUTAGE_POLL_SECONDS
 
 # 4 attempts over about 85 s of waiting: long enough for a managed-database
 # restart to finish crash recovery, short enough not to stall the series.

@@ -1732,7 +1732,10 @@ def _shared_validation_queries(queries):
 
 def _exit_psql_failure(proc):
     """A distinct exit lets a checkpoint owner wait out an unreachable database."""
-    from recovery.settlement_retry import EXIT_DATABASE_UNREACHABLE, psql_initial_connection_failed
+    from recovery.settlement_retry import (
+        EXIT_DATABASE_UNREACHABLE,
+        psql_initial_connection_failed,
+    )
 
     sys.stderr.write(proc.stderr)
     if psql_initial_connection_failed(proc.returncode, proc.stderr):
