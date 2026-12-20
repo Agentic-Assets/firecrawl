@@ -141,6 +141,9 @@ def run_readback(run_dir, manifest, env_file, *, allow_exact_rollback=False):
            + "DO $$ BEGIN " + lock_statement + " END $$;\n" + exact_readback_sql(projection, attempt) + ";\nROLLBACK;\n")
     result = _run_psql_script(find_psql(), db_url, sql, timeout=60)
     if result.returncode:
+        from recovery.settlement_retry import raise_if_unreachable
+
+        raise_if_unreachable(result, "Deal Flow partial readback could not reach the database")
         raise RuntimeError("Deal Flow partial readback query failed")
     current, _ = load_db_url(env_file)
     assert_expected_database_target(current, target)

@@ -98,7 +98,7 @@ from scheduling.source_dependencies import (
 )
 from cre_refresh_pipeline import (artifact_compute_enabled, artifact_compute_scope, compute_root, initial_preflight_binding, poll_hook, resolve_source_workers, run_artifact_compute, run_bounded_pipeline, wait_with_poll_hook)
 from cre_performance_report import save_report
-from recovery.settlement_retry import retry_settlement_readback
+from recovery.settlement_retry import repeat_while_unreachable, retry_settlement_readback
 from cre_resource_usage import observe_resource_usage
 from cre_runtime_observability import append_incident
 from cre_source_policy import load_source_policy
@@ -7853,7 +7853,8 @@ def recover_interrupted_ingest(
         if prior_recovery.get("reason") in {"pyramid_historical_guard_refusal", "transwestern_image_guard_refusal", "settled_ingest_failure"} else None
     )
     probe_started_at = utc_now()
-    rc = run_command(
+    # The probe is read-only, so it waits out a database it cannot reach.
+    rc = repeat_while_unreachable(lambda: run_command(
         build_validate_argv(
             output,
             env_file,
@@ -7866,7 +7867,7 @@ def recover_interrupted_ingest(
         ),
         log,
         env=safe_process_env(),
-    )
+    ))
     probe_finished_at = utc_now()
     recovery = {
         "probe_started_at": probe_started_at,
