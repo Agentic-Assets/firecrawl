@@ -64,8 +64,39 @@ def test_blocked_keys_are_registry_keys_and_default_selection_excludes_them():
     assert invocation.sources_defaulted
     assert invocation.source_workers == 1
     assert "--source-workers" not in invocation.series_command(sys.executable, COLLECTOR_DIR)
-    assert invocation.sources == tuple(k for k in registry if k not in launcher.CLOUD_BLOCKED_SOURCE_KEYS)
+    assert invocation.sources == tuple(
+        k for k in registry
+        if k not in launcher.CLOUD_BLOCKED_SOURCE_KEYS and k not in launcher.RETIRED_FEED_HOLDS
+    )
     assert not set(invocation.sources) & launcher.CLOUD_BLOCKED_SOURCE_KEYS
+
+
+def test_retired_feed_is_skipped_so_an_installed_unit_still_starts():
+    # The installed unit names berger-commercial in --sources and in its admissions.
+    # The launcher must drop both and record it, not refuse the whole series.
+    assert launcher.RETIRED_FEED_HOLDS == {"berger-commercial"}
+    assert launcher.RETIRED_FEED_HOLDS <= set(launcher.registry_source_keys())
+    assert "berger-commercial" not in launcher.cloud_eligible_source_keys()
+    invocation = launcher.parse_invocation(_series_argv(
+        "/home/cre/.config/cre/equire.env",
+        "--sources", "matthews,berger-commercial,nai-bergman",
+        "--pipeline",
+        "--admit-current-inventory-source", "berger-commercial",
+        "--admit-current-inventory-source", "nai-bergman",
+    ))
+    assert invocation.sources == ("matthews", "nai-bergman")
+    assert invocation.admissions == ("nai-bergman",)
+    assert invocation.retired_feeds_skipped == ("berger-commercial",)
+    assert invocation.audit_fields()["retiredFeedsSkipped"] == ["berger-commercial"]
+    command = invocation.series_command(sys.executable, COLLECTOR_DIR)
+    assert "berger-commercial" not in " ".join(command)
+
+
+def test_series_of_only_a_retired_feed_is_refused():
+    with pytest.raises(launcher.LauncherUsageError, match="retired feed"):
+        launcher.parse_invocation(_series_argv(
+            "/home/cre/.config/cre/equire.env", "--sources", "berger-commercial",
+        ))
 
 
 REASON = "supervised residential-IP comparison approved for this one run"
