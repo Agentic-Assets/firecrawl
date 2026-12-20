@@ -327,3 +327,26 @@ def test_data_age_exit_code_follows_freshness(tmp_path, capsys, age_hours, code)
     assert report["ok"] is (code == 0)
     if age_hours < 0:
         assert report["sources"][0]["state"] == "future"
+
+
+@pytest.mark.parametrize("tampered", [False, True])
+def test_data_age_counts_verified_writes_from_an_unfinished_pipeline_series(tmp_path, monkeypatch, tampered):
+    # A run that stopped before the series recorded its results still wrote and
+    # read back these sources. Altered evidence is never counted.
+    from tests.test_pipeline_configuration import RUN_ID
+    from tests.test_scheduled_deadline_priority import case
+
+    prior_dir, _current_dir, _current, _prior, child, _receipt = case(tmp_path, monkeypatch)
+    if tampered:
+        report = prior_dir / "runs" / RUN_ID / child["pipeline"]["units"][0]["validation_path"]
+        report.write_bytes(report.read_bytes() + b" ")
+    now = datetime.fromisoformat(child["finished_at"].replace("Z", "+00:00")) + timedelta(hours=2)
+    report = data_age.evaluate(("cbre", "colliers", "savills"), max_age_hours=36, series_root=tmp_path, now=now)
+    states = {row["source"]: row["state"] for row in report["sources"]}
+    if tampered:
+        assert states == {"cbre": "missing", "colliers": "missing", "savills": "missing"}
+    else:
+        assert states == {"cbre": "fresh", "colliers": "fresh", "savills": "missing"}
+        assert report["sources"][0]["series"] == prior_dir.name
+    assert report["manifestsUnreadable"] == 0
+    assert json.loads((prior_dir / "manifest.json").read_text())["sources"]["cbre"]["state"] == "interrupted"
