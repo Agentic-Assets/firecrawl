@@ -17,12 +17,23 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from limits_and_budgets import (
+from pathlib import Path
+
+# limits_and_budgets lives one level above the collector. Scripts the runner
+# starts as subprocesses from the collector directory (cre_validate.py,
+# cre_ingest.py) only have that directory on sys.path, so this module must not
+# depend on its caller having added the parent. 2026-12-21: the missing entry
+# made every pre-refresh validation exit 1 and stopped the 03:00 UTC series.
+_FIREOPS_ROOT = str(Path(__file__).resolve().parents[2])
+if _FIREOPS_ROOT not in sys.path:
+    sys.path.insert(0, _FIREOPS_ROOT)
+
+from limits_and_budgets import (  # noqa: E402
     CRE_DATABASE_OUTAGE_PATIENCE_SECONDS,
     CRE_DATABASE_OUTAGE_POLL_SECONDS,
 )
 
-from checkpoint.errors import RefreshError
+from checkpoint.errors import RefreshError  # noqa: E402
 
 # 4 attempts over about 85 s of waiting: long enough for a managed-database
 # restart to finish crash recovery, short enough not to stall the series.
