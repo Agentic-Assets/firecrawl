@@ -329,3 +329,25 @@ def test_validator_reports_an_unreachable_database_with_its_own_exit(tmp_path, m
     with pytest.raises(SystemExit) as stop:
         cre_validate.run_query(str(fake), "postgresql://u:p@db.example.supabase.co:5432/postgres", "select 1")
     assert stop.value.code == code
+
+
+def test_settlement_retry_imports_in_a_script_started_from_the_collector_directory():
+    """2026-12-21: cre_validate.py runs with only the collector directory on sys.path.
+
+    recovery.settlement_retry imported limits_and_budgets (one directory up) and
+    failed there, so every pre-refresh validation exited 1 and the 03:00 UTC
+    series stopped before collecting. The pytest process hides this because its
+    conftest puts the parent on sys.path, so run a clean interpreter.
+    """
+    import os
+    import sys
+
+    collector = Path(__file__).resolve().parents[1]
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    result = subprocess.run(
+        [sys.executable, "-c",
+         "import recovery.settlement_retry as m; import cre_validate; print(m.EXIT_DATABASE_UNREACHABLE)"],
+        cwd=collector, env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 0, result.stderr[-800:]
+    assert result.stdout.strip() == "69"
