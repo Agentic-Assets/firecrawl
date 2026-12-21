@@ -645,6 +645,7 @@ def test_check_only_samples_host_without_api_or_audit(collector, monkeypatch, ca
     monkeypatch.setattr(launcher, "read_cpu_ticks", lambda _path: next(ticks))
     monkeypatch.setattr(launcher.time, "sleep", lambda _seconds: None)
     monkeypatch.setattr(launcher.http.client, "HTTPConnection", None)
+    monkeypatch.setattr(launcher, "entrypoint_smoke", lambda: [])  # the fake collector has no scripts
     collector.set_memory(available)
     assert launcher.main(["--check-only"]) == code
     report = json.loads(capsys.readouterr().out)
@@ -667,6 +668,31 @@ def test_parent_cgroup_limit_can_refuse_admission(collector):
     assert result["availablePhysicalGiB"] == 16
     assert result["effectiveAvailableGiB"] == 3
     assert not result["admitted"]
+
+
+def test_entrypoint_smoke_passes_on_the_real_collector():
+    assert launcher.entrypoint_smoke() == []
+
+
+def test_entrypoint_smoke_names_a_broken_entry_point(tmp_path):
+    # Same shape as the 2026-12-21 outage: an import that only resolves when
+    # pytest has widened sys.path fails in the pipeline's own subprocess.
+    for name in launcher.ENTRYPOINT_SMOKE_SCRIPTS:
+        (tmp_path / name).write_text("print('ok')\n")
+    (tmp_path / "cre_ingest.py").write_text("import module_that_is_not_on_the_path\n")
+    failures = launcher.entrypoint_smoke(tmp_path)
+    assert len(failures) == 1
+    assert failures[0].startswith("cre_ingest.py: rc=1") and "module_that_is_not_on_the_path" in failures[0]
+
+
+def test_check_only_refuses_when_an_entry_point_is_broken(collector, monkeypatch, capsys):
+    ticks = iter([(100, 0, 100, 800, 0), (130, 0, 130, 840, 0)])
+    monkeypatch.setattr(launcher, "read_cpu_ticks", lambda _path: next(ticks))
+    monkeypatch.setattr(launcher.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(launcher, "entrypoint_smoke", lambda: ["cre_validate.py: rc=1 boom"])
+    collector.set_memory(16)
+    assert launcher.main(["--check-only"]) == 1
+    assert "entry point import failed: cre_validate.py" in capsys.readouterr().err
 
 
 def test_missing_psi_prevents_false_ready(collector, capsys, monkeypatch):

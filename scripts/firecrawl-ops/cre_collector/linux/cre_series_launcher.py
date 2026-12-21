@@ -761,6 +761,35 @@ def _startup_admission(invocation: Invocation, record: dict, audit_path: Path, r
         startup["elapsedMilliseconds"] = round((time.monotonic() - started) * 1000)
 
 
+# Scripts the pipeline starts as subprocesses with only the collector directory
+# on sys.path. A deploy that breaks their imports passes unit tests (pytest adds
+# more paths) and fails only at the next scheduled start, as #689 did on
+# 2026-12-21. --check-only runs inside `cre-ops deploy`, which reverts the pin
+# when it exits other than 0 or 75, so a broken import never reaches a run.
+ENTRYPOINT_SMOKE_SCRIPTS = ("cre_validate.py", "cre_ingest.py", "cre_checkpoint_refresh.py")
+ENTRYPOINT_SMOKE_TIMEOUT_SECONDS = 60
+
+
+def entrypoint_smoke(collector_dir: Path | None = None) -> list[str]:
+    """Return one line per pipeline entry point whose ``--help`` does not run clean."""
+    directory = COLLECTOR_DIR if collector_dir is None else collector_dir
+    failures: list[str] = []
+    for name in ENTRYPOINT_SMOKE_SCRIPTS:
+        try:
+            result = subprocess.run(
+                [sys.executable, str(directory / name), "--help"],
+                cwd=directory, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                timeout=ENTRYPOINT_SMOKE_TIMEOUT_SECONDS, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            failures.append(f"{name}: {type(exc).__name__}")
+            continue
+        if result.returncode != 0:
+            lines = (result.stderr or "").strip().splitlines()
+            failures.append(f"{name}: rc={result.returncode} {lines[-1][:200] if lines else ''}".strip())
+    return failures
+
+
 def _check_only(invocation: Invocation) -> int:
     try:
         admission = sample_host_admission(invocation.min_available_memory_gib)
@@ -768,6 +797,11 @@ def _check_only(invocation: Invocation) -> int:
         print("cre-linux-launcher: host telemetry failed (check Linux PSI and cgroup v2)", file=sys.stderr)
         return EXIT_REFUSED
     print(json.dumps(admission, indent=2, sort_keys=True))
+    broken = entrypoint_smoke()
+    if broken:
+        for line in broken:
+            print(f"cre-linux-launcher: entry point import failed: {line}", file=sys.stderr)
+        return EXIT_REFUSED
     return 0 if admission["admitted"] else EXIT_RESOURCE_CHECK_ONLY
 
 
