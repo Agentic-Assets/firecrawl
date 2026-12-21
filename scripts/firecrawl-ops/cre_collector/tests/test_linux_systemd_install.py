@@ -318,6 +318,19 @@ def test_data_age_uses_newest_successful_series_result(tmp_path):
     assert report["scope"] == "local_series_artifact_age_not_database_readback"
 
 
+def test_data_age_ignores_a_retired_feed_named_by_the_installed_unit(tmp_path, capsys):
+    # The installed unit still lists berger-commercial; it has no result and must
+    # not turn the daily freshness check red.
+    finished = datetime.now(timezone.utc) - timedelta(hours=3)
+    _manifest(tmp_path, "run", {"svn": "complete"}, finished, "complete")
+    argv = ["--sources", "svn,berger-commercial", "--series-root", str(tmp_path), "--json"]
+    assert data_age.main(argv) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert [row["source"] for row in report["sources"]] == ["svn"]
+    with pytest.raises(SystemExit):
+        data_age.main(["--sources", "berger-commercial", "--series-root", str(tmp_path)])
+
+
 @pytest.mark.parametrize("age_hours, code", [(3, 0), (40, 1), (-24, 1)])
 def test_data_age_exit_code_follows_freshness(tmp_path, capsys, age_hours, code):
     finished = datetime.now(timezone.utc) - timedelta(hours=age_hours)
