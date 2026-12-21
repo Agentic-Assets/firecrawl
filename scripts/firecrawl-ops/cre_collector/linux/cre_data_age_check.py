@@ -163,6 +163,10 @@ def main(argv: list[str] | None = None) -> int:
         sources = tuple(args.sources.split(","))
         if len(set(sources)) != len(sources) or any(key not in registry for key in sources):
             parser.error("--sources must be distinct registry keys")
+        # The installed unit still names retired feeds; they have no result to age.
+        sources = tuple(key for key in sources if key not in cre_series_launcher.RETIRED_FEED_HOLDS)
+        if not sources:
+            parser.error("--sources names only retired feeds")
     report = evaluate(sources, max_age_hours=args.max_age_hours, series_root=args.series_root)
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
