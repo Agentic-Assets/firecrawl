@@ -2,7 +2,42 @@
 
 from __future__ import annotations
 
+import re
 import sys
+
+
+def fill_only_unchanged(row: dict) -> bool:
+    """A fields-fill feed that wrote nothing because its candidates were already current.
+
+    Matthews only fills fields on existing parents, so zero updated rows with
+    verified unchanged candidates is a healthy night, not lost coverage. A row
+    that held every candidate (nothing unchanged) does not qualify.
+    """
+    if row.get("measurement") != "existing_parents_fields_filled":
+        return False
+    counts = [row.get(k) for k in ("candidate_count", "held_count", "verified_listings")]
+    if not all(type(n) is int and n >= 0 for n in counts):
+        return False
+    candidates, held, updated = counts
+    return candidates - held - updated > 0
+
+
+_URL = re.compile(r"https?://\S+")
+_UNSAFE = re.compile(r"[^A-Za-z0-9 .,:;()'/_=+-]")
+
+
+def failure_reason(state: object, error: object) -> str:
+    """Short, allowlisted reason for a source that did not ingest.
+
+    The state is the collector's own enum. The error is the collector's own
+    validation message, but it can echo a fragment of provider content, so it is
+    stripped to plain characters, stripped of links and capped.
+    """
+    label = state.replace("_", " ") if isinstance(state, str) and re.fullmatch(r"[a-z_]{1,40}", state) else ""
+    detail = ""
+    if isinstance(error, str):
+        detail = " ".join(_UNSAFE.sub(" ", _URL.sub(" ", error)).split())[:140].strip()
+    return ": ".join(part for part in (label, detail) if part)
 
 
 def broker_note(row: dict) -> str:

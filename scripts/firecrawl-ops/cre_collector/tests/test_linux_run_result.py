@@ -279,3 +279,70 @@ def test_trial_snapshot_preserves_verified_totals_and_shows_failed_check():
     assert "Needs attention" not in cards[0]["text"]
     assert "retrying" not in str(cards)
     assert "Needs attention" in report._result(audit, result, True, "Cloud")["text"]
+
+
+def _matthews_row(updated, held, candidates=4873):
+    return {"source_key": "matthews", "verified_listings": updated, "partial": True,
+            "measurement": "existing_parents_fields_filled", "candidate_count": candidates,
+            "held_count": held, "source_held_count": 2}
+
+
+def test_fields_fill_feed_with_everything_current_is_not_an_alert():
+    # Dec 21 and 22: Matthews 0 updated, 2,834 unchanged, 2,039 held. Every other feed
+    # verified rows and the run exited 0, yet the title said "Needs attention".
+    rows = [{"source_key": "savills", "verified_listings": 26, "partial": True},
+            _matthews_row(updated=0, held=2039)]
+    result = {"per_source_summaries": rows, "failed_source_keys": [],
+              "pending_source_keys": [], "complete": False}
+    audit = {"sources": ["savills", "matthews"], "wrapperExitCode": 0}
+    cards = report._result(audit, result, False, "Cloud", threaded=True)
+    assert "Finished with partial coverage" in cards[0]["text"]
+    assert "Needs attention" not in str(cards)
+    assert "0 updated, 2,834 unchanged, 2,039 held for review" in cards[1]["text"]
+
+
+def test_fields_fill_feed_that_held_everything_still_needs_attention():
+    rows = [{"source_key": "savills", "verified_listings": 26, "partial": True},
+            _matthews_row(updated=0, held=4873)]
+    result = {"per_source_summaries": rows, "failed_source_keys": [],
+              "pending_source_keys": [], "complete": False}
+    audit = {"sources": ["savills", "matthews"], "wrapperExitCode": 0}
+    cards = report._result(audit, result, False, "Cloud", threaded=True)
+    assert "Needs attention" in cards[0]["text"]
+
+
+def test_rejected_feed_names_its_state_and_reason_without_links():
+    rows = [{"source_key": "savills", "verified_listings": 26}]
+    result = {"per_source_summaries": rows, "failed_source_keys": ["nai-global"],
+              "pending_source_keys": [], "complete": False,
+              "failed_reasons": {"nai-global": report.failure_reason(
+                  "artifact_rejected",
+                  "runMeta.mode <bad> see https://example.com/x?y=1\n\tdetail")}}
+    audit = {"sources": ["savills", "nai-global"], "wrapperExitCode": 1}
+    cards = report._result(audit, result, True, "Cloud", threaded=True)
+    line = cards[1]["text"]
+    assert "NAI Global  ·  Unverified  ·  artifact rejected: runMeta.mode bad see detail" in line
+    assert "http" not in line and "<" not in line
+
+
+@pytest.mark.parametrize("state, error, expected", [
+    ("collect_failed", None, "collect failed"),
+    ("Bad State!", "boom", "boom"),
+    (None, "x" * 500, "x" * 140),
+])
+def test_failure_reason_is_allowlisted_and_capped(state, error, expected):
+    assert report.failure_reason(state, error) == expected
+
+
+def test_failed_reasons_read_the_latest_run_manifest(tmp_path):
+    runs = tmp_path / "runs"
+    for name, error in (("2026-12-21T041523Z-aaaa", "old"), ("2026-12-22T030011Z-bbbb", "newest problem")):
+        (runs / name).mkdir(parents=True)
+        (runs / name / "manifest.json").write_text(json.dumps({"sources": {
+            "nai-global": {"state": "artifact_rejected", "attempts": [{"error": "first"}, {"error": error}]},
+            "savills": {"state": "ingested", "attempts": []}}}))
+        (runs / name / "manifest.json").chmod(0o600)  # the safe reader requires private evidence
+    assert report._failed_reasons(tmp_path, ["nai-global"]) == {
+        "nai-global": "artifact rejected: newest problem"}
+    assert report._failed_reasons(tmp_path, ["unknown-feed"]) == {}
+    assert report._failed_reasons(tmp_path / "missing", ["nai-global"]) == {}
