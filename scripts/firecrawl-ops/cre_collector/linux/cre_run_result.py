@@ -18,7 +18,7 @@ import cre_stop_guarded_tier as safe
 from cre_source_policy import load_source_policy
 from linux.cre_run_chart import ChartError, build_chart_rows, render_png
 from linux.cre_run_metrics import metric_lines
-from linux.cre_run_notes import broker_note, performance_lines
+from linux.cre_run_notes import broker_note, failure_reason, fill_only_unchanged, performance_lines
 from reporting.fleet_watch import FEED_KEY, Feed
 
 AUDIT_NAME = re.compile(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{32}\.json")
@@ -116,6 +116,7 @@ def verify(audit):
             path, sources, audit["expectedSha"], None, **binding
         )
         result["metrics"] = metric_lines(path, result)
+        result["failed_reasons"] = _failed_reasons(path, result.get("failed_source_keys", ()))
         return result
     (source,) = sources
     row = proof.verified_summary(path, source, audit["expectedSha"], None, **binding)
@@ -128,6 +129,23 @@ def verify(audit):
         "pending_source_keys": [],
         "failed_source_keys": [],
     }
+
+
+def _failed_reasons(series_path, keys):
+    """Map each failed feed to its collector state and last attempt error, if readable."""
+    reasons = {}
+    try:
+        runs = sorted(p.name for p in (series_path / "runs").iterdir())
+        manifest = _read(series_path / "runs" / runs[-1], "manifest.json", 4194304)
+        for key in keys:
+            checkpoint = manifest["sources"][key]
+            attempts = checkpoint.get("attempts") or [{}]
+            reason = failure_reason(checkpoint.get("state"), attempts[-1].get("error"))
+            if reason:
+                reasons[key] = reason
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, safe.StopRefused):
+        pass
+    return reasons
 
 
 def _label(key):
@@ -269,7 +287,7 @@ def _result(audit, result, failed, context, *, threaded=False):
         and audit.get("wrapperExitCode") == 0
         and len(rows) == scope
         and {row["source_key"] for row in rows} == set(audit["sources"])
-        and all(row["verified_listings"] > 0 for row in rows)
+        and all(row["verified_listings"] > 0 or fill_only_unchanged(row) for row in rows)
     )
     if partial_only:
         title = "☁️ CRE listings | Finished with partial coverage"
@@ -291,9 +309,11 @@ def _result(audit, result, failed, context, *, threaded=False):
             EXITS.get(audit["wrapperExitCode"], "The run ended with an error.")
         )
     unverifiable = set(result.get("unverifiable_source_keys", ()))
+    reasons = result.get("failed_reasons") or {}
     problems = [
         f"• {_label(k)}  ·  Unverified"
         + (" (incomplete evidence)" if k in unverifiable else "")
+        + (f"  ·  {reasons[k]}" if k in reasons else "")
         for k in missing
     ]
     problems.extend(f"• {_label(k)}  ·  Pending" for k in pending)
