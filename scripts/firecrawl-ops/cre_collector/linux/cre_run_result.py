@@ -23,6 +23,7 @@ from reporting.fleet_watch import FEED_KEY, Feed
 
 AUDIT_NAME = re.compile(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{32}\.json")
 LOOKBACK = 128
+STRUCTURAL_HOLD_MIN = 50
 REFUSALS = {
     "env_file_refused_no_dispatch": "Check the database credential file and its permissions.",
     "local_api_not_ready_no_dispatch": "Firecrawl did not become ready. Check the local API.",
@@ -117,6 +118,8 @@ def verify(audit):
         )
         result["metrics"] = metric_lines(path, result)
         result["failed_reasons"] = _failed_reasons(path, result.get("failed_source_keys", ()))
+        partial = [r["source_key"] for r in result.get("per_source_summaries", ()) if _partial(r)]
+        result["partial_reasons"] = _failed_reasons(path, partial, error_only=True)
         return result
     (source,) = sources
     row = proof.verified_summary(path, source, audit["expectedSha"], None, **binding)
@@ -131,8 +134,12 @@ def verify(audit):
     }
 
 
-def _failed_reasons(series_path, keys):
-    """Map each failed feed to its collector state and last attempt error, if readable."""
+def _failed_reasons(series_path, keys, *, error_only=False):
+    """Map each feed to its collector state and last attempt error, if readable.
+
+    With ``error_only`` the state is left out: a feed that was ingested as a
+    partial subset keeps the error that made its whole-source artifact fail.
+    """
     reasons = {}
     try:
         runs = sorted(p.name for p in (series_path / "runs").iterdir())
@@ -140,7 +147,7 @@ def _failed_reasons(series_path, keys):
         for key in keys:
             checkpoint = manifest["sources"][key]
             attempts = checkpoint.get("attempts") or [{}]
-            reason = failure_reason(checkpoint.get("state"), attempts[-1].get("error"))
+            reason = failure_reason(None if error_only else checkpoint.get("state"), attempts[-1].get("error"))
             if reason:
                 reasons[key] = reason
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, safe.StopRefused):
@@ -182,10 +189,11 @@ def _split(counts, *, summary=False):
     )
 
 
-def _broker_line(row, counts, limited):
+def _broker_line(row, counts, limited, why=""):
     fields = [_label(row["source_key"]), f"{row['verified_listings']:,} total"]
     fields.extend(
-        [_split(counts), "partial inventory" if limited else "", broker_note(row)]
+        [_split(counts), "partial inventory" if limited else "", broker_note(row),
+         f"whole-source check refused: {why}" if limited and why else ""]
     )
     return "• " + "  ·  ".join(field for field in fields if field)
 
@@ -270,7 +278,12 @@ def _result(audit, result, failed, context, *, threaded=False):
         counts = _types(row)
         for i, count in enumerate(counts):
             totals[i] += count
-        (partial if limited else full).append(_broker_line(row, counts, limited))
+        # Only structural holds carry the reason. A feed holding a handful of
+        # listings would repeat the same line 25 times every night.
+        held = row.get("held_count")
+        why = (result.get("partial_reasons") or {}).get(row["source_key"], "") if (
+            type(held) is int and held >= STRUCTURAL_HOLD_MIN) else ""
+        (partial if limited else full).append(_broker_line(row, counts, limited, why))
 
     missing = result["failed_source_keys"]
     pending = result["pending_source_keys"]

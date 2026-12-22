@@ -346,3 +346,30 @@ def test_failed_reasons_read_the_latest_run_manifest(tmp_path):
         "nai-global": "artifact rejected: newest problem"}
     assert report._failed_reasons(tmp_path, ["unknown-feed"]) == {}
     assert report._failed_reasons(tmp_path / "missing", ["nai-global"]) == {}
+
+
+def test_partial_feed_shows_why_its_whole_source_artifact_was_refused():
+    rows = [{"source_key": "foundry-commercial", "verified_listings": 299, "partial": True, "held_count": 508},
+            {"source_key": "savills", "verified_listings": 26, "partial": True, "held_count": 1}]
+    result = {"per_source_summaries": rows, "failed_source_keys": [], "pending_source_keys": [],
+              "complete": False,
+              "partial_reasons": {"foundry-commercial": report.failure_reason(None, "runMeta.mode must be 'full'")}}
+    result["partial_reasons"]["savills"] = "same reason"
+    audit = {"sources": ["foundry-commercial", "savills"], "wrapperExitCode": 0}
+    cards = report._result(audit, result, False, "Cloud", threaded=True)
+    assert "whole-source check refused: runMeta.mode must be 'full'" in cards[1]["text"]
+    assert "same reason" not in str(cards)  # one held listing is not a structural hold
+    result["partial_reasons"] = {}
+    cards = report._result(audit, result, False, "Cloud", threaded=True)
+    assert "whole-source check" not in str(cards)
+
+
+def test_partial_reasons_keep_the_error_but_not_the_state(tmp_path):
+    run = tmp_path / "runs" / "2026-12-22T030011Z-bbbb"
+    run.mkdir(parents=True)
+    (run / "manifest.json").write_text(json.dumps({"sources": {
+        "foundry-commercial": {"state": "ingested", "attempts": [{"error": "artifact too small"}]},
+        "savills": {"state": "ingested", "attempts": [{}]}}}))
+    (run / "manifest.json").chmod(0o600)
+    assert report._failed_reasons(tmp_path, ["foundry-commercial", "savills"], error_only=True) == {
+        "foundry-commercial": "artifact too small"}
