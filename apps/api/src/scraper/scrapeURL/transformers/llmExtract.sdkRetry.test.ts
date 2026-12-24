@@ -4,7 +4,7 @@ import { vi } from "vitest";
 
 const fake = vi.hoisted(() => ({ fallback: undefined as unknown }));
 
-vi.mock("../lib/extractSmartScrape", () => ({ extractData: vi.fn() }));
+vi.mock("../lib/jsonExtract", () => ({ extractData: vi.fn() }));
 vi.mock("../../../lib/generic-ai", () => ({
   getModel: vi.fn((modelName: string) =>
     modelName === "fallback-model" ? fake.fallback : { modelId: modelName },

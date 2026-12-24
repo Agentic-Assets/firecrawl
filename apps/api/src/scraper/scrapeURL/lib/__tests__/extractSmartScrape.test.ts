@@ -22,7 +22,7 @@ vi.mock("../../../../lib/generic-ai", () => ({
 
 vi.mock("../../../../config", () => ({ config: structuredOutputConfig }));
 
-import { extractData } from "../extractSmartScrape";
+import { extractData } from "../jsonExtract";
 import { resolveStructuredResult } from "../structuredOutputFallback";
 
 const schema = {
@@ -76,11 +76,9 @@ function extractOptions(optionsSchema: any = schema) {
   } as any;
 }
 
-async function runExtraction(optionsSchema: any = schema, useAgent = false) {
+async function runExtraction(optionsSchema: any = schema) {
   return extractData({
     extractOptions: extractOptions(optionsSchema),
-    urls: ["https://example.com"],
-    useAgent,
     scrapeId: "test-scrape",
     metadata: { teamId: "test-team", functionId: "test" },
   });
@@ -161,9 +159,11 @@ describe("extractData structured-output compatibility", () => {
     expect(result.extractedDataArray).toEqual([directResult]);
     expect(result.warning).toBeUndefined();
     expect(generateCompletionsMock).toHaveBeenCalledTimes(1);
-    expect(getModelMock).not.toHaveBeenCalledWith(expect.anything(), "openai", {
-      ignoreModelOverride: true,
-    });
+    expect(getModelMock).not.toHaveBeenCalledWith(
+      expect.anything(),
+      "openai",
+      expect.objectContaining({ ignoreModelOverride: true }),
+    );
   });
 
   it("retries once with the configured explicit fallback after an invalid result", async () => {
@@ -186,7 +186,7 @@ describe("extractData structured-output compatibility", () => {
     expect(getModelMock).toHaveBeenCalledWith(
       "deepseek/deepseek-v4-pro-0813",
       "openai",
-      { ignoreModelOverride: true },
+      expect.objectContaining({ ignoreModelOverride: true }),
     );
     expect(generateCompletionsMock.mock.calls[1][0]).toMatchObject({
       model: { modelId: "deepseek/deepseek-v4-pro-0813" },
@@ -210,7 +210,7 @@ describe("extractData structured-output compatibility", () => {
     expect(getModelMock).toHaveBeenCalledWith(
       "deepseek/deepseek-v4-pro-0813",
       "openai",
-      { ignoreModelOverride: true },
+      expect.objectContaining({ ignoreModelOverride: true }),
     );
   });
 
@@ -251,7 +251,7 @@ describe("extractData structured-output compatibility", () => {
     expect(generateCompletionsMock).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps the SmartScrape wrapper for an agent-enabled fallback", async () => {
+  it("normalizes legacy envelopes using the unwrapped user schema", async () => {
     structuredOutputConfig.MODEL_NAME_STRUCTURED_OUTPUT_FALLBACK =
       "deepseek/deepseek-v4-pro-0813";
     generateCompletionsMock
@@ -263,13 +263,13 @@ describe("extractData structured-output compatibility", () => {
         }),
       );
 
-    const result = await runExtraction(schema, true);
+    const result = await runExtraction(schema);
 
     expect(result.extractedDataArray).toEqual([directResult]);
     expect(
       generateCompletionsMock.mock.calls[1][0].options.schema,
     ).toMatchObject({
-      properties: { extractedData: schema },
+      properties: schema.properties,
     });
   });
 
@@ -300,9 +300,11 @@ describe("extractData structured-output compatibility", () => {
 
     expect(result.extractedDataArray).toEqual([undefined]);
     expect(generateCompletionsMock).toHaveBeenCalledTimes(1);
-    expect(getModelMock).not.toHaveBeenCalledWith(expect.anything(), "openai", {
-      ignoreModelOverride: true,
-    });
+    expect(getModelMock).not.toHaveBeenCalledWith(
+      expect.anything(),
+      "openai",
+      expect.objectContaining({ ignoreModelOverride: true }),
+    );
     expect(generateCompletionsMock.mock.calls[0][0]).toMatchObject({
       boundedStructuredOutput: true,
     });
@@ -461,7 +463,7 @@ describe("extractData structured-output fallback warnings", () => {
         completion({ extractedData: invalid, shouldUseSmartscrape: false }),
       );
 
-    const result = await runExtraction(schema, true);
+    const result = await runExtraction(schema);
 
     expect(result.extractedDataArray).toEqual([undefined]);
     expect(generateCompletionsMock).toHaveBeenCalledTimes(2);

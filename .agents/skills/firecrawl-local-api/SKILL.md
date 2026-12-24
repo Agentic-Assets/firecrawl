@@ -10,7 +10,7 @@ Use this skill to call the local Firecrawl API directly or through the Firecrawl
 ## Assumptions
 
 - Base URL: `http://localhost:3002`
-- Auth: currently disabled with `USE_DB_AUTHENTICATION=false`; do not send a bearer token unless `.env` later sets `TEST_API_KEY`.
+- The standalone API uses open local authentication and does not require a bearer token. It refuses to start with `USE_DB_AUTHENTICATION=true`.
 - Core stack verified on 2026-05-23 after upstream sync and OrbStack rebuild; local Docling OCR guardrails added on 2026-05-24.
 - Cloud credits are not charged when hitting this local API. `creditsUsed` is local accounting metadata. Third-party costs can still occur for AI providers, proxies, or hosted search integrations.
 - Root `.env` may be absent. Non-AI scrape/map/search/parse can still work; AI formats need `OPENAI_API_KEY`, `OPENAI_BASE_URL`, and `MODEL_NAME`.
@@ -28,14 +28,11 @@ Use this skill to call the local Firecrawl API directly or through the Firecrawl
 | `POST /v2/crawl` + `GET /v2/crawl/:id` | works | Async crawl with status polling. Use the helper's bounded `crawl --wait`, not CLI `--wait`. |
 | `POST /v2/batch/scrape` + `GET /v2/batch/scrape/:id` | works | Async scrape of many URLs. |
 | `POST /v2/parse` | works | Multipart upload for local HTML/PDF/DOCX/DOC/ODT/RTF/XLSX/XLS. PDF parser options include `mode` and `maxPages`; `pages` (deprecated alias `pageMarkdown`), `blocks`, and `pageMarkers` need a Fire PDF response the local Docling adapter does not return, so they fail explicitly. |
-| `POST /v2/extract` + `GET /v2/extract/:id` | legacy, works with schema | Async structured extraction. The API deprecates this route in favor of `/v2/scrape` with a `json` format object; do not start new workflows on it. |
 | `POST /v2/crawl/params-preview` | works | LLM-backed natural-language crawl options. |
 | `GET /v2/team/queue-status` | works | Local queue visibility. |
 | `GET /v2/crawl/active` | works | Active crawl listing. |
-| `POST /v1/extract` | works with schema | Synchronous structured extraction when schema is explicit. |
-| `POST /v1/llmstxt` + `GET /v1/llmstxt/:id` | works | Generate llms.txt style output. |
 
-Prefer v2 endpoints for new work unless the user specifically asks for v1.
+Use v2 endpoints for the standalone service.
 
 For a repeatable local route audit:
 
@@ -46,13 +43,12 @@ scripts/firecrawl-ops/local_capability_matrix.py
 
 With the explicit output directory above, the smoke matrix writes JSON and Markdown under `.scratch/local-api-smoke/`; the capability script regenerates `docs/firecrawl-ops/references/local-capability-matrix.md`.
 
-## Not Configured Locally
+## Standalone service limits
 
-- `POST /v2/browser`, `GET /v2/browser`, and `POST /v2/browser/:sessionId/execute` (and their `/v2/interact` aliases): need `HANGAR_URL` (upstream replaced `BROWSER_SERVICE_*`). Compose does not pass it to `api`, so root `.env` alone is not enough.
-- `POST /v2/agent`: needs `EXTRACT_V3_BETA_URL`; otherwise it returns an explicit HTTP 503 configuration gate.
-- Scrape `actions` and screenshot formats: need Fire Engine (the bundled playwright engine does not support them). Scrape interact and the browser routes need Hangar.
-- Prompt-only extract/schema generation may fail on weaker budget models; provide an explicit schema.
-- Summary, JSON extraction, query, params-preview, and other AI formats fail until model env is configured.
+- The standalone service after upstream `e60c2bec8` returns HTTP 404 for legacy v0/v1, `/v2/extract`, `/v2/agent`, browser, and interact routes. CLI and SDK commands can exist when the local API lacks their routes.
+- The bundled engines lack scrape actions, screenshots, and raster image OCR. The Playwright sidecar still supplies page scrapes.
+- The standalone service has no URL index. Existing `maxAge: 0` and `storeInCache: false` requests remain valid. TLS verification is on by default.
+- Summary, JSON, and query require model configuration. Use an explicit schema for one-page JSON extraction.
 
 ## LLM-Backed Calls
 
@@ -76,7 +72,7 @@ scripts/firecrawl-ops/firecrawl_operator_handoff.py \
   model --profile gateway
 ```
 
-This human-only transition changes the running Firecrawl API container's model env. It matters for AI-backed formats such as `summary`, `query`, JSON extraction, and `/v2/extract`; plain PDF markdown extraction does not use the LLM model.
+This human-only transition changes the running Firecrawl API container's model env. It applies to AI-backed summary, query, and JSON extraction. Plain PDF markdown extraction uses the local parser.
 
 For OpenRouter and Vercel AI Gateway, put the provider key in `OPENAI_API_KEY`. The profiles set:
 
@@ -174,7 +170,7 @@ scripts/firecrawl-ops/firecrawl_request.py crawl https://example.com \
 ## Route Selection Rules
 
 - For a news or JS-heavy index page, run `map` first, then scrape selected article URLs. A rendered hub's markdown is not a reliable article inventory.
-- Treat search as URL discovery only. The local backend order is Fire Engine when configured, then SearxNG when configured, then DuckDuckGo HTML. External ranking and result order are not reproducible source evidence.
+- Treat search as URL discovery only. The local backend order is SearXNG when configured, then DuckDuckGo HTML. External ranking and result order are not reproducible source evidence.
 - Do not scrape RSS or Atom as generic markdown. Fetch the feed with native HTTP and parse XML; use Firecrawl only for an HTML feed catalog or a selected article page.
 - The governed CRE collector has its own source contracts. Do not replace its SDK boundary or direct provider feeds with the local agent helper, CLI, map, search, or generic feed flow.
 

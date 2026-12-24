@@ -1,6 +1,8 @@
 # Firecrawl Ruby SDK
 
-Ruby SDK for the [Firecrawl](https://firecrawl.dev) v2 web scraping API.
+[Firecrawl](https://firecrawl.dev) is the knowledge infrastructure to make your agents smarter. It connects your agents to the web, and to Alexandria, our library of everything else. On the web, your agent can search, read any page and act on it. In Alexandria, it calls data providers for company filings, court records, research papers and more, and gets the answer from the source. It's one account and one key, and it works in the tools you already use.
+
+This is the Ruby SDK. Use it to search, scrape, parse, crawl, map and interact with the web, run Agent and Monitor jobs, and use Firecrawl Alexandria data providers through Agent runs. Alexandria is available on Firecrawl Cloud.
 
 ## Prerequisites
 
@@ -73,6 +75,8 @@ doc = client.scrape("https://www.youtube.com/watch?v=dQw4w9WgXcQ",
 
 puts doc.video
 ```
+
+To cap the resolution, pass `Firecrawl::Models::VideoFormat.new(max_resolution: "480p")` instead of `"video"`. Omit `max_resolution` for best quality.
 
 ### Product Extraction
 
@@ -191,6 +195,25 @@ results.web&.each { |r| puts r["url"] }
 # With options
 results = client.search("latest news",
   Firecrawl::Models::SearchOptions.new(limit: 5, location: "US"))
+```
+
+### Developer Search
+
+Search public repositories, GitHub issues, merged pull requests, READMEs and code documentation. It replaces the research index GitHub search, which was removed after 2026-11-03.
+
+```ruby
+response = client.developer_search(
+  "retry an http request with exponential backoff",
+  Firecrawl::Models::DeveloperSearchOptions.new(
+    k: 5,
+    types: ["issue", "pull_request"],
+    repos: ["square/okhttp"]
+  )
+)
+
+response.results.each do |result|
+  puts "#{result.title} #{result.url}"
+end
 ```
 
 ### Agent

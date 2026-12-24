@@ -7,7 +7,7 @@ namespace Firecrawl\Models;
 final class ScrapeOptions
 {
     /**
-     * @param list<string|JsonFormat|ScreenshotFormat|QuestionFormat|HighlightsFormat|QueryFormat>|null $formats Supports strings like "markdown", "audio", and "video".
+     * @param list<string|JsonFormat|ScreenshotFormat|QuestionFormat|HighlightsFormat|QueryFormat|VideoFormat>|null $formats Supports strings like "markdown", "audio", and "video".
      * @param array<string, string>|null   $headers
      * @param list<string>|null            $includeTags
      * @param list<string>|null            $excludeTags
@@ -45,7 +45,7 @@ final class ScrapeOptions
     ) {}
 
     /**
-     * @param list<string|JsonFormat|ScreenshotFormat|QuestionFormat|HighlightsFormat|QueryFormat>|null $formats Supports strings like "markdown", "audio", and "video".
+     * @param list<string|JsonFormat|ScreenshotFormat|QuestionFormat|HighlightsFormat|QueryFormat|VideoFormat>|null $formats Supports strings like "markdown", "audio", and "video".
      * @param array<string, string>|null                    $headers
      * @param list<string>|null                             $includeTags
      * @param list<string>|null                             $excludeTags
@@ -100,16 +100,32 @@ final class ScrapeOptions
 
         if ($this->formats !== null) {
             $data['formats'] = array_map(
-                fn (string|JsonFormat|ScreenshotFormat|QuestionFormat|HighlightsFormat|QueryFormat $f): string|array =>
+                fn (string|JsonFormat|ScreenshotFormat|QuestionFormat|HighlightsFormat|QueryFormat|VideoFormat $f): string|array =>
                     (
                         $f instanceof JsonFormat
                         || $f instanceof ScreenshotFormat
                         || $f instanceof QuestionFormat
                         || $f instanceof HighlightsFormat
                         || $f instanceof QueryFormat
+                        || $f instanceof VideoFormat
                     ) ? $f->toArray() : $f,
                 $this->formats,
             );
+        }
+
+        if ($this->changeTracking === true) {
+            $formats = $data['formats'] ?? [];
+            $hasFormat = static fn (string $type): bool => array_filter(
+                $formats,
+                static fn (string|array $f): bool => (is_array($f) ? ($f['type'] ?? null) : $f) === $type,
+            ) !== [];
+            if (!$hasFormat('markdown')) {
+                $formats[] = 'markdown';
+            }
+            if (!$hasFormat('changeTracking')) {
+                $formats[] = 'changeTracking';
+            }
+            $data['formats'] = $formats;
         }
 
         $fields = [
@@ -137,7 +153,6 @@ final class ScrapeOptions
             'checkPromptInjection' => $this->checkPromptInjection,
             'integration' => $this->integration,
             'profile' => $this->profile,
-            'changeTracking' => $this->changeTracking,
             'redactPII' => $this->redactPII,
             'auditMetadata' => $this->auditMetadata?->toArray(),
         ];
@@ -151,7 +166,7 @@ final class ScrapeOptions
         return $data;
     }
 
-    /** @return list<string|JsonFormat|ScreenshotFormat|QuestionFormat|HighlightsFormat|QueryFormat>|null */
+    /** @return list<string|JsonFormat|ScreenshotFormat|QuestionFormat|HighlightsFormat|QueryFormat|VideoFormat>|null */
     public function getFormats(): ?array
     {
         return $this->formats;

@@ -1,8 +1,10 @@
 # Firecrawl
 
-Auto-generated Elixir client for the [Firecrawl API v2](https://docs.firecrawl.dev/api-reference).
+Firecrawl is the knowledge infrastructure to make your agents smarter. It connects your agents to the web, and to Alexandria, our library of everything else. On the web, your agent can search, read any page and act on it. In Alexandria, it calls data providers for company filings, court records, research papers and more, and gets the answer from the source. It's one account and one key, and it works in the tools you already use.
 
-Built with [`Req`](https://hexdocs.pm/req) — minimal, idiomatic, auto-generated from the OpenAPI spec with [`NimbleOptions`](https://hexdocs.pm/nimble_options) validation.
+This is the Elixir SDK for the [Firecrawl API v2](https://docs.firecrawl.dev/api-reference). Use it to search, scrape, parse, crawl, map and interact with the web, run Agent and Monitor jobs, and call Firecrawl Alexandria, our library of everything else. Alexandria is available on Firecrawl Cloud.
+
+Built with [`Req`](https://hexdocs.pm/req): minimal, idiomatic, and auto-generated from the OpenAPI spec with [`NimbleOptions`](https://hexdocs.pm/nimble_options) validation.
 
 ## Installation
 
@@ -11,7 +13,7 @@ Add `firecrawl` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:firecrawl, "~> 1.4"}
+    {:firecrawl, "~> 2.0"}
   ]
 end
 ```
@@ -78,6 +80,20 @@ All params are passed as keyword lists with snake_case keys. Invalid keys, missi
 
 # Search
 {:ok, response} = Firecrawl.search_and_scrape(query: "firecrawl web scraping")
+
+# Search the developer index: public repositories, GitHub issues, merged pull
+# requests, READMEs and code documentation. It replaces the research index GitHub
+# search, which was removed after 2026-11-03.
+{:ok, %Firecrawl.DeveloperSearch{results: results}} = Firecrawl.search_developer(
+  query: "retry an http request with exponential backoff",
+  repos: ["square/okhttp"],
+  types: ["issue", "pull_request"],
+  k: 5
+)
+
+for %Firecrawl.DeveloperSearch.Result{title: title, url: url} <- results do
+  IO.puts("#{title} #{url}")
+end
 
 # Check crawl status
 {:ok, response} = Firecrawl.get_crawl_status("job-uuid")
