@@ -195,6 +195,8 @@ def test_reasoned_override_admits_only_the_named_blocked_key():
                      "--admit-current-inventory-source", "srs"),
         _series_argv("/x", "--sources", "svn", "--admit-baseline-hold-additively"),
         _series_argv("/x", "--sources", "savills", "--pipeline", "--admit-baseline-hold-additively"),
+        _series_argv("/x", "--sources", "svn", "--admit-foundry-first-seen"),
+        ["--check-only", "--admit-foundry-first-seen"],
         ["--check-only", "--sources", "svn"],
         ["--check-only", "--min-available-memory-gib", "0.5"],
         ["--check-only", "--duration-priority"],
@@ -225,6 +227,14 @@ def test_explicit_ceiling_reaches_runner_and_audit(slots):
     command = invocation.series_command(sys.executable, COLLECTOR_DIR)
     assert command[command.index("--source-workers") + 1] == str(slots)
     assert invocation.audit_fields()["sourceWorkers"] == slots
+
+
+@pytest.mark.parametrize("extra", [(), ("--admit-foundry-first-seen",)])
+def test_foundry_first_seen_switch_is_off_unless_requested(extra):
+    invocation = launcher.parse_invocation(_series_argv("/x", *extra))
+    command = invocation.series_command(sys.executable, COLLECTOR_DIR)
+    assert command.count("--admit-foundry-first-seen") == len(extra)
+    assert invocation.audit_fields()["admitFoundryFirstSeen"] is bool(extra)
 
 
 def test_series_guard_pins_use_the_relaxed_ceiling():
