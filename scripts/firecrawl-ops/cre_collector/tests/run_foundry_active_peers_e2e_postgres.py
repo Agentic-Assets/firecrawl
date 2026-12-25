@@ -24,6 +24,7 @@ from foundry.partition import (
     project,
     stage,
 )
+from foundry.preview import preview
 from foundry.reporting import foundry_active_peers_summary
 from run_franklin_partial_e2e_postgres import disposable_cluster
 
@@ -143,26 +144,29 @@ WHERE l.external_id='property/active';
 """)
 
 
-def run_case(socket, *, pipelined):
+def run_case(socket, *, pipelined, admit=False):
     uri = f"postgresql://postgres@{quote(str(socket), safe='')}:5432/postgres"
     env_file = socket / "synthetic.env"
     if not env_file.exists():
         env_file.write_text("POSTGRES_URL=" + uri + "\n")
         env_file.chmod(0o600)
     target = database_target_fingerprint_from_url(uri)["value"]
-    run = socket / ("foundry-pipeline" if pipelined else "foundry-serial")
+    run = socket / ("foundry-first-seen" if admit else "foundry-pipeline" if pipelined else "foundry-serial")
     run.mkdir(mode=0o700)
     producer, dirty = refresh.git_identity()
     assert dirty is False, "proof needs owned clean checkout"
     manifest = refresh.new_manifest(run, git_sha=producer, git_dirty=False, sources=(SOURCE,), page_cap=0,
-                                    concurrency=2, pipeline=pipelined)
+                                    concurrency=2, pipeline=pipelined, admit_foundry_first_seen=admit)
     started = datetime.now(UTC) - timedelta(seconds=10)
     manifest["started_at"] = started.isoformat()
     manifest["preflight"] = {"database_target": {"algorithm": "sha256", "value": target},
                              "shared_lock": str(refresh.canonical_shared_lock_dir())}
     checkpoint = manifest["sources"][SOURCE]
     foundry = capture(run, started)
-    if not pipelined:
+    foundry["listings"][6]["street"] = "77 New Street"
+    if admit:
+        psql(socket, "UPDATE credeals.cre_listings SET title='active office' WHERE external_id='property/active'")
+    elif not pipelined:
         seed(socket, foundry)
     original = json.dumps(foundry).encode()
     attempt = {
@@ -219,6 +223,10 @@ def run_case(socket, *, pipelined):
         assert len(stage(json.loads(artifact.read_bytes()))) == 6
         refresh.gate_source(run, manifest, SOURCE, artifact, str(env_file))
         refresh.run_aggregate_gate(run, manifest, str(env_file))
+        if admit or not pipelined:  # an operator previews a run collected with the switch off
+            planned = preview(run, str(env_file))
+            assert (planned["staged"], planned["would_top_up"]) == (6, 1), planned
+            assert [item["external_id"] for item in planned["would_add"]] == ["property/lease"], planned
         unguarded = subprocess.run(
             [sys.executable, "cre_ingest.py", "--in", str(artifact), "--env-file", str(env_file)],
             cwd=ROOT, capture_output=True, text=True, timeout=10, check=False,
@@ -232,10 +240,11 @@ def run_case(socket, *, pipelined):
             raise
         assert checkpoint["state"] == "ingested"
         observed = refresh.foundry_active_peers_readback(run, manifest, str(env_file))
-        assert (observed["active_count"], observed["sale_count"], observed["lease_count"], observed["both_count"]) == (1, 1, 1, 1), observed
-        assert observed["database_hold_reasons"] == {
-            "first_seen": 1, "competing_owner": 2, "not_currently_active": 1, "insufficient_corroboration": 1,
-        }, observed
+        assert (observed["active_count"], observed["sale_count"], observed["lease_count"], observed["both_count"]) == (
+            1 + admit, 1, 1 + admit, 1), observed
+        holds = {"competing_owner": 2, "not_currently_active": 1, "insufficient_corroboration": 1}
+        assert observed["database_hold_reasons"] == holds | ({} if admit else {"first_seen": 1}), observed
+        assert (observed.get("added_count"), observed.get("topped_up_count")) == ((1, 1) if admit else (None, None))
         assert observed["whole_source_coverage"] is False
         assert checkpoint["gate"]["mark_missing_safe"] is False
         assert checkpoint["ingest"]["mark_missing"] is False
@@ -243,14 +252,14 @@ def run_case(socket, *, pipelined):
         report = {"queries": {"freshness_generations": [], "inventory_only_index": []},
                   "foundry_active_peers_readback": observed}
         assert refresh.verify_validation_readback(run, manifest, report, sources=(SOURCE,), persist_manifest=False)["ok"]
-        assert foundry_active_peers_summary(checkpoint, run.name)["emitted_count"] == 1
-        assert psql(socket, "SELECT count(*) FROM credeals.cre_listings") == ["6"]
+        assert foundry_active_peers_summary(checkpoint, run.name)["emitted_count"] == 1 + admit
+        assert psql(socket, "SELECT count(*) FROM credeals.cre_listings") == [str(6 + admit)]
         assert psql(socket, "SELECT title FROM credeals.cre_listing_documents WHERE url='https://example.test/prior.pdf'") == ["Prior PDF"]
         assert psql(socket, """
 SELECT canonical_url=source_url,description,raw_data->>'priorFact',
        jsonb_array_length(raw_data->'foundryActivePeerObservations')
 FROM credeals.cre_listings WHERE external_id='property/active'
-""") == [f"t|Current source description|preserved|{2 if pipelined else 1}"]
+""") == [f"t|Current source description|preserved|{1 + pipelined + admit}"]
         if pipelined:
             psql(socket, "UPDATE credeals.cre_listings SET title='separate change' WHERE external_id='property/active'")
             try:
@@ -264,9 +273,10 @@ FROM credeals.cre_listings WHERE external_id='property/active'
 def main():
     with disposable_cluster() as socket:
         bootstrap(socket)
-        for pipelined in (False, True):
-            run_case(socket, pipelined=pipelined)
-    print("Foundry gates, owner binding, existing-only write, private holds, exact readback and late mismatch passed.")
+        run_case(socket, pipelined=False)
+        run_case(socket, pipelined=True)
+        run_case(socket, pipelined=True, admit=True)
+    print("Foundry gates, owner binding, existing-only and first-seen writes, private holds, exact readback and late mismatch passed.")
 
 
 if __name__ == "__main__":

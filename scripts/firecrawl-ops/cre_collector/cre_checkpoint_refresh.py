@@ -5088,6 +5088,7 @@ def new_manifest(
     memory_sample_seconds: float = DEFAULT_MEMORY_SAMPLE_SECONDS,
     transactions: Sequence[str] = TRANSACTIONS,
     admit_baseline_hold_additively: bool = False,
+    admit_foundry_first_seen: bool = False,
     admit_current_inventory_source: str | None = None,
     admit_daum_verified_subset: bool = False,
     daum_subset_policy: str = "tenure-only-v1",
@@ -5159,6 +5160,8 @@ def new_manifest(
         "error": None,
     }
 
+    if admit_foundry_first_seen:
+        manifest["config"]["admit_foundry_first_seen"] = True
     if pipeline:
         manifest["config"]["pipeline"] = True
         current_inventory.validate_options(
@@ -5231,6 +5234,7 @@ def load_resume_manifest(
     memory_sample_seconds: float = DEFAULT_MEMORY_SAMPLE_SECONDS,
     transactions: Sequence[str] = TRANSACTIONS,
     admit_baseline_hold_additively: bool = False,
+    admit_foundry_first_seen: bool = False,
     admit_current_inventory_source: str | None = None,
     admit_daum_verified_subset: bool = False,
     daum_subset_policy: str = "tenure-only-v1",
@@ -5277,6 +5281,8 @@ def load_resume_manifest(
         "mark_missing": False,
         "admit_baseline_hold_additively": admit_baseline_hold_additively,
     }
+    if admit_foundry_first_seen:
+        expected["admit_foundry_first_seen"] = True
     if automatic_source_evidence is not None:
         expected["automatic_source_evidence"] = dict(automatic_source_evidence)
     if source_document_acquisition is not None:
@@ -10073,6 +10079,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--admit-foundry-first-seen",
+        action="store_true",
+        help="add qualified new Foundry listings instead of holding every first sighting; off by default",
+    )
+    parser.add_argument(
         "--admit-baseline-hold-additively",
         action="store_true",
         help=(
@@ -10334,6 +10345,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error(str(exc))
         if len(dispatch_sources) != len(sources) or set(dispatch_sources) != set(sources):
             parser.error("pipeline dispatch order differs from source scope")
+    if args.admit_foundry_first_seen and ("foundry-commercial" not in sources or transactions != TRANSACTIONS):
+        parser.error("--admit-foundry-first-seen requires foundry-commercial and --transactions both")
     if args.admit_baseline_hold_additively and transactions != TRANSACTIONS:
         parser.error(
             "--admit-baseline-hold-additively is only valid with --transactions both"
@@ -10397,6 +10410,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             memory_sample_seconds=args.memory_sample_seconds,
             transactions=transactions,
             admit_baseline_hold_additively=args.admit_baseline_hold_additively,
+            admit_foundry_first_seen=args.admit_foundry_first_seen,
             admit_current_inventory_source=args.admit_current_inventory_source,
             admit_daum_verified_subset=args.admit_daum_verified_subset,
             daum_subset_policy=args.daum_subset_policy,
@@ -10436,6 +10450,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             memory_sample_seconds=args.memory_sample_seconds,
             transactions=transactions,
             admit_baseline_hold_additively=args.admit_baseline_hold_additively,
+            admit_foundry_first_seen=args.admit_foundry_first_seen,
             admit_current_inventory_source=args.admit_current_inventory_source,
             admit_daum_verified_subset=args.admit_daum_verified_subset,
             daum_subset_policy=args.daum_subset_policy,

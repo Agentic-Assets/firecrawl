@@ -51,6 +51,10 @@ def broker_note(row: dict) -> str:
             notes.append(f"{updated:,} updated, {candidates - held - updated:,} unchanged")
         else:
             notes.append("existing listings updated only")
+    if row.get("source_key") == "foundry-commercial":
+        added, topped_up = row.get("added_count"), row.get("topped_up_count")
+        if all(type(n) is int and 0 <= n <= sys.maxsize for n in (added, topped_up)):
+            notes.append(f"{added:,} added, {topped_up:,} topped up")
     if row.get("baseline_hold_retained") is True:
         notes.append("baseline still on hold")
     if row.get("terminal_stop") == "worker_failed":
