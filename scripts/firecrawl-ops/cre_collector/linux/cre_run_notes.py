@@ -23,6 +23,11 @@ def fill_only_unchanged(row: dict) -> bool:
 
 
 _URL = re.compile(r"https?://\S+")
+# Credential-shaped text: "Authorization: Bearer x", "api_key=x", "token: x", or a long mixed token.
+_SECRET = re.compile(
+    r"(?i)\bauthorization\W{1,3}(?:(?:bearer|basic)\s+)?\S+|\bbearer\s+\S+"
+    r"|\b[\w-]*(?:key|token|secret|password)\W?\s?[:=]\s*\S+"
+    r"|\b(?=[\w-]*\d)(?=[\w-]*[a-z])[\w-]{32,}")
 _UNSAFE = re.compile(r"[^A-Za-z0-9 .,:;()'/_=+-]")
 
 
@@ -31,12 +36,12 @@ def failure_reason(state: object, error: object) -> str:
 
     The state is the collector's own enum. The error is the collector's own
     validation message, but it can echo a fragment of provider content, so it is
-    stripped to plain characters, stripped of links and capped.
+    stripped of links and credential-shaped text, reduced to plain characters and capped.
     """
     label = state.replace("_", " ") if isinstance(state, str) and re.fullmatch(r"[a-z_]{1,40}", state) else ""
     detail = ""
     if isinstance(error, str):
-        detail = " ".join(_UNSAFE.sub(" ", _URL.sub(" ", error)).split())[:140].strip()
+        detail = " ".join(_UNSAFE.sub(" ", _SECRET.sub(" ", _URL.sub(" ", error))).split())[:140].strip()
     return ": ".join(part for part in (label, detail) if part)
 
 

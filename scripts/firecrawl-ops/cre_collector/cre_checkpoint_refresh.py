@@ -3839,7 +3839,12 @@ def _validate_source_artifact_local(
         if entry.get("supported") is not True:
             raise ArtifactValidationError(f"{expected_source}/{tx} is not supported")
         if entry.get("error"):
-            raise ArtifactValidationError(f"{expected_source}/{tx} reported an error")
+            # Keep the collector's own reason: the run manifest and nightly card read only this message.
+            error = entry["error"]
+            detail = " ".join(error.removeprefix("Error: ").split())[:300] if isinstance(error, str) else ""
+            raise ArtifactValidationError(
+                f"{expected_source}/{tx} reported an error" + (f": {detail}" if detail else "")
+            )
         truncated = entry.get("truncated")
         subset = daum_verified_subset or pyramid_partial or jll_partial or cushman_partial
         if truncated is True and not subset:
