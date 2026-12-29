@@ -96,9 +96,17 @@ def test_both_gates_admit_only_proven_peers_without_completeness(tmp_path):
         ingest_context(path, envelope, code_sha="a" * 40, dirty=False, target="b" * 64, attempt="c" * 32)
 
 
-@pytest.mark.parametrize("damage", ["duplicate_position", "foreign_identity", "httperror", "omitted_mate",
-                                   "unknown_url_changed", "stripped_holds", "canonical_alias"])
-def test_unsafe_or_unproven_projection_is_refused(tmp_path, damage):
+@pytest.mark.parametrize("damage,reason", [
+    ("duplicate_position", "Cushman partial partition refused: Cushman partial inventory positions differ"),
+    ("foreign_identity", "Cushman partial partition refused: Cushman partial peer identity differs"),
+    ("httperror", "cushman-wakefield/lease reported an error: HTTP 403"),
+    ("missing_sources", "Cushman partial partition refused: Cushman partial requires both source transactions"),
+    ("omitted_mate", "Cushman partial partition refused: Cushman held inventory partition differs"),
+    ("unknown_url_changed", "Cushman partial partition refused: Cushman held identity reason differs"),
+    ("stripped_holds", "Cushman partial partition refused: Cushman complete pass is not reconciled"),
+    ("canonical_alias", "Cushman partial partition refused: Cushman held canonical identity partition differs"),
+])
+def test_unsafe_or_unproven_projection_is_refused_with_its_reason(tmp_path, damage, reason):
     path, data, manifest, _ = fixture(tmp_path)
     hold = data["sources"][0]["retainedObservations"][0]["held"][0]
     if damage == "duplicate_position":
@@ -107,6 +115,8 @@ def test_unsafe_or_unproven_projection_is_refused(tmp_path, damage):
         data["listings"][0]["url"] = "https://other.example/property/else"
     elif damage == "httperror":
         data["sources"][1]["error"] = "HTTP 403"
+    elif damage == "missing_sources":
+        del data["sources"]
     elif damage == "omitted_mate":
         data["sources"][0]["totalAvailableOnSource"] += 1
     elif damage == "stripped_holds":
@@ -117,7 +127,7 @@ def test_unsafe_or_unproven_projection_is_refused(tmp_path, damage):
     else:
         hold["row"]["url"] = "https://www.cushmanwakefield.com/property/known"
     write(path, data)
-    with pytest.raises(ArtifactValidationError, match="partition refused"):
+    with pytest.raises(ArtifactValidationError, match=f"^{reason}$"):
         validate_source_artifact(path, SOURCE, data["runMeta"]["startedAt"],
                                  expected_generation_id=manifest["run_id"])
 

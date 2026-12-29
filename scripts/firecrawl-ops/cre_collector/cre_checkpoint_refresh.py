@@ -3669,11 +3669,14 @@ def _validate_source_artifact_local(
     if expected_source == "cushman-wakefield":
         from cushman.partial import marked, verify_partition
         cushman_partial = marked(data)
-        if cushman_partial:
+        # A failed pass is refused below with the collector's own error.
+        failed_pass = isinstance(data.get("sources"), list) and any(
+            isinstance(entry, dict) and entry.get("error") for entry in data["sources"])
+        if cushman_partial and not failed_pass:
             try:
                 verify_partition(data)
             except (KeyError, TypeError, ValueError, OverflowError) as exc:
-                raise ArtifactValidationError("Cushman partial partition refused") from exc
+                raise ArtifactValidationError(f"Cushman partial partition refused: {exc}") from exc
     run_meta = data.get("runMeta")
     if not isinstance(run_meta, dict):
         raise ArtifactValidationError("runMeta must be an object")
