@@ -712,13 +712,25 @@ export function naiHasListingStatus(detail: any, wantedStatus: string): boolean 
 }
 
 /**
+ * Infabode historically labelled lease posts FOR_SALE_ON_MARKET too. From about
+ * 2026-12-26 its lease posts carry FOR_LEASE_ON_MARKET and none carry the sale
+ * label, so a sale-only rule left the lease half empty and the whole NAI Global
+ * artifact was refused ("no lease listing rows found", AGENTIC-7808). Lease keeps
+ * the legacy label and accepts the new one; sale is unchanged.
+ */
+export const NAI_ELIGIBLE_LISTING_STATUSES: Record<Tx, readonly string[]> = {
+  sale: ["FOR_SALE_ON_MARKET"],
+  lease: ["FOR_SALE_ON_MARKET", "FOR_LEASE_ON_MARKET"],
+};
+
+/**
  * The publicPosts feed includes historical posts. Keep one eligibility rule for
  * both full ingestion and monitoring so the two paths compare like-for-like.
  */
 export function naiIsSourceEligible(row: any, tx: Tx): boolean {
   return (
     Number(row?.contentType?.id) === NAI_CONTENT_TYPE_BY_TX[tx] &&
-    naiHasListingStatus(row, "FOR_SALE_ON_MARKET")
+    NAI_ELIGIBLE_LISTING_STATUSES[tx].some((status) => naiHasListingStatus(row, status))
   );
 }
 
