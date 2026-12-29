@@ -99,6 +99,12 @@ Sample detail checks:
 
 ## Collector And Ingest Policy
 
+**Update, 2026-12-29:** active leases are now labelled `FOR_LEASE_ON_MARKET`. A
+read of the public lease feed that day found 3,502 posts: 3,466 `UNKNOWN`, 32
+`FOR_LEASE_ON_MARKET`, 4 without a status and none with `FOR_SALE_ON_MARKET`.
+The collector accepts either on-market label for leases and only
+`FOR_SALE_ON_MARKET` for sales. The exclusions below are unchanged.
+
 For EQUIRE live listing ingestion, only `publicPost.listingStatus` containing
 `FOR_SALE_ON_MARKET` should be considered active/on-market.
 

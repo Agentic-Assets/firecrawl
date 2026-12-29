@@ -62,6 +62,12 @@ export const NAI_ENUMERATION_CONCURRENCY = boundedInt(
   3
 );
 export const NAI_CONTENT_TYPE_BY_TX: Record<Tx, number> = { sale: 4, lease: 10 };
+// The provider once put FOR_SALE_ON_MARKET on active leases too. Since late 2026
+// it uses FOR_LEASE_ON_MARKET. Accept both, so either convention is collected.
+export const NAI_ACTIVE_STATUSES_BY_TX: Record<Tx, readonly string[]> = {
+  sale: ["FOR_SALE_ON_MARKET"],
+  lease: ["FOR_LEASE_ON_MARKET", "FOR_SALE_ON_MARKET"],
+};
 export const NAI_SOURCE_IDS = [
   99487, 99571, 99491, 99492, 84593, 99494, 99495, 84587, 99573, 161338, 84617, 268182,
   84557, 99574, 99499, 268184, 99500, 85394, 99501, 99502, 99503, 99577, 84594, 209408,
@@ -718,7 +724,7 @@ export function naiHasListingStatus(detail: any, wantedStatus: string): boolean 
 export function naiIsSourceEligible(row: any, tx: Tx): boolean {
   return (
     Number(row?.contentType?.id) === NAI_CONTENT_TYPE_BY_TX[tx] &&
-    naiHasListingStatus(row, "FOR_SALE_ON_MARKET")
+    NAI_ACTIVE_STATUSES_BY_TX[tx].some((status) => naiHasListingStatus(row, status))
   );
 }
 
@@ -1231,7 +1237,7 @@ export async function srcNaiGlobal(
       truncated,
       note:
         `${naiSourceDiscoveryNote(sourceIdDiscovery)}. ` +
-        "Monitor uses the same source-native public detail fields and FOR_SALE_ON_MARKET eligibility as full ingestion, without status activation or listing deactivation.",
+        "Monitor uses the same source-native public detail fields and active-label eligibility as full ingestion, without status activation or listing deactivation.",
     };
   }
   // publicPosts already carries the public detail fields needed for the normal
@@ -1248,7 +1254,7 @@ export async function srcNaiGlobal(
   return {
     company: "NAI Global",
     sourceUrl: NAI_WIDGET_URL,
-    method: "Infabode bulk publicPosts GraphQL detail feed, offset paginated, filtered to FOR_SALE_ON_MARKET",
+    method: "Infabode bulk publicPosts GraphQL detail feed, offset paginated, filtered to active on-market labels",
       totalAvailable: truncated ? null : activeListings.length,
     listings: activeListings,
     truncated,
