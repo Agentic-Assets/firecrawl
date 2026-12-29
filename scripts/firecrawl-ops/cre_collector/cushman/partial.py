@@ -110,7 +110,10 @@ def verify_partition(data):
     listings = data.get("listings")
     if not isinstance(entries, list) or len(entries) != 2 or not isinstance(listings, list):
         raise ValueError("Cushman partial requires both source transactions")
-    if (any(not isinstance(entry, dict) or entry.get("sourceKey") != SOURCE or entry.get("error")
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get("error"):
+            raise ValueError(f"Cushman partial {entry.get('transaction')} pass failed: {entry['error']}")
+    if (any(not isinstance(entry, dict) or entry.get("sourceKey") != SOURCE
             or entry.get("supported") is not True for entry in entries)
             or {entry.get("transaction") for entry in entries} != {"sale", "lease"}):
         raise ValueError("Cushman partial source scope differs")

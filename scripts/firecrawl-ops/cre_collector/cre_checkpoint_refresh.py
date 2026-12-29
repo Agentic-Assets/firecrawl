@@ -3654,7 +3654,7 @@ def _validate_source_artifact_local(
                 pyramid_incomplete_ids = {item["postId"] for entry in data["sources"]
                     for item in entry["currentInventoryProof"].get("incomplete", [])}
             except (KeyError, TypeError, ValueError) as exc:
-                raise ArtifactValidationError("Pyramid subset structural evidence refused") from exc
+                raise ArtifactValidationError(f"Pyramid subset structural evidence refused: {exc}") from exc
     jll_partial = expected_source == "jll-investor" and any(
         isinstance(entry, dict) and entry.get("transaction") == "sale" and entry.get("truncated") is True
         for entry in (data.get("sources") if isinstance(data.get("sources"), list) else []))
@@ -3664,7 +3664,7 @@ def _validate_source_artifact_local(
             generation = ((data.get("runMeta") or {}).get("freshness") or {}).get("generationId")
             verified_members(data, generation)
         except (KeyError, TypeError, ValueError) as exc:
-            raise ArtifactValidationError("JLL partial source identity evidence refused") from exc
+            raise ArtifactValidationError(f"JLL partial source identity evidence refused: {exc}") from exc
     cushman_partial = False
     if expected_source == "cushman-wakefield":
         from cushman.partial import marked, verify_partition
@@ -3673,7 +3673,7 @@ def _validate_source_artifact_local(
             try:
                 verify_partition(data)
             except (KeyError, TypeError, ValueError, OverflowError) as exc:
-                raise ArtifactValidationError("Cushman partial partition refused") from exc
+                raise ArtifactValidationError(f"Cushman partial partition refused: {exc}") from exc
     run_meta = data.get("runMeta")
     if not isinstance(run_meta, dict):
         raise ArtifactValidationError("runMeta must be an object")
