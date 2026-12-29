@@ -1,6 +1,8 @@
 from typing import Dict, Any, Union, List, TypeVar, Type
 from ...types import (
     DiscoveredTool,
+    SkillCard,
+    SearchAdditionalResult,
     SearchRequest,
     SearchData,
     Document,
@@ -51,10 +53,17 @@ async def search(
             out.images = _transform_array(data["images"], SearchResultImages)
         if "tools" in data:
             out.tools = [DiscoveredTool(**item) for item in data["tools"]]
+        if "skills" in data:
+            out.skills = [SkillCard(**item) for item in data["skills"]]
+        if "additionalResults" in data:
+            out.additional_results = [
+                SearchAdditionalResult(**item) for item in data["additionalResults"]
+            ]
         return out
     except Exception as err:
-        if hasattr(err, "response"):
-            handle_response_error(getattr(err, "response"), "search")
+        response = getattr(err, "response", None)
+        if response is not None:
+            handle_response_error(response, "search")
         raise err
 
 def _transform_array(arr: List[Any], result_type: Type[T]) -> List[Union[T, Document]]:
@@ -113,7 +122,13 @@ def _validate_search_request(request: SearchRequest) -> SearchRequest:
             raise ValueError("Timeout cannot exceed 300000ms (5 minutes)")
 
     if request.sources is not None:
-        valid_sources = {"web", "news", "images", "alexandria"}
+        valid_sources = {
+            "web",
+            "news",
+            "images",
+            "alexandria",
+            "skills",
+        }
         for source in request.sources:
             if isinstance(source, str):
                 if source not in valid_sources:

@@ -54,8 +54,8 @@ const PAGE_MARKDOWN_VARIANT = "page-markdown-v1";
 
 // Fork: the self-hosted Docling adapter (FIRE_PDF_BASE_URL on a loopback or
 // Docker-host address) produces OCR output that depends on local profile/env
-// settings that are not part of the cache key, so `ocr` requests served by it
-// are never read from or written to the cache.
+// settings outside the content cache key. Requests served by the local
+// adapter must never read or write shared OCR cache entries.
 const LOCAL_FIRE_PDF_HOSTS = new Set([
   "localhost",
   "127.0.0.1",
@@ -144,9 +144,7 @@ export function cacheKeyShape(
   pageMarkers = false,
 ) {
   const cacheable =
-    mode !== "fast" &&
-    !maxPages &&
-    !(mode === "ocr" && isLocalFirePdfAdapter());
+    mode !== "fast" && !maxPages && !isLocalFirePdfAdapter();
   const isOcr = mode === "ocr";
   const baseVariant: string | undefined = isOcr ? "ocr" : undefined;
   const ownVariant: string | undefined =

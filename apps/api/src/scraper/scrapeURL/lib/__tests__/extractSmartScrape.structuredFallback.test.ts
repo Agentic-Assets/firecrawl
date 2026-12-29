@@ -5,21 +5,15 @@ import { vi } from "vitest";
 // AI SDK's generateObject mocked, so the errors generateCompletions itself
 // raises (output limit, fenced-but-unparseable JSON) reach the one-time
 // structured-output fallback exactly as in production.
-const {
-  generateObjectMock,
-  structuredOutputConfig,
-  getModelMock,
-  smartScrapeMock,
-} = vi.hoisted(() => ({
-  generateObjectMock: vi.fn(),
-  structuredOutputConfig: {} as {
-    MODEL_NAME_STRUCTURED_OUTPUT_FALLBACK?: string;
-  },
-  getModelMock: vi.fn((modelName: string) => ({ modelId: modelName })),
-  smartScrapeMock: vi.fn(async (_options: { prompt?: string }) => ({
-    scrapedPages: [],
-  })),
-}));
+const { generateObjectMock, structuredOutputConfig, getModelMock } = vi.hoisted(
+  () => ({
+    generateObjectMock: vi.fn(),
+    structuredOutputConfig: {} as {
+      MODEL_NAME_STRUCTURED_OUTPUT_FALLBACK?: string;
+    },
+    getModelMock: vi.fn((modelName: string) => ({ modelId: modelName })),
+  }),
+);
 
 vi.mock("ai", async importOriginal => ({
   ...(await importOriginal<typeof import("ai")>()),
@@ -32,9 +26,7 @@ vi.mock("../../../../lib/generic-ai", () => ({
 
 vi.mock("../../../../config", () => ({ config: structuredOutputConfig }));
 
-vi.mock("../smartScrape", () => ({ smartScrape: smartScrapeMock }));
-
-import { extractData } from "../extractSmartScrape";
+import { extractData } from "../jsonExtract";
 import { CostLimitExceededError } from "../../../../lib/cost-tracking";
 
 const FALLBACK_MODEL = "deepseek/deepseek-v4-pro-0813";
@@ -64,7 +56,7 @@ function noObjectError(finishReason: "length" | "stop", text: string) {
   });
 }
 
-function runExtraction(addCall: () => void = vi.fn(), useAgent = false) {
+function runExtraction(addCall: () => void = vi.fn()) {
   const logger = {
     child: vi.fn(function () {
       return this;
@@ -87,8 +79,6 @@ function runExtraction(addCall: () => void = vi.fn(), useAgent = false) {
       },
       metadata: { teamId: "test-team", scrapeId: "test-scrape" },
     } as any,
-    urls: ["https://example.com"],
-    useAgent,
     scrapeId: "test-scrape",
     metadata: { teamId: "test-team", functionId: "test" },
   });
@@ -193,7 +183,7 @@ describe("extractData fallback for errors raised inside generateCompletions", ()
       expect(getModelMock).not.toHaveBeenCalledWith(
         expect.anything(),
         "openai",
-        { ignoreModelOverride: true },
+        expect.objectContaining({ ignoreModelOverride: true }),
       );
       expect(result.extractedDataArray).toEqual([undefined]);
       expect(result.warning).toContain("JSON extraction failed");
@@ -213,7 +203,7 @@ describe("extractData fallback for errors raised inside generateCompletions", ()
       expect(getModelMock).not.toHaveBeenCalledWith(
         expect.anything(),
         "openai",
-        { ignoreModelOverride: true },
+        expect.objectContaining({ ignoreModelOverride: true }),
       );
       expect(result.extractedDataArray).toEqual([undefined]);
       expect(result.warning).toContain("JSON extraction failed");
@@ -376,9 +366,7 @@ describe("extractData SmartScrape with a rejected agent envelope", () => {
       FALLBACK_MODEL;
   });
 
-  // Pins current behavior, not a product decision: SmartScrape still acts on
-  // the primary's envelope after both attempts fail the user's schema.
-  it("still runs SmartScrape with the primary's prompt when neither attempt validates", async () => {
+  it("does not act on unvalidated legacy agent prompts", async () => {
     const envelope = (extractedData: unknown, prompt: string) =>
       objectResult({
         extractedData,
@@ -390,11 +378,9 @@ describe("extractData SmartScrape with a rejected agent envelope", () => {
       .mockResolvedValueOnce(envelope({ nope: 1 }, "PRIMARY-PROMPT"))
       .mockResolvedValueOnce(envelope({ nope: 2 }, "FALLBACK-PROMPT"));
 
-    const result = await runExtraction(vi.fn(), true);
+    const result = await runExtraction(vi.fn());
 
     expect(generateObjectMock).toHaveBeenCalledTimes(2);
-    expect(smartScrapeMock).toHaveBeenCalledTimes(1);
-    expect(smartScrapeMock.mock.calls[0][0].prompt).toBe("PRIMARY-PROMPT");
-    expect(result.extractedDataArray).toEqual([]);
+    expect(result.extractedDataArray).toEqual([undefined]);
   });
 });

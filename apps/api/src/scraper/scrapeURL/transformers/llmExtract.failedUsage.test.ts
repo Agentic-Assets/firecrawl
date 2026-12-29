@@ -3,7 +3,7 @@ import { APICallError } from "ai";
 import { vi } from "vitest";
 
 const fake = vi.hoisted(() => ({ fallback: undefined as unknown }));
-vi.mock("../lib/extractSmartScrape", () => ({ extractData: vi.fn() }));
+vi.mock("../lib/jsonExtract", () => ({ extractData: vi.fn() }));
 vi.mock("../../../lib/generic-ai", () => ({
   getModel: vi.fn((name: string) =>
     name === "fallback-model" ? fake.fallback : { modelId: name },
@@ -69,7 +69,7 @@ describe("known failed structured generation usage", () => {
         generateCompletions,
         options(primary, cost),
       );
-      expect(out.extract.summary).toBe("ok");
+      expect(out.extract).toMatchObject({ summary: "ok" });
       expect(cost.calls.map(x => [x.model, x.tokens, x.cost])).toEqual([
         [
           "gpt-4o-mini",
@@ -107,7 +107,7 @@ describe("known failed structured generation usage", () => {
       generateCompletions,
       options(primary, cost),
     );
-    expect(out.extract.summary).toBe("ok");
+    expect(out.extract).toMatchObject({ summary: "ok" });
     expect(cost.calls).toHaveLength(1);
     expect(cost.calls[0].tokens).toEqual({ input: 12, output: 5 });
   });

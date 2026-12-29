@@ -294,6 +294,16 @@ def check_search(ctx: SmokeContext) -> tuple[int, Any, str]:
     return http_status, payload, f"results={count}"
 
 
+def check_parse_formats(ctx: SmokeContext) -> tuple[int, Any, str]:
+    http_status, payload = request_json(ctx, "GET", "/v2/parse/formats")
+    expect_http_success(http_status, payload)
+    data = payload_data(payload)
+    formats = data.get("formats") if isinstance(data, dict) else None
+    if not isinstance(formats, list) or not formats:
+        raise AssertionError("parse formats response did not advertise any formats")
+    return http_status, payload, f"formats={len(formats)}"
+
+
 def check_parse(ctx: SmokeContext) -> tuple[int, Any, str]:
     options = {"formats": ["markdown"], "parsers": [{"type": "pdf", "mode": "fast", "maxPages": 2}]}
     http_status, payload = request_multipart(
@@ -368,8 +378,14 @@ def browser_service_not_configured(http_status: int, payload: Any) -> bool:
     return http_status == 503 and any(key in text for key in BROWSER_SERVICE_CONFIG_KEYS)
 
 
+def require_legacy_route(http_status: int, route: str) -> None:
+    if http_status == 404:
+        raise AssertionError(f"{route} is absent from this target (HTTP 404)")
+
+
 def check_browser_list(ctx: SmokeContext) -> tuple[int, Any, str]:
     http_status, payload = request_json(ctx, "GET", "/v2/browser")
+    require_legacy_route(http_status, "GET /v2/browser")
     if browser_service_not_configured(http_status, payload):
         return http_status, payload, "browser service not configured as expected"
     if http_status >= 400:
@@ -381,6 +397,7 @@ def check_browser_list(ctx: SmokeContext) -> tuple[int, Any, str]:
 
 def check_optional_browser_create(ctx: SmokeContext) -> tuple[int, Any, str]:
     http_status, payload = request_json(ctx, "POST", "/v2/browser", {"ttl": 30, "activityTtl": 10})
+    require_legacy_route(http_status, "POST /v2/browser")
     if browser_service_not_configured(http_status, payload):
         return http_status, payload, "browser service not configured as expected"
     if http_status < 400:
@@ -395,6 +412,7 @@ def check_optional_agent_create(ctx: SmokeContext) -> tuple[int, Any, str]:
         "/v2/agent",
         {"prompt": "Smoke probe only.", "urls": [ctx.crawl_url], "maxCredits": 1},
     )
+    require_legacy_route(http_status, "POST /v2/agent")
     if http_status == 503 and "EXTRACT_V3_BETA_URL" in json_text(payload):
         return http_status, payload, "agent service not configured as expected"
     if http_status < 400:
@@ -404,6 +422,7 @@ def check_optional_agent_create(ctx: SmokeContext) -> tuple[int, Any, str]:
 
 def check_optional_support_proxy(ctx: SmokeContext) -> tuple[int, Any, str]:
     http_status, payload = request_json(ctx, "POST", "/v2/support/ask", {"message": "Smoke probe only."})
+    require_legacy_route(http_status, "POST /v2/support/ask")
     if http_status == 503 and "support_agent_unavailable" in json_text(payload):
         return http_status, payload, "support service not configured as expected"
     if http_status < 400:
@@ -420,6 +439,7 @@ CORE_PROBES: list[tuple[str, Callable[[SmokeContext], tuple[int | None, Any, str
     ("v2_scrape", check_scrape),
     ("v2_map", check_map),
     ("v2_search", check_search),
+    ("v2_parse_formats", check_parse_formats),
     ("v2_parse_pdf_fast", check_parse),
     ("v2_batch_scrape", check_batch),
     ("v2_crawl", check_crawl),
@@ -533,7 +553,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--include-mutating-optional-probes",
         action="store_true",
-        help="Also probe optional browser, agent, and support services. These may create jobs when configured.",
+        help="Require the legacy browser, agent, and support routes. These may create jobs on older configured images.",
     )
     return parser
 

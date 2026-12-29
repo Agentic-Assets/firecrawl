@@ -4,14 +4,14 @@
 
 Verified locally on 2026-08-13 after rebuilding the OrbStack Docker stack and testing the API, CLI/MCP wrappers, and parser canaries.
 
-Entries on per-page PDF parser options, image OCR, the Hangar routes and compose passthrough were added after the 2026-10-09 upstream sync from the code, not from a live run against the stack.
+See the standalone service compatibility notes below for changes after the upstream service split.
 
 ### `POST /v2/scrape`
 - Best for: current typed scrape surface
 - Typical output: markdown, html/rawHtml, links, images, summary, JSON, attributes/query
 - Works locally for markdown, links, and metadata without model env
 - Summary, JSON, query, and schema extraction need a valid model profile
-- `actions` and screenshot formats require Fire Engine; the bundled playwright engine does not support them
+- The bundled engines do not provide scrape actions or screenshots
 
 ### `POST /v2/parse`
 - Best for: local file upload parsing
@@ -25,15 +25,12 @@ Entries on per-page PDF parser options, image OCR, the Hangar routes and compose
 - Figure-heavy, table-heavy, scanned, or multi-column PDFs may still flatten on the default path
 - Stronger local OCR/layout output is available through the fork's guarded Docling-backed Fire PDF adapter. Agents may request an `ocr-adapter` dry-run plan, while only a human operator may execute the attested apply before parsing with `mode:"ocr"`.
 - Upstream per-page PDF parser options are intentionally not exposed by the local helper yet: `pages` (physical page markdown in `document.pages`; `pageMarkdown` is a deprecated alias of it), `blocks` (typed layout blocks), and `pageMarkers` (`<!-- page N -->` separators). Each one forces the request through Fire PDF with no fallback and needs a matching Fire PDF response, while the local Docling adapter currently returns document-level markdown and QA metadata only; requests fail explicitly rather than silently approximating page output. `refresh` (skip the Fire PDF cache) is also an upstream parser option.
-- Raster image OCR in `/v2/parse` is off unless `IMAGE_OCR_ENABLED` and `FIRE_PDF_BASE_URL` are both set; compose does not pass `IMAGE_OCR_ENABLED`, so it stays off until added to `x-common-env`.
+- Raster image OCR in `/v2/parse` requires a service extension with an enabled image engine.
 - External Fire PDF or RunPod MinerU env can also be used, but those may spend that provider's budget
 
-### `POST /v2/extract` + `GET /v2/extract/:id`
-- Legacy async structured extraction from URLs
-- Works locally with an explicit schema and a valid LLM profile, but the API
-  marks it deprecated and directs new callers to `/v2/scrape` with a `json`
-  format object
-- Prefer v2 scrape `json` format for one-page extraction when possible
+### Multiple-page structured extraction
+
+The default service does not register the old async extract submission or polling routes. See [standalone service compatibility](#standalone-service-compatibility).
 
 ### `POST /v2/crawl/params-preview`
 - Best for: converting a natural-language crawl instruction into crawl options
@@ -191,12 +188,15 @@ scripts/firecrawl-ops/pdf_ocr_benchmark.py ./report.pdf \
 
 The benchmark now saves `fields/pages.jsonl`, `qa.json`, and `qa.md` per case when markdown is available, then recommends a mode/profile in root `summary.md`.
 
-## Present but not configured locally
+## Standalone service compatibility
 
-- `POST /v2/browser`, `GET /v2/browser`, `POST /v2/browser/:sessionId/execute`, their `/v2/interact` aliases, and `POST /v2/scrape/:jobId/interact` need the Hangar browser service via `HANGAR_URL`. Upstream replaced `BROWSER_SERVICE_URL`, `BROWSER_SERVICE_API_KEY`, and `BROWSER_SERVICE_WEBHOOK_SECRET` with it; the old names are no longer read. Unconfigured, the `/v2/browser` routes return HTTP 503 naming `HANGAR_URL`. `docker-compose.yaml` does not pass `HANGAR_URL` to `api`, so setting it only in root `.env` does nothing; add `HANGAR_URL: ${HANGAR_URL:-}` to `x-common-env` first.
-- `POST /v2/agent` needs `EXTRACT_V3_BETA_URL`; an unconfigured local stack returns HTTP 503 with that explicit prerequisite.
-- `POST /v1/deep-research` starts locally, but it is slower and may keep processing for several minutes.
-- CLI `agent` and `interact` need the corresponding backend services/model configuration.
+These changes apply to the fork after integrating upstream `e60c2bec8`. Check the target image version before migrating callers.
+
+- The default service returns HTTP 404 for legacy v0/v1, async extract, agent, browser, interact, scrape-interact, and support-proxy routes. The Playwright sidecar still supplies the API's page scrape engine. Older images may return a configuration error for routes they still register.
+- For one-page structured extraction, use the `json` format on `POST /v2/scrape` with an explicit schema. Multi-page extract clients need the earlier release or a separately tested service extension.
+- The default service uses open authentication and has no hosted billing or job logging modules. Starting it with `USE_DB_AUTHENTICATION=true` fails with an explicit authentication-module error.
+- The default service has no URL index. Existing `maxAge: 0` and `storeInCache: false` requests remain valid. Positive `maxAge` does not provide a URL index hit. Scrapes verify TLS by default, and callers can still set an explicit `skipTlsVerification`.
+- The bundled engines lack scrape actions, screenshots, and raster image OCR. PDF OCR remains available through the configured PDF provider.
 - CLI `crawl --wait` may hang locally. Use `firecrawl_request.py crawl --wait`, which polls `/v2/crawl/:id` with an explicit timeout.
 
 ## Upstream-only (not verified self-hosted)
@@ -210,12 +210,9 @@ The benchmark now saves `fields/pages.jsonl`, `qa.json`, and `qa.md` per case wh
 - Need many pages -> `v2/crawl`, then poll status through an SDK or `firecrawl_request.py crawl --wait`
 - Need a local file parsed -> `v2/parse` or CLI `parse`
 - Need structured fields/entities from one page -> `v2/scrape` with `json`
-- Need async structured fields/entities from multiple pages -> legacy
-  `v2/extract` still works with a schema, but prefer the `/v2/scrape` JSON
-  format replacement when it meets the workflow
 - Need RSS/Atom items -> native HTTP plus an XML feed parser, not generic scrape
 
-Search backend selection is Fire Engine when configured, then SearxNG when configured, then DuckDuckGo HTML. Search is discovery only: hit ranks can vary and must not be treated as reproducible source evidence. The CRE collector remains governed by its source-specific SDK/API contracts and does not use the generic helper as a collection path.
+Search backend selection is SearXNG when configured, then DuckDuckGo HTML. Search is discovery only: hit ranks can vary and must not be treated as reproducible source evidence. The CRE collector remains governed by its source-specific SDK/API contracts and does not use the generic helper as a collection path.
 
 ## Runtime stack (docker compose)
 

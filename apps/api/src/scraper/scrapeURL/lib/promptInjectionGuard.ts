@@ -1,18 +1,19 @@
-import crypto from "crypto";
-import { Logger } from "winston";
+import crypto from "node:crypto";
+import type { Logger } from "winston";
 import { z } from "zod";
 import { generateObject, NoObjectGeneratedError } from "ai";
 import { Semaphore } from "async-mutex";
 import { getModel } from "../../../lib/generic-ai";
-import {
-  CostLimitExceededError,
-  CostTracking,
-} from "../../../lib/cost-tracking";
+import type { CostTracking } from "../../../lib/cost-tracking";
+import { CostLimitExceededError } from "../../../lib/cost-tracking";
 import { calculateCost } from "../transformers/llmExtract";
 import { PromptInjectionDetectedError } from "../error";
+import type { TeamFlags } from "../../../controllers/v2/types";
+import type { RequestContext } from "../../../service/request-context";
+import { aiTelemetry } from "../../../lib/ai-telemetry";
 
 const GUARD_MODEL = "gpt-4o-mini";
-const GUARD_MAX_CHUNK_CHARS = 32000;
+const GUARD_MAX_CHUNK_CHARS = 32_000;
 const GUARD_CHUNK_OVERLAP_CHARS = 2000;
 const GUARD_CONCURRENCY_LIMIT = 5;
 
@@ -20,12 +21,14 @@ export function chunkByChars(
   text: string,
   maxCharsPerChunk: number,
   overlap: number = 0,
-): string[] {
-  const chunks: string[] = [];
+): Array<string> {
+  const chunks: Array<string> = [];
   const stride = maxCharsPerChunk - overlap;
   for (let i = 0; i < text.length; i += stride) {
     chunks.push(text.slice(i, i + maxCharsPerChunk));
-    if (i + maxCharsPerChunk >= text.length) break;
+    if (i + maxCharsPerChunk >= text.length) {
+      break;
+    }
   }
   return chunks;
 }
@@ -65,6 +68,12 @@ type GuardTelemetryMetadata = {
   extractId?: string;
 };
 
+type GuardSpanMetadata = {
+  teamId: string;
+  scrapeId?: string;
+  extractId?: string;
+};
+
 // "none" marks a chunk the guard failed open on. Billing reads it: the guard
 // fee is charged only when every chunk got a verdict (see scrape-billing.ts).
 type GuardVerdict = "clean" | "injection" | "none";
@@ -100,6 +109,16 @@ async function classifyChunk(
 ): Promise<boolean> {
   const tagName = `untrusted_page_content_${crypto.randomUUID()}`;
 
+  const telemetryMetadata: GuardSpanMetadata = {
+    teamId: metadata.teamId,
+  };
+  if (metadata.scrapeId) {
+    telemetryMetadata.scrapeId = metadata.scrapeId;
+  }
+  if (metadata.extractId) {
+    telemetryMetadata.extractId = metadata.extractId;
+  }
+
   try {
     const result = await generateObject({
       model,
@@ -112,7 +131,7 @@ async function classifyChunk(
           strictJsonSchema: true,
         },
       },
-      experimental_telemetry: {
+      telemetry: aiTelemetry({
         isEnabled: !zeroDataRetention,
         // The input carries the page screenshot / raw page content; too large
         // for span attributes. Outputs stay recorded.
@@ -120,12 +139,8 @@ async function classifyChunk(
         functionId: metadata.functionId
           ? metadata.functionId + "/promptInjectionGuard"
           : "promptInjectionGuard",
-        metadata: {
-          teamId: metadata.teamId,
-          ...(metadata.scrapeId ? { scrapeId: metadata.scrapeId } : {}),
-          ...(metadata.extractId ? { extractId: metadata.extractId } : {}),
-        },
-      },
+        metadata: telemetryMetadata,
+      }),
     });
 
     recordGuardCall(
@@ -146,7 +161,7 @@ async function classifyChunk(
       );
     }
     return true;
-  } catch (error) {
+  } catch (error: unknown) {
     if (
       error instanceof PromptInjectionDetectedError ||
       error instanceof CostLimitExceededError
@@ -174,9 +189,8 @@ async function classifyChunk(
   }
 }
 
-// Caps in-flight classifier calls across several concurrent scans, e.g. one
-// per page of a smart-scrape result, which would otherwise each burst up to
-// GUARD_CONCURRENCY_LIMIT calls at once.
+// Caps in-flight classifier calls across several concurrent page scans,
+// which would otherwise each burst up to GUARD_CONCURRENCY_LIMIT calls at once.
 export function createPromptInjectionGuardLimiter(): Semaphore {
   return new Semaphore(GUARD_CONCURRENCY_LIMIT);
 }
@@ -190,6 +204,8 @@ export async function checkForPromptInjection({
   costTracking,
   metadata,
   zeroDataRetention,
+  teamFlags,
+  ctx,
   limiter = createPromptInjectionGuardLimiter(),
 }: {
   markdown: string | undefined;
@@ -197,6 +213,8 @@ export async function checkForPromptInjection({
   costTracking: CostTracking;
   metadata: GuardTelemetryMetadata;
   zeroDataRetention: boolean;
+  teamFlags?: TeamFlags | null;
+  ctx?: RequestContext;
   limiter?: Semaphore;
 }): Promise<boolean> {
   if (!markdown || markdown.trim().length === 0) {
@@ -210,7 +228,12 @@ export async function checkForPromptInjection({
     GUARD_CHUNK_OVERLAP_CHARS,
   );
 
-  const model = getModel(GUARD_MODEL, "openai");
+  const model = getModel(GUARD_MODEL, "openai", {
+    ctx,
+    teamId: metadata.teamId,
+    teamFlags,
+    feature: "The prompt injection check",
+  });
   const modelId = typeof model === "string" ? model : model.modelId;
 
   // Batched so a detection stops later batches from ever being scheduled, and so a huge page can't burst past rate limits.
@@ -232,7 +255,9 @@ export async function checkForPromptInjection({
         ),
       ),
     );
-    if (scanned.includes(false)) everyChunkScanned = false;
+    if (scanned.includes(false)) {
+      everyChunkScanned = false;
+    }
   }
   return everyChunkScanned;
 }

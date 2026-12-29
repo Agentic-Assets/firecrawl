@@ -20,8 +20,9 @@ import { NoObjectGeneratedError } from "ai";
 import Ajv from "ajv";
 import { config } from "../../../config";
 import { CostLimitExceededError } from "../../../lib/cost-tracking";
+import { shouldPropagateFromExtraction } from "../../../lib/error";
 import { getModel } from "../../../lib/generic-ai";
-import { TokenUsage } from "../../../controllers/v1/types";
+import type { TokenUsage } from "../../../controllers/v2/types";
 import {
   normalizeJsonSchemaForModel,
   type generateCompletions,
@@ -31,8 +32,7 @@ import {
 type Generate = typeof generateCompletions;
 type Completion = Awaited<ReturnType<Generate>>;
 type Attempt =
-  | { ok: true; completion: Completion }
-  | { ok: false; error: unknown };
+  { ok: true; completion: Completion } | { ok: false; error: unknown };
 type Outcome<Accepted> =
   | { status: "accepted"; completion: Completion; accepted: Accepted }
   | { status: "rejected"; primary: Attempt; fallback?: Attempt };
@@ -109,6 +109,9 @@ async function runWithFallback<Accepted>(
       ...options,
       model: getModel(fallbackModelName, "openai", {
         ignoreModelOverride: true,
+        ...(options.ctx && { ctx: options.ctx }),
+        ...(options.teamFlags && { teamFlags: options.teamFlags }),
+        ...(options.metadata.teamId && { teamId: options.metadata.teamId }),
       }),
       boundedStructuredOutput: true,
     }),
@@ -235,9 +238,6 @@ export function resolveStructuredResult(
   ) {
     return undefined;
   }
-  if (shouldUseSmartscrape === true && extractedData === null) {
-    return { extractedData, wasDirectSchemaResult: false };
-  }
   const validated = schemaValidatedValue(extractedData, userSchema);
   return validated === undefined
     ? undefined
@@ -249,17 +249,9 @@ function failureWarning(prefix: string, error: unknown): string {
   return `${prefix}: ${reason.slice(0, 300)}`;
 }
 
-/**
- * Drop-in for extractData's generateCompletions call. With a schema, the
- * returned extract carries only schema-valid data: the SmartScrape envelope
- * with a validated `extractedData` when `wrapForSmartScrape`, otherwise the
- * validated user data itself; undefined data when no attempt validated.
- * Errors that extractData's catch already handles (cost limit, a primary
- * failure that is not retried) are rethrown unchanged.
- */
+/** Validate only the requested data, never execute provider-supplied agent hints. */
 export async function generateValidated(
   generate: Generate,
-  wrapForSmartScrape: boolean,
   options: GenerateCompletionsOptions,
 ): Promise<{
   extract: any;
@@ -267,24 +259,8 @@ export async function generateValidated(
   totalUsage: TokenUsage | undefined;
 }> {
   // Validate against the provider-normalized schema actually sent.
-  const normalized = normalizeJsonSchemaForModel(options.options.schema);
-  const resultSchema = wrapForSmartScrape
-    ? normalized?.properties?.extractedData
-    : normalized;
-  if (!resultSchema) {
-    return generate(options);
-  }
-  // The rest of extractData reads the SmartScrape fields from the envelope
-  // and the user data from `extractedData` (or, unwrapped, the extract).
-  function withData(extract: any, data: unknown): any {
-    if (!wrapForSmartScrape) {
-      return data;
-    }
-    if (extract === undefined) {
-      return undefined;
-    }
-    return { ...extract, extractedData: data };
-  }
+  const resultSchema = normalizeJsonSchemaForModel(options.options.schema);
+  if (!resultSchema) return generate(options);
 
   const outcome = await runWithFallback(generate, options, completion =>
     resolveStructuredResult(completion.extract, resultSchema),
@@ -296,7 +272,7 @@ export async function generateValidated(
     }
     return {
       ...completion,
-      extract: withData(completion.extract, accepted.extractedData),
+      extract: accepted.extractedData,
     };
   }
 
@@ -307,7 +283,8 @@ export async function generateValidated(
   if (
     fallback !== undefined &&
     !fallback.ok &&
-    fallback.error instanceof CostLimitExceededError
+    (fallback.error instanceof CostLimitExceededError ||
+      shouldPropagateFromExtraction(fallback.error))
   ) {
     throw fallback.error;
   }
@@ -327,10 +304,7 @@ export async function generateValidated(
     }
   }
   return {
-    extract: withData(
-      primary.ok ? primary.completion.extract : undefined,
-      undefined,
-    ),
+    extract: undefined,
     warning,
     totalUsage: primary.ok ? primary.completion.totalUsage : undefined,
   };

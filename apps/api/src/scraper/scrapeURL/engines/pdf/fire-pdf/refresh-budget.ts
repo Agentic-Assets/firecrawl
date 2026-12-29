@@ -28,7 +28,7 @@ let limiter: RateLimiterRedis | null = null;
 async function budget(): Promise<RateLimiterRedis> {
   if (limiter) return limiter;
   const { redisRateLimitClient } = await import(
-    "../../../../../services/rate-limiter.js"
+    "../../../../../services/redis.js"
   );
   limiter = new RateLimiterRedis({
     storeClient: redisRateLimitClient,

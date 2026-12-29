@@ -87,6 +87,10 @@ def run_checks(api_dir: Path) -> list[str]:
         fail(errors, "Dockerfile build stage must install build-essential, pkg-config, and python3 before pnpm install")
     if not dockerfile_has_fdb_before_pnpm_install(dockerfile_text):
         fail(errors, "Dockerfile must install FoundationDB clients before pnpm install")
+    patches_copy_index = dockerfile_text.find("COPY patches ./patches")
+    install_index = dockerfile_text.find("pnpm install --frozen-lockfile")
+    if patches_copy_index < 0 or patches_copy_index >= install_index:
+        fail(errors, "Dockerfile must copy dependency patches before pnpm install")
     if "pnpm install --frozen-lockfile" not in dockerfile_text:
         fail(errors, "Dockerfile must use pnpm install --frozen-lockfile")
     if "pnpm prune --prod --ignore-scripts" not in dockerfile_text:

@@ -1,20 +1,21 @@
 //! Scrape endpoint for Firecrawl API v2.
 
-use serde::{Deserialize, Serialize};
+use serde::{de, ser, Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::HashMap;
 
 use crate::client::Client;
 use crate::types::{
-    Action, AttributeSelector, ChangeTrackingOptions, Document, Format, JsonOptions,
-    LocationConfig, ProfileConfig, ProxyType, ScreenshotOptions,
+    fold_format_options, unfold_format_options, Action, AttributeSelector, ChangeTrackingOptions,
+    Document, Format, JsonOptions, LocationConfig, ProfileConfig, ProxyType, ScreenshotOptions,
+    VideoOptions,
 };
 use crate::{AuditMetadata, FirecrawlError};
 
 /// Options for scraping a URL.
 #[serde_with::skip_serializing_none]
 #[derive(Deserialize, Serialize, Debug, Default, Clone)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub struct ScrapeOptions {
     /// Origin label for request attribution (e.g., "rust-sdk@2.8.0").
     pub origin: Option<String>,
@@ -109,11 +110,31 @@ pub struct ScrapeOptions {
     /// Attribute selectors for extraction.
     pub attribute_selectors: Option<Vec<AttributeSelector>>,
 
+    /// Video format options. Setting them adds the video format when it is not listed.
+    pub video_options: Option<VideoOptions>,
+
     /// Enable Alexandria domain-tool discovery for this scrape.
     pub domain_tools: Option<bool>,
 
     /// Discovery response detail; defaults to summary.
     pub tool_detail: Option<crate::types::ToolDetail>,
+}
+
+impl Serialize for ScrapeOptions {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut value = ScrapeOptions::serialize(self, serde_json::value::Serializer)
+            .map_err(ser::Error::custom)?;
+        fold_format_options(&mut value);
+        value.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ScrapeOptions {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut value = Value::deserialize(deserializer)?;
+        unfold_format_options(&mut value);
+        ScrapeOptions::deserialize(value).map_err(de::Error::custom)
+    }
 }
 
 /// Parser configuration for document parsing.
@@ -401,9 +422,9 @@ impl Client {
                 "at least one alexandria call is required".to_string(),
             ));
         }
-        if calls.len() > 10 {
+        if calls.len() > 20 {
             return Err(FirecrawlError::Misuse(
-                "at most 10 alexandria calls are allowed per request".to_string(),
+                "at most 20 alexandria calls are allowed per request".to_string(),
             ));
         }
         for (index, call) in calls.iter().enumerate() {
@@ -729,6 +750,202 @@ mod tests {
     }
 
     #[test]
+    fn test_video_options_serialize_max_resolution() {
+        let options = ScrapeOptions {
+            formats: Some(vec![Format::Video]),
+            video_options: Some(VideoOptions {
+                max_resolution: Some(crate::VideoMaxResolution::P480),
+            }),
+            ..Default::default()
+        };
+
+        let payload = serde_json::to_value(&options).unwrap();
+        assert_eq!(
+            payload["formats"],
+            json!([{ "type": "video", "maxResolution": "480p" }])
+        );
+        assert!(payload.get("videoOptions").is_none());
+
+        let restored: ScrapeOptions = serde_json::from_value(payload).unwrap();
+        assert_eq!(
+            restored.video_options.and_then(|o| o.max_resolution),
+            Some(crate::VideoMaxResolution::P480)
+        );
+
+        let plain = ScrapeOptions {
+            formats: Some(vec![Format::Video]),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(plain).unwrap()["formats"],
+            json!(["video"])
+        );
+    }
+
+    #[test]
+    fn test_json_options_serialize_as_json_format() {
+        let options = ScrapeOptions {
+            formats: Some(vec![Format::Markdown, Format::Json]),
+            json_options: Some(JsonOptions {
+                prompt: Some("Extract the product name".to_string()),
+                schema: Some(json!({ "type": "object" })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let payload = serde_json::to_value(options).unwrap();
+        assert_eq!(
+            payload["formats"],
+            json!([
+                "markdown",
+                {
+                    "type": "json",
+                    "prompt": "Extract the product name",
+                    "schema": { "type": "object" }
+                }
+            ])
+        );
+        assert!(payload.get("jsonOptions").is_none());
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn test_json_options_add_json_format_and_drop_system_prompt() {
+        let options = ScrapeOptions {
+            formats: Some(vec![Format::Markdown]),
+            json_options: Some(JsonOptions {
+                prompt: Some("Extract the title".to_string()),
+                system_prompt: Some("You are an extractor".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let payload = serde_json::to_value(options).unwrap();
+        assert_eq!(
+            payload["formats"],
+            json!(["markdown", { "type": "json", "prompt": "Extract the title" }])
+        );
+        assert!(payload.get("jsonOptions").is_none());
+    }
+
+    #[test]
+    fn test_format_options_serialize_inside_format_objects() {
+        let options = ScrapeOptions {
+            formats: Some(vec![
+                Format::Markdown,
+                Format::Screenshot,
+                Format::ChangeTracking,
+                Format::Attributes,
+            ]),
+            screenshot_options: Some(ScreenshotOptions {
+                full_page: Some(true),
+                quality: Some(80),
+                viewport: Some(crate::types::Viewport {
+                    width: 1280,
+                    height: 720,
+                }),
+            }),
+            change_tracking_options: Some(ChangeTrackingOptions {
+                modes: Some(vec![crate::types::ChangeTrackingMode::GitDiff]),
+                tag: Some("daily".to_string()),
+                ..Default::default()
+            }),
+            attribute_selectors: Some(vec![AttributeSelector {
+                selector: "a".to_string(),
+                attribute: "href".to_string(),
+            }]),
+            ..Default::default()
+        };
+
+        let payload = serde_json::to_value(options).unwrap();
+        assert_eq!(
+            payload["formats"],
+            json!([
+                "markdown",
+                {
+                    "type": "screenshot",
+                    "fullPage": true,
+                    "quality": 80,
+                    "viewport": { "width": 1280, "height": 720 }
+                },
+                { "type": "changeTracking", "modes": ["git-diff"], "tag": "daily" },
+                { "type": "attributes", "selectors": [{ "selector": "a", "attribute": "href" }] }
+            ])
+        );
+        for key in [
+            "screenshotOptions",
+            "changeTrackingOptions",
+            "attributeSelectors",
+        ] {
+            assert!(payload.get(key).is_none(), "{key} must not be top-level");
+        }
+
+        let restored: ScrapeOptions = serde_json::from_value(payload.clone()).unwrap();
+        assert!(matches!(
+            restored.formats.as_deref(),
+            Some([
+                Format::Markdown,
+                Format::Screenshot,
+                Format::ChangeTracking,
+                Format::Attributes
+            ])
+        ));
+        assert_eq!(restored.screenshot_options.unwrap().quality, Some(80));
+        assert_eq!(
+            restored.change_tracking_options.unwrap().tag,
+            Some("daily".to_string())
+        );
+        assert_eq!(restored.attribute_selectors.unwrap()[0].attribute, "href");
+    }
+
+    #[test]
+    fn test_format_options_add_missing_format() {
+        let options = ScrapeOptions {
+            formats: Some(vec![Format::Markdown]),
+            screenshot_options: Some(ScreenshotOptions {
+                full_page: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let payload = serde_json::to_value(options).unwrap();
+        assert_eq!(
+            payload["formats"],
+            json!(["markdown", { "type": "screenshot", "fullPage": true }])
+        );
+    }
+
+    #[test]
+    fn test_scrape_options_round_trip() {
+        let options = ScrapeOptions {
+            formats: Some(vec![Format::Markdown, Format::Json]),
+            only_main_content: Some(true),
+            json_options: Some(JsonOptions {
+                prompt: Some("Extract the title".to_string()),
+                schema: Some(json!({ "type": "object" })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let payload = serde_json::to_value(options).unwrap();
+        let restored: ScrapeOptions = serde_json::from_value(payload.clone()).unwrap();
+
+        assert!(matches!(
+            restored.formats.as_deref(),
+            Some([Format::Markdown, Format::Json])
+        ));
+        assert_eq!(restored.only_main_content, Some(true));
+        let json_options = restored.json_options.clone().unwrap();
+        assert_eq!(json_options.prompt, Some("Extract the title".to_string()));
+        assert_eq!(json_options.schema, Some(json!({ "type": "object" })));
+        assert_eq!(serde_json::to_value(restored).unwrap(), payload);
+    }
+
+    #[test]
     fn test_scrape_options_serializes_domain_tools() {
         let options = ScrapeOptions {
             domain_tools: Some(true),
@@ -825,6 +1042,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_scrape_injects_sdk_origin() {
+        let mut server = mockito::Server::new_async().await;
+
+        let mock = server
+            .mock("POST", "/v2/scrape")
+            .match_body(mockito::Matcher::PartialJson(json!({
+                "origin": format!("rust-sdk@{}", env!("CARGO_PKG_VERSION"))
+            })))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(json!({ "success": true, "data": { "markdown": "# ok" } }).to_string())
+            .create();
+
+        let client = Client::new_selfhosted(server.url(), Some("test_key")).unwrap();
+        client.scrape("https://example.com", None).await.unwrap();
+        mock.assert();
+    }
+
+    #[tokio::test]
     async fn test_scrape_with_options() {
         let mut server = mockito::Server::new_async().await;
 
@@ -871,6 +1107,20 @@ mod tests {
 
         let mock = server
             .mock("POST", "/v2/scrape")
+            .match_body(mockito::Matcher::PartialJson(json!({
+                "url": "https://example.com/product",
+                "formats": [{
+                    "type": "json",
+                    "prompt": "Extract product info",
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "title": { "type": "string" },
+                            "price": { "type": "number" }
+                        }
+                    }
+                }]
+            })))
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(

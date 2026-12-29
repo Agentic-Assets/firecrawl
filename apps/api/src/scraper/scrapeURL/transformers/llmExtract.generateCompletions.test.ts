@@ -9,7 +9,7 @@ vi.mock("ai", async importOriginal => ({
   generateObject: generateObjectMock,
 }));
 
-vi.mock("../lib/extractSmartScrape", () => ({
+vi.mock("../lib/jsonExtract", () => ({
   extractData: vi.fn(),
 }));
 

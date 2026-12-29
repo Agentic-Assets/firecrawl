@@ -98,7 +98,7 @@ async def get_batch_scrape_status(
     
     # Handle pagination if requested
     auto_paginate = pagination_config.auto_paginate if pagination_config else True
-    if auto_paginate and payload["next"]:
+    if auto_paginate and payload["next"] and (docs or payload["status"] == "completed"):
         docs = await _fetch_all_batch_pages_async(
             client, 
             payload["next"], 
@@ -201,9 +201,13 @@ async def _fetch_all_batch_pages_async(
             break
         
         page_data = response.json()
+        # An API-reported page error keeps the partial results, like an HTTP failure; a page that
+        # fails validation raises rather than silently truncating the results.
         try:
             page_payload = _parse_batch_scrape_status_response(page_data)
-        except Exception:
+        except FirecrawlError as error:
+            import logging
+            logging.getLogger("firecrawl").warning("Failed to fetch next page", extra={"error": str(error)})
             break
         
         # Add documents from this page
@@ -217,7 +221,9 @@ async def _fetch_all_batch_pages_async(
         if (max_results is not None) and (len(documents) >= max_results):
             break
         
-        # Get next URL
+        # A running job repeats its cursor on an empty page until new documents finish.
+        if not page_payload["data"] and page_payload["next"] == current_url:
+            break
         current_url = page_payload["next"]
         page_count += 1
     

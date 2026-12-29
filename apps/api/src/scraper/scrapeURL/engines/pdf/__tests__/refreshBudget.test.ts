@@ -14,7 +14,7 @@ const { consume, RateLimiterRedis, RateLimiterRes } = vi.hoisted(() => {
 
 vi.mock("rate-limiter-flexible", () => ({ RateLimiterRedis, RateLimiterRes }));
 
-vi.mock("../../../../../services/rate-limiter", () => ({
+vi.mock("../../../../../services/redis", () => ({
   redisRateLimitClient: {},
 }));
 

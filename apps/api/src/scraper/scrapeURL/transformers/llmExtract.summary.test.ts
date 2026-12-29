@@ -27,7 +27,7 @@ vi.mock("ai", async importOriginal => ({
   generateObject: generateObjectMock,
 }));
 
-vi.mock("../lib/extractSmartScrape", () => ({
+vi.mock("../lib/jsonExtract", () => ({
   extractData: vi.fn(),
 }));
 
@@ -119,9 +119,11 @@ describe("performSummary structured-output compatibility", () => {
       "Example Domain is for documentation examples.",
     );
     expect(generateObjectMock).toHaveBeenCalledTimes(1);
-    expect(getModelMock).not.toHaveBeenCalledWith(expect.anything(), "openai", {
-      ignoreModelOverride: true,
-    });
+    expect(getModelMock).not.toHaveBeenCalledWith(
+      expect.anything(),
+      "openai",
+      expect.objectContaining({ ignoreModelOverride: true }),
+    );
   });
 
   it("retries an invalid primary result once with the configured explicit fallback", async () => {
@@ -146,7 +148,7 @@ describe("performSummary structured-output compatibility", () => {
     expect(getModelMock).toHaveBeenCalledWith(
       "deepseek/deepseek-v4-pro-0813",
       "openai",
-      { ignoreModelOverride: true },
+      expect.objectContaining({ ignoreModelOverride: true }),
     );
     expect(generateObjectMock.mock.calls[1][0].model).toMatchObject({
       modelId: "deepseek/deepseek-v4-pro-0813",
@@ -175,7 +177,7 @@ describe("performSummary structured-output compatibility", () => {
     expect(getModelMock).toHaveBeenCalledWith(
       "deepseek/deepseek-v4-pro-0813",
       "openai",
-      { ignoreModelOverride: true },
+      expect.objectContaining({ ignoreModelOverride: true }),
     );
   });
 
@@ -212,7 +214,12 @@ describe("performSummary structured-output compatibility", () => {
 
     await expect(
       performSummary(summaryMeta(), { markdown: "# Example Domain" } as any),
-    ).rejects.toThrow("exceeded the model's maximum output length");
+    ).resolves.toEqual({
+      markdown: "# Example Domain",
+      warning: expect.stringContaining(
+        "exceeded the model's maximum output length",
+      ),
+    });
 
     expect(generateObjectMock).toHaveBeenCalledTimes(2);
   });
@@ -265,39 +272,51 @@ describe("performSummary structured-output compatibility", () => {
 
     await expect(
       performSummary(summaryMeta(), { markdown: "# Example Domain" } as any),
-    ).rejects.toBeInstanceOf(NoObjectGeneratedError);
+    ).resolves.toEqual({
+      markdown: "# Example Domain",
+      warning: expect.stringContaining("No object generated"),
+    });
 
     expect(generateObjectMock).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps the upstream output-limit error when no fallback is configured", async () => {
+  it("returns the upstream output-limit warning when no fallback is configured", async () => {
     generateObjectMock.mockRejectedValueOnce(truncatedStructuredOutputError());
 
     const rejection = performSummary(summaryMeta(), {
       markdown: "# Example Domain",
     } as any);
 
-    await expect(rejection).rejects.toBeInstanceOf(Error);
-    await expect(rejection).rejects.toThrow(
-      "exceeded the model's maximum output length",
-    );
-    expect(generateObjectMock).toHaveBeenCalledTimes(1);
-    expect(getModelMock).not.toHaveBeenCalledWith(expect.anything(), "openai", {
-      ignoreModelOverride: true,
+    await expect(rejection).resolves.toEqual({
+      markdown: "# Example Domain",
+      warning: expect.stringContaining(
+        "exceeded the model's maximum output length",
+      ),
     });
+    expect(generateObjectMock).toHaveBeenCalledTimes(1);
+    expect(getModelMock).not.toHaveBeenCalledWith(
+      expect.anything(),
+      "openai",
+      expect.objectContaining({ ignoreModelOverride: true }),
+    );
   });
 
-  it("keeps the upstream SyntaxError for code-fenced output when no fallback is configured", async () => {
+  it("returns a parse warning for code-fenced output when no fallback is configured", async () => {
     generateObjectMock.mockRejectedValueOnce(fencedUnparseableOutputError());
 
     await expect(
       performSummary(summaryMeta(), { markdown: "# Example Domain" } as any),
-    ).rejects.toBeInstanceOf(SyntaxError);
+    ).resolves.toEqual({
+      markdown: "# Example Domain",
+      warning: expect.stringContaining("JSON"),
+    });
 
     expect(generateObjectMock).toHaveBeenCalledTimes(1);
-    expect(getModelMock).not.toHaveBeenCalledWith(expect.anything(), "openai", {
-      ignoreModelOverride: true,
-    });
+    expect(getModelMock).not.toHaveBeenCalledWith(
+      expect.anything(),
+      "openai",
+      expect.objectContaining({ ignoreModelOverride: true }),
+    );
   });
 
   it("does not retry a failed provider request with the structured-output fallback", async () => {
@@ -308,15 +327,20 @@ describe("performSummary structured-output compatibility", () => {
 
     await expect(
       performSummary(summaryMeta(), { markdown: "# Example Domain" } as any),
-    ).rejects.toThrow("rate limit");
+    ).resolves.toEqual({
+      markdown: "# Example Domain",
+      warning: expect.stringContaining("rate limit"),
+    });
 
     expect(generateObjectMock).toHaveBeenCalledTimes(1);
-    expect(getModelMock).not.toHaveBeenCalledWith(expect.anything(), "openai", {
-      ignoreModelOverride: true,
-    });
+    expect(getModelMock).not.toHaveBeenCalledWith(
+      expect.anything(),
+      "openai",
+      expect.objectContaining({ ignoreModelOverride: true }),
+    );
   });
 
-  it("propagates a configured fallback failure", async () => {
+  it("reports a configured fallback failure as a warning", async () => {
     structuredOutputConfig.MODEL_NAME_STRUCTURED_OUTPUT_FALLBACK =
       "deepseek/deepseek-v4-pro-0813";
     generateObjectMock
@@ -325,7 +349,10 @@ describe("performSummary structured-output compatibility", () => {
 
     await expect(
       performSummary(summaryMeta(), { markdown: "# Example Domain" } as any),
-    ).rejects.toThrow("fallback unavailable");
+    ).resolves.toEqual({
+      markdown: "# Example Domain",
+      warning: expect.stringContaining("fallback unavailable"),
+    });
 
     expect(generateObjectMock).toHaveBeenCalledTimes(2);
   });
@@ -339,9 +366,11 @@ describe("performSummary structured-output compatibility", () => {
 
     expect(result.summary).toBeUndefined();
     expect(generateObjectMock).toHaveBeenCalledTimes(1);
-    expect(getModelMock).not.toHaveBeenCalledWith(expect.anything(), "openai", {
-      ignoreModelOverride: true,
-    });
+    expect(getModelMock).not.toHaveBeenCalledWith(
+      expect.anything(),
+      "openai",
+      expect.objectContaining({ ignoreModelOverride: true }),
+    );
   });
 
   it("keeps the ordinary rate-limit retry when no fallback is configured", async () => {
@@ -361,9 +390,11 @@ describe("performSummary structured-output compatibility", () => {
       "Example Domain is for documentation examples.",
     );
     expect(generateObjectMock).toHaveBeenCalledTimes(2);
-    expect(getModelMock).not.toHaveBeenCalledWith(expect.anything(), "openai", {
-      ignoreModelOverride: true,
-    });
+    expect(getModelMock).not.toHaveBeenCalledWith(
+      expect.anything(),
+      "openai",
+      expect.objectContaining({ ignoreModelOverride: true }),
+    );
   });
 });
 
@@ -444,7 +475,10 @@ describe("performSummary structured-output fallback bounds", () => {
 
     await expect(
       performSummary(summaryMeta(), { markdown: "# Example Domain" } as any),
-    ).rejects.toThrow("rate limit");
+    ).resolves.toEqual({
+      markdown: "# Example Domain",
+      warning: expect.stringContaining("rate limit"),
+    });
     expect(generateObjectMock).toHaveBeenCalledTimes(2);
   });
 

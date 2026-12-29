@@ -182,6 +182,23 @@ class ClientTest < Minitest::Test
     assert_equal "<h1>Test</h1>", doc.html
   end
 
+  def test_scrape_sends_video_format_max_resolution
+    stub = stub_request(:post, "#{BASE_URL}/v2/scrape")
+      .with { |req| JSON.parse(req.body)["formats"] == [{ "type" => "video", "maxResolution" => "480p" }, { "type" => "video" }] }
+      .to_return(status: 200, body: JSON.generate(data: { video: "https://storage.example/video.mp4" }), headers: { "Content-Type" => "application/json" })
+
+    options = Firecrawl::Models::ScrapeOptions.new(formats: [
+      Firecrawl::Models::VideoFormat.new(max_resolution: "480p"),
+      Firecrawl::Models::VideoFormat.new,
+    ])
+    @client.scrape("https://www.youtube.com/watch?v=abc", options)
+    assert_requested stub
+  end
+
+  def test_video_format_rejects_unknown_max_resolution
+    assert_raises(ArgumentError) { Firecrawl::Models::VideoFormat.new(max_resolution: "500p") }
+  end
+
   def test_scrape_raises_on_nil_url
     assert_raises(ArgumentError) { @client.scrape(nil) }
   end
@@ -271,8 +288,51 @@ class ClientTest < Minitest::Test
     assert_nil bare.price
     assert_nil bare.sale
     refute_nil bare.availability
-    assert_equal false, bare.availability.in_stock
+    assert_nil bare.availability.in_stock
     assert_empty bare.images
+  end
+
+  def test_product_availability_in_stock_keeps_unknown_as_nil
+    {
+      { inStock: true, text: "In stock" } => true,
+      { inStock: false, text: "Sold out" } => false,
+      { inStock: nil } => nil,
+      { text: "Call for availability" } => nil,
+    }.each do |availability, expected|
+      profile = Firecrawl::Models::ProductProfile.new(
+        JSON.parse(JSON.generate(title: "Widget", url: "https://example.com/w", variants: [{ title: "Default", availability: availability }]))
+      )
+      actual = profile.variants.first.availability.in_stock
+      if expected.nil?
+        assert_nil actual, "inStock #{availability.inspect}"
+      else
+        assert_equal expected, actual, "inStock #{availability.inspect}"
+      end
+    end
+  end
+
+  def test_product_variant_identifiers
+    fixture = {
+      "sku" => "SKU-1",
+      "gtin" => "00012345678905",
+      "mpn" => "MPN-1",
+      "condition" => "refurbished",
+      "availability" => { "inStock" => nil },
+    }
+    variant = Firecrawl::Models::ProductProfile::Variant.new(JSON.parse(JSON.generate(fixture)))
+    assert_equal "SKU-1", variant.sku
+    assert_equal "00012345678905", variant.gtin
+    assert_equal "MPN-1", variant.mpn
+    assert_equal "refurbished", variant.condition
+    assert_nil variant.availability.in_stock
+
+    bare = Firecrawl::Models::ProductProfile::Variant.new({ "availability" => { "inStock" => true } })
+    assert_nil bare.gtin
+    assert_nil bare.mpn
+    assert_nil bare.condition
+
+    unknown = Firecrawl::Models::ProductProfile::Variant.new({ "condition" => "open-box" })
+    assert_equal "open-box", unknown.condition
   end
 
   def test_scrape_without_product_format_leaves_product_nil
@@ -508,6 +568,30 @@ class ClientTest < Minitest::Test
     assert_equal "batch-123", response.id
   end
 
+  def test_start_calls_send_sdk_origin
+    origin = "ruby-sdk@#{Firecrawl::VERSION}"
+    stub_request(:post, "#{BASE_URL}/v2/crawl")
+      .with(body: hash_including("origin" => origin))
+      .to_return(status: 200, body: JSON.generate(id: "crawl-origin"), headers: { "Content-Type" => "application/json" })
+    stub_request(:post, "#{BASE_URL}/v2/batch/scrape")
+      .with(body: hash_including("origin" => origin, "formats" => ["markdown"]))
+      .to_return(status: 200, body: JSON.generate(id: "batch-origin"), headers: { "Content-Type" => "application/json" })
+    stub_request(:post, "#{BASE_URL}/v2/map")
+      .with(body: hash_including("origin" => origin))
+      .to_return(status: 200, body: JSON.generate(data: { links: [] }), headers: { "Content-Type" => "application/json" })
+    stub_request(:post, "#{BASE_URL}/v2/search")
+      .with(body: hash_including("origin" => origin))
+      .to_return(status: 200, body: JSON.generate(data: { web: [] }), headers: { "Content-Type" => "application/json" })
+
+    batch_options = Firecrawl::Models::BatchScrapeOptions.new(
+      options: Firecrawl::Models::ScrapeOptions.new(formats: ["markdown"])
+    )
+    assert_equal "crawl-origin", @client.start_crawl("https://example.com").id
+    assert_equal "batch-origin", @client.start_batch_scrape(["https://a.com"], batch_options).id
+    assert_empty @client.map("https://example.com").links
+    @client.search("widgets")
+  end
+
   def test_batch_scrape_with_idempotency_key
     stub_request(:post, "#{BASE_URL}/v2/batch/scrape")
       .with(headers: { "x-idempotency-key" => "my-key" })
@@ -632,6 +716,99 @@ class ClientTest < Minitest::Test
     options = Firecrawl::Models::SearchOptions.new(limit: 5)
     result = @client.search("test query", options)
     assert_equal 0, result.web.size
+  end
+
+  # ================================================================
+  # DEVELOPER SEARCH
+  # ================================================================
+
+  def test_developer_search_posts_query_and_options
+    origin = "ruby-sdk@#{Firecrawl::VERSION}"
+    stub = stub_request(:post, "#{BASE_URL}/v2/search/developer")
+      .with(body: {
+        "query" => "retry backoff", "k" => 5, "types" => ["issue"], "repos" => ["square/okhttp"],
+        "min_stars" => 100, "archived" => false, "origin" => origin
+      })
+      .to_return(
+        status: 200,
+        body: JSON.generate(
+          success: true,
+          partial: false,
+          results: [
+            {
+              id: "r1", url: "https://github.com/square/okhttp/issues/1", title: "retry",
+              passages: [{ text: "use backoff", citation_url: "https://github.com/square/okhttp/issues/1#c1" }],
+              license: { state: "licensed", spdx_id: "Apache-2.0" }
+            },
+            { id: "r2", url: "https://github.com/square/okhttp", passages: [], license: "Apache-2.0" }
+          ],
+          repos: [{ repo: "square/okhttp", indexed: true, types: { issue: true, pullRequest: true, readme: false } }]
+        ),
+        headers: { "Content-Type" => "application/json" }
+      )
+
+    options = Firecrawl::Models::DeveloperSearchOptions.new(
+      k: 5, types: ["issue"], repos: ["square/okhttp"], min_stars: 100, archived: false
+    )
+    response = @client.developer_search("retry backoff", options)
+
+    assert_requested stub
+    assert_instance_of Firecrawl::Models::DeveloperSearchResponse, response
+    assert response.success
+    refute response.partial
+    assert_equal 2, response.results.size
+    assert_equal "https://github.com/square/okhttp/issues/1#c1", response.results[0].passages[0].citation_url
+    assert_equal "Apache-2.0", response.results[0].license["spdx_id"]
+    assert_equal "Apache-2.0", response.results[1].license
+    assert_nil response.results[1].title
+    assert response.repos[0].indexed?
+    assert response.repos[0].types["pullRequest"]
+    assert_nil response.sources
+  end
+
+  def test_developer_search_without_options_sends_only_query_and_origin
+    stub = stub_request(:post, "#{BASE_URL}/v2/search/developer")
+      .with(body: { "query" => "okhttp interceptor", "origin" => "ruby-sdk@#{Firecrawl::VERSION}" })
+      .to_return(
+        status: 200,
+        body: JSON.generate(success: true, partial: true, results: []),
+        headers: { "Content-Type" => "application/json" }
+      )
+
+    response = @client.developer_search("okhttp interceptor")
+
+    assert_requested stub
+    assert response.partial
+    assert_empty response.results
+  end
+
+  def test_developer_search_options_reject_unknown_keys
+    error = assert_raises(ArgumentError) { Firecrawl::Models::DeveloperSearchOptions.new(min_star: 5) }
+    assert_includes error.message, "min_star"
+  end
+
+  def test_developer_search_rejects_blank_query
+    assert_raises(ArgumentError) { @client.developer_search(nil) }
+    assert_raises(ArgumentError) { @client.developer_search("") }
+    assert_raises(ArgumentError) { @client.developer_search("   ") }
+    assert_not_requested :post, "#{BASE_URL}/v2/search/developer"
+  end
+
+  def test_lookup_protein_sends_protein_organism_and_origin_as_query
+    origin = "ruby-sdk@#{Firecrawl::VERSION}"
+    found = { status: 200, body: JSON.generate(success: true, match: "found"), headers: { "Content-Type" => "application/json" } }
+    with_organism = stub_request(:get, "#{BASE_URL}/v2/search/research/proteins")
+      .with(query: { "protein" => "TP53", "organism" => "human", "origin" => origin })
+      .to_return(found)
+    without_organism = stub_request(:get, "#{BASE_URL}/v2/search/research/proteins")
+      .with(query: { "protein" => "P04637", "origin" => origin })
+      .to_return(found)
+
+    @client.lookup_protein("TP53", organism: "human")
+    @client.lookup_protein("P04637")
+
+    assert_requested with_organism
+    assert_requested without_organism
   end
 
   # ================================================================

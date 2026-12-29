@@ -50,7 +50,7 @@ If `docker context show` does not print `orbstack`, open OrbStack and run:
 docker context use orbstack
 ```
 
-The root `.env` is optional for the core stack, local-only, and gitignored. Non-AI scrape, crawl, map, search, and basic PDF parse can work without model credits. For AI-backed summary, JSON extraction, query, or `/v2/extract`, follow the guarded human-owned setup in the next section rather than using a retired profile helper.
+The root `.env` is optional for the core stack, local-only, and gitignored. Non-AI scrape, crawl, map, search, and basic PDF parse can work without model credits. For AI-backed summary, JSON extraction, or query, follow the guarded human-owned setup in the next section rather than using a retired profile helper.
 
 ## 1. Local Runtime
 
@@ -65,7 +65,9 @@ Expected baseline:
 - On macOS, OrbStack is running and `docker context show` is `orbstack`. Native Windows uses Docker Desktop with Linux containers and `desktop-linux`; Ubuntu/WSL integration may report `default` for the same Desktop engine. Verify the daemon and existing containers before changing contexts.
 - API is reachable at `http://localhost:3002`.
 - Core services include `api`, `playwright-service`, `redis`, `rabbitmq`, and `nuq-postgres`.
-- Local auth is usually disabled with `USE_DB_AUTHENTICATION=false`.
+- The standalone entry point uses open authentication. It refuses to start when `USE_DB_AUTHENTICATION=true` because it lacks the database authentication module.
+
+The [standalone service compatibility notes](docs/firecrawl-ops/references/tools-capabilities.md#standalone-service-compatibility) cover routes and modules removed by the upstream service split. Check the target image version before migrating legacy callers.
 
 Selecting `api` also starts its four core dependencies. Plain `docker compose up -d` starts all defined services, including the optional FoundationDB backend. Keep existing root `.env` values intact; a fresh non-AI setup does not require that file.
 
@@ -203,7 +205,6 @@ Important fork/local vars:
 | `OPENAI_BASE_URL` | Provider base URL written only by the guarded operator handoff |
 | `MODEL_NAME` | Firecrawl's internal LLM model id |
 | `MODEL_NAME_STRUCTURED_OUTPUT_FALLBACK` | Optional one-time fallback model for missing, schema-invalid, or truncated structured summary/JSON output; set by the `gateway` profile, empty for the others |
-| `OPENROUTER_API_KEY` | Optional direct OpenRouter path; not the default local profile route |
 | `PDF_RUST_EXTRACT_ENABLE` | Local PDF text extraction; compose defaults it to `true` |
 | `FIRE_PDF_BASE_URL` / `FIRE_PDF_API_KEY` | Optional Fire PDF-compatible OCR/layout service. For the local Docling adapter, use `FIRE_PDF_BASE_URL=http://host.docker.internal:31337` and leave `FIRE_PDF_API_KEY` empty |
 | `FIRE_PDF_BY_REFERENCE_ENABLE` | Upstream defaults this to `true` (GCS by-reference upload for large PDFs). Compose defaults it to `false` because the local Docling adapter has no async jobs API; leave it off |
@@ -214,10 +215,7 @@ Optional upstream variables that compose does not pass to the `api` service, so 
 
 | Var | Purpose |
 | :--- | :--- |
-| `HANGAR_URL` | Hangar browser service for `/v2/browser`, `/v2/interact`, and scrape interact. It replaced `BROWSER_SERVICE_URL`, `BROWSER_SERVICE_API_KEY`, and `BROWSER_SERVICE_WEBHOOK_SECRET`, which are no longer read. Unset, those routes return a 503 naming `HANGAR_URL` |
-| `IMAGE_OCR_ENABLED` | Off by default. Image OCR also needs `FIRE_PDF_BASE_URL` |
 | `PDF_EXTRACTION_CONCURRENCY` | Native PDF extraction concurrency (default 3) |
-| `DB_POOL_PROFILE` | Postgres pool preset: `api`, `worker`, or `utility` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_SERVICE_NAME` | Optional OpenTelemetry trace export. Sentry was removed upstream, so `SENTRY_DSN` is no longer read |
 
 The playwright sidecar's `SCRAPE_START_INTERVAL_MS` pacer (opt-in, 0 to 5000 ms) is likewise not passed by compose; see `apps/playwright-service-ts/README.md`.
@@ -244,7 +242,7 @@ scripts/firecrawl-ops/firecrawl_request.py parse ./report.pdf \
   --pretty
 ```
 
-The provider settings matter for summary, query, JSON extraction, and `/v2/extract`. Plain PDF markdown extraction uses the local PDF parser and does not call the LLM model.
+The provider settings matter for summary, query, and JSON extraction. Plain PDF markdown extraction uses the local PDF parser and does not call the LLM model.
 
 ### Playwright sidecar behavior
 
@@ -278,7 +276,7 @@ Endpoint selection:
 - Crawl site: `POST /v2/crawl`, then poll `GET /v2/crawl/:id`
 - Many URLs: `POST /v2/batch/scrape`, then poll status
 - Local files: `POST /v2/parse`
-- Structured extraction: `POST /v2/scrape` with JSON format, or `POST /v2/extract` with explicit schema
+- Structured extraction from one URL uses `POST /v2/scrape` with the JSON format and an explicit schema.
 
 ## 4. CLI And Agent Helpers
 

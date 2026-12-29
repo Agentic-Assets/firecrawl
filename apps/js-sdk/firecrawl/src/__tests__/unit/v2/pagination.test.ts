@@ -2,6 +2,7 @@ import { describe, test, expect, vi, type Mock } from "vitest";
 import { getCrawlStatus } from "../../../v2/methods/crawl";
 import { getBatchScrapeStatus } from "../../../v2/methods/batch";
 import { getMonitorCheck } from "../../../v2/methods/monitor";
+import { followPages } from "../../../v2/utils/pagination";
 
 describe("JS SDK v2 pagination", () => {
   function makeHttp(getImpl: (url: string) => any) {
@@ -107,6 +108,26 @@ describe("JS SDK v2 pagination", () => {
     }
   });
 
+  test("crawl: stops when a running job's cursor does not advance", async () => {
+    const next = "https://api/v2/crawl/jobR?skip=2";
+    const first = { status: 200, data: { success: true, status: "scraping", completed: 2, total: 2, next, data: [{ markdown: "a" }, { markdown: "b" }] } };
+    const stalled = { status: 200, data: { success: true, status: "scraping", next, data: [] } };
+    const http = makeHttp((url) => (url === next ? stalled : first));
+    const res = await getCrawlStatus(http, "jobR");
+    expect(res.data.length).toBe(2);
+    expect((http.get as Mock).mock.calls.length).toBe(2);
+  });
+
+  test("batch: stops when a running job's cursor does not advance", async () => {
+    const next = "https://api/v2/batch/scrape/jobR?skip=2";
+    const first = { status: 200, data: { success: true, status: "scraping", completed: 2, total: 2, next, data: [{ markdown: "a" }, { markdown: "b" }] } };
+    const stalled = { status: 200, data: { success: true, status: "scraping", next, data: [] } };
+    const http = makeHttp((url) => (url === next ? stalled : first));
+    const res = await getBatchScrapeStatus(http, "jobR");
+    expect(res.data.length).toBe(2);
+    expect((http.get as Mock).mock.calls.length).toBe(2);
+  });
+
   test("batch: maxWaitTime stops pagination after first page", async () => {
     const first = { status: 200, data: { success: true, status: "completed", completed: 1, total: 5, next: "https://api/b1", data: [{ markdown: "a" }] } };
     const p1 = { status: 200, data: { success: true, next: "https://api/b2", data: [{ markdown: "b" }] } };
@@ -127,6 +148,17 @@ describe("JS SDK v2 pagination", () => {
     } finally {
       nowSpy.mockRestore();
     }
+  });
+
+  test("followPages: a maxResults stop returns the cursor after the last page read", async () => {
+    const http = makeHttp((url) =>
+      url.endsWith("n1")
+        ? { status: 200, data: { success: true, next: "https://api/n2", data: [{ markdown: "b" }] } }
+        : { status: 200, data: { success: true, next: null, data: [{ markdown: "c" }] } },
+    );
+    const res = await followPages(http, "https://api/n1", [{ markdown: "a" }], { maxResults: 2 });
+    expect(res.docs.length).toBe(2);
+    expect(res.next).toBe("https://api/n2");
   });
 });
 
