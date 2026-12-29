@@ -62,8 +62,8 @@ export const NAI_ENUMERATION_CONCURRENCY = boundedInt(
   3
 );
 export const NAI_CONTENT_TYPE_BY_TX: Record<Tx, number> = { sale: 4, lease: 10 };
-// The provider once put FOR_SALE_ON_MARKET on active leases too. Since late 2026
-// it uses FOR_LEASE_ON_MARKET. Accept both, so either convention is collected.
+// The provider once put FOR_SALE_ON_MARKET on active leases too. By 2026-12-29
+// it used FOR_LEASE_ON_MARKET. Accept both, so either convention is collected.
 export const NAI_ACTIVE_STATUSES_BY_TX: Record<Tx, readonly string[]> = {
   sale: ["FOR_SALE_ON_MARKET"],
   lease: ["FOR_LEASE_ON_MARKET", "FOR_SALE_ON_MARKET"],
@@ -839,7 +839,7 @@ export function naiListingFromFeed(
   // buildingClass: tags BuildingClassA/B/C via naiBuildingClassFromTags.
   // extraFacts: listingOffice and sourceOrganization.name for long-tail capture.
   // statusBadge: NOT emitted — publicPost.listingStatus is contaminated (lease rows
-  //   carry ['FOR_SALE_ON_MARKET']); skip entirely per the gap doc DQ guard.
+  //   have carried ['FOR_SALE_ON_MARKET']); skip entirely per the gap doc DQ guard.
   const tags = Array.isArray(detail?.tags) ? detail.tags : [];
   const detailScalars = scalarSource
     ? {
