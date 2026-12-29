@@ -480,6 +480,41 @@ test("NAI full and monitor paths share the conservative source-eligibility rule"
   );
 });
 
+test("NAI lease eligibility accepts the provider's FOR_LEASE_ON_MARKET label (AGENTIC-7808)", () => {
+  // From about 2026-12-26 Infabode lease posts carry FOR_LEASE_ON_MARKET and none
+  // carry the legacy sale label, which emptied the lease half of the feed.
+  assert.equal(
+    naiIsSourceEligible({ contentType: { id: 10 }, listingStatus: ["FOR_LEASE_ON_MARKET"] }, "lease"),
+    true
+  );
+  assert.equal(
+    naiIsSourceEligible({ contentType: { id: 10 }, listingStatus: "FOR_LEASE_ON_MARKET" }, "lease"),
+    true
+  );
+  // Sale never accepts the lease label, and a lease post must still be on the market.
+  assert.equal(
+    naiIsSourceEligible({ contentType: { id: 4 }, listingStatus: "FOR_LEASE_ON_MARKET" }, "sale"),
+    false
+  );
+  assert.equal(
+    naiIsSourceEligible({ contentType: { id: 10 }, listingStatus: ["UNKNOWN"] }, "lease"),
+    false
+  );
+  assert.equal(
+    naiIsSourceEligible({ contentType: { id: 10 }, listingStatus: ["OFF_MARKET"] }, "lease"),
+    false
+  );
+  assert.equal(
+    naiIsSourceEligible({ contentType: { id: 10 }, listingStatus: null }, "lease"),
+    false
+  );
+  // A lease-content post is not eligible for the sale half.
+  assert.equal(
+    naiIsSourceEligible({ contentType: { id: 10 }, listingStatus: "FOR_LEASE_ON_MARKET" }, "sale"),
+    false
+  );
+});
+
 test("naiListingFromFeed maps sale row with detail enrichment", () => {
   const row = {
     id: 12345,
