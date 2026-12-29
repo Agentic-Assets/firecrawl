@@ -106,7 +106,8 @@ The collector accepts either on-market label for leases and only
 `FOR_SALE_ON_MARKET` for sales. The exclusions below are unchanged.
 
 For EQUIRE live listing ingestion, only `publicPost.listingStatus` containing
-`FOR_SALE_ON_MARKET` should be considered active/on-market.
+`FOR_SALE_ON_MARKET` (or, for leases, `FOR_LEASE_ON_MARKET`) should be
+considered active/on-market.
 
 Do not live-ingest the unbounded NAI feed as active rows. The current ingestor
 sets every staged listing to `status = 'active'`, so passing all NAI rows
@@ -118,7 +119,8 @@ Recommended policy:
 1. Keep the public feed and `publicPost` detail path as the collection surface.
 2. Fetch detail before deciding active eligibility, because the feed rows do
    not include `listingStatus`.
-3. Live-ingest only rows whose detail status includes `FOR_SALE_ON_MARKET`.
+3. Live-ingest only rows whose detail status includes `FOR_SALE_ON_MARKET` or,
+   for leases, `FOR_LEASE_ON_MARKET`.
 4. Exclude `SOLD`, `UNDER_OFFER`, `FOR_SALE_OFF_MARKET`,
    `WITHDRAWN_UNSOLD`, `UNKNOWN`, null detail rows, and detail failures from
    active ingestion.
