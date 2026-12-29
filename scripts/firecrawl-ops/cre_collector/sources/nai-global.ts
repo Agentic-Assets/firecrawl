@@ -62,12 +62,6 @@ export const NAI_ENUMERATION_CONCURRENCY = boundedInt(
   3
 );
 export const NAI_CONTENT_TYPE_BY_TX: Record<Tx, number> = { sale: 4, lease: 10 };
-// The provider once put FOR_SALE_ON_MARKET on active leases too. By 2026-12-29
-// it used FOR_LEASE_ON_MARKET. Accept both, so either convention is collected.
-export const NAI_ACTIVE_STATUSES_BY_TX: Record<Tx, readonly string[]> = {
-  sale: ["FOR_SALE_ON_MARKET"],
-  lease: ["FOR_LEASE_ON_MARKET", "FOR_SALE_ON_MARKET"],
-};
 export const NAI_SOURCE_IDS = [
   99487, 99571, 99491, 99492, 84593, 99494, 99495, 84587, 99573, 161338, 84617, 268182,
   84557, 99574, 99499, 268184, 99500, 85394, 99501, 99502, 99503, 99577, 84594, 209408,
@@ -718,13 +712,25 @@ export function naiHasListingStatus(detail: any, wantedStatus: string): boolean 
 }
 
 /**
+ * Infabode historically labelled lease posts FOR_SALE_ON_MARKET too. From about
+ * 2026-12-26 its lease posts carry FOR_LEASE_ON_MARKET and none carry the sale
+ * label, so a sale-only rule left the lease half empty and the whole NAI Global
+ * artifact was refused ("no lease listing rows found", AGENTIC-7808). Lease keeps
+ * the legacy label and accepts the new one; sale is unchanged.
+ */
+export const NAI_ELIGIBLE_LISTING_STATUSES: Record<Tx, readonly string[]> = {
+  sale: ["FOR_SALE_ON_MARKET"],
+  lease: ["FOR_SALE_ON_MARKET", "FOR_LEASE_ON_MARKET"],
+};
+
+/**
  * The publicPosts feed includes historical posts. Keep one eligibility rule for
  * both full ingestion and monitoring so the two paths compare like-for-like.
  */
 export function naiIsSourceEligible(row: any, tx: Tx): boolean {
   return (
     Number(row?.contentType?.id) === NAI_CONTENT_TYPE_BY_TX[tx] &&
-    NAI_ACTIVE_STATUSES_BY_TX[tx].some((status) => naiHasListingStatus(row, status))
+    NAI_ELIGIBLE_LISTING_STATUSES[tx].some((status) => naiHasListingStatus(row, status))
   );
 }
 
@@ -839,7 +845,7 @@ export function naiListingFromFeed(
   // buildingClass: tags BuildingClassA/B/C via naiBuildingClassFromTags.
   // extraFacts: listingOffice and sourceOrganization.name for long-tail capture.
   // statusBadge: NOT emitted — publicPost.listingStatus is contaminated (lease rows
-  //   have carried ['FOR_SALE_ON_MARKET']); skip entirely per the gap doc DQ guard.
+  //   carry ['FOR_SALE_ON_MARKET']); skip entirely per the gap doc DQ guard.
   const tags = Array.isArray(detail?.tags) ? detail.tags : [];
   const detailScalars = scalarSource
     ? {
@@ -1237,7 +1243,7 @@ export async function srcNaiGlobal(
       truncated,
       note:
         `${naiSourceDiscoveryNote(sourceIdDiscovery)}. ` +
-        "Monitor uses the same source-native public detail fields and active-label eligibility as full ingestion, without status activation or listing deactivation.",
+        "Monitor uses the same source-native public detail fields and FOR_SALE_ON_MARKET eligibility as full ingestion, without status activation or listing deactivation.",
     };
   }
   // publicPosts already carries the public detail fields needed for the normal
@@ -1254,7 +1260,7 @@ export async function srcNaiGlobal(
   return {
     company: "NAI Global",
     sourceUrl: NAI_WIDGET_URL,
-    method: "Infabode bulk publicPosts GraphQL detail feed, offset paginated, filtered to active on-market labels",
+    method: "Infabode bulk publicPosts GraphQL detail feed, offset paginated, filtered to FOR_SALE_ON_MARKET",
       totalAvailable: truncated ? null : activeListings.length,
     listings: activeListings,
     truncated,

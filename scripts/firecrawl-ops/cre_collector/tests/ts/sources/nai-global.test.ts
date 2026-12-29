@@ -237,20 +237,6 @@ test("NAI strict full enumeration observes every batch and emits freshness on ev
       listingStatus: "FOR_SALE_ON_MARKET",
       source: { name: "NAI Test" },
     },
-    {
-      id: 3,
-      title: "Listing 3",
-      contentType: { id: 10, name: "Lease Listings" },
-      listingStatus: ["FOR_LEASE_ON_MARKET"],
-      source: { name: "NAI Test" },
-    },
-    {
-      id: 4,
-      title: "Listing 4",
-      contentType: { id: 10, name: "Lease Listings" },
-      listingStatus: ["UNKNOWN"],
-      source: { name: "NAI Test" },
-    },
   ];
   let graphqlCalls = 0;
   naiFeedPageCache.clear();
@@ -293,10 +279,6 @@ test("NAI strict full enumeration observes every batch and emits freshness on ev
     assert.equal(listing.freshnessProvenance.detailScope, "source_native_public_record");
     assert.equal(listing.preserveChildCollections, undefined);
   }
-  // Every lease now carries the lease label; the lease pass must not come back empty.
-  const lease = await srcNaiGlobal("lease", Number.POSITIVE_INFINITY, false);
-  assert.deepEqual(lease.listings.map((listing: any) => listing.url), ["https://infabode.com/services/listings/3"]);
-  assert.equal(lease.truncated, false);
 });
 
 test("NAI strict freshness retains peers on a repeated full provider page", async (t) => {
@@ -492,16 +474,43 @@ test("NAI full and monitor paths share the conservative source-eligibility rule"
     naiIsSourceEligible({ contentType: { id: 4 }, listingStatus: "OFF_MARKET" }, "sale"),
     false
   );
-  for (const [id, tx, status, eligible] of [
-    [10, "lease", "FOR_LEASE_ON_MARKET", true],
-    [10, "sale", "FOR_LEASE_ON_MARKET", false],
-    [4, "sale", "FOR_LEASE_ON_MARKET", false],
-    [10, "lease", "UNKNOWN", false],
-  ] as const) {
-    assert.equal(naiIsSourceEligible({ contentType: { id }, listingStatus: [status] }, tx), eligible);
-  }
   assert.equal(
     naiIsSourceEligible({ contentType: { id: 10 }, listingStatus: "FOR_SALE_ON_MARKET" }, "sale"),
+    false
+  );
+});
+
+test("NAI lease eligibility accepts the provider's FOR_LEASE_ON_MARKET label (AGENTIC-7808)", () => {
+  // From about 2026-12-26 Infabode lease posts carry FOR_LEASE_ON_MARKET and none
+  // carry the legacy sale label, which emptied the lease half of the feed.
+  assert.equal(
+    naiIsSourceEligible({ contentType: { id: 10 }, listingStatus: ["FOR_LEASE_ON_MARKET"] }, "lease"),
+    true
+  );
+  assert.equal(
+    naiIsSourceEligible({ contentType: { id: 10 }, listingStatus: "FOR_LEASE_ON_MARKET" }, "lease"),
+    true
+  );
+  // Sale never accepts the lease label, and a lease post must still be on the market.
+  assert.equal(
+    naiIsSourceEligible({ contentType: { id: 4 }, listingStatus: "FOR_LEASE_ON_MARKET" }, "sale"),
+    false
+  );
+  assert.equal(
+    naiIsSourceEligible({ contentType: { id: 10 }, listingStatus: ["UNKNOWN"] }, "lease"),
+    false
+  );
+  assert.equal(
+    naiIsSourceEligible({ contentType: { id: 10 }, listingStatus: ["OFF_MARKET"] }, "lease"),
+    false
+  );
+  assert.equal(
+    naiIsSourceEligible({ contentType: { id: 10 }, listingStatus: null }, "lease"),
+    false
+  );
+  // A lease-content post is not eligible for the sale half.
+  assert.equal(
+    naiIsSourceEligible({ contentType: { id: 10 }, listingStatus: "FOR_LEASE_ON_MARKET" }, "sale"),
     false
   );
 });

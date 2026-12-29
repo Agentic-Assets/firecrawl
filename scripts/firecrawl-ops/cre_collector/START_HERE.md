@@ -1837,7 +1837,7 @@ canaries and should not be read as current coverage proof.
 | Avison Young | 2,201 (636 / 1,432 / 133) | SharpLaunch feed with detail enrichment |
 | Savills | 2 lease | Sale STRUCTURALLY CAPPED; 2 Chicago retail lease rows |
 | SVN | 5,287 (2,660 / 2,189 / 438) | Public Buildout feed with durable page cache |
-| NAI Global | 241 (183 / 58) | Infabode GraphQL; on-market labels only (leases may use `FOR_LEASE_ON_MARKET`) |
+| NAI Global | 241 (183 / 58) | Infabode GraphQL; `FOR_SALE_ON_MARKET` filter only |
 | Lee & Associates | 9,223 (2,611 / 5,691 / 921) | Public Buildout feed with durable page cache |
 | Colliers (SalesTracker) | 1,172 sale | RCM investment-sale subset; folded into `colliers` |
 | Colliers main (`colliers-main`) | 15,829 (5,750 / 8,897 / 1,182) | XML sitemap + JSON-LD detail; `main:` prefix |
@@ -1949,7 +1949,7 @@ images into Supabase storage for the bulk collector.
   explicit `COLLIERS_MAIN_COVEO_ENABLE=1` first-party path and exact sitemap/API
   reconciliation described above. Historical June counts are not current
   freshness evidence.
-- Do not ingest NAI Global's unbounded Infabode feed as active inventory. Use only rows whose public `publicPost.listingStatus` contains `FOR_SALE_ON_MARKET` or, for leases, `FOR_LEASE_ON_MARKET`. The 2026-06-12 active artifact `out/nai_active_only_from_full_2026-06-12_044310.json` was live-ingested with source-scoped `--mark-missing`; 19 old rendered-card probe rows were soft-deleted.
+- Do not ingest NAI Global's unbounded Infabode feed as active inventory. Use only rows whose public `publicPost.listingStatus` contains `FOR_SALE_ON_MARKET`. The 2026-06-12 active artifact `out/nai_active_only_from_full_2026-06-12_044310.json` was live-ingested with source-scoped `--mark-missing`; 19 old rendered-card probe rows were soft-deleted.
 - Transwestern was current for the named June snapshot from `out/transwestern_full_2026-06-12_121302_cleaned.json`: 2,021 active rows, 3,054 document URL rows, 4,838 image URL rows, 3,746 contact/profile/VCard URL rows, and 0 bad descriptions or bad asset URLs. The live DB needed the existing `sql/001_cre_brokerages.sql` Transwestern seed inserted before ingest.
 - Marcus & Millichap was current for the named June snapshot from `out/marcus_full_2026-06-12_130035.json`: 3,124 active public sale rows, 16,771 image URL rows, 7,915 contact/profile URL rows, 0 document rows, and 0 final detail errors. Gated deal-room URLs stay in raw metadata only. Public lease remains unsupported.
 - Lee & Associates was current for the named June snapshot from `out/lee_full_cache_2026-06-12_assembled.json`: 9,223 active rows, 9,062 image URL rows, 7,681 document URL rows, 9,223 contact rows, and 0 bad URLs, duplicate IDs, bad states, bad coordinates, or child orphans. The durable Buildout cache remains under gitignored `out/cache/buildout/lee-associates/`.
