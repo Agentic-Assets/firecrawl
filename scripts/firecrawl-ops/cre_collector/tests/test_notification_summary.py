@@ -231,18 +231,25 @@ def read(evidence, **changes):
     return summary.verified_summary(**args)
 
 
-@pytest.mark.parametrize("database_held", [0, 2])
-def test_singleton_avison_reports_exact_active_counts_and_separate_holds(evidence, database_held):
-    from avison.partition import SCHEMA, SCOPE, VERDICT
+@pytest.mark.parametrize(
+    ("source", "database_held"), [("avison-young", 0), ("avison-young", 2), ("foundry-commercial", 0)]
+)
+def test_singleton_active_subset_reports_exact_counts_and_separate_holds(evidence, source, database_held):
     from cre_checkpoint_series import _expected_child_config
 
-    source = "avison-young"
+    foundry = source == "foundry-commercial"
+    if foundry:
+        from foundry.partition import SCHEMA, SCOPE, VERDICT
+    else:
+        from avison.partition import SCHEMA, SCOPE, VERDICT
     active = 2 - database_held
     parent, child, control = (evidence["values"][name] for name in ("parent", "child", "control"))
     parent["config"].update(
         sources=[source], page_cap=0, concurrency=1, source_workers=1,
         host_cpu_guard={"max_host_cpu_percent": 80, "sustain_seconds": 10, "sample_seconds": 1},
     )
+    if foundry:
+        parent["config"]["admit_foundry_first_seen"] = True
     parent["status"] = control["status"] = child["status"] = "qualified_partial_subset"
     entry = parent["sources"].pop(SOURCE)
     parent["sources"][source] = dict(entry, state="qualified_partial_subset", checkpoint_status=child["status"])
@@ -254,7 +261,8 @@ def test_singleton_avison_reports_exact_active_counts_and_separate_holds(evidenc
     child["sources"][source] = checkpoint
     attempt = "f" * 32
     digest = checkpoint["artifact"]["sha256"]
-    checkpoint["artifact"].update(avison_positive=True, staged_unique=2)
+    checkpoint["artifact"].update(staged_unique=2)
+    checkpoint["artifact"]["foundry_active_peers" if foundry else "avison_positive"] = True
     checkpoint["subset_ingest_attempt_id"] = attempt
     checkpoint["ingest"].update(
         attempt_id=attempt, finished_at=child["finished_at"],
@@ -275,9 +283,14 @@ def test_singleton_avison_reports_exact_active_counts_and_separate_holds(evidenc
         "active_count": active, "sale_count": active, "lease_count": 0, "both_count": 0,
         "held_count": 3, "database_held_count": database_held,
     }
+    admission = {"added_count": 1, "topped_up_count": 1} if foundry else {}
+    observation.update(admission)
+    if foundry:
+        checkpoint["gate"]["current_inventory_proof"]["admit_first_seen"] = True
     checkpoint["readback"] = {"ok": True, "kind": SCOPE, "observation": observation}
     report_path = evidence["files"]["child"].parent / "validation.json"
-    report_path.write_text(json.dumps({"avison_positive_readback": observation}), encoding="utf-8")
+    report_key = "foundry_active_peers_readback" if foundry else "avison_positive_readback"
+    report_path.write_text(json.dumps({report_key: observation}), encoding="utf-8")
     report_path.chmod(0o600)
     child["validation"]["path"] = report_path.name
     evidence["save"]()
@@ -289,8 +302,10 @@ def test_singleton_avison_reports_exact_active_counts_and_separate_holds(evidenc
     assert result["transaction_breakdown"] == {
         "sale": active, "lease": 0, "both": 0, "measurement": "database_readback_transaction_types",
     }
+    assert {key: value for key, value in result.items() if key in ("added_count", "topped_up_count")} == admission
 
-    observation["database_held_count"] = database_held + 1
+    observation["added_count" if foundry else "database_held_count"] = 2 if foundry else database_held + 1
+    report_path.write_text(json.dumps({report_key: observation}), encoding="utf-8")
     evidence["save"]()
     with pytest.raises(REFUSED):
         read(evidence, source=source)

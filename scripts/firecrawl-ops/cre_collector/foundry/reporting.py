@@ -51,6 +51,11 @@ def foundry_active_peers_summary(checkpoint, generation, *, result=None):
             "emitted_count": active, "held_count": held, "database_held_count": database_held,
             "transaction_counts": {"sale": sale, "lease": lease, "both": both},
         }
+        if binding.get("admit_first_seen") is True:
+            added, topped_up = proof.get("added_count"), proof.get("topped_up_count")
+            if any(type(count) is not int or count < 0 for count in (added, topped_up)) or added + topped_up != active:
+                return None
+            result_fields.update(added_count=added, topped_up_count=topped_up)
         if result is not None and any(not _exact_json_equal(result.get(k), v) for k, v in result_fields.items()):
             return None
         return {"measurement": "generation_exact_verified_subset", **result_fields}

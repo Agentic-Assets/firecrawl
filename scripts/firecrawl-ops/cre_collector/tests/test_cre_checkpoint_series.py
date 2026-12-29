@@ -12,7 +12,7 @@ import cre_checkpoint_refresh as refresh
 import cre_checkpoint_series as series
 
 
-def config(sources=("cbre", "jll")):
+def config(sources=("cbre", "jll"), **changes):
     return series.series_config(
         sources=sources,
         page_cap=400,
@@ -23,6 +23,7 @@ def config(sources=("cbre", "jll")):
         cpu_sustain_seconds=30.0,
         cpu_sample_seconds=2.0,
         nice=10,
+        **changes,
     )
 
 
@@ -727,3 +728,27 @@ def test_serial_settled_atomic_failure_continues_only_with_bound_evidence(tmp_pa
     else:
         assert rc == 1 and len(started) == 1
         assert manifest["sources"]["daum-commercial"]["state"] == "failed_global"
+
+
+@pytest.mark.parametrize("admit", [False, True])
+def test_foundry_first_seen_switch_reaches_only_the_foundry_child(tmp_path, admit):
+    sources = ("cbre", "foundry-commercial")
+    cfg = config(sources, **({"admit_foundry_first_seen": True} if admit else {}))
+    for source in sources:
+        wanted = admit and source == "foundry-commercial"
+        argv = series.build_checkpoint_argv(source, child_out_root=tmp_path, env_file=None, config=cfg)
+        assert ("--admit-foundry-first-seen" in argv) is wanted
+        expected = series._expected_child_config(source, cfg)
+        assert ("admit_foundry_first_seen" in expected) is wanted
+        manifest = refresh.new_manifest(
+            tmp_path / source, git_sha="a" * 40, git_dirty=False, sources=(source,), page_cap=400, concurrency=3,
+            admit_foundry_first_seen=wanted,
+        )
+        assert ("admit_foundry_first_seen" in manifest["config"]) is wanted
+        path = tmp_path / source / "manifest.json"
+        refresh.atomic_write_json(path, manifest)
+        resume = dict(git_sha="a" * 40, sources=(source,), page_cap=400, concurrency=3)
+        refresh.load_resume_manifest(path, **resume, admit_foundry_first_seen=wanted)
+        if source == "foundry-commercial":
+            with pytest.raises(refresh.RefreshError):
+                refresh.load_resume_manifest(path, **resume, admit_foundry_first_seen=not wanted)

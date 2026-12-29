@@ -228,6 +228,7 @@ class Invocation:
     duration_priority: bool = False
     daum_subset_policy: str | None = None
     retired_feeds_skipped: tuple[str, ...] = ()
+    admit_foundry_first_seen: bool = False
 
     def series_command(self, python: str, collector_dir: Path) -> list[str]:
         command = [
@@ -248,6 +249,8 @@ class Invocation:
             command.append("--duration-priority")
         if self.admit_baseline_hold_additively:
             command.append("--admit-baseline-hold-additively")
+        if self.admit_foundry_first_seen:
+            command.append("--admit-foundry-first-seen")
         for key in self.admissions:
             command += ["--admit-current-inventory-source", key]
         if self.daum_subset_policy:
@@ -270,6 +273,7 @@ class Invocation:
             "currentInventoryAdmissions": list(self.admissions),
             "daumSubsetPolicy": self.daum_subset_policy,
             "admitBaselineHoldAdditively": self.admit_baseline_hold_additively,
+            "admitFoundryFirstSeen": self.admit_foundry_first_seen,
             "cloudBlockedOverride": (
                 {
                     "sources": list(self.cloud_blocked_overrides),
@@ -310,6 +314,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--admit-daum-verified-subset", action="store_true")
     parser.add_argument("--daum-subset-policy")
     parser.add_argument("--admit-baseline-hold-additively", action="store_true")
+    parser.add_argument("--admit-foundry-first-seen", action="store_true",
+                        help="add qualified new Foundry listings instead of holding every first sighting")
     parser.add_argument("--allow-cloud-blocked-source", action="append", default=[])
     parser.add_argument("--cloud-blocked-override-reason")
     parser.add_argument("--min-available-memory-gib", type=float)
@@ -345,6 +351,7 @@ def parse_invocation(argv: list[str] | None, collector_dir: Path | None = None) 
             or args.acknowledge_database_writes or args.pipeline or args.page_cap
             or args.duration_priority
             or args.admit_current_inventory_source or args.admit_baseline_hold_additively
+            or args.admit_foundry_first_seen
             or args.admit_daum_verified_subset or args.daum_subset_policy is not None
             or args.allow_cloud_blocked_source
         ):
@@ -467,6 +474,8 @@ def parse_invocation(argv: list[str] | None, collector_dir: Path | None = None) 
             )
         except ValueError as exc:
             raise LauncherUsageError("invalid DAUM subset scope or policy") from exc
+    if args.admit_foundry_first_seen and "foundry-commercial" not in sources:
+        raise LauncherUsageError("--admit-foundry-first-seen requires foundry-commercial in --sources")
     if args.admit_baseline_hold_additively and (
         sources != ("savills",) or args.pipeline or admissions
     ):
@@ -493,6 +502,7 @@ def parse_invocation(argv: list[str] | None, collector_dir: Path | None = None) 
         sources_defaulted=defaulted,
         duration_priority=args.duration_priority,
         retired_feeds_skipped=retired_skipped,
+        admit_foundry_first_seen=args.admit_foundry_first_seen,
     )
 
 

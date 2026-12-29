@@ -199,8 +199,17 @@ Already running work and explicit unit settings stay unchanged.
 
 The other controls are `--source-workers 1-4`, `--concurrency 1-6` (default 1
 per source), `--page-cap`, `--attempts-per-source` (default 3), repeatable
-`--admit-current-inventory-source KEY` and the Savills-only
-`--admit-baseline-hold-additively`.
+`--admit-current-inventory-source KEY`, the Savills-only
+`--admit-baseline-hold-additively` and `--admit-foundry-first-seen`.
+
+`--admit-foundry-first-seen` is off by default. It adds qualified new Foundry
+listings that a partial run otherwise holds. Before turning it on, read what it
+would add from a finished run, without writing anything:
+`python3 -m foundry.preview --run-dir RUN_DIR --env-file ENV_FILE`.
+In that preview, look for the same building under another spelling: "100 Sample
+St" and "100 Sample Street", or an address with and without a suite, are not
+matched, and neither is a stored row with no address.
+Remove the flag to stop adding; the run receipt names every added row.
 
 ### Keeping long feeds off the end of the queue
 

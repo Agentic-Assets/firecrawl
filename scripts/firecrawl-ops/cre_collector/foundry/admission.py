@@ -133,6 +133,8 @@ def admit(artifact, manifest, report, *, code_sha, dirty, phase):
         "candidate_count": len(rows), "held_count": data["sourceHeldCount"],
         "whole_source_coverage": False,
     }
+    if manifest["config"].get("admit_foundry_first_seen") is True:
+        binding["admit_first_seen"] = True
     if phase == "aggregate" and (checkpoint.get("gate") or {}).get("current_inventory_proof") != binding:
         raise ValueError("Foundry source gate changed")
     gate.update(raw_verdict=raw_pair[0], raw_reason=raw_pair[1], verdict=VERDICT,
@@ -226,21 +228,25 @@ def run_ingest(args):
 
 def check_result(data, binding, receipt):
     rows = {row["external_id"] for row, _observations in stage(data)}
+    admitted = binding.get("admit_first_seen") is True
     current = receipt.get("receipt") if isinstance(receipt, dict) else None
     if (not isinstance(current, dict) or current.get("sourceKey") != SOURCE
             or current.get("artifactSha256") != binding["artifact_sha256"]
             or current.get("generationId") != binding["generation_id"]
             or type(receipt.get("mismatches")) is not int or receipt["mismatches"] != 0
+            or current.get("receiptVersion") != (2 if admitted else None)
             or not isinstance(current.get("written"), list) or not isinstance(current.get("held"), list)):
         raise ValueError("Foundry exact positive receipt differs")
     written = current["written"]
     held = current["held"]
-    reasons = {"first_seen", "competing_owner", "not_currently_active",
+    reasons = {"possible_duplicate" if admitted else "first_seen", "competing_owner", "not_currently_active",
                "historical_identity_conflict", "insufficient_corroboration"}
     if any(not isinstance(item, dict) or set(item) != {"external_id", "reason"}
            or item["reason"] not in reasons for item in held):
         raise ValueError("Foundry held reason differs")
-    if any(not isinstance(item, dict) or set(item) != {"external_id", "listing_id", "transaction_type", "digest"}
+    fields = {"external_id", "listing_id", "transaction_type", "digest", *(("action",) if admitted else ())}
+    if any(not isinstance(item, dict) or set(item) != fields
+           or (admitted and item["action"] not in {"added", "topped_up"})
            or item["transaction_type"] not in {"sale", "lease", "sale_or_lease"}
            or not re.fullmatch(r"[a-f0-9]{64}", item["digest"]) for item in written):
         raise ValueError("Foundry written receipt differs")
@@ -252,12 +258,13 @@ def check_result(data, binding, receipt):
     sale = sum(item["transaction_type"] in ("sale", "sale_or_lease") for item in written)
     lease = sum(item["transaction_type"] in ("lease", "sale_or_lease") for item in written)
     reasons = Counter(item["reason"] for item in held)
+    added = sum(item["action"] == "added" for item in written) if admitted else 0
     return {"ok": True, "kind": SCOPE, "whole_source_coverage": False, "generation_id": binding["generation_id"],
             "active_count": len(written), "sale_count": sale, "lease_count": lease, "both_count": sale + lease - len(written),
             "held_count": len(held) + binding["held_count"], "database_held_count": len(held),
             "first_seen_count": reasons["first_seen"], "database_hold_reasons": dict(reasons),
-            "artifact_sha256": binding["artifact_sha256"]}
-
+            "artifact_sha256": binding["artifact_sha256"],
+            **({"added_count": added, "topped_up_count": len(written) - added} if admitted else {})}
 
 
 def run_readback(artifact, envelope, *, target, attempt_id, env_file):

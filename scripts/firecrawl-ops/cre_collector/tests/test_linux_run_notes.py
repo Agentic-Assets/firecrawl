@@ -17,6 +17,10 @@ from linux.cre_run_notes import broker_note, performance_lines
             },
             "5 held for review, including 3 held in database checks",
         ),
+        (
+            {"source_key": "foundry-commercial", "added_count": 1200, "topped_up_count": 0},
+            "1,200 added, 0 topped up",
+        ),
         ({"verified_inventory_only": 1240}, "1,240 indexed without detail refresh"),
         (
             {"measurement": "existing_parents_fields_filled"},

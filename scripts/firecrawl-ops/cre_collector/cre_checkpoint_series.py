@@ -192,6 +192,7 @@ def series_config(
     pipeline: bool = False,
     source_workers: int | None = None,
     admit_baseline_hold_additively: bool = False,
+    admit_foundry_first_seen: bool = False,
     automatic_source_evidence: Mapping[str, Any] | None = None,
     source_document_acquisition: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -240,6 +241,10 @@ def series_config(
         config["host_cpu_guard"].update(cpu_actions)
     if admit_baseline_hold_additively:
         config["admit_baseline_hold_additively"] = True
+    if admit_foundry_first_seen:
+        if "foundry-commercial" not in sources:
+            raise ValueError("Foundry first-seen admission requires foundry-commercial")
+        config["admit_foundry_first_seen"] = True
     if automatic_source_evidence is not None:
         config["automatic_source_evidence"] = dict(automatic_source_evidence)
     if source_document_acquisition is not None:
@@ -796,6 +801,9 @@ def build_checkpoint_argv(
         )
     if config.get("admit_baseline_hold_additively") is True:
         argv.append("--admit-baseline-hold-additively")
+    # A serial series starts one child per feed; only the Foundry child takes it.
+    if config.get("admit_foundry_first_seen") is True and "foundry-commercial" in source.split(","):
+        argv.append("--admit-foundry-first-seen")
     if current_subset(config):
         from cre_current_inventory_admission import subset_policy
         argv.extend(["--daum-subset-policy", subset_policy(config)])
@@ -826,6 +834,8 @@ def _expected_child_config(
         "mark_missing": False,
         "admit_baseline_hold_additively": config.get("admit_baseline_hold_additively", False),
     }
+    if config.get("admit_foundry_first_seen") is True and "foundry-commercial" in expected["sources"]:
+        expected["admit_foundry_first_seen"] = True
     if config.get("pipeline"):
         expected["pipeline"] = True
         expected["current_inventory_admissions"] = config.get("current_inventory_admissions", {})
@@ -3896,6 +3906,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--admit-current-inventory-source", action="append", default=None)
     parser.add_argument("--admit-baseline-hold-additively", action="store_true",
         help="Savills-only serial additive refresh retaining its historical coverage hold")
+    parser.add_argument("--admit-foundry-first-seen", action="store_true",
+        help="add qualified new Foundry listings instead of holding every first sighting; off by default")
     parser.add_argument("--pipeline", action="store_true")
     parser.add_argument("--duration-priority", action="store_true",
                         help="Compare mixed ordering on a fresh two-worker uncapped series using local history")
@@ -4101,6 +4113,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         admit_daum_verified_subset=args.admit_daum_verified_subset,
         daum_subset_policy=args.daum_subset_policy,
         admit_baseline_hold_additively=args.admit_baseline_hold_additively,
+        admit_foundry_first_seen=args.admit_foundry_first_seen,
         pipeline=args.pipeline,
         source_workers=args.source_workers,
         automatic_source_evidence=automatic_source_evidence,
