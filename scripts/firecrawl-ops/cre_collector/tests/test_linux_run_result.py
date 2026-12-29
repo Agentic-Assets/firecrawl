@@ -328,6 +328,15 @@ def test_rejected_feed_names_its_state_and_reason_without_links():
 @pytest.mark.parametrize("state, error, expected", [
     ("collect_failed", None, "collect failed"),
     ("Bad State!", "boom", "boom"),
+    ("artifact_rejected",
+     "nai-global/lease reported an error: NAI Infabode office page timed out after settled cleanup "
+     "in office batch 12 at offset 400",
+     "artifact rejected: nai-global/lease reported an error: NAI Infabode office page timed out after "
+     "settled cleanup in office batch 12 at offset 400"),
+    (None, "HTTP 401 Authorization: Bearer made-up api_key=made-up2 token: made-up3 denied", "HTTP 401 denied"),
+    (None, "refused Authorization=Basic bWFkZQ== by host", "refused by host"),
+    (None, "refused " + "a1" * 20 + " by host", "refused by host"),
+    (None, "Unexpected token in JSON", "Unexpected token in JSON"),
     (None, "x" * 500, "x" * 140),
 ])
 def test_failure_reason_is_allowlisted_and_capped(state, error, expected):

@@ -537,6 +537,10 @@ def test_typed_rejection_does_not_spend_remaining_collection_budget(
     assert len(rejected["attempts"]) == 1
     assert rejected["attempts"][0]["error"]
     attempt = rejected["attempts"][0]
+    if invalid == "source_error":
+        # The run manifest is what the nightly card reads, so it must keep the cause.
+        assert attempt["error"].endswith(
+            "reported an error: provider request failed after inner retries")
     rejected_path = root / attempt["rejected_artifact"]
     assert rejected_path.is_file()
     assert sources[0] not in database

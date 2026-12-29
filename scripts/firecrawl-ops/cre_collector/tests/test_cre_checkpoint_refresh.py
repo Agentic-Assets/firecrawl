@@ -1508,12 +1508,18 @@ def test_wrong_listing_source_is_rejected(tmp_path):
         refresh.validate_source_artifact(path, "svn", ATTEMPT)
 
 
-def test_source_error_is_rejected(tmp_path):
+@pytest.mark.parametrize("error, detail", [
+    ("Error: page timed out\n in office batch 3 at offset 200", ": page timed out in office batch 3 at offset 200"),
+    ("x" * 400, ": " + "x" * 300),
+    ({"code": 500}, ""),
+])
+def test_source_error_is_rejected_with_its_own_reason(tmp_path, error, detail):
     payload = artifact()
-    payload["sources"][0]["error"] = "provider failed"
+    payload["sources"][0]["error"] = error
     path = write_artifact(tmp_path, payload)
-    with pytest.raises(refresh.ArtifactValidationError, match="reported an error"):
+    with pytest.raises(refresh.ArtifactValidationError) as rejected:
         refresh.validate_source_artifact(path, "svn", ATTEMPT)
+    assert str(rejected.value) == "svn/sale reported an error" + detail
 
 
 @pytest.mark.parametrize(
