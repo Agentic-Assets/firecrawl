@@ -14,6 +14,9 @@ import { SourceResult, Tx } from "../types.js";
 
 const SRS_API = "https://srsre-next-412955565034.us-central1.run.app/api/property-search";
 const SRS_PAGE_SIZE = 12;
+const US_STATE_CODES = new Set(
+  "AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY".split(" "),
+);
 const SRS_FILTERS = {
   availabilityType: ["sale", "lease", "investment-sale"],
   propertyType: ["retail", "industrial", "office", "land", "multifamily", "hospitality", "healthcare", "special_purpose"],
@@ -256,10 +259,17 @@ export function mapSrsListing(
   }
   const { isSale } = srsTenure(row);
   // The source's display flag is retained as context, not used to erase the
-  // publicly reported API value. The API value does not establish currency.
+  // publicly reported API value.
   const rawSalePrice = data.Sale_Price__c;
   const salePrice = typeof rawSalePrice === "number" || typeof rawSalePrice === "string"
     ? numeric(rawSalePrice) : null;
+  // The feed names no currency, so USD is inferred from a US property location
+  // and labelled as such in the evidence; anywhere else the amount stays text.
+  // Omitting the price is not neutral: ingest COALESCE-keeps the stored one,
+  // so publisher price changes would never land.
+  const usProperty = US_STATE_CODES.has(
+    String(data.Property_State__c ?? data.Postal_Address__StateCode__s ?? "").replaceAll(".", "").trim().toUpperCase()
+  );
   const hasFlag = Object.hasOwn(data, "Hide_Sale_Price__c");
   const flagState = !hasFlag ? "missing" : data.Hide_Sale_Price__c === null ? "null" :
     data.Hide_Sale_Price__c === true ? "true" : data.Hide_Sale_Price__c === false ? "false" : "other";
@@ -324,10 +334,11 @@ export function mapSrsListing(
       flag_field: "Hide_Sale_Price__c", flag_state: flagState, price_state: priceState,
       ...(priceState === "number" ? { reported_number: data.Sale_Price__c } : {}),
       ...(priceState === "string" && data.Sale_Price__c.length <= 1024 ? { reported_text: data.Sale_Price__c } : {}),
-      currency: "unverified",
+      ...(usProperty
+        ? { currency: "USD", currency_basis: "us_property_location" }
+        : { currency: "unverified" }),
     } },
-    // The feed does not establish currency; retain the source amount as text
-    // and evidence without asserting the USD-normalized column.
+    salePriceUsd: isSale && usProperty && salePrice !== null && salePrice > 0 ? salePrice : null,
     salePriceText: isSale && salePrice !== null ? salePrice.toLocaleString("en-US") : null,
     capRatePct: numeric(data.Cap_Rate__c),
     buildingSizeSqft: numeric(data.Total_Property_SF_GLA__c) ?? numeric(data.square_footage),

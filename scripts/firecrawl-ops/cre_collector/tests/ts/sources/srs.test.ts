@@ -16,6 +16,7 @@ function srsRow(id: string): any {
       SRS_Listings_ID__c: id,
       Name: `Listing ${id}`,
       Availability__c: "Sale",
+      Property_State__c: "TX",
     },
   };
 }
@@ -55,7 +56,7 @@ test("mapSrsListing maps Salesforce-backed fields", () => {
   const listing = mapSrsListing(row, "sale");
   assert.equal(listing.id, "SRS-42");
   assert.equal(listing.name, "Family Dollar");
-  assert.equal(listing.salePriceUsd, undefined);
+  assert.equal(listing.salePriceUsd, 1550000);
   assert.equal(listing.salePriceText, "1,550,000");
   assert.equal(listing.state, "OK");
   assert.equal(listing.url, "https://www.srsre.com/properties/sale/family-dollar");
@@ -145,10 +146,11 @@ test('SRS reports public API price and retains flag and zero/null context withou
     row.apto_data.Hide_Sale_Price__c = flag;
     row.apto_data.Sale_Price__c = 1250000;
     const listing = mapSrsListing(row, 'sale');
-    assert.equal(listing.salePriceUsd, undefined);
+    assert.equal(listing.salePriceUsd, 1250000);
     assert.equal(listing.salePriceText, "1,250,000");
     assert.equal(listing.extraFacts.srs_reported_sale_price.flag_state, state);
-    assert.equal(listing.extraFacts.srs_reported_sale_price.currency, 'unverified');
+    assert.equal(listing.extraFacts.srs_reported_sale_price.currency, 'USD');
+    assert.equal(listing.extraFacts.srs_reported_sale_price.currency_basis, 'us_property_location');
     assert.equal(listing.extraFacts.srs_reported_sale_price.reported_number, 1250000);
   }
   const zero = srsRow('zero'); zero.apto_data.Hide_Sale_Price__c = true; zero.apto_data.Sale_Price__c = 0;
@@ -170,6 +172,18 @@ test('SRS reports public API price and retains flag and zero/null context withou
   assert.equal(mappedLease.salePriceUsd, undefined);
   assert.equal(mappedLease.extraFacts.srs_reported_sale_price.reported_number, 1000000);
   assert.deepEqual(srsTenure(lease), {isSale:false,isLease:true});
+});
+
+test('SRS prices a property in dollars only when its location is a US state', () => {
+  for (const [state, expected] of [['TX', 1250000], ['D.C.', 1250000], ['ON', undefined], [null, undefined]] as const) {
+    const row = srsRow(`state-${state}`);
+    row.apto_data.Property_State__c = state;
+    row.apto_data.Sale_Price__c = 1250000;
+    const listing = mapSrsListing(row, 'sale');
+    assert.equal(listing.salePriceUsd, expected);
+    assert.equal(listing.salePriceText, "1,250,000");
+    assert.equal(listing.extraFacts.srs_reported_sale_price.currency, expected ? 'USD' : 'unverified');
+  }
 });
 
 test('SRS does not coerce boolean price into a fabricated zero', () => {
