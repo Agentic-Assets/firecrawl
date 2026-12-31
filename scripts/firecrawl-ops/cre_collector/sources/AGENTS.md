@@ -1391,7 +1391,10 @@ shapes remain unqualified context. Hanley retains the bounded embedded array
 literal and separately projects non-public rows before admission. On 2026-10-29
 the owner directed retention and display of accessible SRS API-reported prices
 regardless of `Hide_Sale_Price__c`; preserve the original control as context.
-Do not infer publisher UI visibility, price currency or source authorization.
+Populate `salePriceUsd` from a positive sale amount only when the property is in
+a US state or DC, labelled `currency_basis: us_property_location`; elsewhere
+keep text only. Omitting it (from 2026-10-29) let stored prices go stale.
+Do not infer publisher UI visibility or source authorization.
 The [source-fields contract](../source_fields/README.md) owns SRS projection,
 qualification, inspected staging and partial receipts. These observations do
 not qualify canonical listings or certify inventory coverage.

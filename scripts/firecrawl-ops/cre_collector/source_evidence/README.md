@@ -912,8 +912,9 @@ positions with a withholding witness. This prototype preserves SRS feed values,
 including `Hide_Sale_Price__c` and any associated numeric value, as source
 observations. On 2026-10-29 the owner directed retention and display of accessible
 SRS API-reported prices regardless of that flag; the flag remains source context.
-The API does not establish currency; the amount is retained as text and source
-context, without populating the USD-normalized field. This decision
+The API names no currency. A positive sale amount for a property in a US state
+or DC also fills the USD-normalized field, with the location recorded as the
+basis; any other amount stays text and source context. This decision
 does not establish UI visibility, publisher rights, permission or production activation.
 When SRS or Kidder returns valid JSON without its recognized row array, the
 whole value is preserved as unqualified context with no selected records; it
